@@ -87,7 +87,17 @@ même contenu. Il sert l'affichage (masquer la référence) et le report après 
 | `moving` | `UID MOVE` peut-être parti | poussée seule |
 | `copying` | `UID COPY` peut-être parti | poussée seule |
 | `copied` | une copie existe dans la cible (`copied_uid`) ; la source reste à purger | poussée seule |
-| `refused` | le serveur, ou une règle, a refusé ; rien n'a bougé | geste (recible, annule, `--retry`) |
+| `refused` | le serveur, ou une règle, a refusé **avant toute écriture** ; rien n'a bougé | geste (recible, annule, `--retry`) |
+
+**`refused` ne s'atteint qu'avant la première écriture chez le serveur.** Un `NO` sur `UID MOVE`
+ou `UID COPY` n'a rien laissé — `MOVE` est atomique, et la RFC 3501 §6.4.7 oblige un `COPY` refusé
+à remettre la cible dans son état d'avant. Un `NO` sur `UID STORE \Deleted` ou `UID EXPUNGE`, lui,
+arrive **après** la copie — une boîte où l'on peut lire mais pas supprimer : la ligne reste
+`copied`, avec son `last_error`, et chaque passage reprend à la purge, jamais au `COPY`. Sans cette
+règle, `--retry` ferait `refused` → `pending` → un second `COPY`, le doublon que tout le reste
+existe pour empêcher. Une telle ligne masque le message dans la source — sa copie y est marquée
+`\Deleted`, et la cible l'a — et `mail move --pending` dit « copié, purge refusée » avec la phrase
+du serveur.
 
 Une ligne réussie **disparaît**, dans la transaction qui oublie la copie source : il n'y a pas
 d'état `done`, comme `flag_pushes` n'a pas de ligne « poussée ».
@@ -151,7 +161,9 @@ raison se lit dans `mail move --pending`.
 - `Store::page` : une sonde d'index `moves_by_ref` par ligne rendue, cent au plus ; un test vérifie
   par `EXPLAIN QUERY PLAN` que SQLite aplatit la vue et sert encore la page par `refs_folder_date` ;
 - `folder_counts` parcourt toutes les références : il **soustrait** le décompte des lignes en
-  attente plutôt que de sonder cent mille fois une table presque toujours vide ;
+  attente plutôt que de sonder cent mille fois une table presque toujours vide — compté en
+  **couples `(dossier, message)` distincts**, puisqu'un message à deux copies a deux lignes et une
+  seule référence ;
 - remesurer le défilement du critère 2 de la phase 1 avec une table vide **et** avec dix mille
   lignes en attente, au repos, trois exécutions dont on jette la première. Si la page régresse, le
   repli est une colonne `refs.leaving` — écartée d'abord parce qu'elle ferait **deux vérités** à
@@ -191,14 +203,22 @@ La coquille, le démon et `mail move` peuvent ouvrir le même store. Deux `UID C
 feraient deux copies. La poussée prend donc un **verrou de fichier du store** (`moves.lock`, la
 forme de `Store::lock_delivery`), **sans attendre** : déjà pris, le pré-passage est sauté — l'autre
 pousseur est en train de faire le travail — et les lignes restent pour le passage suivant. Sous le
-verrou, une ligne se **prend** par un `UPDATE … WHERE state = <état relu>` (la forme de
-`claim_outgoing`) : une ligne annulée ou reciblée entre la lecture et la prise n'est pas poussée.
+verrou, une ligne se **prend** par un `UPDATE … WHERE state = <état relu> AND target_id IS <cible
+relue> AND target_path IS <chemin relu>` (la forme de `claim_outgoing`) : l'état seul ne suffit pas,
+une ligne **reciblée** reste `pending` et partirait vers l'ancienne cible. Le lot est ensuite
+**relu après la prise** ; une fois prise, une ligne refuse tout geste, donc cette lecture est
+stable.
 
 ### L'algorithme, par dossier source
 
 Le travail se groupe par `(source, cible)` en ensembles d'UID, par lots bornés comme ceux de la
 moisson.
 
+0. **Les refus qui ne demandent aucune commande, d'abord** : ni `MOVE` ni `UIDPLUS` dans les
+   capacités relues après authentification, ou la règle Gmail ci-dessous. Une ligne `pending` est
+   alors `refused` **avant** le `SELECT` et avant tout `CREATE` — sinon un dossier serait créé chez
+   le serveur sur une ligne qui dit « rien n'a été touché ». Une ligne déjà `copied` n'est pas
+   concernée : elle reprend à la purge, qui demande `UIDPLUS` et qu'elle a eu.
 1. **`SELECT` de la source** — le droit d'écrire, au dernier moment, pour ce dossier seulement.
 2. **Validité** : l'`UIDVALIDITY` rendue doit être celle de la ligne **et** celle du store. Sinon,
    rien ne part (voir plus bas).
@@ -206,7 +226,8 @@ moisson.
    avant une coupure, ou par un autre client. Dans les deux cas la source ne l'a plus : la ligne se
    termine en oubliant la copie, sans commande. C'est ce qui rend toute reprise idempotente sans
    dépendre de la façon dont un serveur répond à un `UID MOVE` sur un ensemble vide.
-4. **La cible existe** : elle a un `remote_name`. Pour un `target_path` (`--create`) : `CREATE`, avec
+4. **La cible existe**, seulement s'il reste quelque chose à déplacer : elle a un `remote_name`.
+   Pour un `target_path` (`--create`) : `CREATE`, avec
    le chemin converti au séparateur que le `LIST` du passage annonce et encodé en UTF-7 modifié ;
    un « existe déjà » (`[ALREADYEXISTS]`, ou un `NO` suivi d'un `LIST` qui la montre) vaut succès ;
    puis `upsert_folder`, `set_remote_name`, et les lignes pointent le dossier. Sans `--create`, un
@@ -219,9 +240,9 @@ moisson.
      l'état `copying` et validé —, puis `UID COPY`. Le `COPYUID` de la réponse étiquetée passe la
      ligne en `copied` (validé). Puis `UID STORE <ensemble> +FLAGS.SILENT (\Deleted)` et
      `UID EXPUNGE <ensemble>`, sur **nos** UID seulement ;
-   - **ni l'un ni l'autre** : `refused`, « le serveur n'annonce ni MOVE ni UIDPLUS : déplacer
-     demanderait une purge qui emporterait aussi les messages qu'un autre client a marqués
-     supprimés. Rien n'a été touché. »
+   - **ni l'un ni l'autre** : déjà `refused` à l'étape 0, avec « le serveur n'annonce ni MOVE ni
+     UIDPLUS : déplacer demanderait une purge qui emporterait aussi les messages qu'un autre client
+     a marqués supprimés. Rien n'a été touché. »
 6. **Le store**, dans une transaction : `forget_copy` de chaque copie source (la référence part
    avec la dernière), suppression des lignes **telles qu'elles ont été prises** — état et cible
    compris, comme `forget_pending_seen` n'oublie que le sens poussé —, et, si un `COPYUID` est
@@ -232,8 +253,9 @@ moisson.
    n'écrirait aucun blob, mais la bande passante serait repayée. Sans `COPYUID`, ou sous une autre
    validité, la moisson de la cible les trouve, comme n'importe quelle arrivée.
 
-Un refus du serveur sur un lot se range sur ses lignes (`refused`, `last_error`, `tried_at`) et
-n'interrompt ni les autres lots ni la moisson — la règle de `push_seen`. Une erreur réseau
+Un refus du serveur sur un lot se range sur ses lignes (`last_error`, `tried_at` ; `refused`
+seulement avant la première écriture, voir les états) et n'interrompt ni les autres lots ni la
+moisson — la règle de `push_seen`. Une erreur réseau
 interrompt le passage ; les lignes restent dans leur état, et c'est ce que la section suivante
 couvre.
 
@@ -281,6 +303,9 @@ jamais touché — c'est le test.
 plus, le geste est sans objet.
 
 ## Gmail
+
+**Ce qui suit est la documentation de Gmail, pas une mesure** : à vérifier sur un vrai compte,
+un message d'essai, avant d'y vider quoi que ce soit.
 
 Un dossier Gmail est une **étiquette**, et déplacer change des étiquettes. Gmail annonce `MOVE` ;
 c'est le chemin pris, jamais le repli — sa purge suit un réglage du compte (« archiver »,
@@ -374,7 +399,8 @@ Chaque test lit le journal du faux serveur.
    message qui a hérité de l'ancien UID est intact chez le serveur ;
 5. **coupure après `UID COPY` exécuté, réponse perdue** : la reprise n'émet pas de second `COPY` ;
    une seule copie dans la cible ; la source purgée ;
-6. **coupure entre `\Deleted` et `UID EXPUNGE`** : la reprise n'émet aucun `COPY` ;
+6. **coupure entre `\Deleted` et `UID EXPUNGE`** : la reprise n'émet aucun `COPY` ; et un `NO`
+   sur `UID EXPUNGE` laisse la ligne `copied`, jamais `refused` — `--retry` y est refusé ;
 7. **coupure après `UID MOVE` exécuté** : la reprise n'émet pas de second `MOVE` ;
 8. **contrôle négatif** : un utilitaire, appelé par chaque test, vérifie qu'aucun `EXPUNGE` nu ni
    `CLOSE` n'est au journal ; **et son contrôle inverse** — un `EXPUNGE` envoyé à la main est vu
@@ -382,7 +408,12 @@ Chaque test lit le journal du faux serveur.
 9. **un message `\Deleted` par un autre client survit**, sur le chemin `MOVE` comme sur le repli ;
 10. **un geste pendant la poussée** : sur la ligne prise, refusé avec sa phrase ; sur un autre
     message, gardé et poussé au passage suivant — la poussée n'oublie que ce qu'elle a pris ;
-11. le dernier geste remplace le précédent, une seule ligne ; `--cancel` refusé sur `moving` ;
+11. le dernier geste remplace le précédent, une seule ligne ; `--cancel` refusé sur `moving` ; une
+    ligne reciblée entre la lecture et la prise n'est pas prise — le message part vers la nouvelle
+    cible, au passage suivant ;
+11 bis. **l'intention survit à un redémarrage** : store fermé puis rouvert entre le geste et la
+    poussée, pour une ligne `pending` et pour une ligne `copied` — la seconde reprend à la purge ;
+11 ter. sans `MOVE` ni `UIDPLUS`, avec `--create` : **aucun `CREATE`** au journal ;
 12. **deux pousseurs** : le second saute, un seul `COPY` au journal ;
 13. un dossier avec une ligne en attente n'est **jamais** sauté par `LIST-STATUS` ;
 14. `\Seen` en attente puis déplacement : la copie dans la cible est lue chez le serveur ;
@@ -393,8 +424,9 @@ Chaque test lit le journal du faux serveur.
 17. serveur `X-GM-EXT-1` : `\All` → étiquette refusé, `\All` → `\Trash` accepté ;
 18. refus au geste : message sans copie (import mbox), plusieurs dossiers sans `--from`, deux
     corbeilles, source égale à la cible ;
-19. la liste : `page` et `folder_counts` masquent une ligne en attente, pas une `refused` ;
-    `EXPLAIN QUERY PLAN` de la page sert encore `refs_folder_date` ;
+19. la liste : `page` et `folder_counts` masquent une ligne en attente, pas une `refused` ; un
+    message à **deux copies** dans le dossier n'est soustrait qu'une fois ; `EXPLAIN QUERY PLAN` de
+    la page sert encore `refs_folder_date` ;
 20. migration : un store en v17 fabriqué par `migrations::apply_up_to` passe en v18 ;
 21. `--dry-run` n'écrit rien, base et `-wal`, et rend la même liste que l'écriture ;
 22. `messages.move` met un `Sync` en file sauf si un job **en file** le couvre ; pas d'outil MCP ;
@@ -445,6 +477,10 @@ La décision de la phase 2 est écrite à plusieurs endroits, qui mentiraient :
 7. **`--all` existe**, mais seulement avec un `--from` explicite.
 8. **Gmail** : corbeille et boîte de réception ↔ étiquette ; le reste refusé à la poussée.
 
-Ouverte, et qui ne se tranche pas d'ici : **ce que les deux anciens serveurs annoncent** — `MOVE`,
-`UIDPLUS`, `SPECIAL-USE`, l'espace de noms où `CREATE` doit écrire. `mail account probe` le dira ;
-sans `UIDPLUS` ni `MOVE`, la fonction refusera sur ces comptes, et c'est voulu.
+Ouvertes, et qui ne se tranchent pas d'ici :
+
+- **ce que les deux anciens serveurs annoncent** — `MOVE`, `UIDPLUS`, `SPECIAL-USE`, l'espace de
+  noms où `CREATE` doit écrire. `mail account probe` le dira ; sans `UIDPLUS` ni `MOVE`, la fonction
+  refusera sur ces comptes, et c'est voulu ;
+- **le comportement réel de Gmail** décrit plus haut — corbeille, étiquettes, « Tous les
+  messages » — à vérifier sur un message d'essai.
