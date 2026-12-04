@@ -625,15 +625,21 @@ impl Store {
         })
     }
 
-    /// Refuse des lignes, **avant toute écriture chez le serveur**, avec leur phrase.
+    /// Refuse des lignes, **avant toute écriture chez le serveur**, avec leur phrase — chacune
+    /// **dans l'état où elle a été lue**, cible comprise.
     ///
-    /// ## Jamais depuis `copied`, ni depuis une ligne prise
+    /// ## Jamais depuis `copied`
     ///
     /// Une ligne `copied` a une copie dans la cible : la refuser permettrait `--retry`, donc
     /// `refused` → `pending` → un second `COPY` — le doublon que tout le reste existe pour
-    /// empêcher. Une ligne `moving` ou `copying` a peut-être déjà vu sa commande partir. Le
-    /// `WHERE` ne laisse passer que `pending` ; un refus plus tard passe par
+    /// empêcher. Le `WHERE` l'exclut ; un refus après la copie passe par
     /// [`Store::note_move_errors`], qui garde l'état.
+    ///
+    /// Une ligne `moving` ou `copying` ne se refuse que sur la **réponse** `NO` ou `BAD` à sa
+    /// propre commande, et c'est à l'appelant de le savoir : `UID MOVE` est atomique, et un
+    /// `UID COPY` refusé rend la cible dans son état d'avant (RFC 3501 §6.4.7) — rien n'a donc
+    /// été écrit chez le serveur. Sur une coupure, en revanche, on ne sait pas : la ligne garde
+    /// son état, et le passage suivant demande.
     ///
     /// Rend le nombre de lignes refusées.
     ///
@@ -649,12 +655,19 @@ impl Store {
         {
             let mut statement = tx.prepare_cached(
                 "UPDATE moves SET state = 'refused', last_error = ?4, tried_at = ?5
-                  WHERE id = ?1 AND state = 'pending' AND target_id IS ?2 AND target_path IS ?3",
+                  WHERE id = ?1 AND state = ?6 AND state <> 'copied'
+                    AND target_id IS ?2 AND target_path IS ?3",
             )?;
             for row in seen {
                 let (target_id, target_path) = target_columns(&row.target);
-                refused +=
-                    statement.execute(params![row.id.0, target_id, target_path, reason, now])?;
+                refused += statement.execute(params![
+                    row.id.0,
+                    target_id,
+                    target_path,
+                    reason,
+                    now,
+                    row.state.as_str()
+                ])?;
             }
         }
         tx.commit()?;

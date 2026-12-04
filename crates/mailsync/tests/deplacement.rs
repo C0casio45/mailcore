@@ -1,0 +1,880 @@
+//! Le déplacement côté serveur, **contre `mailfake` et un store jetable**.
+//!
+//! `docs/design-deplacement.md`, « Plan de tests ». Chaque test lit le **journal du faux serveur**
+//! (`Server::commands`) et l'**état de ses boîtes** (`Server::mailbox`) : les règles portent sur ce
+//! qui n'est pas envoyé — jamais `EXPUNGE`, jamais `CLOSE`, jamais un second `COPY` —, et un état
+//! final correct ne le prouve pas. Et chaque test passe par [`no_mailbox_purge`], dont le contrôle
+//! inverse est [`the_purge_checker_sees_a_plain_expunge_that_would_take_another_clients_message`].
+//!
+//! Les stores sont des répertoires temporaires : jamais `measurements/`, jamais la production.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::net::TcpStream;
+
+use mailcore::store::moves::{Destination, MovePlan, MoveRequest, MoveState};
+use mailcore::{AccountId, FolderId, MessageFlags, MessageId, Store};
+use mailfake::{Config, Fault, Mailbox, Message, Server};
+use mailsync::client::Client;
+
+// --- le monde ---------------------------------------------------------------------------------
+
+/// Un store neuf, avec un compte IMAP et rien d'autre : la découverte crée les dossiers.
+fn empty_store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(root(&dir)).unwrap();
+    {
+        let writer = store.writer().unwrap();
+        writer
+            .upsert_imap_account(
+                "Perso",
+                &mailcore::Server {
+                    host: "imap.exemple.fr".to_owned(),
+                    port: 993,
+                    username: "marie@exemple.fr".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+    }
+    (dir, store)
+}
+
+fn root(dir: &tempfile::TempDir) -> &camino::Utf8Path {
+    camino::Utf8Path::from_path(dir.path()).unwrap()
+}
+
+/// Un client connecté et authentifié.
+fn connect(server: &Server) -> Client<TcpStream> {
+    let stream = TcpStream::connect(server.address()).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut client = Client::greet(stream).unwrap();
+    client.login("marie@exemple.fr", "secret").unwrap();
+    client
+}
+
+fn account(store: &Store) -> AccountId {
+    store.full_accounts().unwrap()[0].id
+}
+
+/// Un passage de synchronisation du compte, tel que `mail sync` le fait. Rendu en `Result` : une
+/// coupure provoquée doit pouvoir se lire.
+fn sync(server: &Server, store: &Store) -> mailsync::Result<mailsync::AccountReport> {
+    let mut client = connect(server);
+    mailsync::sync_account_over(
+        &mut client,
+        store,
+        account(store),
+        &mailcore::Progress::new(),
+    )
+}
+
+/// Trois boîtes : la réception, une corbeille déclarée, des archives.
+fn boxes(config: Config) -> Config {
+    config.with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![
+                Message::simple(1, "facture"),
+                Message::simple(2, "devis"),
+                Message::simple(3, "relance"),
+            ],
+        ),
+        Mailbox::new("Corbeille", 2_000, Vec::new()).with_attribute("\\Trash"),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ])
+}
+
+/// Un serveur qui annonce `MOVE` (et `UIDPLUS`, comme les vrais).
+fn move_server() -> Config {
+    boxes(Config::with_inbox().with_move())
+}
+
+/// Un serveur qui annonce `UIDPLUS` et pas `MOVE` : le repli.
+fn copy_server() -> Config {
+    boxes(Config::with_inbox())
+}
+
+/// Le serveur démarré, le store synchronisé une première fois.
+fn world(config: Config) -> (Server, tempfile::TempDir, Store) {
+    let server = Server::start(config).unwrap();
+    let (dir, store) = empty_store();
+    sync(&server, &store).unwrap();
+    (server, dir, store)
+}
+
+fn folder(store: &Store, path: &str) -> FolderId {
+    store
+        .folders()
+        .unwrap()
+        .into_iter()
+        .find(|it| it.path == path)
+        .unwrap_or_else(|| panic!("le dossier {path} doit exister dans le store"))
+        .id
+}
+
+/// Ce que la liste montre d'un dossier, par sujet.
+fn listed(store: &Store, folder: FolderId) -> Vec<String> {
+    let mut out: Vec<String> = store
+        .page(folder, None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|it| it.subject)
+        .collect();
+    out.sort();
+    out
+}
+
+/// Le message d'un sujet, par l'index du store — même masqué de la liste.
+fn message(store: &Store, subject: &str) -> MessageId {
+    for candidate in 1..=64 {
+        let id = MessageId(candidate);
+        if let Some(item) = store.message(id).unwrap()
+            && item.subject == subject
+        {
+            return id;
+        }
+    }
+    panic!("« {subject} » doit être dans le store")
+}
+
+/// Le geste, tel que `mail move` le fait.
+fn gesture(store: &Store, from: &str, subjects: &[&str], to: Destination) -> MovePlan {
+    let messages: Vec<MessageId> = subjects.iter().map(|it| message(store, it)).collect();
+    store
+        .request_moves(
+            &MoveRequest {
+                account: account(store),
+                from: Some(folder(store, from)),
+                messages: &messages,
+                to,
+            },
+            1_000,
+            false,
+        )
+        .unwrap()
+}
+
+/// Les sujets d'une boîte **chez le serveur**, triés.
+fn on_server(server: &Server, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = server
+        .mailbox(name)
+        .unwrap_or_else(|| panic!("la boîte {name} doit exister chez le serveur"))
+        .messages
+        .iter()
+        .map(|it| subject_of(&it.body))
+        .collect();
+    out.sort();
+    out
+}
+
+fn subject_of(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .lines()
+        .find_map(|line| line.strip_prefix("Subject: ").map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Les commandes du journal dont le nom commence ainsi.
+fn sent(server: &Server, prefix: &str) -> Vec<String> {
+    server
+        .commands()
+        .into_iter()
+        .filter(|it| it.starts_with(prefix))
+        .collect()
+}
+
+/// Les purges **de boîte** au journal : `EXPUNGE` nu ou `CLOSE`, sur le nom de commande. Un
+/// `UID EXPUNGE` commence par `UID` et n'en est pas une.
+fn mailbox_purges(commands: &[String]) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|it| {
+            let word = it.split_whitespace().next().unwrap_or("");
+            word.eq_ignore_ascii_case("EXPUNGE") || word.eq_ignore_ascii_case("CLOSE")
+        })
+        .cloned()
+        .collect()
+}
+
+/// **La règle qui décide de tout** : aucune purge de boîte, jamais. Appelé par chaque test.
+fn no_mailbox_purge(server: &Server) {
+    let purges = mailbox_purges(&server.commands());
+    assert!(
+        purges.is_empty(),
+        "une purge de boîte a été envoyée — elle emporterait les messages qu'un autre client a \
+         marqués supprimés : {purges:?}"
+    );
+}
+
+/// Les commandes qui écrivent chez le serveur, ou en demandent le droit.
+fn writes(server: &Server) -> Vec<String> {
+    server
+        .commands()
+        .into_iter()
+        .filter(|it| {
+            [
+                "SELECT",
+                "UID MOVE",
+                "UID COPY",
+                "UID STORE",
+                "UID EXPUNGE",
+                "CREATE",
+            ]
+            .iter()
+            .any(|prefix| it.starts_with(prefix))
+        })
+        .collect()
+}
+
+// --- 1, 2 : les deux chemins ------------------------------------------------------------------
+
+#[test]
+fn a_move_server_moves_in_one_command_and_the_target_copy_is_known_without_download() {
+    let (server, _dir, store) = world(move_server());
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+
+    let plan = gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    assert_eq!(plan.staged.len(), 1, "{plan:?}");
+    // Le message quitte la source au geste, et n'entre dans la cible qu'une fois fait.
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+    assert!(listed(&store, archives).is_empty());
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 1);
+    assert_eq!(sent(&server, "UID MOVE"), [r#"UID MOVE 2 "Archives""#]);
+    assert!(sent(&server, "UID COPY").is_empty());
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    // La cible est enregistrée par `COPYUID` : sa moisson, dans le même passage, n'a rien
+    // retéléchargé.
+    assert_eq!(report.fetched, 0, "la copie déplacée a été retéléchargée");
+    assert_eq!(listed(&store, archives), ["devis"]);
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+    assert!(
+        store.all_moves().unwrap().is_empty(),
+        "la ligne réussie est restée"
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_server_with_uidplus_alone_copies_marks_and_expunges_only_our_uid() {
+    let (server, _dir, store) = world(copy_server());
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 1);
+    let order: Vec<String> = server
+        .commands()
+        .into_iter()
+        .filter(|it| {
+            ["STATUS", "UID COPY", "UID STORE", "UID EXPUNGE"]
+                .iter()
+                .any(|prefix| it.starts_with(prefix))
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            r#"STATUS "Archives" (UIDNEXT UIDVALIDITY)"#,
+            r#"UID COPY 2 "Archives""#,
+            r"UID STORE 2 +FLAGS.SILENT (\Deleted)",
+            "UID EXPUNGE 2",
+        ],
+        "le témoin, la copie, la marque et la purge de **nos** UID, dans cet ordre"
+    );
+    assert!(sent(&server, "UID MOVE").is_empty());
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(
+        report.fetched, 0,
+        "COPYUID n'a pas évité le retéléchargement"
+    );
+    assert_eq!(listed(&store, archives), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn the_trash_is_the_folder_the_server_declares() {
+    let (server, _dir, store) = world(move_server());
+    gesture(&store, "INBOX", &["facture", "relance"], Destination::Trash);
+
+    sync(&server, &store).unwrap();
+
+    assert_eq!(on_server(&server, "Corbeille"), ["facture", "relance"]);
+    assert_eq!(on_server(&server, "INBOX"), ["devis"]);
+    assert_eq!(
+        listed(&store, folder(&store, "Corbeille")),
+        ["facture", "relance"]
+    );
+    no_mailbox_purge(&server);
+}
+
+// --- 3, 11 ter : ni l'un ni l'autre -----------------------------------------------------------
+
+#[test]
+fn a_server_without_move_or_uidplus_is_refused_before_any_write_and_the_message_comes_back() {
+    let (server, _dir, store) = world(boxes(Config::with_inbox().without_uidplus()));
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    // Le second geste demande un dossier à créer : refusé, il ne doit pas l'avoir créé.
+    gesture(
+        &store,
+        "INBOX",
+        &["facture"],
+        Destination::Create("Nouveau".to_owned()),
+    );
+    let before = server.commands().len();
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moves_refused, 2);
+    let after: Vec<String> = server.commands()[before..].to_vec();
+    let written: Vec<&String> = after
+        .iter()
+        .filter(|it| {
+            ["SELECT", "UID", "CREATE"]
+                .iter()
+                .any(|prefix| it.starts_with(prefix))
+                && !it.starts_with("UID FETCH")
+        })
+        .collect();
+    assert!(written.is_empty(), "une écriture est partie : {written:?}");
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.state, MoveState::Refused);
+        let reason = row.last_error.as_deref().unwrap();
+        assert!(reason.contains("ni MOVE ni UIDPLUS"), "{reason}");
+        assert!(reason.contains("Rien n'a été touché"), "{reason}");
+    }
+    // Refusé, le message réapparaît dans la source.
+    assert_eq!(listed(&store, inbox), ["devis", "facture", "relance"]);
+    assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
+    assert!(server.mailbox("Nouveau").is_none());
+    no_mailbox_purge(&server);
+}
+
+// --- 4 : la renumérotation --------------------------------------------------------------------
+
+#[test]
+fn a_renumbered_source_sends_nothing_and_the_intent_follows_its_message() {
+    let facture = Message::simple(1, "facture");
+    let devis = Message::simple(2, "devis");
+    let (_dir, store) = empty_store();
+    {
+        let first = Server::start(Config::with_inbox().with_move().with_mailboxes(vec![
+            Mailbox::new("INBOX", 1_000, vec![facture.clone(), devis.clone()]),
+            Mailbox::new("Archives", 3_000, Vec::new()),
+        ]))
+        .unwrap();
+        sync(&first, &store).unwrap();
+    }
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    assert_eq!(store.all_moves().unwrap()[0].uid, 2);
+
+    // Le serveur renumérote : la facture porte maintenant l'UID 2, celui de la ligne.
+    let server = Server::start(Config::with_inbox().with_move().with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            4_242,
+            vec![Message { uid: 1, ..devis }, Message { uid: 2, ..facture }],
+        ),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ]))
+    .unwrap();
+
+    sync(&server, &store).unwrap();
+
+    assert!(
+        sent(&server, "UID MOVE").is_empty() && sent(&server, "UID COPY").is_empty(),
+        "un déplacement est parti sous une autre validité : {:?}",
+        server.commands()
+    );
+    // La moisson a vu la renumérotation, et reposé la ligne sur le **même** message.
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 1, "le geste a été perdu");
+    assert_eq!((rows[0].uid, rows[0].uidvalidity), (1, 4_242));
+    assert_eq!(rows[0].message, message(&store, "devis"));
+
+    sync(&server, &store).unwrap();
+
+    assert_eq!(sent(&server, "UID MOVE"), [r#"UID MOVE 1 "Archives""#]);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(
+        on_server(&server, "INBOX"),
+        ["facture"],
+        "le message qui a hérité de l'ancien UID a été touché"
+    );
+    no_mailbox_purge(&server);
+}
+
+// --- 5, 16 : une copie dont la réponse s'est perdue -------------------------------------------
+
+#[test]
+fn a_copy_whose_reply_was_lost_is_found_by_content_and_never_copied_twice() {
+    let config = copy_server().with_fault(Fault::CutAfterExecuting {
+        command: "UID COPY".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    // La copie est faite chez le serveur, la réponse perdue : le passage s'arrête.
+    assert!(sync(&server, &store).is_err(), "la coupure n'a pas été vue");
+    let row = &store.all_moves().unwrap()[0];
+    assert_eq!(row.state, MoveState::Copying, "{row:?}");
+    assert!(
+        row.witness.is_some(),
+        "le témoin n'a pas été écrit avant la copie"
+    );
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 1);
+    assert_eq!(
+        sent(&server, "UID COPY").len(),
+        1,
+        "un second COPY est parti : {:?}",
+        server.commands()
+    );
+    assert_eq!(
+        on_server(&server, "Archives"),
+        ["devis"],
+        "deux copies dans la cible"
+    );
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    // La vérification lit sans marquer lu (16).
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|it| it.starts_with("UID FETCH") && it.contains("BODY.PEEK[]")),
+        "la reprise n'a pas lu le contenu de la cible"
+    );
+    assert!(
+        !server
+            .commands()
+            .iter()
+            .any(|it| it.starts_with("UID FETCH")
+                && it.contains("BODY[]")
+                && it.contains("Archives")),
+    );
+    let copy = &server.mailbox("Archives").unwrap().messages[0];
+    assert!(
+        !copy.flags.iter().any(|it| it == "\\Seen"),
+        "la vérification a marqué lue la copie : {:?}",
+        copy.flags
+    );
+    assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(listed(&store, archives), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_copy_that_did_not_happen_before_the_cut_is_made_once() {
+    // Le cas inverse : la coupure tombe **avant** que la copie ne parte. La recherche ne trouve
+    // rien, et le `COPY` est fait — une fois.
+    let config = copy_server().with_fault(Fault::CutAfterExecuting {
+        command: "STATUS".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    // Le premier `STATUS` de ce passage-ci est le témoin (le `LIST-STATUS` est un `LIST`).
+    assert!(sync(&server, &store).is_err());
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Pending);
+    sync(&server, &store).unwrap();
+
+    assert_eq!(sent(&server, "UID COPY").len(), 1);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    no_mailbox_purge(&server);
+}
+
+// --- 6, 11 bis : la purge ---------------------------------------------------------------------
+
+#[test]
+fn a_cut_after_the_deleted_flag_resumes_at_the_purge_even_after_a_restart() {
+    let config = copy_server().with_fault(Fault::CutAfterExecuting {
+        command: "UID STORE".to_owned(),
+    });
+    let server = Server::start(config).unwrap();
+    let (dir, store) = empty_store();
+    sync(&server, &store).unwrap();
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    assert!(sync(&server, &store).is_err());
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+    // Le store est fermé, puis rouvert : l'intention est dans la base, pas dans un processus.
+    drop(store);
+    let store = Store::open(root(&dir)).unwrap();
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Copied);
+    assert!(row.copied.is_some(), "COPYUID n'a pas été retenu");
+
+    sync(&server, &store).unwrap();
+
+    assert_eq!(sent(&server, "UID COPY").len(), 1, "la reprise a recopié");
+    assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_refused_purge_leaves_the_row_copied_and_nothing_can_send_it_back_to_copy() {
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moves_waiting, 1);
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(
+        row.state,
+        MoveState::Copied,
+        "un refus après la copie est devenu un refus"
+    );
+    assert!(row.last_error.is_some());
+    assert!(
+        !store.retry_move(row.id, 2_000).unwrap(),
+        "--retry a repris une ligne copiée"
+    );
+    assert!(
+        !store.cancel_move(row.id).unwrap(),
+        "--cancel a retiré une ligne copiée"
+    );
+    // Le message reste masqué dans la source — sa copie y est marquée `\Deleted`, et la cible
+    // l'a — et la cible le montre.
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+    assert_eq!(listed(&store, archives), ["devis"]);
+
+    sync(&server, &store).unwrap();
+    assert_eq!(sent(&server, "UID COPY").len(), 1, "un passage a recopié");
+    assert_eq!(
+        sent(&server, "UID EXPUNGE").len(),
+        2,
+        "la purge n'a pas été retentée"
+    );
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_pending_intent_survives_closing_the_store() {
+    let server = Server::start(move_server()).unwrap();
+    let (dir, store) = empty_store();
+    sync(&server, &store).unwrap();
+    gesture(&store, "INBOX", &["devis"], Destination::Trash);
+    drop(store);
+
+    let store = Store::open(root(&dir)).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Pending);
+    sync(&server, &store).unwrap();
+
+    assert_eq!(on_server(&server, "Corbeille"), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+// --- 7 : un MOVE dont la réponse s'est perdue -------------------------------------------------
+
+#[test]
+fn a_move_whose_reply_was_lost_is_not_sent_twice() {
+    let config = move_server().with_fault(Fault::CutAfterExecuting {
+        command: "UID MOVE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    assert!(sync(&server, &store).is_err());
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Moving);
+
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        sent(&server, "UID MOVE").len(),
+        1,
+        "un second MOVE est parti"
+    );
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    // Sans `COPYUID`, la moisson de la cible a trouvé la copie comme une arrivée.
+    assert_eq!(listed(&store, archives), ["devis"]);
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&server);
+}
+
+// --- 8, 9 : la purge d'un autre client --------------------------------------------------------
+
+/// Une réception où un autre client — Thunderbird, en parallèle — a marqué un message supprimé
+/// sans encore purger.
+fn with_anothers_deleted(config: Config) -> Config {
+    let mut theirs = Message::simple(4, "le sien");
+    theirs.flags.push("\\Deleted".to_owned());
+    config.with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![
+                Message::simple(1, "facture"),
+                Message::simple(2, "devis"),
+                theirs,
+            ],
+        ),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ])
+}
+
+#[test]
+fn the_purge_checker_sees_a_plain_expunge_that_would_take_another_clients_message() {
+    // **Le contrôle inverse de `no_mailbox_purge`.** Sans lui, l'utilitaire pourrait ne rien voir
+    // et tous les tests passer : un `EXPUNGE` envoyé à la main doit y apparaître, **et** emporter
+    // le message de l'autre client — preuve que le faux serveur purge vraiment, donc que le test
+    // de survie ci-dessous peut tomber.
+    let server = Server::start(with_anothers_deleted(Config::with_inbox())).unwrap();
+    let mut client = connect(&server);
+    client.select(b"INBOX").unwrap();
+    client.command("EXPUNGE").unwrap();
+
+    assert_eq!(mailbox_purges(&server.commands()), ["EXPUNGE"]);
+    assert_eq!(on_server(&server, "INBOX"), ["devis", "facture"]);
+    // Et `UID EXPUNGE` n'en est pas une.
+    assert!(mailbox_purges(&["UID EXPUNGE 2".to_owned()]).is_empty());
+    assert_eq!(mailbox_purges(&["CLOSE".to_owned()]), ["CLOSE"]);
+}
+
+#[test]
+fn a_message_deleted_by_another_client_survives_both_paths() {
+    for config in [Config::with_inbox(), Config::with_inbox().with_move()] {
+        let (server, _dir, store) = world(with_anothers_deleted(config));
+        let archives = folder(&store, "Archives");
+        gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+        sync(&server, &store).unwrap();
+
+        assert_eq!(on_server(&server, "Archives"), ["devis"]);
+        assert_eq!(
+            on_server(&server, "INBOX"),
+            ["facture", "le sien"],
+            "le message qu'un autre client a marqué supprimé a été purgé"
+        );
+        no_mailbox_purge(&server);
+    }
+}
+
+// --- 12, 13 : deux pousseurs, et LIST-STATUS --------------------------------------------------
+
+#[test]
+fn a_second_pusher_skips_while_the_lock_is_held_and_the_folder_is_still_harvested() {
+    let (server, _dir, store) = world(copy_server());
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    let examined_before = sent(&server, r#"EXAMINE "INBOX""#).len();
+
+    // Un autre pousseur — la coquille, `mail move` — tient le verrou.
+    let held = store.lock_moves().unwrap().expect("le verrou est libre");
+    let report = sync(&server, &store).unwrap();
+
+    assert!(writes(&server).is_empty(), "{:?}", writes(&server));
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Pending);
+    assert_eq!(report.moved, 0);
+    // 13 : un dossier avec une ligne en attente n'est jamais sauté par `LIST-STATUS`.
+    assert_eq!(
+        sent(&server, r#"EXAMINE "INBOX""#).len(),
+        examined_before + 1,
+        "le dossier a été sauté malgré la ligne en attente"
+    );
+
+    drop(held);
+    sync(&server, &store).unwrap();
+    assert_eq!(sent(&server, "UID COPY").len(), 1);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+// --- 14 : le drapeau voyage -------------------------------------------------------------------
+
+#[test]
+fn a_pending_seen_travels_with_the_moved_message() {
+    for config in [move_server(), copy_server()] {
+        let (server, _dir, store) = world(config);
+        let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+        let devis = message(&store, "devis");
+        assert_eq!(store.mark_seen(devis, inbox, 1_000).unwrap(), 1);
+        gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+        sync(&server, &store).unwrap();
+
+        let copy = &server.mailbox("Archives").unwrap().messages[0];
+        assert!(
+            copy.flags.iter().any(|it| it == "\\Seen"),
+            "la marque de lecture est restée en route : {:?}",
+            copy.flags
+        );
+        let shown = store.page(archives, None, 10).unwrap();
+        assert!(shown[0].flags.contains(MessageFlags::SEEN));
+        no_mailbox_purge(&server);
+    }
+}
+
+// --- 15 : la cible --------------------------------------------------------------------------
+
+#[test]
+fn a_create_target_is_created_once_and_tolerated_when_it_already_exists() {
+    // Deux sources vers le même dossier à créer : la première le crée, la seconde reçoit
+    // `[ALREADYEXISTS]` — elle ne le connaissait pas, le `LIST` du passage est d'avant — et
+    // continue.
+    let config = Config::with_inbox().with_move().with_mailboxes(vec![
+        Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]),
+        Mailbox::new("Archives", 3_000, vec![Message::simple(1, "devis")]),
+    ]);
+    let (server, _dir, store) = world(config);
+    let target = Destination::Create("Classement/2026".to_owned());
+    gesture(&store, "INBOX", &["facture"], target.clone());
+    gesture(&store, "Archives", &["devis"], target);
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 2);
+    assert_eq!(sent(&server, "CREATE").len(), 2);
+    assert_eq!(on_server(&server, "Classement/2026"), ["devis", "facture"]);
+    // Le dossier créé a été découvert dans le même passage : le message est quelque part.
+    assert_eq!(
+        listed(&store, folder(&store, "Classement/2026")),
+        ["devis", "facture"]
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_created_folder_takes_the_server_delimiter_and_an_encoded_name() {
+    let mut inbox = Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]);
+    inbox.delimiter = b'.';
+    let config = Config::with_inbox().with_move().with_mailboxes(vec![inbox]);
+    let (server, _dir, store) = world(config);
+    gesture(
+        &store,
+        "INBOX",
+        &["facture"],
+        Destination::Create("Classement/été".to_owned()),
+    );
+
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        sent(&server, "CREATE"),
+        [r#"CREATE "Classement.&AOk-t&AOk-""#]
+    );
+    assert_eq!(on_server(&server, "Classement.&AOk-t&AOk-"), ["facture"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_target_the_server_no_longer_lists_is_refused_and_names_create() {
+    let (server, _dir, store) = world(move_server());
+    // Un dossier que le store connaît et que le serveur n'annonce plus.
+    let ghost = {
+        let writer = store.writer().unwrap();
+        let ghost = writer
+            .upsert_folder(account(&store), "Fantôme", mailcore::FolderKind::Other)
+            .unwrap();
+        writer.set_remote_name(ghost, b"Fant&APQ-me").unwrap();
+        writer.commit().unwrap();
+        ghost
+    };
+    let plan = gesture(&store, "INBOX", &["devis"], Destination::Folder(ghost));
+    assert_eq!(plan.staged.len(), 1, "{plan:?}");
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moves_refused, 1);
+    assert!(sent(&server, "UID MOVE").is_empty());
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Refused);
+    assert!(row.last_error.unwrap().contains("--create"));
+    assert_eq!(
+        listed(&store, folder(&store, "INBOX")),
+        ["devis", "facture", "relance"]
+    );
+    no_mailbox_purge(&server);
+}
+
+// --- 17 : Gmail -------------------------------------------------------------------------------
+
+#[test]
+fn gmail_refuses_leaving_all_mail_except_for_the_trash_and_a_view_as_target() {
+    let config = Config::with_inbox()
+        .with_move()
+        .as_gmail()
+        .with_mailboxes(vec![
+            Mailbox::new(
+                "INBOX",
+                1_000,
+                vec![Message::simple(1, "facture"), Message::simple(2, "devis")],
+            ),
+            Mailbox::new(
+                "[Gmail]/Tous les messages",
+                5_000,
+                vec![
+                    Message::simple(1, "facture"),
+                    Message::simple(2, "devis"),
+                    Message::simple(3, "relance"),
+                ],
+            )
+            .with_attribute("\\All"),
+            Mailbox::new("[Gmail]/Corbeille", 6_000, Vec::new()).with_attribute("\\Trash"),
+            Mailbox::new("[Gmail]/Suivis", 6_500, Vec::new()).with_attribute("\\Flagged"),
+            Mailbox::new("Travail", 7_000, Vec::new()),
+        ]);
+    let (server, _dir, store) = world(config);
+    let travail = folder(&store, "Travail");
+    let flagged = folder(&store, "[Gmail]/Suivis");
+    gesture(
+        &store,
+        "[Gmail]/Tous les messages",
+        &["relance"],
+        Destination::Folder(travail),
+    );
+    gesture(
+        &store,
+        "[Gmail]/Tous les messages",
+        &["devis"],
+        Destination::Trash,
+    );
+    gesture(&store, "INBOX", &["facture"], Destination::Folder(flagged));
+
+    sync(&server, &store).unwrap();
+
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.state, MoveState::Refused);
+        assert!(row.last_error.as_deref().unwrap().contains("Gmail"));
+    }
+    assert_eq!(on_server(&server, "[Gmail]/Corbeille"), ["devis"]);
+    assert!(on_server(&server, "Travail").is_empty());
+    assert!(on_server(&server, "[Gmail]/Suivis").is_empty());
+    assert_eq!(sent(&server, "UID MOVE").len(), 1);
+    no_mailbox_purge(&server);
+}

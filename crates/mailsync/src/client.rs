@@ -281,6 +281,19 @@ pub struct Resynced {
     pub changed: Vec<Fetched>,
 }
 
+/// Ce que `COPYUID` (RFC 4315 §3) dit d'une copie : où elle est, sous quelle validité.
+///
+/// Rien de plus qu'une annonce du serveur. Un `COPYUID` absent, illisible, ou dont les deux
+/// ensembles n'ont pas la même longueur est **ignoré** — la moisson de la cible trouvera la copie
+/// comme n'importe quelle arrivée —, jamais deviné.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyUid {
+    /// `UIDVALIDITY` de la cible.
+    pub uidvalidity: u32,
+    /// `(UID source, UID dans la cible)`, dans l'ordre que le serveur annonce.
+    pub pairs: Vec<(u32, u32)>,
+}
+
 /// Une connexion IMAP authentifiée, ou en cours de l'être.
 #[derive(Debug)]
 pub struct Client<S> {
@@ -754,8 +767,10 @@ impl<S: Read + Write> Client<S> {
     /// ## Pourquoi `EXAMINE`
     ///
     /// `EXAMINE` est un `SELECT` en lecture seule : il n'efface pas `\Recent` et ne permet
-    /// aucune écriture. La phase 2 n'écrit pas côté serveur (`docs/PHASE-2.md`), et se donner
-    /// les droits qu'on n'utilise pas est ce qui permet à un bug de faire des dégâts.
+    /// aucune écriture. La moisson n'écrit pas côté serveur — la phase 2 l'interdisait
+    /// (`docs/PHASE-2.md`), et les deux écritures venues depuis, `\Seen` et le déplacement, sont
+    /// des gestes de l'utilisateur qui passent par [`Client::select`]. Se donner les droits qu'on
+    /// n'utilise pas est ce qui permet à un bug de faire des dégâts.
     ///
     /// # Errors
     ///
@@ -774,12 +789,13 @@ impl<S: Read + Write> Client<S> {
     /// ## Pourquoi elle existe alors que [`Client::examine`] est le défaut
     ///
     /// `EXAMINE` interdit toute écriture, et c'est ce qui fait que la moisson ne peut pas
-    /// abîmer une boîte même en cas de bogue. La règle de la phase 2 tient : **rien n'écrit
-    /// côté serveur, sauf `\Seen`**.
+    /// abîmer une boîte même en cas de bogue. **Rien n'écrit côté serveur, sauf deux gestes de
+    /// l'utilisateur** : `\Seen` ([`crate::sync::push_seen`]) et le déplacement ([`crate::moves`],
+    /// `docs/design-deplacement.md`) — et ni l'un ni l'autre ne purge une boîte.
     ///
-    /// Or `UID STORE` sur une boîte ouverte en `EXAMINE` est refusé par le serveur — à juste
-    /// titre. Cette fonction est donc appelée **seulement** pour les dossiers qui ont une
-    /// poussée en attente ; partout ailleurs, `examine` reste le chemin. Se donner les droits
+    /// Or `UID STORE`, `UID MOVE` ou `UID EXPUNGE` sur une boîte ouverte en `EXAMINE` sont
+    /// refusés par le serveur — à juste titre. Cette fonction est donc appelée **seulement**
+    /// pour les dossiers qui ont une poussée en attente ; partout ailleurs, `examine` reste le chemin. Se donner les droits
     /// qu'on n'utilise pas est ce qui permet à un bug de faire des dégâts, et la conséquence
     /// est que le droit d'écrire est demandé au dernier moment et pour un dossier à la fois.
     ///
@@ -836,6 +852,124 @@ impl<S: Read + Write> Client<S> {
         let sign = if seen { '+' } else { '-' };
         self.command(&format!(r"UID STORE {set} {sign}FLAGS.SILENT (\Seen)"))?;
         Ok(())
+    }
+
+    // --- Le déplacement côté serveur (`docs/design-deplacement.md`) ---------------------------
+    //
+    // **Aucune de ces méthodes ne prend un ensemble écrit à la main.** Elles prennent des UID,
+    // et l'ensemble est composé ici : `1:*` ou `*` ne peuvent pas y entrer, et un ensemble vide
+    // n'envoie rien. Et il n'y a pas de méthode pour `EXPUNGE` ni pour `CLOSE` : tous deux
+    // purgent **tout** ce qui porte `\Deleted` dans la boîte, y compris ce qu'un autre client y a
+    // marqué — Thunderbird tourne en parallèle sur les mêmes comptes. Le test qui le verrouille
+    // lit le journal du faux serveur.
+
+    /// `UID MOVE` (RFC 6851) : déplace les UID nommés de la boîte courante vers `mailbox`.
+    ///
+    /// Atomique chez le serveur : un refus n'a rien laissé. Rend le `COPYUID` s'il y en a un —
+    /// non étiqueté, avant les purges, chez un serveur qui a aussi `UIDPLUS` ; étiqueté chez
+    /// d'autres.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`]. [`Error::Refused`] porte le code de la réponse — `[TRYCREATE]`
+    /// pour une cible inconnue, voir [`Error::has_code`].
+    pub fn uid_move(&mut self, uids: &[u32], mailbox: &[u8]) -> Result<Option<CopyUid>> {
+        self.transfer(b"UID MOVE ", uids, mailbox)
+    }
+
+    /// `UID COPY` : copie les UID nommés vers `mailbox`, sans rien retirer de la source.
+    ///
+    /// Rend le `COPYUID` (RFC 4315) que la réponse étiquetée porte chez un serveur `UIDPLUS`.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::uid_move`]. Un refus a laissé la cible dans son état d'avant (RFC 3501
+    /// §6.4.7).
+    pub fn uid_copy(&mut self, uids: &[u32], mailbox: &[u8]) -> Result<Option<CopyUid>> {
+        self.transfer(b"UID COPY ", uids, mailbox)
+    }
+
+    /// Le corps commun : la commande, et le `COPYUID` où qu'il soit.
+    fn transfer(&mut self, verb: &[u8], uids: &[u32], mailbox: &[u8]) -> Result<Option<CopyUid>> {
+        let Some(set) = crate::sync::uid_set(uids) else {
+            return Ok(None);
+        };
+        let mut command = verb.to_vec();
+        command.extend_from_slice(set.as_bytes());
+        command.push(b' ');
+        command.extend_from_slice(&quote_bytes(mailbox));
+        let mut found = None;
+        let tagged = self.command_each_tagged(&command, &mut |reply| {
+            if found.is_none() {
+                found = parse_copyuid(&reply.text);
+            }
+            Ok(())
+        })?;
+        Ok(found.or_else(|| parse_copyuid(&tagged)))
+    }
+
+    /// Pose `\Deleted` sur les UID nommés de la boîte courante — **jamais** une purge.
+    ///
+    /// `+FLAGS.SILENT` pour la raison de [`Client::store_seen`] : ajouter, sans retirer ni
+    /// `\Seen` ni `\Flagged`, et sans une réponse par message.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`].
+    pub fn store_deleted(&mut self, uids: &[u32]) -> Result<()> {
+        let Some(set) = crate::sync::uid_set(uids) else {
+            return Ok(());
+        };
+        self.command(&format!(r"UID STORE {set} +FLAGS.SILENT (\Deleted)"))?;
+        Ok(())
+    }
+
+    /// `UID EXPUNGE` (RFC 4315) : purge **les seuls UID nommés** qui portent `\Deleted`.
+    ///
+    /// C'est toute la différence avec `EXPUNGE` : un message qu'un autre client a marqué supprimé
+    /// et qui n'est pas dans l'ensemble reste là. À n'envoyer qu'à un serveur qui annonce
+    /// `UIDPLUS` — l'appelant le vérifie, et ne se rabat jamais sur un `EXPUNGE`.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`].
+    pub fn uid_expunge(&mut self, uids: &[u32]) -> Result<()> {
+        let Some(set) = crate::sync::uid_set(uids) else {
+            return Ok(());
+        };
+        self.command(&format!("UID EXPUNGE {set}"))?;
+        Ok(())
+    }
+
+    /// `CREATE` (RFC 3501 §6.3.3), le nom en octets tel qu'il doit partir.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`]. Une boîte qui existe déjà rend un refus portant
+    /// `[ALREADYEXISTS]` (RFC 5530) chez les serveurs qui le disent.
+    pub fn create(&mut self, mailbox: &[u8]) -> Result<()> {
+        let mut command = b"CREATE ".to_vec();
+        command.extend_from_slice(&quote_bytes(mailbox));
+        self.command_bytes(&command)?;
+        Ok(())
+    }
+
+    /// `STATUS` d'une boîte, **sans la sélectionner** : la boîte courante reste celle qu'elle
+    /// était.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`]. [`Error::Malformed`] si le serveur ne rend pas de `STATUS`.
+    pub fn status(&mut self, mailbox: &[u8], items: &str) -> Result<MailboxStatus> {
+        let mut command = b"STATUS ".to_vec();
+        command.extend_from_slice(&quote_bytes(mailbox));
+        command.extend_from_slice(format!(" ({items})").as_bytes());
+        self.command_bytes(&command)?
+            .iter()
+            .find_map(|reply| parse_status(&reply.text))
+            .ok_or_else(|| Error::Malformed {
+                reason: "STATUS sans réponse STATUS".to_owned(),
+            })
     }
 
     /// Lit ce qu'une sélection annonce. Commun à `SELECT` et `EXAMINE`.
@@ -1142,6 +1276,18 @@ impl<S: Read + Write> Client<S> {
         command: &[u8],
         on: &mut dyn FnMut(Raw) -> Result<()>,
     ) -> Result<()> {
+        self.command_each_tagged(command, on).map(drop)
+    }
+
+    /// La même, en rendant **le texte de la réponse étiquetée** quand elle est un `OK`.
+    ///
+    /// C'est là qu'un `UID COPY` met son `COPYUID` (RFC 4315 §3) : la forme de base le jetait,
+    /// et la copie faite aurait été retéléchargée à la moisson de la cible.
+    fn command_each_tagged(
+        &mut self,
+        command: &[u8],
+        on: &mut dyn FnMut(Raw) -> Result<()>,
+    ) -> Result<String> {
         self.tag += 1;
         let tag = format!("m{}", self.tag);
 
@@ -1175,7 +1321,7 @@ impl<S: Read + Write> Client<S> {
                 // serveur n'en avait pas.
                 self.absorb_capabilities(&reply.text);
                 return match status {
-                    Status::Ok => Ok(()),
+                    Status::Ok => Ok(text),
                     Status::No | Status::Bad => Err(Error::Refused {
                         command: String::from_utf8_lossy(command)
                             .split_whitespace()
@@ -1414,6 +1560,31 @@ fn bracketed<'a>(text: &'a str, code: &str) -> Option<&'a str> {
     let at = upper.find(&needle)?;
     let rest = &text[at + needle.len()..];
     rest.split(']').next()
+}
+
+/// Le `[COPYUID validité source cible]` d'une réponse, s'il est lisible.
+///
+/// Les deux ensembles se développent dans l'ordre où ils sont écrits — `3:5` donne 3, 4, 5 — et
+/// s'apparient rang pour rang. Des longueurs différentes, une validité illisible, un ensemble
+/// vide : `None`. Une plage démesurée est refusée par [`parse_uid_set`], comme pour `VANISHED`.
+fn parse_copyuid(text: &str) -> Option<CopyUid> {
+    let inner = bracketed(text, "COPYUID")?;
+    let mut words = inner.split_whitespace();
+    let (Some(validity), Some(from), Some(to), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return None;
+    };
+    let uidvalidity = validity.parse().ok().filter(|it| *it != 0)?;
+    let from = parse_uid_set(from);
+    let to = parse_uid_set(to);
+    if from.is_empty() || from.len() != to.len() {
+        return None;
+    }
+    Some(CopyUid {
+        uidvalidity,
+        pairs: from.into_iter().zip(to).collect(),
+    })
 }
 
 /// Vrai si la réponse est un `* n FETCH (…)`.
@@ -2455,5 +2626,62 @@ mod change_tests {
         // où une extension ajoute un mot qui commence pareil, on le prendrait pour l'autre.
         assert!(!announces_change("* 4 EXISTSNT"));
         assert!(!announces_change("* VANISHEDX 7"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod copyuid {
+    use super::{CopyUid, parse_copyuid};
+    use crate::Error;
+
+    #[test]
+    fn a_copyuid_pairs_both_sets_rank_by_rank_ranges_included() {
+        let found = parse_copyuid("m4 OK [COPYUID 38505 3,5:6 101:103] Done").unwrap();
+        assert_eq!(
+            found,
+            CopyUid {
+                uidvalidity: 38505,
+                pairs: vec![(3, 101), (5, 102), (6, 103)],
+            }
+        );
+        // Non étiqueté, comme `UID MOVE` le rend, et en minuscules.
+        let found = parse_copyuid("* OK [copyuid 7 9 1] Moved").unwrap();
+        assert_eq!(found.pairs, vec![(9, 1)]);
+    }
+
+    #[test]
+    fn a_copyuid_that_does_not_add_up_is_ignored_never_guessed() {
+        for text in [
+            "OK [COPYUID 7 1:3 10:11] longueurs différentes",
+            "OK [COPYUID 0 1 1] validité nulle",
+            "OK [COPYUID x 1 1] validité illisible",
+            "OK [COPYUID 7 1] un seul ensemble",
+            "OK [COPYUID 7 1 2 3] un mot de trop",
+            "OK [COPYUID 7 , ,] ensembles vides",
+            "OK [COPYUID 7 1:4294967295 1:4294967295] démesuré",
+            "OK Done",
+            "OK [APPENDUID 7 3] un autre code",
+        ] {
+            assert_eq!(parse_copyuid(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_response_code_is_read_on_refusals_only() {
+        let refused = Error::Refused {
+            command: "UID".to_owned(),
+            reason: "[TRYCREATE] Mailbox doesn't exist".to_owned(),
+        };
+        assert!(refused.is_refusal());
+        assert!(refused.has_code("TRYCREATE"));
+        assert!(refused.has_code("trycreate"));
+        assert!(!refused.has_code("ALREADYEXISTS"));
+        // Une coupure n'est pas un refus : on ne sait pas ce que le serveur a fait.
+        let cut = Error::Malformed {
+            reason: "le serveur a fermé la connexion".to_owned(),
+        };
+        assert!(!cut.is_refusal());
+        assert!(!cut.has_code("TRYCREATE"));
     }
 }
