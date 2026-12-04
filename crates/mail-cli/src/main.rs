@@ -397,8 +397,9 @@ enum Command {
         /// Annuler un déplacement **pas commencé** — en attente ou refusé.
         #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "retry", "ids"])]
         cancel: Option<i64>,
-        /// Relancer un déplacement **refusé**. Un refus n'a rien laissé chez le serveur : le
-        /// relancer ne peut pas faire de doublon.
+        /// Relancer un déplacement **refusé**. Un refus n'a rien laissé chez le serveur, et la présence
+        /// est redemandée avant toute commande : chez un serveur conforme, le relancer ne fait pas
+        /// de doublon.
         #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "ids"])]
         retry: Option<i64>,
         /// Les messages, par leur numéro.

@@ -354,7 +354,8 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   `UID MOVE` (RFC 6851) ; à défaut `UID COPY`, `\Deleted` sur **nos** UID, puis `UID EXPUNGE` sur
   **nos** UID (RFC 4315, `UIDPLUS`). Ni l'un ni l'autre : refus avant toute commande. Le client
   IMAP n'a aucune méthode qui enverrait `EXPUNGE` ou `CLOSE`, et chaque test de
-  `crates/mailsync/tests/deplacement.rs` vérifie qu'aucun n'est au journal du serveur.
+  `crates/mailsync/tests/deplacement.rs` vérifie qu'aucun n'est au journal du serveur — sauf son
+  contrôle inverse, qui en envoie un exprès pour prouver que la vérification peut tomber.
 - **Une ligne ne part que sous sa validité**, comparée avant toute écriture à celle que rend le
   `SELECT` de la source : celle du store **et** celle de la ligne — deux barrières, dont chacune
   suffit seule. À la renumérotation, l'intention suit son message, comme une marque `\Seen`.
@@ -364,10 +365,11 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   au-dessus du témoin, une copie de même taille et de même empreinte ? Alors c'est copié. Un second
   `UID COPY` ne part jamais avant cette question.
 - **Seul un refus tranche.** Un `NO` à la commande d'une ligne la rend `refused` — elle se relance
-  sans risque de doublon — sauf ce que le serveur a déplacé quand même : la RFC 6851 §3.3 permet à
-  un `MOVE` d'échouer au milieu d'un ensemble, chaque message déplacé ou intact. Après un `NO` à
-  `UID MOVE`, la présence est donc redemandée, et un UID parti se termine. Une ligne `copied`
-  n'est jamais refusée. Toute autre erreur laisse les lignes dans leur état et arrête le passage.
+  sans doublon chez un serveur conforme —, sauf ce que le serveur a déplacé quand même : la
+  RFC 6851 §3.3 permet à un `MOVE` d'échouer au milieu d'un ensemble, chaque message déplacé ou
+  intact. Après un `NO` à `UID MOVE`, la présence est donc redemandée, et un UID parti se termine.
+  Une ligne `copied` n'est jamais refusée. Toute autre erreur laisse les lignes dans leur état et
+  arrête le passage.
 - **Un seul pousseur par store**, sous `moves.lock`, pris sans attendre : la coquille et
   `mail move` sur le même store ne copient pas deux fois.
 - **Gmail** : un dossier y est une étiquette. Le chemin est `UID MOVE`, jamais le repli, dont la

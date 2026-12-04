@@ -54,11 +54,10 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
     // **En lecture pour `--dry-run`** : ni la base ni son `-wal` ne bougent, et un store d'une
     // version plus ancienne est refusé au lieu d'être migré.
     let store = if request.dry_run {
-        Store::open_reader(&root)
+        open_reader(&root)?
     } else {
-        Store::open(&root)
-    }
-    .with_context(|| format!("ouverture du store {root}"))?;
+        Store::open(&root).with_context(|| format!("ouverture du store {root}"))?
+    };
 
     let account = AccountId(request.account);
     let folders: Vec<Folder> = store
@@ -151,7 +150,7 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
 /// Un store illisible.
 pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
     let root = crate::store_root(root)?;
-    let store = Store::open_reader(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = open_reader(&root)?;
     let rows = store.all_moves()?;
     if rows.is_empty() {
         println!("Aucun déplacement en attente.");
@@ -336,6 +335,24 @@ pub fn remote_queue(daemon: &str, cancel: Option<i64>, retry: Option<i64>) -> Re
         }
     }
     Ok(())
+}
+
+/// Le store en lecture, pour `--dry-run` et `--pending` : rien n'y est écrit, donc rien n'y est
+/// migré.
+///
+/// Un store d'un schéma plus ancien est refusé, et le refus dit **quoi faire** : c'est le cas du
+/// premier essai à blanc après une mise à jour, celui que l'aide recommande. Une migration est
+/// sans retour, et une coquille compilée avant elle refuse ensuite le store : la phrase le dit
+/// avant que la commande qui migre ne soit lancée.
+fn open_reader(root: &camino::Utf8Path) -> Result<Store> {
+    Store::open_reader(root).map_err(|source| match source {
+        mailcore::Error::SchemaBehind { .. } => anyhow::anyhow!(
+            "{source}\n\nL'essai à blanc n'écrit rien, donc ne migre pas. `mail doctor` ouvre le \
+             store en écriture et le migre — sans retour : une application compilée avant cette \
+             version refusera ensuite ce store, recompilez-la d'abord."
+        ),
+        other => anyhow::Error::new(other).context(format!("ouverture du store {root}")),
+    })
 }
 
 /// Un dossier du compte par son chemin, tel que `mail account list` et la coquille l'affichent.
@@ -584,6 +601,34 @@ mod tests {
             run(Some(&root), &wanted).unwrap(),
             "un dossier à créer est refusé"
         );
+    }
+
+    #[test]
+    fn a_dry_run_on_an_older_store_names_the_command_that_migrates_and_migrates_nothing() {
+        // **Une vraie base d'avant**, montée par les pas de migration jusqu'au schéma précédent —
+        // la leçon du lecteur MCP : réécrire `user_version` d'un store à jour ne se migrerait pas.
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let older = mailcore::store::migrations::SCHEMA_VERSION - 1;
+        {
+            let conn = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+            mailcore::store::db::apply_pragmas(&conn).unwrap();
+            mailcore::store::migrations::apply_up_to(&conn, older).unwrap();
+        }
+        let ids = [1];
+
+        let error = format!(
+            "{:#}",
+            run(Some(&root), &request(1, &ids, true)).unwrap_err()
+        );
+
+        assert!(error.contains("mail doctor"), "{error}");
+        assert!(error.contains("recompilez"), "{error}");
+        let conn = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, older, "l'essai à blanc a migré le store");
     }
 
     #[test]

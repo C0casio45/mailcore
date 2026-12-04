@@ -531,6 +531,10 @@ Ce qui reste ouvert :
   taille annoncée n'est pas la longueur que rend `BODY.PEEK[]` ne trouverait jamais la copie
   perdue, et la referait : un doublon dans la cible, pas une perte. À vérifier sur les vrais
   serveurs ;
+- **un `MOVE` partiel chez un serveur non conforme** : la RFC 6851 §3.3 dit qu'un message ne
+  *devrait* pas rester dans les deux boîtes après un échec partiel — un *SHOULD NOT*. Un serveur
+  qui l'y laisserait garderait l'UID dans la source, la ligne serait `refused`, et la relancer
+  ferait un second exemplaire dans la cible : un doublon, pas une perte ;
 - **une ligne prise dont la cible a disparu** attend, masquée de la liste : elle ne s'annule pas
   (elle est prise) et ne se refuse pas (sa commande a peut-être porté). Il lui faudra une sortie ;
 - **Linux** n'est vérifié que par la CI.
