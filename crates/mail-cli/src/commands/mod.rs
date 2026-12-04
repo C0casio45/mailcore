@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod import;
 pub mod index;
 pub mod model;
+pub mod moves;
 pub mod probe;
 pub mod remote;
 pub mod search;

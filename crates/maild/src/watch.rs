@@ -441,7 +441,7 @@ fn trigger(id: i64, jobs: &Jobs) {
 ///
 /// Un job `Sync { account: None }` couvre **tous** les comptes : c'est « synchronise tout », et
 /// en ajouter un pour un compte particulier ferait refaire ce qu'il va faire de toute façon.
-fn covered(pending: &[crate::jobs::Snapshot], account: i64) -> bool {
+pub(crate) fn covered(pending: &[crate::jobs::Snapshot], account: i64) -> bool {
     pending.iter().any(|it| {
         it.state == crate::jobs::State::Queued
             && matches!(it.kind, Kind::Sync { account: only } if only.is_none_or(|it| it == account))

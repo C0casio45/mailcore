@@ -253,6 +253,10 @@ impl Api {
             m::MESSAGES_MARK_READ => self.mark_read(params).await,
             m::MESSAGES_MARK_UNREAD => self.mark_unread(params).await,
             m::MESSAGES_STAGE_PART => self.stage_part(params).await,
+            m::MESSAGES_MOVE => self.messages_move(params).await,
+            m::MOVES_LIST => self.moves_list().await,
+            m::MOVES_CANCEL => self.moves_cancel(params).await,
+            m::MOVES_RETRY => self.moves_retry(params).await,
             other => Err(Error::method_not_found(other)),
         }
     }
@@ -1158,6 +1162,179 @@ impl Api {
         // pouvoir dire « trop tard » plutôt qu'afficher une panne.
         encode(&json!({ "cancelled": cancelled }))
     }
+
+    /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
+    /// synchronisation du compte en file — **sauf si un job en file la couvre**.
+    ///
+    /// ## La règle 3 tient
+    ///
+    /// Le geste écrit des lignes et rend la main ; c'est le job `Sync` qui parle au serveur,
+    /// comme le facteur pour l'envoi. Le message quitte la liste source tout de suite — la vue
+    /// `shown_refs` —, et y revient si la poussée le refuse.
+    ///
+    /// ## En file, pas en cours
+    ///
+    /// La règle de `watch::covered` : une synchronisation **en cours** a peut-être déjà passé son
+    /// pré-passage, et ne verrait pas les lignes écrites maintenant. Seul un job en file les
+    /// couvre.
+    async fn messages_move(&self, params: Value) -> Result<Value, Error> {
+        use mailcore::store::moves::{Destination, MoveRequest};
+
+        let params: mailapi::dispatch::MoveParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let to = match (params.to, params.trash, params.create.clone()) {
+            (Some(folder), false, None) => Destination::Folder(mailcore::FolderId(folder)),
+            (None, true, None) => Destination::Trash,
+            (None, false, Some(path)) => Destination::Create(path),
+            _ => {
+                return Err(Error::invalid_params(
+                    "une seule cible : `to`, `trash` ou `create`",
+                ));
+            }
+        };
+        let account = params.account;
+
+        let plan = self
+            .read(move |mailbox| {
+                let messages: Vec<mailcore::MessageId> = params
+                    .ids
+                    .iter()
+                    .copied()
+                    .map(mailcore::MessageId)
+                    .collect();
+                mailbox
+                    .store()
+                    .request_moves(
+                        &MoveRequest {
+                            account: mailcore::AccountId(account),
+                            from: params.folder.map(mailcore::FolderId),
+                            messages: &messages,
+                            to,
+                        },
+                        unix_now(),
+                        false,
+                    )
+                    .map_err(|source| match source {
+                        // La phrase est faite pour l'utilisateur et ne nomme ni dossier ni
+                        // message : elle traverse le fil telle quelle.
+                        mailcore::Error::MoveRefused { reason } => Error::invalid_params(reason),
+                        other => {
+                            tracing::warn!(source = %other, "déplacement non écrit");
+                            Error::new(
+                                jsonrpc::INTERNAL_ERROR,
+                                "le déplacement n'a pas pu être écrit",
+                            )
+                        }
+                    })
+            })
+            .await?;
+
+        let job = if plan.staged.is_empty() || crate::watch::covered(&self.jobs.list(), account) {
+            None
+        } else {
+            match self.jobs.enqueue(crate::jobs::Kind::Sync {
+                account: Some(account),
+            }) {
+                Ok(id) => Some(id),
+                // Les lignes sont écrites : la synchronisation périodique les poussera. Le
+                // client le sait par l'absence de job, pas par une erreur qui laisserait croire
+                // que rien n'a été fait.
+                Err(source) => {
+                    tracing::warn!(compte = account, %source, "synchronisation non mise en file");
+                    None
+                }
+            }
+        };
+        encode(&mailapi::dto::Moved {
+            staged: plan.staged.iter().map(|it| it.message.0).collect(),
+            refused: plan
+                .refused
+                .into_iter()
+                .map(|it| mailapi::dto::MoveRefusal {
+                    message: it.message.0,
+                    reason: it.reason,
+                })
+                .collect(),
+            job,
+        })
+    }
+
+    /// `moves.list` : la file des déplacements, refus compris.
+    async fn moves_list(&self) -> Result<Value, Error> {
+        let rows = self
+            .read(|mailbox| {
+                mailbox.store().all_moves().map_err(|source| {
+                    tracing::warn!(%source, "file des déplacements illisible");
+                    Error::new(
+                        jsonrpc::INTERNAL_ERROR,
+                        "la file des déplacements est illisible",
+                    )
+                })
+            })
+            .await?;
+        let rows: Vec<mailapi::dto::Move> = rows.iter().map(mailapi::dto::Move::new).collect();
+        encode(&rows)
+    }
+
+    /// `moves.cancel` : retire une ligne **pas commencée**. Le refus est dans le `WHERE`.
+    async fn moves_cancel(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::MoveIdParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let cancelled = self
+            .read(move |mailbox| {
+                mailbox
+                    .store()
+                    .cancel_move(mailcore::store::moves::MoveId(params.id))
+                    .map_err(|source| {
+                        tracing::warn!(%source, "annulation de déplacement non écrite");
+                        Error::new(
+                            jsonrpc::INTERNAL_ERROR,
+                            "l'annulation n'a pas pu être écrite",
+                        )
+                    })
+            })
+            .await?;
+        // `false` : la poussée l'a prise, ou elle n'existe plus. Une course perdue, pas une panne.
+        encode(&json!({ "cancelled": cancelled }))
+    }
+
+    /// `moves.retry` : remet en file une ligne **refusée**, et met une synchronisation en file.
+    async fn moves_retry(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::MoveIdParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let retried = self
+            .read(move |mailbox| {
+                let fail = |source: mailcore::Error| {
+                    tracing::warn!(%source, "relance de déplacement non écrite");
+                    Error::new(jsonrpc::INTERNAL_ERROR, "la relance n'a pas pu être écrite")
+                };
+                let store = mailbox.store();
+                let id = mailcore::store::moves::MoveId(params.id);
+                // Le compte, pour la synchronisation qui poussera : celui du dossier source.
+                let account = match store.move_by_id(id).map_err(fail)? {
+                    Some(row) => store
+                        .folders()
+                        .map_err(fail)?
+                        .into_iter()
+                        .find(|it| it.id == row.folder)
+                        .map(|it| it.account.0),
+                    None => None,
+                };
+                Ok((store.retry_move(id, unix_now()).map_err(fail)?, account))
+            })
+            .await?;
+        let (retried, account) = retried;
+        let job = match account {
+            Some(account) if retried && !crate::watch::covered(&self.jobs.list(), account) => self
+                .jobs
+                .enqueue(crate::jobs::Kind::Sync {
+                    account: Some(account),
+                })
+                .ok(),
+            _ => None,
+        };
+        encode(&json!({ "retried": retried, "job": job }))
+    }
 }
 
 /// Projette un brouillon du store vers le contrat de fil.
@@ -1833,6 +2010,144 @@ mod tests {
         let line = &listed.as_array().unwrap()[0];
         assert_eq!(line["in_flight"], Value::Bool(false));
         assert_eq!(line["doubtful"], Value::Bool(true));
+    }
+
+    /// Le fixture du déplacement : une réception **synchronisée**, une copie serveur, une
+    /// corbeille déclarée — et le message du fixture de base, sans copie, comme contrôle.
+    fn move_api() -> (tempfile::TempDir, Api, i64, i64) {
+        let (dir, api) = api();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let store = Store::open(&root).unwrap();
+        let account = store.full_accounts().unwrap()[0].id;
+        let inbox = store.folders().unwrap()[0].id;
+        let writer = store.writer().unwrap();
+        let trash = writer
+            .upsert_folder(account, "Corbeille", FolderKind::Trash)
+            .unwrap();
+        for (folder, validity, name) in [(inbox, 1_000, "INBOX"), (trash, 2_000, "Corbeille")] {
+            writer
+                .set_sync_state(
+                    folder,
+                    &mailcore::SyncState {
+                        remote_name: name.as_bytes().to_vec(),
+                        uidvalidity: Some(validity),
+                        ..mailcore::SyncState::default()
+                    },
+                )
+                .unwrap();
+        }
+        let (copied, _) = writer
+            .insert_message(&NewMessage {
+                blob: BlobHash::of(b"un message du serveur"),
+                rfc822_id: None,
+                date: 1_700_000_100,
+                from_addr: "a@b.c",
+                from_name: None,
+                subject: "sur le serveur",
+                size: 21,
+                has_attachments: false,
+            })
+            .unwrap();
+        writer
+            .record_copy(&mailcore::RemoteCopy {
+                folder: inbox,
+                uid: 7,
+                message: copied,
+                flags: MessageFlags::empty(),
+                modseq: None,
+            })
+            .unwrap();
+        writer
+            .insert_ref(copied, inbox, 1_700_000_100, MessageFlags::empty())
+            .unwrap();
+        writer.commit().unwrap();
+        (dir, api, account.0, copied.0)
+    }
+
+    #[tokio::test]
+    async fn a_move_is_queued_hides_the_message_and_puts_a_sync_in_the_queue() {
+        let (_dir, api, account, copied) = move_api();
+
+        let moved = call(
+            &api,
+            "messages.move",
+            json!({"account": account, "ids": [copied, 1], "trash": true}),
+        )
+        .await;
+
+        assert_eq!(moved["staged"], json!([copied]));
+        // Le message du fixture n'a pas de copie serveur : refusé au geste, avec sa phrase.
+        assert_eq!(moved["refused"][0]["message"], json!(1));
+        assert!(
+            moved["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("copie")
+        );
+        // La règle 3 : le geste écrit et rend la main ; une synchronisation poussera.
+        let job = moved["job"]
+            .as_u64()
+            .expect("aucune synchronisation en file");
+        let started = call(&api, "jobs.get", json!({"id": job})).await;
+        assert_eq!(started["kind"], json!("sync"));
+
+        // Le message a quitté la liste source tout de suite.
+        let page = call(&api, "messages.page", json!({"folder": 1})).await;
+        let shown: Vec<i64> = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(shown, [1]);
+
+        let listed = call(&api, "moves.list", json!({})).await;
+        assert_eq!(listed[0]["message"], json!(copied));
+        assert_eq!(listed[0]["cancellable"], json!(true));
+        let id = listed[0]["id"].clone();
+        let cancelled = call(&api, "moves.cancel", json!({"id": id})).await;
+        assert_eq!(cancelled["cancelled"], json!(true));
+        // Annulé, il revient.
+        let page = call(&api, "messages.page", json!({"folder": 1})).await;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 2);
+        // Une ligne qui n'existe plus ne s'annule ni ne se relance : une course perdue, pas une
+        // panne.
+        let again = call(&api, "moves.cancel", json!({"id": id})).await;
+        assert_eq!(again["cancelled"], json!(false));
+        let retried = call(&api, "moves.retry", json!({"id": id})).await;
+        assert_eq!(retried["retried"], json!(false));
+        assert_eq!(retried["job"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_move_takes_exactly_one_target() {
+        let (_dir, api, account, copied) = move_api();
+        for params in [
+            json!({"account": account, "ids": [copied]}),
+            json!({"account": account, "ids": [copied], "trash": true, "to": 1}),
+            json!({"account": account, "ids": [copied], "trash": true, "create": "X"}),
+        ] {
+            let message = refusal(&api, "messages.move", params).await;
+            assert!(message.contains("une seule cible"), "{message}");
+        }
+        assert_eq!(call(&api, "moves.list", json!({})).await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_whole_request_refused_says_why_without_naming_a_folder() {
+        // Une cible d'un autre compte : la phrase du store traverse le fil.
+        let (_dir, api, _account, copied) = move_api();
+        let message = refusal(
+            &api,
+            "messages.move",
+            json!({"account": 999, "ids": [copied], "trash": true}),
+        )
+        .await;
+        assert!(!message.is_empty());
+        assert!(
+            !message.contains("Corbeille") && !message.contains("INBOX"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

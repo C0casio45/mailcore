@@ -357,6 +357,36 @@ fn iso_date(unix_seconds: i64) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// **Aucun outil ne déplace du courrier.** Un modèle qui parcourt une boîte pourrait mettre
+    /// des messages à la corbeille ; c'est le raisonnement qui sépare `messages.mark_read` de
+    /// `messages.get`, appliqué au déplacement (`docs/design-deplacement.md`, « La surface »).
+    /// La liste est **close** : un outil de plus doit être ajouté ici, donc consciemment.
+    #[test]
+    fn the_tools_only_read_and_none_moves_mail() {
+        let mut names: Vec<String> = MailServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|it| it.name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "get_contact_history",
+                "get_message",
+                "get_thread",
+                "list_folders",
+                "search_mail"
+            ]
+        );
+        for word in ["move", "trash", "delete", "expunge", "corbeille"] {
+            assert!(
+                !names.iter().any(|it| it.contains(word)),
+                "un outil MCP porte « {word} » : {names:?}"
+            );
+        }
+    }
+
     #[test]
     fn formats_dates_the_way_a_model_can_read_them() {
         assert_eq!(iso_date(1_700_000_000).as_deref(), Some("2023-11-14"));

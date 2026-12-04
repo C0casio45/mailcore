@@ -34,6 +34,9 @@ struct Tally {
     stored: usize,
     duplicates: usize,
     vanished: usize,
+    moved: usize,
+    moves_refused: usize,
+    moves_waiting: usize,
     failures: Vec<String>,
 }
 
@@ -134,6 +137,9 @@ fn one(store: &Store, account: &Account) -> Tally {
             tally.stored = report.stored;
             tally.duplicates = report.duplicates;
             tally.vanished = report.vanished;
+            tally.moved = report.moved;
+            tally.moves_refused = report.moves_refused;
+            tally.moves_waiting = report.moves_waiting;
             tally.failures = report.failures;
         }
         Err(source) => tally.failures.push(retryable(&source)),
@@ -182,6 +188,12 @@ fn report(account: &Account, tally: &Tally) {
     );
     if tally.vanished > 0 {
         println!("  Disparus        {}", tally.vanished);
+    }
+    if tally.moved + tally.moves_refused + tally.moves_waiting > 0 {
+        println!(
+            "  Déplacés        {} ({} refusés, {} en attente — `mail move --pending`)",
+            tally.moved, tally.moves_refused, tally.moves_waiting
+        );
     }
 
     // La dédup est le pari de la phase 1 : l'afficher est ce qui le vérifie au quotidien.

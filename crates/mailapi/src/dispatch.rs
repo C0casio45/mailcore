@@ -44,6 +44,19 @@ pub mod method {
     /// Range une pièce jointe d'un message reçu dans le magasin, pour la joindre à un autre
     /// message. Servie par le transport.
     pub const MESSAGES_STAGE_PART: &str = "messages.stage_part";
+    /// Déplace des messages vers un dossier, la corbeille, ou un dossier à créer. **Décision de
+    /// l'utilisateur**, servie par le transport : elle écrit des lignes dans la file des
+    /// déplacements et met une synchronisation en file, qui pousse. `docs/design-deplacement.md`.
+    ///
+    /// **Aucun outil MCP ne la porte** : un modèle qui parcourt une boîte pourrait mettre du
+    /// courrier à la corbeille.
+    pub const MESSAGES_MOVE: &str = "messages.move";
+    /// La file des déplacements, et ce qui y attend. Servie par le transport.
+    pub const MOVES_LIST: &str = "moves.list";
+    /// Annule un déplacement **pas commencé** — `pending` ou `refused`. Servie par le transport.
+    pub const MOVES_CANCEL: &str = "moves.cancel";
+    /// Relance un déplacement **refusé**. Servie par le transport.
+    pub const MOVES_RETRY: &str = "moves.retry";
     /// Les octets RFC 5322 d'un message reçu, rendus lisibles.
     ///
     /// Voir [`MESSAGES_SOURCE`] et [`OUTBOX_SOURCE`] pour ce que les deux servent : c'est la
@@ -150,6 +163,10 @@ pub mod method {
         MESSAGES_MARK_READ,
         MESSAGES_MARK_UNREAD,
         MESSAGES_STAGE_PART,
+        MESSAGES_MOVE,
+        MOVES_LIST,
+        MOVES_CANCEL,
+        MOVES_RETRY,
         MESSAGES_SOURCE,
         SEARCH_QUERY,
         SEMANTIC_STATUS,
@@ -203,6 +220,13 @@ pub mod method {
         MESSAGES_MARK_READ,
         MESSAGES_MARK_UNREAD,
         MESSAGES_STAGE_PART,
+        // Déplacer écrit dans la file des déplacements **et** met une synchronisation en file :
+        // le registre des tâches, qu'une boîte mail ne contient pas. Les trois autres vont avec
+        // — un client qui met en file doit pouvoir voir, annuler et relancer.
+        MESSAGES_MOVE,
+        MOVES_LIST,
+        MOVES_CANCEL,
+        MOVES_RETRY,
         // La signature se lit et s'écrit sur `accounts`, et l'écriture est un `UPDATE` : le
         // répartiteur ne sert que des lectures. Les deux sont ensemble parce qu'un client qui
         // sait lire une signature doit savoir l'enregistrer, sinon l'éditeur n'a nulle part
@@ -364,6 +388,37 @@ pub struct RetryParams {
     /// Il n'y a pas de champ « quoi renvoyer » : c'est le même message, les mêmes octets, le
     /// même blob. Un renvoi qui changerait le message serait une nouvelle rédaction, et elle
     /// passe par `outbox.send`.
+    pub id: i64,
+}
+
+/// Paramètres de `messages.move`, servis par le transport.
+///
+/// **Une seule cible** parmi `to`, `trash` et `create` : le service refuse une demande qui en
+/// donne zéro ou plusieurs plutôt que d'en choisir une.
+#[derive(Debug, Deserialize)]
+pub struct MoveParams {
+    /// Le compte : la source et la cible doivent en être.
+    pub account: i64,
+    /// Le dossier source. Exigé quand un message a des copies dans plusieurs dossiers du compte.
+    #[serde(default)]
+    pub folder: Option<i64>,
+    /// Les messages, tels que `messages.page` ou `search.query` les rendent.
+    pub ids: Vec<i64>,
+    /// Un dossier cible, par son identifiant.
+    #[serde(default)]
+    pub to: Option<i64>,
+    /// La corbeille du compte — le dossier de rôle `trash`, et un seul.
+    #[serde(default)]
+    pub trash: bool,
+    /// Le chemin d'un dossier à créer s'il n'existe pas, séparé par `/`.
+    #[serde(default)]
+    pub create: Option<String>,
+}
+
+/// Paramètres de `moves.cancel` et `moves.retry`, servis par le transport.
+#[derive(Debug, Deserialize)]
+pub struct MoveIdParams {
+    /// La ligne, telle que `moves.list` la rend.
     pub id: i64,
 }
 
