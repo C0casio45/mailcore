@@ -1,7 +1,7 @@
 //! La poussée des déplacements : ce que `Store::request_moves` a mis en file, dit au serveur.
 //!
 //! La conception est `docs/design-deplacement.md` ; ce module en est l'algorithme, par dossier
-//! source. Trois règles le tiennent, et chacune a son test dans `tests/deplacement.rs` :
+//! source. Quatre règles le tiennent, et chacune a son test dans `tests/deplacement.rs` :
 //!
 //! - **jamais une purge de boîte.** `EXPUNGE` et `CLOSE` purgent tout ce qui porte `\Deleted`,
 //!   y compris ce qu'un autre client y a marqué — Thunderbird tourne en parallèle sur les mêmes
@@ -15,7 +15,12 @@
 //!   coupure laisse donc un faux « peut-être parti », jamais un faux « rien n'est parti ». La
 //!   reprise regarde si la source a encore la copie, et cherche par contenu dans la cible une
 //!   copie dont la réponse s'est perdue : **un second `COPY` ne part jamais avant cette
-//!   question**.
+//!   question** ;
+//! - **ni un `OK` ni un état local ne remplacent la question** — la relecture du 2026-12-04. Une
+//!   ligne `copied` revérifie sa copie dans la cible avant chaque purge, et une copie disparue
+//!   rend la ligne à `pending`, la marque de la source retirée d'abord. Un `OK` à `UID MOVE` ou à
+//!   `UID EXPUNGE` est suivi d'une question de présence ; seul ce que le `COPYUID` cite se purge.
+//!   `[READ-ONLY]` et le `\Deleted` d'un autre client sont des refus avant toute écriture.
 //!
 //! ## Seul un refus tranche
 //!
@@ -73,6 +78,39 @@ pub const GMAIL_VIEW: &str = "Gmail : « Tous les messages », « Suivis » et �
 pub const GMAIL_NO_MOVE: &str = "Gmail n'annonce pas MOVE sur ce compte : la copie puis la purge y \
      suivraient un réglage du compte que mailcore ne lit pas (docs/design-deplacement.md, Gmail). \
      Rien n'a été touché.";
+
+/// Le serveur a ouvert la source en `[READ-ONLY]` : rien ne peut en sortir.
+pub const READ_ONLY: &str = "le serveur n'ouvre le dossier source qu'en lecture seule \
+     ([READ-ONLY]) : ce compte ne peut rien en retirer. Rien n'a été touché.";
+
+/// La même, pour une ligne déjà prise : elle a peut-être écrit, elle attend.
+const READ_ONLY_TAKEN: &str = "le serveur n'ouvre plus le dossier source qu'en lecture seule \
+     ([READ-ONLY]) : le déplacement attend qu'il l'ouvre de nouveau en écriture.";
+
+/// La copie source porte un `\Deleted` qui n'est pas le nôtre.
+pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre client, sans être \
+     purgé : le déplacer emporterait la marque, et la cible le perdrait à la première purge. \
+     Retirez la marque dans ce client, puis --retry. Rien n'a été touché.";
+
+/// La cible, une fois résolue, est le dossier source.
+pub const SAME_AS_SOURCE: &str =
+    "la cible est le dossier source : rien à déplacer. Rien n'a été touché.";
+
+/// La copie d'une ligne `copied` a disparu de la cible entre deux passages.
+const COPY_VANISHED: &str = "la copie faite dans la cible a disparu — supprimée par un autre \
+     client ? La source a été laissée intacte, et le déplacement repart du début.";
+
+/// `OK` à `UID MOVE`, et la source a encore la copie.
+const MOVE_SAID_OK: &str = "le serveur a répondu OK au déplacement, mais la source a encore le \
+     message : le passage suivant redemandera.";
+
+/// `OK` à `UID EXPUNGE`, et la source a encore la copie.
+const PURGE_SAID_OK: &str = "le serveur a répondu OK à la purge, mais la source a encore le \
+     message — un autre client a peut-être retiré la marque : le passage suivant la refera.";
+
+/// Un `COPYUID` qui ne cite pas l'UID d'une ligne.
+const COPY_UNSAID: &str = "le serveur n'a pas cité ce message dans le COPYUID de la copie : le \
+     passage suivant le cherchera dans la cible avant d'en refaire une.";
 
 /// Ce qu'un passage a fait pour un dossier source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -140,9 +178,13 @@ pub fn push_account<S: Read + Write>(
         report.locked = true;
         return Ok(report);
     };
+    // Les dossiers créés par ce passage, par chemin demandé. **Un seul `CREATE` par chemin** : le
+    // `LIST` du passage ne connaît pas un dossier que la source précédente vient de créer, et un
+    // second `CREATE` y est un refus chez un serveur qui ne dit pas `[ALREADYEXISTS]`.
+    let mut created: HashMap<String, FolderId> = HashMap::new();
     for source in sources {
         crate::sync::push_seen(client, store, source.folder, &source.remote_name)?;
-        match push_folder(client, store, account, source, folders) {
+        match push_folder(client, store, account, source, folders, &mut created) {
             Ok(one) => report.add(&one),
             // Un refus qui remonte jusqu'ici est celui d'une **lecture** — la présence, l'`EXAMINE`
             // d'une cible pendant une reprise : chaque commande d'écriture range le sien. Il n'a
@@ -184,6 +226,7 @@ fn push_folder<S: Read + Write>(
     account: AccountId,
     source: &Discovered,
     folders: &[Discovered],
+    created: &mut HashMap<String, FolderId>,
 ) -> Result<MovesReport> {
     let mut report = MovesReport::default();
     let can = Can {
@@ -228,10 +271,12 @@ fn push_folder<S: Read + Write>(
     }
 
     // --- 3. présence : un UID absent est déjà parti, par nous avant une coupure ou par un
-    // autre client. La source ne l'a plus ; la ligne se termine sans commande. ---
-    let present = present_uids(client, &live)?;
-    let (live, gone): (Vec<Move>, Vec<Move>) =
-        live.into_iter().partition(|it| present.contains(&it.uid));
+    // autre client. La source ne l'a plus ; la ligne se termine sans commande. Les drapeaux
+    // viennent avec : `\Deleted` décide plus bas. ---
+    let mut marked = present_copies(client, &live)?;
+    let (live, gone): (Vec<Move>, Vec<Move>) = live
+        .into_iter()
+        .partition(|it| marked.contains_key(&it.uid));
     report.finished += store.finish_moves(source.folder, &gone, &HashMap::new())?;
     if !gone.is_empty() {
         tracing::info!(
@@ -241,16 +286,22 @@ fn push_folder<S: Read + Write>(
         );
     }
 
-    // --- la reprise d'un `copying` : la copie a-t-elle eu lieu ? On demande avant de refaire ---
-    let recovering: Vec<&Move> = live
+    // --- 4. ce que la cible a. Un `copying` : la copie a-t-elle eu lieu ? Un `copied` d'un
+    // passage précédent : la copie y est-elle **encore** ? On demande avant de refaire, et avant
+    // de purger. ---
+    let mut held: HashSet<i64> = HashSet::new();
+    let asked: Vec<&Move> = live
         .iter()
-        .filter(|it| it.state == MoveState::Copying)
+        .filter(|it| matches!(it.state, MoveState::Copying | MoveState::Copied))
         .collect();
-    if !recovering.is_empty() {
-        let found = find_lost_copies(client, store, &recovering, folders)?;
-        let marked: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> =
-            found.iter().map(|(id, copy)| (*id, Some(*copy))).collect();
-        store.mark_copied(&marked, now)?;
+    if !asked.is_empty() {
+        let found = locate_copies(client, store, &asked, folders)?;
+        let recovered: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> = asked
+            .iter()
+            .filter(|it| it.state == MoveState::Copying)
+            .filter_map(|it| found.get(&it.id.0).map(|copy| (it.id, Some(*copy))))
+            .collect();
+        store.mark_copied(&recovered, now)?;
         // La recherche a ouvert les cibles : la source se rouvre, et sa validité se relit — elle
         // a pu changer pendant ce temps, et rien ne part sous une autre.
         let Some(again) = select_source(client, store, source, &live, now, &mut report)? else {
@@ -260,16 +311,42 @@ fn push_folder<S: Read + Write>(
             report.waiting += live.len();
             return Ok(report);
         }
+        let vanished: Vec<Move> = asked
+            .iter()
+            .filter(|it| it.state == MoveState::Copied && !found.contains_key(&it.id.0))
+            .map(|it| (*it).clone())
+            .collect();
+        let kept = release_vanished(client, store, source, &vanished, &mut marked, now)?;
+        report.waiting += kept.len();
+        held.extend(kept);
     }
-    // Relues : la reprise a pu passer des lignes à `copied`, et la prise ne prend une ligne que
-    // telle qu'elle a été lue.
+    // Relues : la reprise a pu passer des lignes à `copied`, la vérification les rendre à
+    // `pending`, et la prise ne prend une ligne que telle qu'elle a été lue.
     let live = reread(store, source.folder, &live)?;
 
-    // --- 4 et 5. la cible, puis le transfert ---
+    // --- 5. la cible, puis le transfert ---
     let (to_purge, to_transfer): (Vec<Move>, Vec<Move>) = live
         .into_iter()
         .partition(|it| it.state == MoveState::Copied);
-    let mut to_purge = to_purge;
+    let mut to_purge: Vec<Move> = to_purge
+        .into_iter()
+        .filter(|it| !held.contains(&it.id.0))
+        .collect();
+    // **Un message qu'un autre client a marqué supprimé ne part pas.** `MOVE` et `COPY` gardent
+    // les drapeaux : la copie arriverait `\Deleted` dans la cible, que la première purge de
+    // n'importe quel client viderait. Le geste le refuse quand la moisson l'a vu ; ceci couvre la
+    // marque posée depuis. Jamais sur une ligne `copied` : là, la marque est la nôtre.
+    let (carrying, to_transfer): (Vec<Move>, Vec<Move>) = to_transfer
+        .into_iter()
+        .partition(|it| marked.get(&it.uid).copied().unwrap_or(false));
+    if !carrying.is_empty() {
+        tracing::warn!(
+            folder = source.folder.0,
+            lignes = carrying.len(),
+            "messages marqués supprimés par un autre client : ils ne partent pas"
+        );
+        refuse_or_note(store, &carrying, MARKED_DELETED, now, &mut report)?;
+    }
     if !to_transfer.is_empty()
         && let Some(reason) = no_path(can)
     {
@@ -285,6 +362,7 @@ fn push_folder<S: Read + Write>(
             source,
             folders,
             to_transfer,
+            created,
             &mut report,
         )?;
         for (target, rows) in group_by_target(to_transfer) {
@@ -331,9 +409,10 @@ fn refusal_without_command(
         // **Les attributs du `LIST` du passage**, pas `folders.kind` : un rôle deviné sur un nom
         // ne vaut pas une déclaration du serveur, et `\Flagged` ou `\Important` n'ont pas de
         // rôle dans le store.
+        // Un chemin à créer que le `LIST` annonce déjà est ce dossier-là, attributs compris.
         let target = match &row.target {
             MoveTarget::Folder(id) => folders.iter().find(|it| it.folder == *id),
-            MoveTarget::Create(_) => None,
+            MoveTarget::Create(path) => folders.iter().find(|it| it.path == *path),
         };
         let to_trash = target.is_some_and(|it| has_attribute(it, "\\Trash"));
         if has_attribute(source, "\\All") && !to_trash {
@@ -419,6 +498,25 @@ fn select_source<S: Read + Write>(
     // suit voit la renumérotation et repose les lignes par message.
     let known = store.sync_state(source.folder)?.uidvalidity;
     match (known, selected.uidvalidity) {
+        // **`[READ-ONLY]` : le serveur dit d'avance que rien n'en sortira.** Sans ce refus, la
+        // copie partait, la purge était refusée, et la cible gardait un double que rien ne
+        // termine. Avant toute écriture, donc un refus : la ligne réapparaît dans la source.
+        (Some(known), Some(announced)) if known == announced && selected.read_only => {
+            tracing::warn!(
+                folder = source.folder.0,
+                lignes = rows.len(),
+                "dossier source ouvert en lecture seule : rien n'en sort"
+            );
+            // Une ligne déjà prise a peut-être écrit : elle attend, avec une phrase qui ne dit
+            // pas « rien n'a été touché ».
+            let (pending, taken): (Vec<Move>, Vec<Move>) = rows
+                .iter()
+                .cloned()
+                .partition(|it| it.state == MoveState::Pending);
+            report.refused += store.refuse_moves(&pending, READ_ONLY, now)?;
+            report.waiting += store.note_move_errors(&taken, READ_ONLY_TAKEN, now)?;
+            Ok(None)
+        }
         (Some(known), Some(announced)) if known == announced => Ok(Some(announced)),
         _ => {
             tracing::warn!(
@@ -435,41 +533,63 @@ fn select_source<S: Read + Write>(
     }
 }
 
-/// Les UID que la source a encore, parmi ceux des lignes. `UID FETCH (UID)` ne rend que ceux qui
-/// existent, et ne dépend pas de la façon dont un serveur répond à un `MOVE` sur un absent.
-fn present_uids<S: Read + Write>(client: &mut Client<S>, rows: &[Move]) -> Result<HashSet<u32>> {
-    let mut present = HashSet::new();
+/// Les UID que la source a encore, parmi ceux des lignes, et pour chacun s'il porte `\Deleted`.
+/// `UID FETCH (UID FLAGS)` ne rend que ceux qui existent, et ne dépend pas de la façon dont un
+/// serveur répond à un `MOVE` sur un absent. `FLAGS` ne pose pas `\Seen`.
+fn present_copies<S: Read + Write>(
+    client: &mut Client<S>,
+    rows: &[Move],
+) -> Result<HashMap<u32, bool>> {
+    let mut present = HashMap::new();
     let uids: Vec<u32> = rows.iter().map(|it| it.uid).collect();
     for chunk in uids.chunks(BATCH) {
         let Some(set) = crate::sync::uid_set(chunk) else {
             continue;
         };
-        for fetched in client.uid_fetch(&set, "UID")? {
-            present.insert(fetched.uid);
+        for fetched in client.uid_fetch(&set, "UID FLAGS")? {
+            let deleted = fetched
+                .flags
+                .iter()
+                .any(|it| it.eq_ignore_ascii_case("\\Deleted"));
+            present.insert(fetched.uid, deleted);
         }
     }
     // Un serveur peut rendre plus que demandé (`n:*`, RFC 3501 §9) : on ne garde que les nôtres.
-    present.retain(|uid| uids.contains(uid));
+    present.retain(|uid, _| uids.contains(uid));
     Ok(present)
 }
 
-/// Cherche dans la cible la copie d'une ligne `copying` dont la réponse s'est perdue.
+/// Cherche dans la cible la copie de lignes `copying` — la réponse au `COPY` s'est perdue — et
+/// `copied` d'un passage précédent — la copie y est-elle **encore** ?
 ///
-/// **Par contenu** : sous la validité du témoin, les seuls UID à partir de l'`UIDNEXT` d'avant la
-/// copie ; sous une autre, tout le dossier. Les tailles d'abord (`RFC822.SIZE`), puis
-/// `BODY.PEEK[]` des seules tailles égales — `PEEK`, pour ne pas marquer lue la copie qu'on
-/// vérifie —, hachées et comparées au contenu du message. La copie trouvée n'a pas à être **la
-/// nôtre** : la propriété est « au moins une copie dans la cible », et une copie identique déjà là
-/// la satisfait. C'est l'adressage par contenu appliqué à la reprise.
+/// ## Pourquoi `copied` se revérifie
 ///
-/// Rend les lignes dont une copie a été trouvée.
-fn find_lost_copies<S: Read + Write>(
+/// `copied` a longtemps voulu dire « une copie existe dans la cible », et la purge suivait sans
+/// redemander. Entre deux passages — une purge refusée, une coupure —, un autre client peut
+/// supprimer cette copie, ou le dossier entier : la purge effaçait alors le seul exemplaire. La
+/// question coûte un `EXAMINE` et un `UID FETCH` par cible, une fois par purge en retard.
+///
+/// ## Par UID quand le serveur l'a dit, par contenu sinon
+///
+/// Une ligne dont le `COPYUID` est sous la validité que la cible annonce se vérifie par son UID :
+/// un UID n'est jamais réattribué sous une même validité, donc un UID présent est notre copie.
+/// Les autres se cherchent **par contenu** : sous la validité du témoin, les seuls UID à partir
+/// de l'`UIDNEXT` d'avant la copie ; sous une autre, tout le dossier. Les tailles d'abord
+/// (`RFC822.SIZE`), puis `BODY.PEEK[]` des seules tailles égales — `PEEK`, pour ne pas marquer lue
+/// la copie qu'on vérifie —, hachées et comparées au contenu du message. La copie trouvée n'a pas
+/// à être **la nôtre** : la propriété est « au moins une copie dans la cible », et une copie
+/// identique déjà là la satisfait. C'est l'adressage par contenu appliqué à la reprise.
+///
+/// Rend, par numéro de ligne, la copie trouvée. **Une ligne absente du résultat n'a pas de copie
+/// connue** : cible non annoncée, UID parti, contenu introuvable. Pour un `copied`, l'appelant en
+/// déduit qu'il ne faut pas purger — l'erreur possible est un doublon, jamais une perte.
+fn locate_copies<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
     rows: &[&Move],
     folders: &[Discovered],
-) -> Result<Vec<(mailcore::store::moves::MoveId, CopiedAs)>> {
-    let mut found = Vec::new();
+) -> Result<HashMap<i64, CopiedAs>> {
+    let mut found = HashMap::new();
     let mut by_target: HashMap<FolderId, Vec<&Move>> = HashMap::new();
     for row in rows {
         if let MoveTarget::Folder(target) = row.target {
@@ -478,14 +598,47 @@ fn find_lost_copies<S: Read + Write>(
     }
     for (target, rows) in by_target {
         let Some(listed) = folders.iter().find(|it| it.folder == target) else {
-            // La cible a disparu : la copie, s'il y en a eu une, est partie avec. La ligne
-            // reste `copying`, et le transfert la refusera faute de cible.
+            // La cible a disparu : la copie, s'il y en a eu une, est partie avec.
             continue;
         };
         let examined = client.examine(&listed.remote_name)?;
         let Some(validity) = examined.uidvalidity else {
             continue;
         };
+        // Par UID, ce que le `COPYUID` a dit sous la validité d'aujourd'hui.
+        let (by_uid, rows): (Vec<&Move>, Vec<&Move>) = rows
+            .into_iter()
+            .partition(|it| it.copied.is_some_and(|copy| copy.uidvalidity == validity));
+        let named: Vec<u32> = by_uid
+            .iter()
+            .filter_map(|it| it.copied.map(|copy| copy.uid))
+            .collect();
+        let mut there = HashSet::new();
+        for chunk in named.chunks(BATCH) {
+            let Some(set) = crate::sync::uid_set(chunk) else {
+                continue;
+            };
+            there.extend(client.uid_fetch(&set, "UID")?.into_iter().map(|it| it.uid));
+        }
+        for row in &by_uid {
+            if let Some(copy) = row.copied
+                && there.contains(&copy.uid)
+            {
+                found.insert(row.id.0, copy);
+            }
+        }
+        tracing::info!(
+            folder = target.0,
+            verifiees = by_uid.len(),
+            presentes = by_uid
+                .iter()
+                .filter(|it| found.contains_key(&it.id.0))
+                .count(),
+            "copies désignées par COPYUID : vérifiées dans la cible"
+        );
+        if rows.is_empty() {
+            continue;
+        }
         // Le contenu cherché, message par message.
         let mut wanted: Vec<(&Move, BlobHash, u64)> = Vec::new();
         for row in &rows {
@@ -541,23 +694,85 @@ fn find_lost_copies<S: Read + Write>(
             let hash = BlobHash::of(&body);
             if let Some(index) = matching.iter().copied().find(|it| wanted[*it].1 == hash) {
                 let (row, _, _) = wanted.remove(index);
-                found.push((
-                    row.id,
+                found.insert(
+                    row.id.0,
                     CopiedAs {
                         uid: candidate.uid,
                         uidvalidity: validity,
                     },
-                ));
+                );
             }
         }
         tracing::info!(
             folder = target.0,
             cherchees = searched,
             trouvees = searched - wanted.len(),
-            "reprise d'une copie sans réponse : recherche par contenu dans la cible"
+            "copie sans UID connu : recherche par contenu dans la cible"
         );
     }
     Ok(found)
+}
+
+/// Des lignes `copied` dont la copie **n'est plus dans la cible** : retire de la source le
+/// `\Deleted` que la purge y avait posé, puis les rend à `pending` — l'état du serveur est de
+/// nouveau celui d'avant le geste, et le passage copiera de nouveau.
+///
+/// **La marque d'abord.** Rendue à `pending` avec `\Deleted`, la ligne serait recopiée avec la
+/// marque — `COPY` garde les drapeaux —, ou refusée et rendue à la liste source avec un message
+/// que la prochaine purge de Thunderbird effacerait. Un refus de retirer la marque laisse donc
+/// la ligne `copied`, la phrase rangée, et **sans purge** : la source garde le seul exemplaire.
+///
+/// La source doit être sélectionnée. Rend les numéros des lignes laissées `copied`.
+fn release_vanished<S: Read + Write>(
+    client: &mut Client<S>,
+    store: &Store,
+    source: &Discovered,
+    vanished: &[Move],
+    marked: &mut HashMap<u32, bool>,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let mut kept = Vec::new();
+    for chunk in vanished.chunks(BATCH) {
+        let ours: Vec<u32> = chunk
+            .iter()
+            .map(|it| it.uid)
+            .filter(|uid| marked.get(uid).copied().unwrap_or(false))
+            .collect();
+        match client.clear_deleted(&ours) {
+            Ok(()) => {
+                for uid in &ours {
+                    marked.insert(*uid, false);
+                }
+                let released = store.release_copied(chunk, COPY_VANISHED, now)?;
+                tracing::warn!(
+                    folder = source.folder.0,
+                    lignes = released,
+                    "copie disparue de la cible : la source n'est pas purgée, le déplacement \
+                     repart du début"
+                );
+            }
+            Err(error) if error.is_refusal() => {
+                store.note_move_errors(
+                    chunk,
+                    &server_said(
+                        "retirer la marque de suppression de la source, alors que la copie a \
+                         disparu de la cible ; la source n'est pas purgée",
+                        &error,
+                    ),
+                    now,
+                )?;
+                kept.extend(chunk.iter().map(|it| it.id.0));
+                tracing::warn!(
+                    folder = source.folder.0,
+                    lignes = chunk.len(),
+                    "copie disparue de la cible, marque de la source non retirée : rien n'est \
+                     purgé"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(kept)
 }
 
 /// Relit les lignes tenues en main, dans leur état actuel. Une ligne disparue est oubliée.
@@ -576,6 +791,7 @@ fn reread(store: &Store, folder: FolderId, held: &[Move]) -> Result<Vec<Move>> {
 ///
 /// **Seulement s'il reste quelque chose à déplacer** : l'appelant n'arrive ici qu'avec des lignes
 /// dont la source a encore la copie. Un dossier n'est jamais créé pour un message déjà parti.
+#[allow(clippy::too_many_arguments)]
 fn ensure_targets<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
@@ -583,6 +799,7 @@ fn ensure_targets<S: Read + Write>(
     source: &Discovered,
     folders: &[Discovered],
     rows: Vec<Move>,
+    created: &mut HashMap<String, FolderId>,
     report: &mut MovesReport,
 ) -> Result<Vec<Move>> {
     let now = now();
@@ -611,7 +828,12 @@ fn ensure_targets<S: Read + Write>(
             .filter(|it| it.target == MoveTarget::Create(path.clone()))
             .cloned()
             .collect();
-        match create_target(client, store, account, folders, &path)? {
+        match create_target(client, store, account, folders, &path, created)? {
+            // Le chemin désigne la source elle-même : le geste le refuse sur le chemin du store,
+            // ceci couvre un `LIST` qui le résoudrait autrement.
+            Ok((folder, _)) if folder == source.folder => {
+                refuse_or_note(store, &waiting, SAME_AS_SOURCE, now, report)?;
+            }
             Ok((folder, made)) => {
                 store.retarget_created(source.folder, &path, folder)?;
                 retargeted = true;
@@ -639,13 +861,31 @@ fn ensure_targets<S: Read + Write>(
 
 /// `CREATE` d'une cible `--create`, puis son dossier dans le store. Rend le dossier et s'il a
 /// été créé par ce passage — ou, à l'intérieur, la phrase du refus.
+///
+/// ## Trois façons d'exister déjà
+///
+/// Dans le `LIST` du passage ; créé par ce passage pour une autre source (`created`) ; créé par un
+/// autre client entre le `LIST` et le `CREATE`. La troisième ne se voit qu'à la réponse, et un
+/// serveur sans `[ALREADYEXISTS]` (RFC 5530) la dit par un `NO` nu : **on ne devine pas, on
+/// demande** — un `LIST` qui annonce le nom vaut existence, quoi qu'ait dit le refus.
+///
+/// ## Le nom rangé est celui que la découverte donnera
+///
+/// `folders.path` est la forme affichée du nom de serveur ([`crate::sync::display_path_of`]). Un
+/// dossier rangé sous le chemin tapé et découvert ensuite sous un autre ferait deux dossiers dans
+/// le store, dont un fantôme. D'où le refus d'un niveau qui contient le séparateur du serveur :
+/// « Projet v1.2 » sur un serveur à `.` créerait `Projet v1` et son enfant `2`.
 fn create_target<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
     account: AccountId,
     folders: &[Discovered],
     path: &str,
+    created: &mut HashMap<String, FolderId>,
 ) -> Result<std::result::Result<(FolderId, bool), String>> {
+    if let Some(folder) = created.get(path) {
+        return Ok(Ok((*folder, false)));
+    }
     // Déjà là — créée par un autre client, ou par un passage coupé après le `CREATE`.
     if let Some(listed) = folders.iter().find(|it| it.path == path) {
         return Ok(Ok((listed.folder, false)));
@@ -653,27 +893,46 @@ fn create_target<S: Read + Write>(
     // Le séparateur que le `LIST` du passage annonce : `folders.path` est en `/`, le serveur a
     // le sien. Une hiérarchie plate garde le `/` comme un caractère du nom.
     let delimiter = folders.iter().find_map(|it| it.delimiter);
+    if let Some(delimiter) = delimiter.filter(|it| *it != b'/')
+        && path
+            .split('/')
+            .any(|segment| segment.contains(char::from(delimiter)))
+    {
+        return Ok(Err(delimiter_in_name(delimiter)));
+    }
     let remote = remote_name_for(path, delimiter);
     match client.create(&remote) {
         Ok(()) => {}
         // Créée entre le `LIST` et ici, ou par un passage coupé après la réponse.
         Err(error) if error.has_code("ALREADYEXISTS") => {}
         Err(error) if error.is_refusal() => {
-            // Un `NO` sans code : peut-être « existe déjà » chez un serveur qui ne le dit pas.
-            // On ne le devine pas : la phrase du serveur va sur les lignes.
-            tracing::warn!(account = account.0, "création du dossier cible refusée");
-            return Ok(Err(server_said("créer le dossier cible", &error)));
+            if !client.list()?.iter().any(|it| it.name == remote) {
+                tracing::warn!(account = account.0, "création du dossier cible refusée");
+                return Ok(Err(server_said("créer le dossier cible", &error)));
+            }
         }
         Err(error) => return Err(error),
     }
-    let kind = mailcore::FolderKind::guess(path);
+    let stored = crate::sync::display_path_of(&remote, delimiter);
+    let kind = mailcore::FolderKind::guess(&stored);
     let writer = store.writer()?;
-    let folder = writer.upsert_folder(account, path, kind)?;
+    let folder = writer.upsert_folder(account, &stored, kind)?;
     writer.set_remote_name(folder, &remote)?;
     writer.commit()?;
+    created.insert(path.to_owned(), folder);
     // Le numéro, pas le nom : il a été tapé par l'utilisateur.
     tracing::info!(account = account.0, folder = folder.0, "dossier cible créé");
     Ok(Ok((folder, true)))
+}
+
+/// La phrase d'un nom à créer qui contient le séparateur de hiérarchie du serveur.
+fn delimiter_in_name(delimiter: u8) -> String {
+    let delimiter = char::from(delimiter);
+    format!(
+        "le nom contient « {delimiter} », le séparateur de dossiers de ce serveur : il serait créé \
+         sur deux niveaux, sous un autre nom que celui demandé. Choisissez un nom sans \
+         « {delimiter} » — « / » sépare les sous-dossiers. Rien n'a été touché."
+    )
 }
 
 /// Le nom à envoyer pour un chemin du store : chaque segment encodé en UTF-7 modifié, joints par
@@ -735,9 +994,24 @@ fn transfer_by_move<S: Read + Write>(
     }
     let uids: Vec<u32> = claimed.iter().map(|it| it.uid).collect();
     match client.uid_move(&uids, &name) {
+        // **Un `OK` ne vaut pas une source vide** : la présence se redemande, comme après un
+        // `NO`. Un UID encore là reste `moving`, la phrase rangée, et le passage suivant le
+        // trouvera présent, donc pas déplacé — `MOVE` est atomique par message.
         Ok(copyuid) => {
             let copied = copied_map(copyuid.as_ref());
-            report.finished += store.finish_moves(source.folder, &claimed, &copied)?;
+            let present = present_copies(client, &claimed)?;
+            let (kept, gone): (Vec<Move>, Vec<Move>) = claimed
+                .into_iter()
+                .partition(|it| present.contains_key(&it.uid));
+            report.finished += store.finish_moves(source.folder, &gone, &copied)?;
+            if !kept.is_empty() {
+                report.waiting += store.note_move_errors(&kept, MOVE_SAID_OK, now)?;
+                tracing::warn!(
+                    folder = source.folder.0,
+                    lignes = kept.len(),
+                    "UID MOVE répondu OK, la source a encore ces copies"
+                );
+            }
         }
         // **`MOVE` est atomique par message, pas par lot** (RFC 6851 §3.3) : un `NO` peut suivre
         // un déplacement partiel, voire complet. La présence se redemande — la source est encore
@@ -746,10 +1020,10 @@ fn transfer_by_move<S: Read + Write>(
         // plus.
         Err(error) if error.is_refusal() => {
             let reason = refusal_reason(&error);
-            let present = present_uids(client, &claimed)?;
+            let present = present_copies(client, &claimed)?;
             let (kept, gone): (Vec<Move>, Vec<Move>) = claimed
                 .into_iter()
-                .partition(|it| present.contains(&it.uid));
+                .partition(|it| present.contains_key(&it.uid));
             report.finished += store.finish_moves(source.folder, &gone, &HashMap::new())?;
             report.refused += store.refuse_moves(&kept, &reason, now)?;
             tracing::warn!(
@@ -765,7 +1039,16 @@ fn transfer_by_move<S: Read + Write>(
 }
 
 /// `UID COPY` d'un lot : témoin, prise en `copying`, validée, **puis** la commande ; `copied`
-/// ensuite, validé. Rend les lignes copiées, que la purge prend.
+/// ensuite, validé. Rend les lignes que la purge peut prendre **dans ce passage** : celles que le
+/// `COPYUID` cite.
+///
+/// ## Le `COPYUID` dit ce qui a été copié, l'`OK` non
+///
+/// Un UID que le `COPYUID` ne cite pas n'a pas de copie connue : il reste `copying`, et le
+/// passage suivant la cherche par contenu avant d'en refaire une. Le purger effaçait un message
+/// qui n'était nulle part ailleurs. Sans `COPYUID` du tout, les lignes passent à `copied` — le
+/// serveur a dit `OK` —, mais leur purge attend le passage suivant, qui vérifie la copie dans la
+/// cible avant de purger.
 fn transfer_by_copy<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
@@ -803,14 +1086,34 @@ fn transfer_by_copy<S: Read + Write>(
     }
     let uids: Vec<u32> = claimed.iter().map(|it| it.uid).collect();
     match client.uid_copy(&uids, &name) {
-        Ok(copyuid) => {
-            let copied = copied_map(copyuid.as_ref());
-            let marks: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> = claimed
+        Ok(None) => {
+            let marks: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> =
+                claimed.iter().map(|it| (it.id, None)).collect();
+            report.waiting += store.mark_copied(&marks, now)?;
+            tracing::info!(
+                lignes = claimed.len(),
+                "copie sans COPYUID : la purge attend la vérification du passage suivant"
+            );
+            Ok((report, Vec::new()))
+        }
+        Ok(Some(copyuid)) => {
+            let copied = copied_map(Some(&copyuid));
+            let (said, unsaid): (Vec<Move>, Vec<Move>) = claimed
+                .into_iter()
+                .partition(|it| copied.contains_key(&it.uid));
+            let marks: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> = said
                 .iter()
                 .map(|it| (it.id, copied.get(&it.uid).copied()))
                 .collect();
             store.mark_copied(&marks, now)?;
-            let copied_rows = claimed
+            if !unsaid.is_empty() {
+                report.waiting += store.note_move_errors(&unsaid, COPY_UNSAID, now)?;
+                tracing::warn!(
+                    lignes = unsaid.len(),
+                    "UID COPY répondu OK, COPYUID muet sur ces copies : pas de purge"
+                );
+            }
+            let copied_rows = said
                 .into_iter()
                 .map(|mut it| {
                     it.copied = copied.get(&it.uid).copied();
@@ -853,18 +1156,41 @@ fn purge<S: Read + Write>(
             .store_deleted(&uids)
             .and_then(|()| client.uid_expunge(&uids));
         match done {
+            // **Un `OK` ne vaut pas une source vide**, comme pour `MOVE` : un UID encore là reste
+            // `copied`, la phrase rangée, et le passage suivant revérifie la copie puis purge.
             Ok(()) => {
-                let copied: HashMap<u32, CopiedAs> = chunk
+                let present = present_copies(client, chunk)?;
+                let (kept, gone): (Vec<Move>, Vec<Move>) = chunk
+                    .iter()
+                    .cloned()
+                    .partition(|it| present.contains_key(&it.uid));
+                let copied: HashMap<u32, CopiedAs> = gone
                     .iter()
                     .filter_map(|it| it.copied.map(|copy| (it.uid, copy)))
                     .collect();
-                report.finished += store.finish_moves(source.folder, chunk, &copied)?;
+                report.finished += store.finish_moves(source.folder, &gone, &copied)?;
+                if !kept.is_empty() {
+                    report.waiting += store.note_move_errors(&kept, PURGE_SAID_OK, now)?;
+                    tracing::warn!(
+                        folder = source.folder.0,
+                        lignes = kept.len(),
+                        "UID EXPUNGE répondu OK, la source a encore ces copies"
+                    );
+                }
             }
             // **Après la copie, un refus n'est jamais `refused`** : la ligne reste `copied`, et
-            // chaque passage reprend à la purge — jamais au `COPY`.
+            // chaque passage reprend à la vérification de la copie, puis à la purge.
             Err(error) if error.is_refusal() => {
-                store.note_move_errors(chunk, &refusal_reason(&error), now)?;
-                report.waiting += chunk.len();
+                // La phrase dit ce qui a été refusé : la copie est faite, c'est la purge qui ne
+                // l'est pas. « Déplacer » faisait croire que rien n'était parti.
+                report.waiting += store.note_move_errors(
+                    chunk,
+                    &server_said(
+                        "retirer le message du dossier source (la copie est faite dans la cible)",
+                        &error,
+                    ),
+                    now,
+                )?;
                 tracing::warn!(
                     folder = source.folder.0,
                     lignes = chunk.len(),

@@ -554,7 +554,13 @@ fn a_refused_purge_leaves_the_row_copied_and_nothing_can_send_it_back_to_copy() 
         MoveState::Copied,
         "un refus après la copie est devenu un refus"
     );
-    assert!(row.last_error.is_some());
+    // La phrase dit ce qui a été refusé : la purge, pas le déplacement — la copie est faite.
+    let reason = row.last_error.clone().unwrap();
+    assert!(
+        reason.contains("retirer le message du dossier source")
+            && reason.contains("copie est faite"),
+        "{reason}"
+    );
     assert!(
         !store.retry_move(row.id, 2_000).unwrap(),
         "--retry a repris une ligne copiée"
@@ -742,9 +748,12 @@ fn a_pending_seen_travels_with_the_moved_message() {
 
 #[test]
 fn a_create_target_is_created_once_and_tolerated_when_it_already_exists() {
-    // Deux sources vers le même dossier à créer : la première le crée, la seconde reçoit
-    // `[ALREADYEXISTS]` — elle ne le connaissait pas, le `LIST` du passage est d'avant — et
-    // continue.
+    // Deux sources vers le même dossier à créer : la première le crée, la seconde le reprend du
+    // passage. Ce test acceptait deux `CREATE` — le second toléré grâce à `[ALREADYEXISTS]` —,
+    // donc un refus chez un serveur qui ne dit pas le code : voir
+    // `two_sources_to_the_same_folder_to_create_send_one_create`. La tolérance de
+    // `[ALREADYEXISTS]` est vérifiée par
+    // `a_folder_created_by_another_client_meanwhile_is_used_whatever_the_refusal_says`.
     let config = Config::with_inbox().with_move().with_mailboxes(vec![
         Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]),
         Mailbox::new("Archives", 3_000, vec![Message::simple(1, "devis")]),
@@ -757,7 +766,7 @@ fn a_create_target_is_created_once_and_tolerated_when_it_already_exists() {
     let report = sync(&server, &store).unwrap();
 
     assert_eq!(report.moved, 2);
-    assert_eq!(sent(&server, "CREATE").len(), 2);
+    assert_eq!(sent(&server, "CREATE").len(), 1);
     assert_eq!(on_server(&server, "Classement/2026"), ["devis", "facture"]);
     // Le dossier créé a été découvert dans le même passage : le message est quelque part.
     assert_eq!(
@@ -1052,4 +1061,464 @@ fn a_target_the_server_does_not_have_answers_trycreate_and_the_phrase_names_crea
     assert!(sent(&server, "CREATE").is_empty());
     assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
     no_mailbox_purge(&server);
+}
+
+// --- La revue du 2026-12-04 -------------------------------------------------------------------
+//
+// Chaque test ci-dessous reproduit un défaut trouvé en relecture, **avant** sa correction : il
+// tombait sur la branche telle qu'elle était. Ce qu'ils ont en commun est un `OK` ou un état local
+// cru sur parole là où le serveur pouvait être interrogé.
+
+/// L'état des boîtes nommées chez le serveur, pour en servir une version modifiée par un autre.
+fn snapshot(server: &Server, names: &[&str]) -> Vec<Mailbox> {
+    names
+        .iter()
+        .map(|name| server.mailbox(name).unwrap())
+        .collect()
+}
+
+/// Les drapeaux d'un message d'une boîte, chez le serveur.
+fn flags_on_server(server: &Server, name: &str, subject: &str) -> Vec<String> {
+    server
+        .mailbox(name)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|it| subject_of(&it.body) == subject)
+        .unwrap_or_else(|| panic!("« {subject} » doit être dans {name} chez le serveur"))
+        .flags
+        .clone()
+}
+
+/// Les chemins des dossiers du store, triés.
+fn store_paths(store: &Store) -> Vec<String> {
+    let mut out: Vec<String> = store
+        .folders()
+        .unwrap()
+        .into_iter()
+        .map(|it| it.path)
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_copied_row_whose_target_copy_vanished_is_copied_again_never_purged_blind() {
+    // La purge est refusée : la ligne reste `copied`, la source porte **notre** `\Deleted`.
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+
+    // L'utilisateur voit le message deux fois dans Thunderbird et supprime définitivement celui
+    // de la cible ; le serveur cesse ensuite de refuser la purge.
+    let mut boxes = snapshot(&server, &["INBOX", "Corbeille", "Archives"]);
+    boxes[2].messages.clear();
+    let healed = Server::start(Config::with_inbox().with_mailboxes(boxes)).unwrap();
+
+    let report = sync(&healed, &store).unwrap();
+
+    assert_eq!(
+        on_server(&healed, "Archives"),
+        ["devis"],
+        "la source a été purgée sans copie dans la cible : {:?}",
+        healed.commands()
+    );
+    assert_eq!(on_server(&healed, "INBOX"), ["facture", "relance"]);
+    assert_eq!(report.moved, 1);
+    assert_eq!(sent(&healed, "UID COPY").len(), 1);
+    // Notre marque a été retirée **avant** la seconde copie : sinon la copie l'emportait, et la
+    // première purge de la cible, par n'importe quel client, la perdait.
+    assert!(
+        sent(&healed, "UID STORE 2 -FLAGS.SILENT").len() == 1,
+        "{:?}",
+        healed.commands()
+    );
+    assert!(
+        !flags_on_server(&healed, "Archives", "devis")
+            .iter()
+            .any(|it| it == "\\Deleted"),
+        "la seconde copie porte \\Deleted"
+    );
+    assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(listed(&store, archives), ["devis"]);
+    no_mailbox_purge(&healed);
+}
+
+#[test]
+fn a_copied_row_whose_target_folder_vanished_comes_back_to_the_source_unmarked() {
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+
+    // Le dossier cible a été supprimé par un autre client, copie comprise.
+    let healed = Server::start(
+        Config::with_inbox().with_mailboxes(snapshot(&server, &["INBOX", "Corbeille"])),
+    )
+    .unwrap();
+
+    sync(&healed, &store).unwrap();
+
+    assert_eq!(
+        on_server(&healed, "INBOX"),
+        ["devis", "facture", "relance"],
+        "le message a été purgé alors que sa seule copie avait disparu"
+    );
+    assert!(
+        !flags_on_server(&healed, "INBOX", "devis")
+            .iter()
+            .any(|it| it == "\\Deleted"),
+        "notre marque est restée sur la source : la prochaine purge de Thunderbird la perdrait"
+    );
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Refused, "{row:?}");
+    assert!(sent(&healed, "UID EXPUNGE").is_empty());
+    assert!(listed(&store, inbox).contains(&"devis".to_owned()));
+    no_mailbox_purge(&healed);
+}
+
+#[test]
+fn a_source_the_server_opens_read_only_is_refused_before_any_copy() {
+    let config = Config::with_inbox().with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![Message::simple(1, "facture"), Message::simple(2, "devis")],
+        )
+        .read_only(),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ]);
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert!(
+        sent(&server, "UID COPY").is_empty() && sent(&server, "UID STORE").is_empty(),
+        "une écriture est partie d'une source en lecture seule : {:?}",
+        server.commands()
+    );
+    assert_eq!(report.moves_refused, 1);
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Refused);
+    let reason = row.last_error.unwrap();
+    assert!(reason.contains("lecture seule"), "{reason}");
+    assert!(reason.contains("Rien n'a été touché"), "{reason}");
+    assert_eq!(listed(&store, inbox), ["devis", "facture"]);
+    assert!(on_server(&server, "Archives").is_empty());
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn an_ok_that_did_not_remove_the_source_copy_is_not_taken_for_done() {
+    for (config, command, state) in [
+        (move_server(), "UID MOVE", MoveState::Moving),
+        (copy_server(), "UID EXPUNGE", MoveState::Copied),
+    ] {
+        let config = config.with_fault(Fault::AnswersOkWithoutExecuting {
+            command: command.to_owned(),
+        });
+        let (server, _dir, store) = world(config);
+        let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+        gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+        let report = sync(&server, &store).unwrap();
+
+        assert!(on_server(&server, "INBOX").contains(&"devis".to_owned()));
+        assert_eq!(report.moved, 0, "{command} : un OK sans effet a été cru");
+        let rows = store.all_moves().unwrap();
+        assert_eq!(rows.len(), 1, "{command} : la ligne a été oubliée");
+        assert_eq!(rows[0].state, state, "{command}");
+        assert!(rows[0].last_error.is_some(), "{command}");
+
+        // Le passage suivant termine — le serveur, lui, a encore la copie.
+        sync(&server, &store).unwrap();
+        assert_eq!(
+            on_server(&server, "INBOX"),
+            ["facture", "relance"],
+            "{command}"
+        );
+        assert_eq!(on_server(&server, "Archives"), ["devis"], "{command}");
+        assert!(store.all_moves().unwrap().is_empty(), "{command}");
+        assert_eq!(listed(&store, inbox), ["facture", "relance"], "{command}");
+        assert_eq!(listed(&store, archives), ["devis"], "{command}");
+        no_mailbox_purge(&server);
+    }
+}
+
+#[test]
+fn a_message_another_client_marked_deleted_is_refused_not_carried_with_its_mark() {
+    for config in [copy_server(), move_server()] {
+        let (server, _dir, store) = world(config);
+        let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+        // Thunderbird marque le message supprimé **après** la dernière moisson : le store ne le
+        // sait pas, le serveur si.
+        {
+            let mut other = connect(&server);
+            other.select(b"INBOX").unwrap();
+            other
+                .command(r"UID STORE 2 +FLAGS.SILENT (\Deleted)")
+                .unwrap();
+        }
+        let plan = gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+        assert_eq!(
+            plan.staged.len(),
+            1,
+            "précondition : le geste ne le sait pas"
+        );
+
+        let report = sync(&server, &store).unwrap();
+
+        assert!(
+            on_server(&server, "Archives").is_empty(),
+            "le message est parti avec sa marque \\Deleted : {:?}",
+            server.mailbox("Archives").unwrap().messages
+        );
+        assert!(sent(&server, "UID COPY").is_empty() && sent(&server, "UID MOVE").is_empty());
+        assert_eq!(report.moves_refused, 1);
+        let row = store.all_moves().unwrap().remove(0);
+        assert_eq!(row.state, MoveState::Refused);
+        assert!(
+            row.last_error
+                .as_deref()
+                .unwrap()
+                .contains("marqué supprimé"),
+            "{row:?}"
+        );
+        assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
+        assert!(listed(&store, inbox).contains(&"devis".to_owned()));
+        no_mailbox_purge(&server);
+    }
+}
+
+#[test]
+fn a_message_the_store_knows_deleted_is_refused_at_the_gesture() {
+    let (_server, _dir, store) = world(with_anothers_deleted(copy_server()));
+    let archives = folder(&store, "Archives");
+
+    let plan = gesture(&store, "INBOX", &["le sien"], Destination::Folder(archives));
+
+    assert!(plan.staged.is_empty(), "{plan:?}");
+    assert!(
+        plan.refused[0].reason.contains("marqué supprimé"),
+        "{plan:?}"
+    );
+    assert!(store.all_moves().unwrap().is_empty());
+}
+
+#[test]
+fn a_copy_the_server_says_it_did_not_make_is_not_purged() {
+    let config = copy_server().with_fault(Fault::CopiesPartOfTheSet);
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(
+        &store,
+        "INBOX",
+        &["devis", "relance"],
+        Destination::Folder(archives),
+    );
+
+    sync(&server, &store).unwrap();
+
+    assert!(
+        on_server(&server, "INBOX").contains(&"relance".to_owned()),
+        "un message absent du COPYUID a été purgé : il n'a de copie nulle part"
+    );
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
+
+    // Le passage suivant cherche la copie, ne la trouve pas, et la fait — une fois.
+    sync(&server, &store).unwrap();
+    assert_eq!(on_server(&server, "Archives"), ["devis", "relance"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_target_copy_already_harvested_keeps_its_server_flags_when_the_purge_finishes() {
+    let config = copy_server().with_fault(Fault::CutAfterExecuting {
+        command: "UID STORE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    assert!(sync(&server, &store).is_err());
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+
+    // Thunderbird lit la copie dans la cible.
+    {
+        let mut other = connect(&server);
+        other.select(b"Archives").unwrap();
+        other
+            .command(r"UID STORE 1:* +FLAGS.SILENT (\Seen)")
+            .unwrap();
+    }
+    // Un passage pendant qu'un autre pousseur tient le verrou : la cible est moissonnée avec ses
+    // vrais drapeaux, la purge attend.
+    let held = store.lock_moves().unwrap().unwrap();
+    sync(&server, &store).unwrap();
+    drop(held);
+    let seen = |store: &Store| {
+        store.page(archives, None, 10).unwrap()[0]
+            .flags
+            .contains(MessageFlags::SEEN)
+    };
+    assert!(seen(&store), "précondition : la moisson a lu \\Seen");
+
+    sync(&server, &store).unwrap();
+    sync(&server, &store).unwrap();
+
+    assert!(store.all_moves().unwrap().is_empty());
+    assert!(
+        seen(&store),
+        "la fin de la purge a écrasé les drapeaux que le serveur a pour la copie"
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn create_makes_again_a_folder_the_store_remembers_and_the_server_lost() {
+    let (server, _dir, store) = world(move_server());
+    // Un dossier que le store garde et que Thunderbird a supprimé chez le serveur.
+    {
+        let writer = store.writer().unwrap();
+        let ghost = writer
+            .upsert_folder(account(&store), "Fantôme", mailcore::FolderKind::Other)
+            .unwrap();
+        writer.set_remote_name(ghost, b"Fant&APQ-me").unwrap();
+        writer.commit().unwrap();
+    }
+
+    let plan = gesture(
+        &store,
+        "INBOX",
+        &["devis"],
+        Destination::Create("Fantôme".to_owned()),
+    );
+    assert_eq!(plan.staged.len(), 1, "{plan:?}");
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        sent(&server, "CREATE"),
+        [r#"CREATE "Fant&APQ-me""#],
+        "--create n'a rien créé : {:?}",
+        store.all_moves().unwrap()
+    );
+    assert_eq!(on_server(&server, "Fant&APQ-me"), ["devis"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(listed(&store, folder(&store, "Fantôme")), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_name_to_create_that_holds_the_server_delimiter_is_refused_and_leaves_no_ghost() {
+    let mut inbox = Mailbox::new(
+        "INBOX",
+        1_000,
+        vec![Message::simple(1, "facture"), Message::simple(2, "devis")],
+    );
+    inbox.delimiter = b'.';
+    let mut existing = Mailbox::new("Projets.2024", 4_000, Vec::new());
+    existing.delimiter = b'.';
+    let config = Config::with_inbox()
+        .with_move()
+        .with_mailboxes(vec![inbox, existing]);
+    let (server, _dir, store) = world(config);
+    assert_eq!(store_paths(&store), ["INBOX", "Projets/2024"]);
+
+    gesture(
+        &store,
+        "INBOX",
+        &["facture"],
+        Destination::Create("Projet v1.2".to_owned()),
+    );
+    // Le nom que le store donne au dossier existant : trouvé dans le `LIST`, rien n'est créé.
+    gesture(
+        &store,
+        "INBOX",
+        &["devis"],
+        Destination::Create("Projets/2024".to_owned()),
+    );
+
+    sync(&server, &store).unwrap();
+
+    assert!(
+        sent(&server, "CREATE").is_empty(),
+        "{:?}",
+        sent(&server, "CREATE")
+    );
+    assert_eq!(on_server(&server, "Projets.2024"), ["devis"]);
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Refused);
+    let reason = row.last_error.unwrap();
+    assert!(reason.contains("séparateur"), "{reason}");
+    assert!(reason.contains("Rien n'a été touché"), "{reason}");
+    assert_eq!(
+        store_paths(&store),
+        ["INBOX", "Projets/2024"],
+        "un dossier fantôme est entré dans le store"
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn two_sources_to_the_same_folder_to_create_send_one_create() {
+    // Un serveur qui ne dit pas `[ALREADYEXISTS]` : un second `CREATE` y serait un refus.
+    let config = Config::with_inbox()
+        .with_move()
+        .with_fault(Fault::CreateExistsWithoutCode)
+        .with_mailboxes(vec![
+            Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]),
+            Mailbox::new("Archives", 3_000, vec![Message::simple(1, "devis")]),
+        ]);
+    let (server, _dir, store) = world(config);
+    let target = Destination::Create("Classement".to_owned());
+    gesture(&store, "INBOX", &["facture"], target.clone());
+    gesture(&store, "Archives", &["devis"], target);
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(sent(&server, "CREATE"), [r#"CREATE "Classement""#]);
+    assert_eq!(report.moved, 2, "{:?}", store.all_moves().unwrap());
+    assert_eq!(on_server(&server, "Classement"), ["devis", "facture"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_folder_created_by_another_client_meanwhile_is_used_whatever_the_refusal_says() {
+    // Le `LIST` du passage est d'avant : un autre client crée la cible entre lui et le `CREATE`.
+    for config in [
+        move_server(),
+        move_server().with_fault(Fault::CreateExistsWithoutCode),
+    ] {
+        let (server, _dir, store) = world(config);
+        let account = account(&store);
+        let mut client = connect(&server);
+        let folders = mailsync::discover(&mut client, &store, account).unwrap();
+        connect(&server).create(b"Classement").unwrap();
+        gesture(
+            &store,
+            "INBOX",
+            &["devis"],
+            Destination::Create("Classement".to_owned()),
+        );
+
+        let report = mailsync::push_account(&mut client, &store, account, &folders).unwrap();
+
+        assert_eq!(report.finished, 1, "{:?}", store.all_moves().unwrap());
+        assert_eq!(on_server(&server, "Classement"), ["devis"]);
+        no_mailbox_purge(&server);
+    }
 }

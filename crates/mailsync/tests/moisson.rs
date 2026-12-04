@@ -622,6 +622,7 @@ fn a_plan_is_reported_for_what_it_is() {
         uidvalidity: Some(1000),
         uidnext: Some(4),
         highest_modseq: Some(3),
+        read_only: false,
     };
     let (plan, reason) = mailsync::sync::plan(&local, &remote, true);
     assert_eq!(plan, Plan::Full);

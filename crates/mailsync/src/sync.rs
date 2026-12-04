@@ -340,8 +340,16 @@ pub fn discover<S: Read + Write>(
 /// dans l'arbre affiché — alors que l'inverse, ne pas normaliser, casse la détection de rôle
 /// sur tous les serveurs qui n'utilisent pas `/`.
 fn display_path(mailbox: &crate::client::Listed) -> String {
-    let decoded = crate::mutf7::decode(&mailbox.name);
-    match mailbox.delimiter {
+    display_path_of(&mailbox.name, mailbox.delimiter)
+}
+
+/// La même, d'un nom et d'un séparateur : ce que le déplacement range pour un dossier qu'il vient
+/// de créer. **Une seule fonction** : un dossier créé rangé sous un autre chemin que celui que la
+/// découverte lui donnera ensuite deviendrait deux dossiers dans le store, dont un fantôme jamais
+/// moissonné.
+pub(crate) fn display_path_of(name: &[u8], delimiter: Option<u8>) -> String {
+    let decoded = crate::mutf7::decode(name);
+    match delimiter {
         Some(b'/') | None => decoded,
         Some(separator) => decoded.replace(separator as char, "/"),
     }
@@ -1667,6 +1675,7 @@ mod tests {
             uidvalidity: validity,
             uidnext,
             highest_modseq: modseq,
+            read_only: false,
         }
     }
 

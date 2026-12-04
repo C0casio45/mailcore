@@ -222,6 +222,13 @@ pub struct Selected {
     pub uidnext: Option<u32>,
     /// `HIGHESTMODSEQ`, présent seulement avec `CONDSTORE`.
     pub highest_modseq: Option<u64>,
+    /// Vrai si le serveur a répondu `[READ-ONLY]` (RFC 3501 §6.3.1) — toujours après un
+    /// `EXAMINE`, et après un `SELECT` sur une boîte où ce compte n'a pas le droit d'écrire.
+    ///
+    /// **Le serveur le dit avant toute écriture.** Le déplacement le lit pour refuser avant le
+    /// premier `COPY` : sinon la copie part, la purge est refusée, et la source garde un message
+    /// dont la cible a un double que rien ne termine.
+    pub read_only: bool,
 }
 
 /// Ce qu'un `STATUS` a appris d'une boîte **sans la sélectionner**.
@@ -263,6 +270,7 @@ impl MailboxStatus {
             uidvalidity: self.uidvalidity,
             uidnext: self.uidnext,
             highest_modseq: self.highest_modseq,
+            read_only: false,
         })
     }
 }
@@ -780,8 +788,7 @@ impl<S: Read + Write> Client<S> {
         // `format!`, donc la commande est assemblée à la main.
         let mut command = b"EXAMINE ".to_vec();
         command.extend_from_slice(&quote_bytes(mailbox));
-        let replies = self.command_bytes(&command)?;
-        Ok(Self::selected_from(&replies))
+        self.open(&command)
     }
 
     /// `SELECT`, la sélection **en lecture-écriture**.
@@ -805,6 +812,13 @@ impl<S: Read + Write> Client<S> {
     /// dans `mailcore` ne lit `\Recent`, dont la sémantique — « arrivé depuis la dernière
     /// session » — n'est de toute façon pas exploitable par un client qui se connecte souvent.
     ///
+    /// ## `[READ-ONLY]` est lu dans la réponse étiquetée
+    ///
+    /// C'est là que la RFC 3501 §6.3.1 le met, et un serveur peut accepter le `SELECT` d'une
+    /// boîte où ce compte ne peut pas écrire : la réponse est alors `OK [READ-ONLY]`, pas un `NO`.
+    /// La forme qui collecte jetait la réponse étiquetée — et avec elle le seul avertissement que
+    /// le serveur donne avant la première écriture. Voir [`Selected::read_only`].
+    ///
     /// # Errors
     ///
     /// Voir [`Client::command`]. [`Error::Refused`] si la boîte est inconnue, ou si le serveur
@@ -814,8 +828,19 @@ impl<S: Read + Write> Client<S> {
     pub fn select(&mut self, mailbox: &[u8]) -> Result<Selected> {
         let mut command = b"SELECT ".to_vec();
         command.extend_from_slice(&quote_bytes(mailbox));
-        let replies = self.command_bytes(&command)?;
-        Ok(Self::selected_from(&replies))
+        self.open(&command)
+    }
+
+    /// `SELECT` ou `EXAMINE` : les réponses non étiquetées, et le `[READ-ONLY]` de l'étiquetée.
+    fn open(&mut self, command: &[u8]) -> Result<Selected> {
+        let mut replies = Vec::new();
+        let tagged = self.command_each_tagged(command, &mut |reply| {
+            replies.push(reply);
+            Ok(())
+        })?;
+        let mut selected = Self::selected_from(&replies);
+        selected.read_only = has_read_only(&tagged);
+        Ok(selected)
     }
 
     /// Ajoute `\Seen` à un ensemble d'UID de la boîte courante, ou le retire.
@@ -921,6 +946,25 @@ impl<S: Read + Write> Client<S> {
             return Ok(());
         };
         self.command(&format!(r"UID STORE {set} +FLAGS.SILENT (\Deleted)"))?;
+        Ok(())
+    }
+
+    /// Retire `\Deleted` des UID nommés de la boîte courante : **la marque que
+    /// [`Client::store_deleted`] a posée**, sur nos UID, quand la copie qu'elle devait suivre a
+    /// disparu de la cible.
+    ///
+    /// Sans elle, une copie refaite emporterait la marque dans la cible — `COPY` et `MOVE`
+    /// gardent les drapeaux —, et une ligne rendue à la source y laisserait un message que la
+    /// prochaine purge de Thunderbird effacerait. `-FLAGS.SILENT`, pour ne retirer que celui-là.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`].
+    pub fn clear_deleted(&mut self, uids: &[u32]) -> Result<()> {
+        let Some(set) = crate::sync::uid_set(uids) else {
+            return Ok(());
+        };
+        self.command(&format!(r"UID STORE {set} -FLAGS.SILENT (\Deleted)"))?;
         Ok(())
     }
 
@@ -1553,6 +1597,12 @@ fn untagged_number(text: &str, word: &str) -> Option<u32> {
     number.parse().ok()
 }
 
+/// Vrai si le texte d'une réponse porte le code `[READ-ONLY]`, sans valeur. La casse n'est pas
+/// garantie, comme pour [`bracketed`].
+fn has_read_only(text: &str) -> bool {
+    text.to_ascii_uppercase().contains("[READ-ONLY]")
+}
+
 /// La valeur d'un code entre crochets, `[UIDNEXT 42]`.
 fn bracketed<'a>(text: &'a str, code: &str) -> Option<&'a str> {
     let upper = text.to_ascii_uppercase();
@@ -2008,6 +2058,14 @@ mod tests {
             Some("42")
         );
         assert_eq!(bracketed("* OK rien", "UIDNEXT"), None);
+    }
+
+    #[test]
+    fn read_only_is_read_in_any_case_and_read_write_is_not_it() {
+        assert!(has_read_only("[READ-ONLY] SELECT completed"));
+        assert!(has_read_only("[read-only] fait"));
+        assert!(!has_read_only("[READ-WRITE] SELECT completed"));
+        assert!(!has_read_only("SELECT completed"));
     }
 
     #[test]

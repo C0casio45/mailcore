@@ -22,10 +22,16 @@
 //! | `pending` | rien n'est parti | geste (recible, annule), poussée (prend) |
 //! | `moving` | `UID MOVE` peut-être parti | poussée seule |
 //! | `copying` | `UID COPY` peut-être parti | poussée seule |
-//! | `copied` | une copie existe dans la cible ; la source reste à purger | poussée seule |
+//! | `copied` | une copie a été faite dans la cible ; la source reste à purger | poussée seule |
 //! | `refused` | refusé **avant toute écriture** chez le serveur | geste (recible, annule, relance) |
 //!
 //! Une ligne réussie disparaît, dans la transaction qui oublie la copie source.
+//!
+//! **`copied` se revérifie avant la purge.** Entre deux passages, un autre client peut supprimer
+//! la copie de la cible, ou le dossier qui la portait. La poussée demande donc au serveur si la
+//! copie est encore là avant de purger la source ; absente, elle retire de la source le
+//! `\Deleted` qu'elle y avait posé, puis rend la ligne à `pending` ([`Store::release_copied`]).
+//! C'est la seule sortie de `copied` qui ne termine pas, et aucun geste n'y mène.
 //!
 //! ## Le sens de l'erreur
 //!
@@ -109,7 +115,8 @@ impl MoveState {
 pub enum MoveTarget {
     /// Un dossier connu du store.
     Folder(FolderId),
-    /// Un chemin à créer chez le serveur (`--create`), séparé par `/` comme `folders.path`.
+    /// Un chemin à créer chez le serveur s'il n'y est pas (`--create`), séparé par `/` comme
+    /// `folders.path`. **Même quand le store le connaît** : voir [`Destination::Create`].
     Create(String),
 }
 
@@ -167,7 +174,9 @@ pub enum Destination {
     Folder(FolderId),
     /// La corbeille du compte : le dossier de rôle `trash`, et un seul.
     Trash,
-    /// Un chemin à créer s'il n'existe pas.
+    /// Un chemin à créer s'il n'existe pas **chez le serveur**. Il reste un chemin jusqu'à la
+    /// poussée, qui a le `LIST` du passage : le store garde des dossiers que le serveur
+    /// n'annonce plus.
     Create(String),
 }
 
@@ -597,7 +606,8 @@ impl Store {
     /// Des copies existent dans la cible : `copying` → `copied`, avec ce que `COPYUID` en a dit
     /// pour chacune.
     ///
-    /// Durable, en une transaction : après elle, plus jamais de `COPY` pour ces lignes.
+    /// Durable, en une transaction : après elle, plus de `COPY` pour ces lignes — sauf si le
+    /// serveur dit la copie disparue de la cible, voir [`Store::release_copied`].
     ///
     /// # Errors
     ///
@@ -679,6 +689,17 @@ impl Store {
     /// Range une erreur sur des lignes **sans changer leur état** : un refus après la copie, ou
     /// une poussée qui n'a pas pu aller au bout.
     ///
+    /// ## La même phrase ne se réécrit pas
+    ///
+    /// Une purge que le serveur refuse durablement revient à chaque passage, avec la même phrase.
+    /// La réécrire — `tried_at` compris — ferait une validation par passage pour ne rien
+    /// apprendre, donc un réveil de chaque client qui attend le store : la leçon de
+    /// `refresh_ref_flags`, une ligne identique ne s'écrit pas. `tried_at` dit donc depuis quand
+    /// **cette** erreur dure.
+    ///
+    /// Rend le nombre de lignes **dans l'état lu**, écrites ou non : c'est ce que la poussée
+    /// compte comme « en attente », et une phrase répétée n'en attend pas moins.
+    ///
     /// # Errors
     ///
     /// [`Error::Sqlite`].
@@ -689,15 +710,75 @@ impl Store {
         let tx = self.connection().unchecked_transaction()?;
         let mut noted = 0;
         {
-            let mut statement = tx.prepare_cached(
-                "UPDATE moves SET last_error = ?2, tried_at = ?3 WHERE id = ?1 AND state = ?4",
+            let mut write = tx.prepare_cached(
+                "UPDATE moves SET last_error = ?2, tried_at = ?3
+                  WHERE id = ?1 AND state = ?4 AND last_error IS NOT ?2",
+            )?;
+            let mut held = tx.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM moves WHERE id = ?1 AND state = ?2)",
             )?;
             for row in seen {
-                noted += statement.execute(params![row.id.0, reason, now, row.state.as_str()])?;
+                let state = row.state.as_str();
+                if write.execute(params![row.id.0, reason, now, state])? == 1
+                    || held.query_row(params![row.id.0, state], |it| it.get::<_, bool>(0))?
+                {
+                    noted += 1;
+                }
             }
         }
         tx.commit()?;
         Ok(noted)
+    }
+
+    /// La copie d'une ligne `copied` **n'est plus dans la cible** : la ligne repart de `pending`.
+    ///
+    /// ## La seule sortie de `copied` qui ne termine pas
+    ///
+    /// `copied` disait « une copie existe dans la cible », et la purge suivait sans redemander.
+    /// Or entre deux passages — une purge refusée, une coupure — un autre client peut supprimer
+    /// cette copie, ou le dossier qui la portait : purger alors effaçait le message du serveur. La
+    /// poussée revérifie donc la copie avant de purger, et n'appelle cette fonction que sur une
+    /// **réponse du serveur** qui dit l'absence — jamais sur un refus, une coupure ou une réponse
+    /// illisible —, et **après** avoir retiré de la source le `\Deleted` qu'elle y avait posé.
+    /// L'état du serveur est alors celui d'avant le geste : `pending` le dit, et le passage
+    /// copie de nouveau. Aucun geste n'y mène — `--retry` et `--cancel` refusent toujours une
+    /// ligne `copied`.
+    ///
+    /// Durable, et seulement pour une ligne encore telle qu'elle a été lue, copie comprise.
+    ///
+    /// Rend le nombre de lignes rendues à `pending`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn release_copied(&self, seen: &[Move], reason: &str, now: i64) -> Result<usize> {
+        if seen.is_empty() {
+            return Ok(0);
+        }
+        self.durably(|conn| {
+            let mut statement = conn.prepare_cached(
+                "UPDATE moves SET state = 'pending', last_error = ?2, tried_at = ?3,
+                        target_validity_before = NULL, target_uidnext_before = NULL,
+                        copied_uid = NULL, copied_validity = NULL
+                  WHERE id = ?1 AND state = 'copied'
+                    AND copied_uid IS ?4 AND copied_validity IS ?5
+                    AND target_id IS ?6 AND target_path IS ?7",
+            )?;
+            let mut released = 0;
+            for row in seen {
+                let (target_id, target_path) = target_columns(&row.target);
+                released += statement.execute(params![
+                    row.id.0,
+                    reason,
+                    now,
+                    row.copied.map(|it| it.uid),
+                    row.copied.map(|it| it.uidvalidity),
+                    target_id,
+                    target_path,
+                ])?;
+            }
+            Ok(released)
+        })
     }
 
     /// Une cible à créer existe maintenant : les lignes `pending` vers ce chemin pointent le
@@ -728,6 +809,10 @@ impl Store {
     /// a de la cible, la copie de la cible est enregistrée tout de suite, avec les drapeaux de la
     /// source : sans ça, vider un dossier de dix mille messages vers la corbeille retéléchargerait
     /// les dix mille corps à la moisson suivante de la corbeille.
+    ///
+    /// **Seulement si le store ne la connaît pas déjà**, et **sans `\Deleted`** : une moisson de
+    /// la cible faite entre la copie et la fin de la purge a enregistré ses vrais drapeaux, et la
+    /// marque de purge de la source n'en est pas un.
     ///
     /// Rend le nombre de lignes terminées.
     ///
@@ -767,8 +852,23 @@ impl Store {
                     .query_row(params![target.0], |it| it.get(0))
                     .optional()?
                     .flatten();
-                if known == Some(copy.uidvalidity) {
-                    let flags = MessageFlags::from_bits_truncate(flags);
+                // **Seulement une copie que le store ne connaît pas encore.** Une moisson de la
+                // cible a pu l'enregistrer avant la fin de la purge — une purge refusée, une
+                // coupure entre la copie et la purge — avec les drapeaux **du serveur** : un autre
+                // client l'a peut-être lue depuis. L'écraser avec ceux de la source la montrait non
+                // lue pour toujours, puisque sous `CONDSTORE` rien ne la fait relire. Et un
+                // `COPYUID` faux qui désignerait la copie d'un autre message ne l'attribue pas.
+                let recorded: bool = tx
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM remote_uids
+                                         WHERE folder_id = ?1 AND uid = ?2)",
+                    )?
+                    .query_row(params![target.0, copy.uid], |it| it.get(0))?;
+                if known == Some(copy.uidvalidity) && !recorded {
+                    // **Jamais `\Deleted`** : c'est la marque de purge de la source — la nôtre,
+                    // relue par une moisson —, pas un drapeau de la copie.
+                    let flags =
+                        MessageFlags::from_bits_truncate(flags).difference(MessageFlags::DELETED);
                     writer.record_copy(&RemoteCopy {
                         folder: *target,
                         uid: copy.uid,
@@ -967,6 +1067,12 @@ impl Store {
 const IN_PROGRESS: &str =
     "déplacement en cours : la poussée a déjà commencé, attendez qu'elle se termine";
 
+/// La phrase d'un message qu'un autre client a marqué supprimé sans le purger. La poussée a la
+/// sienne, qui dit en plus que rien n'a été touché.
+pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre client, sans être \
+     purgé : le déplacer emporterait la marque, et la cible le perdrait à la première purge. \
+     Retirez la marque dans ce client d'abord";
+
 /// Relit l'état de chaque ligne, en refusant une valeur inconnue.
 fn collect_moves(
     rows: impl Iterator<Item = rusqlite::Result<(Move, String)>>,
@@ -1006,11 +1112,12 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
           ORDER BY u.folder_id",
     )?;
     let mut uids = conn.prepare_cached(
-        "SELECT u.uid, m.state FROM remote_uids u
+        "SELECT u.uid, m.state, u.flags FROM remote_uids u
            LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
           WHERE u.folder_id = ?1 AND u.message_id = ?2
           ORDER BY u.uid",
     )?;
+    let mut path_of = conn.prepare_cached("SELECT path FROM folders WHERE id = ?1")?;
 
     for &message in request.messages {
         let refuse = |plan: &mut MovePlan, reason: &str| {
@@ -1054,7 +1161,16 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
                 continue;
             }
         };
-        if target == MoveTarget::Folder(folder) {
+        let same = match &target {
+            MoveTarget::Folder(id) => *id == folder,
+            // Un chemin à créer qui est celui de la source : la poussée le trouverait dans le
+            // `LIST`, et déplacerait le message dans son propre dossier.
+            MoveTarget::Create(path) => path_of
+                .query_row(params![folder.0], |row| row.get::<_, String>(0))
+                .optional()?
+                .is_some_and(|it| it == *path),
+        };
+        if same {
             refuse(
                 &mut plan,
                 "la cible est le dossier source : rien à déplacer",
@@ -1068,12 +1184,12 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
             );
             continue;
         }
-        let copies: Vec<(u32, Option<String>)> = uids
+        let copies: Vec<(u32, Option<String>, u32)> = uids
             .query_map(params![folder.0, message.0], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let busy = copies.iter().any(|(_, state)| {
+        let busy = copies.iter().any(|(_, state, _)| {
             state
                 .as_deref()
                 .and_then(|it| MoveState::parse(it).ok())
@@ -1083,7 +1199,18 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
             refuse(&mut plan, IN_PROGRESS);
             continue;
         }
-        for (uid, _) in copies {
+        // **Un message qu'un autre client a marqué supprimé ne part pas avec sa marque.** `MOVE`
+        // et `COPY` gardent les drapeaux : la copie arriverait `\Deleted` dans la cible, et la
+        // première purge de n'importe quel client l'y effacerait — le courrier que l'utilisateur
+        // vient de ranger. Ce que le store sait ici peut dater : la poussée revérifie chez le
+        // serveur, et c'est elle qui fait foi.
+        if copies.iter().any(|(_, _, flags)| {
+            MessageFlags::from_bits_truncate(*flags).contains(MessageFlags::DELETED)
+        }) {
+            refuse(&mut plan, MARKED_DELETED);
+            continue;
+        }
+        for (uid, _, _) in copies {
             plan.staged.push(Planned {
                 folder,
                 uid,
@@ -1141,6 +1268,11 @@ fn resolve_destination(
                 }),
             }
         }
+        // **`--create` reste une intention, même quand le store connaît le chemin.** Le store
+        // garde les dossiers que le serveur n'annonce plus — la découverte n'en retire aucun —,
+        // et le résoudre ici en dossier connu faisait refuser la ligne à la poussée, « relancez
+        // avec --create », sur une commande qui le portait déjà : une boucle sans sortie. C'est la
+        // poussée, qui a le `LIST` du passage, qui sait si le dossier existe chez le serveur.
         Destination::Create(path) => {
             let path = path.trim_matches('/');
             if path.is_empty() {
@@ -1148,17 +1280,13 @@ fn resolve_destination(
                     reason: "un dossier à créer doit avoir un nom".to_owned(),
                 });
             }
-            let existing: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM folders WHERE account_id = ?1 AND path = ?2",
-                    params![account.0, path],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(match existing {
-                Some(id) => MoveTarget::Folder(FolderId(id)),
-                None => MoveTarget::Create(path.to_owned()),
-            })
+            if path.split('/').any(str::is_empty) {
+                return Err(Error::MoveRefused {
+                    reason: "un dossier à créer ne peut pas avoir de niveau vide (« // »)"
+                        .to_owned(),
+                });
+            }
+            Ok(MoveTarget::Create(path.to_owned()))
         }
     }
 }
@@ -1736,7 +1864,11 @@ mod tests {
             plan.staged[0].target,
             MoveTarget::Create("Rangement/2019".to_owned())
         );
-        // Un chemin qui existe déjà est le dossier.
+        // **Un chemin que le store connaît reste un chemin à créer s'il manque.** Ce test disait
+        // l'inverse — « un chemin qui existe déjà est le dossier » —, et c'est ce qui rendait
+        // `--create` impuissant devant un dossier que le store garde et que le serveur a perdu :
+        // la poussée refusait la ligne en conseillant `--create`. Exister dans le store ne dit
+        // pas exister chez le serveur ; la poussée, qui a le `LIST`, tranche.
         let plan = f
             .store
             .request_moves(
@@ -1749,7 +1881,39 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(plan.staged[0].target, MoveTarget::Folder(f.archives));
+        assert_eq!(
+            plan.staged[0].target,
+            MoveTarget::Create("Archives".to_owned())
+        );
+        // Mais la source reste reconnue par son chemin.
+        let plan = f
+            .store
+            .request_moves(
+                &request(
+                    &f,
+                    &f.messages[2..3],
+                    Destination::Create("INBOX".to_owned()),
+                ),
+                10,
+                false,
+            )
+            .unwrap();
+        assert!(plan.staged.is_empty(), "{plan:?}");
+        assert!(plan.refused[0].reason.contains("source"), "{plan:?}");
+        // Et un niveau vide n'est pas un nom.
+        let outcome = f.store.request_moves(
+            &request(
+                &f,
+                &f.messages[2..3],
+                Destination::Create("A//B".to_owned()),
+            ),
+            10,
+            false,
+        );
+        assert!(
+            matches!(&outcome, Err(Error::MoveRefused { reason }) if reason.contains("vide")),
+            "{outcome:?}"
+        );
 
         let created = {
             let writer = f.store.writer().unwrap();
@@ -1951,6 +2115,177 @@ mod tests {
             .map(|it| it.id)
             .collect();
         assert_eq!(trash, vec![f.messages[0]]);
+    }
+
+    #[test]
+    fn finishing_keeps_a_target_copy_the_harvest_already_knows_and_never_carries_deleted() {
+        let f = fixture();
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..2], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+        {
+            let writer = f.store.writer().unwrap();
+            // La source porte notre `\Deleted`, relu par une moisson.
+            for uid in [1, 2] {
+                let message = f.messages[usize::try_from(uid - 1).unwrap()];
+                writer
+                    .record_copy(&RemoteCopy {
+                        folder: f.inbox,
+                        uid,
+                        message,
+                        flags: MessageFlags::DELETED,
+                        modseq: None,
+                    })
+                    .unwrap();
+            }
+            // La cible a déjà la copie du premier, lue par un autre client.
+            writer
+                .record_copy(&RemoteCopy {
+                    folder: f.trash,
+                    uid: 50,
+                    message: f.messages[0],
+                    flags: MessageFlags::SEEN,
+                    modseq: Some(7),
+                })
+                .unwrap();
+            writer
+                .insert_ref(f.messages[0], f.trash, 1, MessageFlags::SEEN)
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        let rows = f.store.all_moves().unwrap();
+        let copied: HashMap<u32, CopiedAs> = [(1, 50), (2, 51)]
+            .into_iter()
+            .map(|(from, to)| {
+                (
+                    from,
+                    CopiedAs {
+                        uid: to,
+                        uidvalidity: 2_000,
+                    },
+                )
+            })
+            .collect();
+
+        assert_eq!(f.store.finish_moves(f.inbox, &rows, &copied).unwrap(), 2);
+
+        let trash = f.store.page(f.trash, None, 10).unwrap();
+        let flags_of = |message: MessageId| {
+            trash
+                .iter()
+                .find(|it| it.id == message)
+                .map(|it| it.flags)
+                .unwrap()
+        };
+        assert_eq!(
+            flags_of(f.messages[0]),
+            MessageFlags::SEEN,
+            "la copie que la moisson connaissait a pris les drapeaux de la source"
+        );
+        assert_eq!(
+            flags_of(f.messages[1]),
+            MessageFlags::empty(),
+            "la marque de purge de la source a voyagé jusqu'à la cible"
+        );
+    }
+
+    #[test]
+    fn a_repeated_error_is_not_rewritten_but_still_counted() {
+        let f = fixture();
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..1], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+        let rows = f.store.all_moves().unwrap();
+        assert_eq!(f.store.note_move_errors(&rows, "refusé", 11).unwrap(), 1);
+        let observer = Store::open_reader(f.store.root()).unwrap();
+        let seen = observer.data_version().unwrap();
+
+        assert_eq!(
+            f.store.note_move_errors(&rows, "refusé", 12).unwrap(),
+            1,
+            "une phrase répétée ne compte plus en attente"
+        );
+
+        assert_eq!(
+            f.store.move_by_id(rows[0].id).unwrap().unwrap().tried_at,
+            Some(11),
+            "la même phrase a été réécrite"
+        );
+        assert_eq!(
+            observer.data_version().unwrap(),
+            seen,
+            "une validation pour rien"
+        );
+        // Une autre phrase, elle, s'écrit.
+        assert_eq!(f.store.note_move_errors(&rows, "autre", 13).unwrap(), 1);
+        let row = f.store.move_by_id(rows[0].id).unwrap().unwrap();
+        assert_eq!(
+            (row.tried_at, row.last_error.as_deref()),
+            (Some(13), Some("autre"))
+        );
+        assert_ne!(observer.data_version().unwrap(), seen);
+    }
+
+    #[test]
+    fn a_copied_row_goes_back_to_pending_only_as_it_was_read() {
+        let f = fixture();
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..1], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+        let rows = f.store.all_moves().unwrap();
+        let witness = Witness {
+            uidvalidity: 2_000,
+            uidnext: 5,
+        };
+        f.store
+            .claim_moves(&rows, MoveState::Copying, Some(witness), 11)
+            .unwrap();
+        let copy = CopiedAs {
+            uid: 5,
+            uidvalidity: 2_000,
+        };
+        f.store
+            .mark_copied(&[(rows[0].id, Some(copy))], 12)
+            .unwrap();
+        let copied = f.store.move_by_id(rows[0].id).unwrap().unwrap();
+
+        // Lue avec une autre copie : pas rendue.
+        let stale = Move {
+            copied: Some(CopiedAs { uid: 6, ..copy }),
+            ..copied.clone()
+        };
+        assert_eq!(f.store.release_copied(&[stale], "partie", 13).unwrap(), 0);
+        // Une ligne `pending` ne se « rend » pas.
+        assert_eq!(
+            f.store
+                .release_copied(std::slice::from_ref(&rows[0]), "partie", 13)
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            f.store
+                .release_copied(std::slice::from_ref(&copied), "partie", 14)
+                .unwrap(),
+            1
+        );
+        let row = f.store.move_by_id(rows[0].id).unwrap().unwrap();
+        assert_eq!(row.state, MoveState::Pending);
+        assert_eq!((row.copied, row.witness), (None, None));
+        assert_eq!(row.target, MoveTarget::Folder(f.trash));
+        assert_eq!(row.last_error.as_deref(), Some("partie"));
     }
 
     #[test]
