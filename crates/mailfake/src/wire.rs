@@ -25,6 +25,11 @@ pub(crate) struct Wire {
     /// C'est [`crate::Fault::CutAfterExecuting`] : la commande a été exécutée, ses réponses non
     /// étiquetées sont parties, et la conclusion n'arrive jamais.
     cut_tag: Option<String>,
+    /// L'étiquette dont la réponse sera un `NO`, quelle que soit celle de l'exécution.
+    ///
+    /// C'est [`crate::Fault::RefusesAfterExecuting`] : la commande a été exécutée, et le serveur
+    /// conclut par un refus.
+    no_tag: Option<String>,
 }
 
 /// Ce qui a mis fin à une écriture avant son terme.
@@ -62,12 +67,18 @@ impl Wire {
             written: 0,
             budget,
             cut_tag: None,
+            no_tag: None,
         })
     }
 
     /// Coupe la connexion au lieu d'écrire la réponse étiquetée `tag`.
     pub(crate) fn cut_before_tagged(&mut self, tag: &str) {
         self.cut_tag = Some(tag.to_owned());
+    }
+
+    /// Écrit un `NO` à la place de la réponse étiquetée `tag`, après l'exécution.
+    pub(crate) fn refuse_tagged(&mut self, tag: &str) {
+        self.no_tag = Some(tag.to_owned());
     }
 
     /// Lit une ligne de commande, sans le `CRLF`.
@@ -132,6 +143,18 @@ impl Wire {
         {
             self.cut_tag = None;
             return Ok(Some(Done::Cut));
+        }
+        if let Some(tag) = self.no_tag.take() {
+            if text
+                .strip_prefix(tag.as_str())
+                .is_some_and(|rest| rest.starts_with(' '))
+            {
+                let mut bytes = format!("{tag} NO [SERVERBUG] échec après exécution").into_bytes();
+                bytes.extend_from_slice(b"\r\n");
+                return self.write(&bytes);
+            }
+            // Une réponse non étiquetée : l'étiquette attend la sienne.
+            self.no_tag = Some(tag);
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.extend_from_slice(b"\r\n");

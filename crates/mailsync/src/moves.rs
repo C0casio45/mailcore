@@ -19,9 +19,10 @@
 //!
 //! ## Seul un refus tranche
 //!
-//! Une réponse `NO` ou `BAD` à `UID MOVE` ou à `UID COPY` n'a rien laissé — `MOVE` est atomique,
-//! et la RFC 3501 §6.4.7 oblige un `COPY` refusé à rendre la cible dans son état d'avant : la
-//! ligne est `refused`. Toute autre erreur — coupure, réponse illisible, fin de flux — laisse
+//! Une réponse `NO` ou `BAD` à `UID COPY` n'a rien laissé — la RFC 3501 §6.4.7 oblige un `COPY`
+//! refusé à rendre la cible dans son état d'avant : la ligne est `refused`. Un `MOVE`, lui, n'est
+//! atomique que par message (RFC 6851 §3.3) : après son `NO`, la présence se redemande, et seuls
+//! les UID encore là sont `refused`. Toute autre erreur — coupure, réponse illisible, fin de flux — laisse
 //! **inconnu** ce que le serveur a exécuté : les lignes restent dans leur état et le passage
 //! s'arrête, rendu à l'appelant. Le prochain demandera. Voir [`crate::Error::is_refusal`] : se
 //! fier au type d'erreur réseau serait faux d'un système à l'autre.
@@ -67,6 +68,11 @@ pub const GMAIL_FROM_ALL: &str = "Gmail : un message ne sort de « Tous les mess
 /// Gmail : une cible qui est une vue et non un rangement.
 pub const GMAIL_VIEW: &str = "Gmail : « Tous les messages », « Suivis » et « Importants » sont des \
      vues, pas des dossiers (docs/design-deplacement.md, Gmail). Rien n'a été touché.";
+
+/// Gmail sans `MOVE` : le repli y purgerait selon un réglage du compte qu'on ne lit pas.
+pub const GMAIL_NO_MOVE: &str = "Gmail n'annonce pas MOVE sur ce compte : la copie puis la purge y \
+     suivraient un réglage du compte que mailcore ne lit pas (docs/design-deplacement.md, Gmail). \
+     Rien n'a été touché.";
 
 /// Ce qu'un passage a fait pour un dossier source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,8 +142,29 @@ pub fn push_account<S: Read + Write>(
     };
     for source in sources {
         crate::sync::push_seen(client, store, source.folder, &source.remote_name)?;
-        let one = push_folder(client, store, account, source, folders)?;
-        report.add(&one);
+        match push_folder(client, store, account, source, folders) {
+            Ok(one) => report.add(&one),
+            // Un refus qui remonte jusqu'ici est celui d'une **lecture** — la présence, l'`EXAMINE`
+            // d'une cible pendant une reprise : chaque commande d'écriture range le sien. Il n'a
+            // rien décidé ; les lignes attendent dans leur état, et la moisson continue. Le laisser
+            // remonter arrêterait la synchronisation de tout le compte, à chaque passage, pour une
+            // ligne `copying` que rien ne peut annuler.
+            Err(error) if error.is_refusal() => {
+                let rows = store.moves_in(source.folder)?;
+                let noted = store.note_move_errors(
+                    &rows,
+                    &server_said("relire l'état du déplacement", &error),
+                    now(),
+                )?;
+                report.waiting += noted;
+                tracing::warn!(
+                    folder = source.folder.0,
+                    lignes = noted,
+                    "lecture refusée pendant la poussée : les déplacements attendent"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(report)
 }
@@ -243,10 +270,12 @@ fn push_folder<S: Read + Write>(
         .into_iter()
         .partition(|it| it.state == MoveState::Copied);
     let mut to_purge = to_purge;
-    if !to_transfer.is_empty() && !can.move_ext && !can.uidplus {
+    if !to_transfer.is_empty()
+        && let Some(reason) = no_path(can)
+    {
         // Des lignes prises sous un serveur qui annonçait une extension et ne l'annonce plus. Les
         // `pending` sont déjà refusées ; celles-ci attendent, sans `COPY` qui resterait à purger.
-        store.note_move_errors(&to_transfer, NO_EXTENSION, now)?;
+        store.note_move_errors(&to_transfer, reason, now)?;
         report.waiting += to_transfer.len();
     } else if !to_transfer.is_empty() {
         let to_transfer = ensure_targets(
@@ -295,8 +324,8 @@ fn refusal_without_command(
     source: &Discovered,
     folders: &[Discovered],
 ) -> Option<&'static str> {
-    if !can.move_ext && !can.uidplus {
-        return Some(NO_EXTENSION);
+    if let Some(reason) = no_path(can) {
+        return Some(reason);
     }
     if can.gmail {
         // **Les attributs du `LIST` du passage**, pas `folders.kind` : un rôle deviné sur un nom
@@ -319,6 +348,20 @@ fn refusal_without_command(
         }
     }
     None
+}
+
+/// Aucun chemin sûr pour transférer : ni `MOVE` ni `UIDPLUS`, ou Gmail sans `MOVE`.
+///
+/// **Gmail : jamais le repli.** Sa purge suit un réglage du compte — archiver, corbeille, supprimer
+/// définitivement — que rien ne lit ; un `UID EXPUNGE` y aurait un effet qu'on ne connaît pas.
+const fn no_path(can: Can) -> Option<&'static str> {
+    if !can.move_ext && !can.uidplus {
+        Some(NO_EXTENSION)
+    } else if can.gmail && !can.move_ext {
+        Some(GMAIL_NO_MOVE)
+    } else {
+        None
+    }
 }
 
 fn has_attribute(folder: &Discovered, attribute: &str) -> bool {
@@ -696,14 +739,24 @@ fn transfer_by_move<S: Read + Write>(
             let copied = copied_map(copyuid.as_ref());
             report.finished += store.finish_moves(source.folder, &claimed, &copied)?;
         }
-        // **`MOVE` est atomique** : un refus n'a rien laissé, la ligne peut être `refused`.
+        // **`MOVE` est atomique par message, pas par lot** (RFC 6851 §3.3) : un `NO` peut suivre
+        // un déplacement partiel, voire complet. La présence se redemande — la source est encore
+        // sélectionnée : un UID parti est fait, seuls les présents n'ont rien laissé et sont
+        // `refused`. Les lire tous comme refusés rendrait à la liste source un message qu'elle n'a
+        // plus.
         Err(error) if error.is_refusal() => {
             let reason = refusal_reason(&error);
-            report.refused += store.refuse_moves(&claimed, &reason, now)?;
+            let present = present_uids(client, &claimed)?;
+            let (kept, gone): (Vec<Move>, Vec<Move>) = claimed
+                .into_iter()
+                .partition(|it| present.contains(&it.uid));
+            report.finished += store.finish_moves(source.folder, &gone, &HashMap::new())?;
+            report.refused += store.refuse_moves(&kept, &reason, now)?;
             tracing::warn!(
                 folder = source.folder.0,
-                lignes = claimed.len(),
-                "UID MOVE refusé : rien n'a bougé"
+                refuses = kept.len(),
+                partis = gone.len(),
+                "UID MOVE refusé"
             );
         }
         Err(error) => return Err(error),

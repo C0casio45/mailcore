@@ -100,6 +100,12 @@ pub(crate) fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> io::Result<
                 guard.config.faults.remove(at);
                 wire.cut_before_tagged(&command.tag);
             }
+            if let Some(at) = guard.config.faults.iter().position(
+                |it| matches!(it, Fault::RefusesAfterExecuting { command } if *command == key),
+            ) {
+                guard.config.faults.remove(at);
+                wire.refuse_tagged(&command.tag);
+            }
             guard.config.has(&Fault::RefusesCommand { command: key })
         };
         if refused {

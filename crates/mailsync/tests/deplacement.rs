@@ -878,3 +878,178 @@ fn gmail_refuses_leaving_all_mail_except_for_the_trash_and_a_view_as_target() {
     assert_eq!(sent(&server, "UID MOVE").len(), 1);
     no_mailbox_purge(&server);
 }
+
+#[test]
+fn a_move_refused_after_it_happened_is_finished_not_brought_back() {
+    // La RFC 6851 §3.3 : un `MOVE` est atomique par message, pas par lot — chaque message est
+    // déplacé ou intact, **même sous un `NO`**. Le cas extrême : tout a bougé, le serveur dit non.
+    let config = move_server().with_fault(Fault::RefusesAfterExecuting {
+        command: "UID MOVE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(
+        on_server(&server, "Archives"),
+        ["devis"],
+        "la panne n'a pas joué"
+    );
+    assert_eq!(
+        (report.moved, report.moves_refused),
+        (1, 0),
+        "un message parti a été lu comme refusé : {:?}",
+        store.all_moves().unwrap()
+    );
+    assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(sent(&server, "UID MOVE").len(), 1);
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+    assert_eq!(listed(&store, archives), ["devis"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_refused_read_during_recovery_leaves_the_row_copying_and_the_account_still_syncs() {
+    // La copie est faite, la réponse perdue : la ligne reste `copying`, et rien ne l'annule.
+    let config = copy_server().with_fault(Fault::CutAfterExecuting {
+        command: "UID COPY".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    assert!(sync(&server, &store).is_err(), "la coupure n'a pas été vue");
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copying);
+
+    // Le même contenu, servi par un serveur qui refuse désormais d'ouvrir une boîte en lecture :
+    // la recherche de la copie perdue ne peut pas se faire.
+    let snapshot = |server: &Server| -> Vec<Mailbox> {
+        ["INBOX", "Corbeille", "Archives"]
+            .iter()
+            .map(|name| server.mailbox(name).unwrap())
+            .collect()
+    };
+    let refusing = Server::start(
+        Config::with_inbox()
+            .with_mailboxes(snapshot(&server))
+            .with_fault(Fault::RefusesCommand {
+                command: "EXAMINE".to_owned(),
+            }),
+    )
+    .unwrap();
+
+    let report = sync(&refusing, &store).expect("un refus de lecture a arrêté tout le compte");
+
+    assert_eq!(report.moves_waiting, 1);
+    let row = &store.all_moves().unwrap()[0];
+    assert_eq!(row.state, MoveState::Copying, "{row:?}");
+    assert!(
+        row.last_error.as_deref().unwrap().contains("refusé"),
+        "{row:?}"
+    );
+    assert!(
+        sent(&refusing, "UID COPY").is_empty(),
+        "une copie est repartie sans que la première ait été cherchée"
+    );
+    assert_eq!(on_server(&refusing, "Archives"), ["devis"]);
+    no_mailbox_purge(&refusing);
+
+    // Le serveur se remet : la reprise trouve la copie et termine, sans second `COPY`.
+    let healed = Server::start(Config::with_inbox().with_mailboxes(snapshot(&refusing))).unwrap();
+    let report = sync(&healed, &store).unwrap();
+    assert_eq!(report.moved, 1);
+    assert!(sent(&healed, "UID COPY").is_empty());
+    assert_eq!(on_server(&healed, "Archives"), ["devis"]);
+    assert_eq!(on_server(&healed, "INBOX"), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&healed);
+}
+
+#[test]
+fn gmail_without_move_never_falls_back_to_copy_and_purge() {
+    let (server, _dir, store) = world(boxes(Config::with_inbox().as_gmail()));
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    let before = server.commands().len();
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moves_refused, 1);
+    let after: Vec<String> = server.commands()[before..].to_vec();
+    let written: Vec<&String> = after
+        .iter()
+        .filter(|it| {
+            [
+                "SELECT",
+                "UID COPY",
+                "UID MOVE",
+                "UID STORE",
+                "UID EXPUNGE",
+                "CREATE",
+            ]
+            .iter()
+            .any(|prefix| it.starts_with(prefix))
+        })
+        .collect();
+    assert!(written.is_empty(), "une écriture est partie : {written:?}");
+    let row = &store.all_moves().unwrap()[0];
+    assert_eq!(row.state, MoveState::Refused);
+    let reason = row.last_error.as_deref().unwrap();
+    assert!(reason.contains("Gmail n'annonce pas MOVE"), "{reason}");
+    assert_eq!(listed(&store, inbox), ["devis", "facture", "relance"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_target_the_server_does_not_have_answers_trycreate_and_the_phrase_names_create() {
+    // Le `LIST` du passage annonce la cible, le serveur ne l'a plus : un autre client l'a
+    // supprimée entre le `LIST` et le `MOVE`. `mailfake` ne sait pas retirer une boîte entre deux
+    // commandes ; le `LIST` est donc complété à la main d'une boîte fantôme.
+    let (server, _dir, store) = world(move_server());
+    let account = account(&store);
+    let mut client = connect(&server);
+    let mut folders = mailsync::discover(&mut client, &store, account).unwrap();
+    let ghost = {
+        let writer = store.writer().unwrap();
+        let id = writer
+            .upsert_folder(account, "Fantome", mailcore::FolderKind::Other)
+            .unwrap();
+        writer
+            .set_sync_state(
+                id,
+                &mailcore::SyncState {
+                    remote_name: b"Fantome".to_vec(),
+                    uidvalidity: Some(9_000),
+                    ..mailcore::SyncState::default()
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        id
+    };
+    folders.push(mailsync::Discovered {
+        folder: ghost,
+        remote_name: b"Fantome".to_vec(),
+        path: "Fantome".to_owned(),
+        delimiter: Some(b'/'),
+        attributes: Vec::new(),
+    });
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(ghost));
+
+    let report = mailsync::push_account(&mut client, &store, account, &folders).unwrap();
+
+    assert_eq!(
+        sent(&server, "UID MOVE").len(),
+        1,
+        "la cible n'a pas été tentée"
+    );
+    assert_eq!(report.refused, 1, "{report:?}");
+    let row = &store.all_moves().unwrap()[0];
+    assert_eq!(row.state, MoveState::Refused);
+    let reason = row.last_error.as_deref().unwrap();
+    assert!(reason.contains("--create"), "{reason}");
+    assert!(sent(&server, "CREATE").is_empty());
+    assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
+    no_mailbox_purge(&server);
+}

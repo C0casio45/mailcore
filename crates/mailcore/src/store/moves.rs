@@ -636,10 +636,12 @@ impl Store {
     /// [`Store::note_move_errors`], qui garde l'état.
     ///
     /// Une ligne `moving` ou `copying` ne se refuse que sur la **réponse** `NO` ou `BAD` à sa
-    /// propre commande, et c'est à l'appelant de le savoir : `UID MOVE` est atomique, et un
-    /// `UID COPY` refusé rend la cible dans son état d'avant (RFC 3501 §6.4.7) — rien n'a donc
-    /// été écrit chez le serveur. Sur une coupure, en revanche, on ne sait pas : la ligne garde
-    /// son état, et le passage suivant demande.
+    /// propre commande, et c'est à l'appelant de le savoir : un `UID COPY` refusé rend la cible
+    /// dans son état d'avant (RFC 3501 §6.4.7), et un `UID MOVE` refusé laisse chaque message
+    /// déplacé **ou** intact (RFC 6851 §3.3) — l'appelant redemande la présence et ne refuse que
+    /// les UID encore là. Rien n'a donc été écrit chez le serveur pour une ligne refusée. Sur
+    /// une coupure, en revanche, on ne sait pas : la ligne garde son état, et le passage suivant
+    /// demande.
     ///
     /// Rend le nombre de lignes refusées.
     ///

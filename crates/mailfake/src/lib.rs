@@ -369,6 +369,17 @@ pub enum Fault {
         /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
         command: String,
     },
+
+    /// Exécute la commande, puis conclut par un `NO` au lieu d'un `OK`. Une fois.
+    ///
+    /// L'échec partiel que la RFC 6851 §3.3 permet à `MOVE` : chaque message est déplacé **ou**
+    /// intact, même sous un `NO`. Le cas extrême est celui-ci — tout a bougé, et le serveur dit
+    /// non. Un client qui lirait ce `NO` comme « rien n'a bougé » rendrait le message à une
+    /// liste source qui ne l'a plus.
+    RefusesAfterExecuting {
+        /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
+        command: String,
+    },
 }
 
 /// Ce que le serveur annonce et ce qu'il fait.
