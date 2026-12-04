@@ -258,7 +258,11 @@ moisson.
    a-t-elle eu lieu (tableau des coupures) ; pour un `copied` d'un passage précédent, la copie y
    est-elle **encore**. Par son UID sous la validité du `COPYUID`, par contenu sinon. Absente : la
    marque `\Deleted` de la source est retirée (`UID STORE … -FLAGS.SILENT (\Deleted)`), **puis** la
-   ligne revient à `pending` — dans cet ordre, sinon la copie refaite emporterait la marque.
+   ligne revient à `pending` — dans cet ordre, sinon la copie refaite emporterait la marque. **Une
+   copie de la cible marquée `\Deleted` n'est pas une copie** : c'est un double qu'un autre client a
+   supprimé sans purger, et sa purge suivante l'emportera. Et une question qu'on ne sait pas poser
+   — une cible sans `UIDVALIDITY`, un message dont le store n'a plus le contenu — n'est pas une
+   absence : la ligne attend, sans purge ni retour à `pending`.
 4. **La cible existe**, seulement s'il reste quelque chose à déplacer : elle a un `remote_name`.
    Pour un `target_path` (`--create`) : `CREATE`, avec
    le chemin converti au séparateur que le `LIST` du passage annonce et encodé en UTF-7 modifié ;
@@ -492,7 +496,13 @@ Ajoutés par la relecture du 2026-12-04, chacun écrit **avant** sa correction e
 34. **un dossier créé par un autre client entre le `LIST` et le `CREATE`** est pris, avec ou sans
     `[ALREADYEXISTS]` ;
 35. **un `UID COPY` répondu `OK` sans `COPYUID`** n'est purgé qu'après vérification : ici l'`OK`
-    n'a rien copié, et le passage suivant copie avant de purger. Écrit avec la correction.
+    n'a rien copié, et le passage suivant copie avant de purger ;
+36. **une marque de la source que le serveur refuse de retirer** garde la ligne `copied`, sans
+    purge ni copie ;
+37. **une copie de la cible marquée `\Deleted`** n'est pas une copie : la source est démarquée, la
+    copie refaite, puis la source purgée.
+
+35 à 37 sont écrits avec leur correction, pas avant, et leurs contrôles négatifs les font tomber.
 
 Puis, sur les vrais comptes et seulement là : `mail account probe` pour lire ce que les deux
 serveurs annoncent, un `--dry-run`, un déplacement d'un message vers un dossier créé pour l'essai,
@@ -611,6 +621,12 @@ serveur pouvait être interrogé.**
   séparateur du serveur aurait fait un fantôme jamais moissonné.
 - **le texte de conception le disait déjà**, pour le `NO` suivi d'un `LIST` : la mise en œuvre
   ne l'avait pas fait. Relire le document contre le code, pas seulement le code.
+- **la correction a eu sa propre relecture**, et elle a trouvé la même forme une marche plus loin :
+  une copie de la cible marquée `\Deleted` comptait pour une copie (test 37), et une question
+  qu'on ne savait pas poser comptait pour une absence — sans test, `mailfake` ne fabriquant ni
+  cible sans `UIDVALIDITY` ni message sans contenu. Et la branche qui garde une ligne dont la
+  marque ne s'enlève pas n'était couverte par rien (test 36). « Présente » et « absente » ne
+  suffisent pas : il faut aussi « marquée » et « on ne sait pas ».
 
 Une remarque de la relecture n'a été retenue qu'en partie : « un passage sans déplacement écrit
 quand même ». C'est vrai, mais pas à cause des déplacements — `up_to_date` réécrit `synced_at` de
@@ -629,6 +645,13 @@ Ce qui reste ouvert :
   passage, plus celle de jours qu'elle remplace ;
 - **une copie arrivée avec `\Deleted`** — le message marqué par un autre client entre la
   question de présence et le `MOVE` — n'est pas détectée ;
+- **`[READ-ONLY]` refuse une ligne `pending`** même s'il est passager — une boîte qu'un serveur
+  n'ouvre qu'en lecture tant qu'une autre session la tient. `--retry` la relance ; les vrais
+  serveurs diront si le cas existe ;
+- **sans `COPYUID`, un déplacement prend deux passages** : la purge attend la vérification du
+  suivant, et `mail move` finit sur « en attente du passage suivant ». Une question non vérifiable
+  — cible sans `UIDVALIDITY`, message absent du store — garde la ligne `copied` jusqu'à ce qu'elle
+  le devienne ;
 - **un `MOVE` partiel chez un serveur non conforme** : la RFC 6851 §3.3 dit qu'un message ne
   *devrait* pas rester dans les deux boîtes après un échec partiel — un *SHOULD NOT*. Un serveur
   qui l'y laisserait garderait l'UID dans la source, la ligne serait `refused`, et la relancer

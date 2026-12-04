@@ -100,6 +100,11 @@ pub const SAME_AS_SOURCE: &str =
 const COPY_VANISHED: &str = "la copie faite dans la cible a disparu — supprimée par un autre \
      client ? La source a été laissée intacte, et le déplacement repart du début.";
 
+/// Une ligne `copied` dont la copie n'a pas pu être cherchée dans la cible.
+const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vérifiée — la cible \
+     n'annonce pas de validité, ou le store n'a plus le contenu du message : la source n'est pas \
+     purgée, le passage suivant redemandera.";
+
 /// `OK` à `UID MOVE`, et la source a encore la copie.
 const MOVE_SAID_OK: &str = "le serveur a répondu OK au déplacement, mais la source a encore le \
      message : le passage suivant redemandera.";
@@ -286,7 +291,7 @@ fn push_folder<S: Read + Write>(
         );
     }
 
-    // --- 4. ce que la cible a. Un `copying` : la copie a-t-elle eu lieu ? Un `copied` d'un
+    // --- 3 bis. ce que la cible a. Un `copying` : la copie a-t-elle eu lieu ? Un `copied` d'un
     // passage précédent : la copie y est-elle **encore** ? On demande avant de refaire, et avant
     // de purger. ---
     let mut held: HashSet<i64> = HashSet::new();
@@ -295,7 +300,7 @@ fn push_folder<S: Read + Write>(
         .filter(|it| matches!(it.state, MoveState::Copying | MoveState::Copied))
         .collect();
     if !asked.is_empty() {
-        let found = locate_copies(client, store, &asked, folders)?;
+        let Located { found, unsure } = locate_copies(client, store, &asked, folders)?;
         let recovered: Vec<(mailcore::store::moves::MoveId, Option<CopiedAs>)> = asked
             .iter()
             .filter(|it| it.state == MoveState::Copying)
@@ -311,11 +316,22 @@ fn push_folder<S: Read + Write>(
             report.waiting += live.len();
             return Ok(report);
         }
-        let vanished: Vec<Move> = asked
+        let (unverified, vanished): (Vec<Move>, Vec<Move>) = asked
             .iter()
             .filter(|it| it.state == MoveState::Copied && !found.contains_key(&it.id.0))
             .map(|it| (*it).clone())
-            .collect();
+            .partition(|it| unsure.contains(&it.id.0));
+        // **Ni trouvée ni absente : on ne sait pas.** Ni purge, qui pourrait effacer le seul
+        // exemplaire, ni retour à `pending`, qui referait une copie sur une absence supposée.
+        if !unverified.is_empty() {
+            report.waiting += store.note_move_errors(&unverified, COPY_UNVERIFIED, now)?;
+            held.extend(unverified.iter().map(|it| it.id.0));
+            tracing::warn!(
+                folder = source.folder.0,
+                lignes = unverified.len(),
+                "copie non vérifiable dans la cible : la purge attend"
+            );
+        }
         let kept = release_vanished(client, store, source, &vanished, &mut marked, now)?;
         report.waiting += kept.len();
         held.extend(kept);
@@ -324,7 +340,7 @@ fn push_folder<S: Read + Write>(
     // `pending`, et la prise ne prend une ligne que telle qu'elle a été lue.
     let live = reread(store, source.folder, &live)?;
 
-    // --- 5. la cible, puis le transfert ---
+    // --- 4 et 5. la cible, puis le transfert ---
     let (to_purge, to_transfer): (Vec<Move>, Vec<Move>) = live
         .into_iter()
         .partition(|it| it.state == MoveState::Copied);
@@ -547,11 +563,7 @@ fn present_copies<S: Read + Write>(
             continue;
         };
         for fetched in client.uid_fetch(&set, "UID FLAGS")? {
-            let deleted = fetched
-                .flags
-                .iter()
-                .any(|it| it.eq_ignore_ascii_case("\\Deleted"));
-            present.insert(fetched.uid, deleted);
+            present.insert(fetched.uid, marked_deleted(&fetched));
         }
     }
     // Un serveur peut rendre plus que demandé (`n:*`, RFC 3501 §9) : on ne garde que les nôtres.
@@ -580,16 +592,27 @@ fn present_copies<S: Read + Write>(
 /// à être **la nôtre** : la propriété est « au moins une copie dans la cible », et une copie
 /// identique déjà là la satisfait. C'est l'adressage par contenu appliqué à la reprise.
 ///
-/// Rend, par numéro de ligne, la copie trouvée. **Une ligne absente du résultat n'a pas de copie
-/// connue** : cible non annoncée, UID parti, contenu introuvable. Pour un `copied`, l'appelant en
-/// déduit qu'il ne faut pas purger — l'erreur possible est un doublon, jamais une perte.
+/// ## Une copie marquée `\Deleted` n'est pas une copie
+///
+/// Un autre client qui supprime le double de la cible en mode « marquer comme supprimé » y pose
+/// `\Deleted` sans purger. Compter cette copie aurait fait purger la source — et la purge suivante
+/// de cet autre client emportait le dernier exemplaire. Elle n'est donc pas comptée : la ligne
+/// est rendue à `pending`, la marque de la source retirée, et une copie propre est refaite.
+///
+/// Rend, par numéro de ligne, la copie trouvée, et les lignes **qu'on n'a pas pu vérifier** — une
+/// cible qui n'annonce pas d'`UIDVALIDITY`, un message dont le store n'a ni le contenu ni la
+/// taille. Une ligne qui n'est dans aucun des deux a une réponse du serveur qui dit l'absence :
+/// cible non annoncée, UID parti ou marqué, contenu introuvable. Pour un `copied`, l'appelant en
+/// déduit qu'il ne faut pas purger — l'erreur possible est un doublon, jamais une perte — et ne
+/// rend la ligne à `pending` que dans le second cas.
 fn locate_copies<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
     rows: &[&Move],
     folders: &[Discovered],
-) -> Result<HashMap<i64, CopiedAs>> {
+) -> Result<Located> {
     let mut found = HashMap::new();
+    let mut unsure = HashSet::new();
     let mut by_target: HashMap<FolderId, Vec<&Move>> = HashMap::new();
     for row in rows {
         if let MoveTarget::Folder(target) = row.target {
@@ -603,6 +626,7 @@ fn locate_copies<S: Read + Write>(
         };
         let examined = client.examine(&listed.remote_name)?;
         let Some(validity) = examined.uidvalidity else {
+            unsure.extend(rows.iter().map(|it| it.id.0));
             continue;
         };
         // Par UID, ce que le `COPYUID` a dit sous la validité d'aujourd'hui.
@@ -618,7 +642,13 @@ fn locate_copies<S: Read + Write>(
             let Some(set) = crate::sync::uid_set(chunk) else {
                 continue;
             };
-            there.extend(client.uid_fetch(&set, "UID")?.into_iter().map(|it| it.uid));
+            there.extend(
+                client
+                    .uid_fetch(&set, "UID FLAGS")?
+                    .into_iter()
+                    .filter(|it| !marked_deleted(it))
+                    .map(|it| it.uid),
+            );
         }
         for row in &by_uid {
             if let Some(copy) = row.copied
@@ -646,6 +676,9 @@ fn locate_copies<S: Read + Write>(
                 store.message(row.message)?,
                 store.message_size(row.message)?,
             ) else {
+                // Rien à chercher : ce n'est pas une absence, c'est une question qu'on ne sait
+                // pas poser.
+                unsure.insert(row.id.0);
                 continue;
             };
             wanted.push((row, item.blob, size));
@@ -666,7 +699,7 @@ fn locate_copies<S: Read + Write>(
             .max(1);
         // `n:*` rend le dernier message quand `n` le dépasse (RFC 3501 §9) : un candidat de
         // trop, que la comparaison de contenu écarte.
-        let candidates = client.uid_fetch(&format!("{from}:*"), "UID RFC822.SIZE")?;
+        let candidates = client.uid_fetch(&format!("{from}:*"), "UID RFC822.SIZE FLAGS")?;
         for candidate in candidates {
             if wanted.is_empty() {
                 break;
@@ -674,6 +707,9 @@ fn locate_copies<S: Read + Write>(
             let Some(size) = candidate.size else {
                 continue;
             };
+            if marked_deleted(&candidate) {
+                continue;
+            }
             let matching: Vec<usize> = wanted
                 .iter()
                 .enumerate()
@@ -710,7 +746,23 @@ fn locate_copies<S: Read + Write>(
             "copie sans UID connu : recherche par contenu dans la cible"
         );
     }
-    Ok(found)
+    Ok(Located { found, unsure })
+}
+
+/// Ce que [`locate_copies`] a appris de la cible.
+struct Located {
+    /// Par numéro de ligne, la copie trouvée.
+    found: HashMap<i64, CopiedAs>,
+    /// Les lignes dont la copie n'a pas pu être cherchée : ni trouvées, ni absentes.
+    unsure: HashSet<i64>,
+}
+
+/// Vrai si une réponse `FETCH` porte `\Deleted`.
+fn marked_deleted(fetched: &crate::client::Fetched) -> bool {
+    fetched
+        .flags
+        .iter()
+        .any(|it| it.eq_ignore_ascii_case("\\Deleted"))
 }
 
 /// Des lignes `copied` dont la copie **n'est plus dans la cible** : retire de la source le

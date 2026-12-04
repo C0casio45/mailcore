@@ -1151,6 +1151,84 @@ fn a_copied_row_whose_target_copy_vanished_is_copied_again_never_purged_blind() 
 }
 
 #[test]
+fn a_vanished_copy_whose_source_mark_cannot_be_removed_is_held_never_purged() {
+    // Écrit avec la correction, sur la remarque d'une relecture : la branche qui garde la ligne
+    // quand le serveur refuse de retirer notre marque n'était couverte par aucun test.
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+
+    // La copie disparaît de la cible ; le serveur refuse désormais tout `UID STORE`.
+    let mut boxes = snapshot(&server, &["INBOX", "Corbeille", "Archives"]);
+    boxes[2].messages.clear();
+    let healed = Server::start(Config::with_inbox().with_mailboxes(boxes).with_fault(
+        Fault::RefusesCommand {
+            command: "UID STORE".to_owned(),
+        },
+    ))
+    .unwrap();
+
+    let report = sync(&healed, &store).unwrap();
+
+    assert!(
+        sent(&healed, "UID EXPUNGE").is_empty() && sent(&healed, "UID STORE 2 +FLAGS").is_empty(),
+        "une purge est partie alors que la copie a disparu : {:?}",
+        healed.commands()
+    );
+    assert!(sent(&healed, "UID COPY").is_empty());
+    assert_eq!(report.moves_waiting, 1);
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Copied, "{row:?}");
+    assert!(row.last_error.unwrap().contains("marque"));
+    assert!(on_server(&healed, "INBOX").contains(&"devis".to_owned()));
+    no_mailbox_purge(&healed);
+}
+
+#[test]
+fn a_target_copy_marked_deleted_is_not_a_copy_and_is_made_again() {
+    // Écrit avec la correction, sur la remarque d'une relecture : Thunderbird en mode « marquer
+    // comme supprimé » pose `\Deleted` sur le double de la cible sans purger. Compté comme une
+    // copie, il faisait purger la source ; la purge suivante de Thunderbird emportait le reste.
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+
+    let mut boxes = snapshot(&server, &["INBOX", "Corbeille", "Archives"]);
+    boxes[2].messages[0].flags.push("\\Deleted".to_owned());
+    let healed = Server::start(Config::with_inbox().with_mailboxes(boxes)).unwrap();
+
+    sync(&healed, &store).unwrap();
+
+    let kept: Vec<Vec<String>> = healed
+        .mailbox("Archives")
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|it| subject_of(&it.body) == "devis")
+        .map(|it| it.flags.clone())
+        .collect();
+    assert!(
+        kept.iter()
+            .any(|flags| !flags.iter().any(|it| it == "\\Deleted")),
+        "la source a été purgée sur la foi d'une copie marquée supprimée : {kept:?}"
+    );
+    assert_eq!(sent(&healed, "UID STORE 2 -FLAGS").len(), 1);
+    assert_eq!(on_server(&healed, "INBOX"), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&healed);
+}
+
+#[test]
 fn a_copied_row_whose_target_folder_vanished_comes_back_to_the_source_unmarked() {
     let config = copy_server().with_fault(Fault::RefusesCommand {
         command: "UID EXPUNGE".to_owned(),

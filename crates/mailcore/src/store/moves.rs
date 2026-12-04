@@ -157,7 +157,8 @@ pub struct Move {
     pub state: MoveState,
     /// Le geste, en secondes Unix.
     pub asked_at: i64,
-    /// La dernière tentative.
+    /// La dernière tentative — ou, quand la même erreur se répète, depuis quand elle dure :
+    /// [`Store::note_move_errors`] ne réécrit pas une phrase identique.
     pub tried_at: Option<i64>,
     /// La phrase du dernier refus ou de la dernière erreur, composée après la décision.
     pub last_error: Option<String>,
