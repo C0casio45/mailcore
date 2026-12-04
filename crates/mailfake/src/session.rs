@@ -1102,7 +1102,8 @@ fn uid_transfer(
         drop(guard);
         return reply(wire, tag, "NO", "[TRYCREATE] la boîte cible n'existe pas");
     };
-    let uidplus = guard.config.uidplus;
+    // Sans `COPYUID` sous la panne : la copie est faite, le serveur ne dit pas où.
+    let uidplus = guard.config.uidplus && !guard.config.has(&Fault::CopiesWithoutCopyUid);
     let source = guard.config.mailboxes[index].clone();
     let mut uids = uid_set(range, &source);
     if !moving
@@ -1307,6 +1308,78 @@ fn uid_store(
     reply(wire, tag, "OK", &format!("{touched} messages marqués"))
 }
 
+/// `UID SEARCH HEADER <champ> <chaîne>` (RFC 3501 §6.4.4), **et aucun autre critère**.
+///
+/// La seule recherche que le client émet : retrouver dans une cible la copie d'un message par son
+/// `Message-ID`, quand ni `COPYUID` ni la taille ne la désignent. La correspondance est celle de
+/// la RFC — une **sous-chaîne**, sans casse, de la valeur de l'en-tête dépliée —, pas une égalité :
+/// un client qui prendrait le résultat pour une identité le découvre ici. Un autre critère rend
+/// `BAD` plutôt qu'un résultat inventé.
+fn uid_search(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    let criteria: Vec<&str> = command.args.iter().skip(1).map(String::as_str).collect();
+    let [key, field, value] = criteria.as_slice() else {
+        return reply(
+            wire,
+            tag,
+            "BAD",
+            "UID SEARCH non servi : seul HEADER <champ> <chaîne> l'est",
+        );
+    };
+    if !key.eq_ignore_ascii_case("HEADER") {
+        return reply(wire, tag, "BAD", &format!("UID SEARCH {key} non servi"));
+    }
+    let (field, needle) = (unquote(field), unquote(value));
+    let mailbox = lock(state).config.mailboxes[index].clone();
+    let found: Vec<String> = mailbox
+        .messages
+        .iter()
+        .filter(|it| header_contains(&it.body, &field, &needle))
+        .map(|it| it.uid.to_string())
+        .collect();
+    let line = if found.is_empty() {
+        "* SEARCH".to_owned()
+    } else {
+        format!("* SEARCH {}", found.join(" "))
+    };
+    if matches!(emit(wire, &line)?, Flow::Stop) {
+        return Ok(Flow::Stop);
+    }
+    reply(wire, tag, "OK", "UID SEARCH terminé")
+}
+
+/// Vrai si un en-tête `field` du message contient `needle`, sans casse — la règle de `SEARCH
+/// HEADER`. Les lignes de continuation sont dépliées ; l'en-tête s'arrête à la première ligne
+/// vide.
+fn header_contains(body: &[u8], field: &str, needle: &str) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let mut fields: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        match fields.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => last.push_str(line),
+            _ => fields.push(line.to_owned()),
+        }
+    }
+    let needle = needle.to_ascii_lowercase();
+    fields.iter().any(|it| {
+        it.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case(field) && value.to_ascii_lowercase().contains(&needle)
+        })
+    })
+}
+
 /// `UID FETCH`, et rien d'autre pour l'instant.
 fn uid(
     command: &Command,
@@ -1323,6 +1396,7 @@ fn uid(
         "COPY" => return uid_transfer(command, session, state, wire, false),
         "MOVE" => return uid_transfer(command, session, state, wire, true),
         "EXPUNGE" => return uid_expunge(command, session, state, wire),
+        "SEARCH" => return uid_search(command, session, state, wire),
         _ => {}
     }
     if sub != "FETCH" {
@@ -1475,6 +1549,24 @@ fn fetch_one(
         .saturating_add(delta)
         .max(0);
 
+    // La taille **annoncée** : la réelle, sauf sous [`Fault::MisreportsSize`], qui ne touche ni au
+    // corps rendu ni à la longueur de son littéral.
+    let advertised = config
+        .find(|it| matches!(it, Fault::MisreportsSize { .. }))
+        .and_then(|it| match it {
+            Fault::MisreportsSize { delta } => Some(*delta),
+            _ => None,
+        })
+        .map_or(real, |delta| {
+            usize::try_from(
+                i64::try_from(real)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(delta)
+                    .max(0),
+            )
+            .unwrap_or(real)
+        });
+
     let flags = message.flags.join(" ");
     let modseq = if with_modseq {
         format!(" MODSEQ ({})", message.modseq)
@@ -1498,13 +1590,13 @@ fn fetch_one(
     // fois.
     let head = if wants_body {
         format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {real} FLAGS ({flags}){modseq} \
+            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq} \
              BODY[] {{{declared}}}\r\n",
             message.uid
         )
     } else {
         format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {real} FLAGS ({flags}){modseq})\r\n",
+            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq})\r\n",
             message.uid
         )
     };
@@ -1618,6 +1710,37 @@ mod tests {
     #[test]
     fn a_single_uid() {
         assert_eq!(uid_set("5", &inbox()), vec![5]);
+    }
+
+    #[test]
+    fn a_header_search_is_a_caseless_substring_of_the_unfolded_value() {
+        let body =
+            b"From: a@b.c\r\nMessage-ID:\r\n <AbC@exemple.fr>\r\n\r\nMessage-ID: <corps@x>\r\n";
+        assert!(header_contains(body, "message-id", "<abc@exemple.fr>"));
+        // Une sous-chaîne suffit : c'est la règle de la RFC, pas une égalité.
+        assert!(header_contains(body, "Message-ID", "bc@exemple"));
+        // Le corps n'est pas l'en-tête.
+        assert!(!header_contains(body, "Message-ID", "corps@x"));
+        assert!(!header_contains(body, "Subject", "abc"));
+    }
+
+    #[test]
+    fn a_header_search_on_a_malformed_message_finds_nothing_rather_than_panicking() {
+        for body in [
+            &b""[..],
+            b"\r\n\r\n",
+            b"pas d'en-tete du tout",
+            b"Message-ID <sans-deux-points@x>\r\n\r\n",
+            b" continuation sans champ\r\n\r\n",
+            b"\xff\xfe: \xff\r\n\r\n",
+        ] {
+            assert!(!header_contains(body, "Message-ID", "<x@y>"), "{body:?}");
+        }
+        assert!(header_contains(
+            b"Message-ID: <lf@seul>\n\nfin",
+            "Message-ID",
+            "<lf@seul>"
+        ));
     }
 
     #[test]

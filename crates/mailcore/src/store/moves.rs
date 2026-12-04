@@ -22,7 +22,7 @@
 //! | `pending` | rien n'est parti | geste (recible, annule), poussée (prend) |
 //! | `moving` | `UID MOVE` peut-être parti | poussée seule |
 //! | `copying` | `UID COPY` peut-être parti | poussée seule |
-//! | `copied` | une copie a été faite dans la cible ; la source reste à purger | poussée seule |
+//! | `copied` | le serveur a dit avoir copié ; la source reste à purger | poussée ; geste (annule) tant qu'aucune copie n'est désignée |
 //! | `refused` | refusé **avant toute écriture** chez le serveur | geste (recible, annule, relance) |
 //!
 //! Une ligne réussie disparaît, dans la transaction qui oublie la copie source.
@@ -31,7 +31,19 @@
 //! la copie de la cible, ou le dossier qui la portait. La poussée demande donc au serveur si la
 //! copie est encore là avant de purger la source ; absente, elle retire de la source le
 //! `\Deleted` qu'elle y avait posé, puis rend la ligne à `pending` ([`Store::release_copied`]).
-//! C'est la seule sortie de `copied` qui ne termine pas, et aucun geste n'y mène.
+//! C'est la seule sortie de `copied` qui recopie, et aucun geste n'y mène.
+//!
+//! **« Absente » demande une réponse décisive** — depuis le 2026-12-04 : l'UID de la copie, sous
+//! la validité que la cible annonce, et il n'y est plus. Une copie qu'aucun UID ne désigne — le
+//! serveur n'a pas dit `COPYUID` — et qu'aucune recherche ne retrouve n'est pas absente, elle est
+//! **inconnue** : la ligne attend, sans purge ni nouvelle copie ([`Store::hold_unknown_copies`]),
+//! et c'est la seule ligne prise qu'un geste peut retirer ([`Store::cancel_move`]). La recopier
+//! faisait un doublon de plus à chaque passage chez un serveur dont la taille annoncée ment.
+//!
+//! **`copied_uid` dit quelle copie est connue**, et c'est sur lui que l'annulation se décide :
+//! [`Store::confirm_copies`] l'écrit **avant** que la purge ne pose `\Deleted`, donc une ligne
+//! sans UID de copie ne porte jamais notre marque, et l'oublier ne laisse rien à défaire chez le
+//! serveur.
 //!
 //! ## Le sens de l'erreur
 //!
@@ -63,7 +75,8 @@ pub enum MoveState {
     Moving,
     /// `UID COPY` peut-être parti.
     Copying,
-    /// Une copie existe dans la cible ; la source reste à purger.
+    /// Le serveur a dit avoir copié ; la source reste à purger, après vérification. La copie est
+    /// **connue** quand [`Move::copied`] la désigne, **inconnue** sinon.
     Copied,
     /// Refusé avant toute écriture chez le serveur.
     Refused,
@@ -164,8 +177,23 @@ pub struct Move {
     pub last_error: Option<String>,
     /// Le témoin de `copying`.
     pub witness: Option<Witness>,
-    /// La copie faite, en `copied`.
+    /// La copie faite, en `copied` : ce que `COPYUID` en a dit, ou celle qu'une vérification a
+    /// retrouvée avec les mêmes octets. `None` : aucune copie n'est désignée.
     pub copied: Option<CopiedAs>,
+}
+
+impl Move {
+    /// Vrai si [`Store::cancel_move`] retirera cette ligne. **La même règle que son `WHERE`**,
+    /// dite ici pour un client qui doit savoir quel geste proposer sans connaître la machine
+    /// d'états ; un test vérifie qu'elles sont d'accord, état par état.
+    #[must_use]
+    pub const fn cancellable(&self) -> bool {
+        match self.state {
+            MoveState::Pending | MoveState::Refused => true,
+            MoveState::Copied => self.copied.is_none(),
+            MoveState::Moving | MoveState::Copying => false,
+        }
+    }
 }
 
 /// Ce que l'utilisateur désigne comme cible.
@@ -742,8 +770,15 @@ impl Store {
     /// **réponse du serveur** qui dit l'absence — jamais sur un refus, une coupure ou une réponse
     /// illisible —, et **après** avoir retiré de la source le `\Deleted` qu'elle y avait posé.
     /// L'état du serveur est alors celui d'avant le geste : `pending` le dit, et le passage
-    /// copie de nouveau. Aucun geste n'y mène — `--retry` et `--cancel` refusent toujours une
-    /// ligne `copied`.
+    /// copie de nouveau. Aucun geste n'y mène — `--retry` refuse toujours une ligne `copied`, et
+    /// `--cancel` l'oublie sans la recopier.
+    ///
+    /// ## Une réponse **décisive**
+    ///
+    /// L'UID de la copie, sous la validité que la cible annonce, et il n'y est plus ; ou la cible
+    /// elle-même partie. Une recherche par contenu qui ne trouve rien ne l'est pas : la taille
+    /// qu'un serveur annonce peut mentir, et la copie être là. Une telle ligne attend
+    /// ([`Store::hold_unknown_copies`]) — la recopier faisait un doublon par passage.
     ///
     /// Durable, et seulement pour une ligne encore telle qu'elle a été lue, copie comprise.
     ///
@@ -780,6 +815,126 @@ impl Store {
             }
             Ok(released)
         })
+    }
+
+    /// Des copies retrouvées dans la cible pour des lignes `copied` — par leur contenu, faute d'un
+    /// UID sûr : chacune reçoit l'UID de sa copie, **avant** toute purge.
+    ///
+    /// ## Avant la purge, et dans le `WHERE`
+    ///
+    /// Une ligne `copied` sans UID de copie s'annule ([`Store::cancel_move`]) ; avec, non. Écrire
+    /// l'UID avant de poser `\Deleted` sur la source tranche la course entre la poussée et une
+    /// annulation : la première des deux écritures gagne, la seconde ne trouve plus la ligne telle
+    /// qu'elle l'a lue. Une ligne annulée n'est donc jamais purgée, et une ligne qu'on purge ne
+    /// s'annule plus — c'est ce qui garantit qu'une ligne sans UID de copie ne porte jamais notre
+    /// marque. Et l'UID retenu rend décisive la vérification suivante, par son numéro.
+    ///
+    /// Seulement des copies **aux mêmes octets** que le message : l'UID retenu désigne alors ce
+    /// message-là, et la fin de la purge peut l'enregistrer dans la cible
+    /// ([`Store::finish_moves`]).
+    ///
+    /// Durable. Rend les lignes confirmées, dans leur nouvel état ; celles qui ont bougé — une
+    /// annulation passée avant — n'y sont pas.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn confirm_copies(&self, found: &[(Move, CopiedAs)], now: i64) -> Result<Vec<Move>> {
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.durably(|conn| {
+            let mut statement = conn.prepare_cached(
+                "UPDATE moves SET copied_uid = ?2, copied_validity = ?3, tried_at = ?4,
+                        last_error = NULL
+                  WHERE id = ?1 AND state = 'copied'
+                    AND copied_uid IS ?5 AND copied_validity IS ?6
+                    AND target_id IS ?7 AND target_path IS ?8",
+            )?;
+            let mut confirmed = Vec::with_capacity(found.len());
+            for (row, copy) in found {
+                let (target_id, target_path) = target_columns(&row.target);
+                let changed = statement.execute(params![
+                    row.id.0,
+                    copy.uid,
+                    copy.uidvalidity,
+                    now,
+                    row.copied.map(|it| it.uid),
+                    row.copied.map(|it| it.uidvalidity),
+                    target_id,
+                    target_path,
+                ])?;
+                if changed == 1 && row.state == MoveState::Copied {
+                    let mut it = row.clone();
+                    it.copied = Some(*copy);
+                    it.tried_at = Some(now);
+                    it.last_error = None;
+                    confirmed.push(it);
+                }
+            }
+            Ok(confirmed)
+        })
+    }
+
+    /// Des lignes `copied` dont la copie n'a pu être **ni trouvée ni dite absente** : elles
+    /// attendent, sans purge ni nouvelle copie, leur phrase rangée — et sans UID de copie.
+    ///
+    /// ## Pourquoi pas `pending`
+    ///
+    /// Une recherche qui ne trouve rien n'est pas une absence. Le serveur qui n'a pas dit
+    /// `COPYUID` et dont la taille annoncée ment a la copie, et ne la montre pas : rendre la ligne
+    /// à `pending` la recopiait, un doublon de plus dans la cible à chaque passage, sans que la
+    /// source soit jamais purgée. Une copie qui ne peut pas être établie n'est jamais refaite sans
+    /// l'utilisateur : la ligne attend, la recherche recommence au passage suivant, et
+    /// [`Store::cancel_move`] la retire.
+    ///
+    /// ## Pourquoi l'UID part
+    ///
+    /// Il n'arrive ici que sous une validité que la cible n'a plus — il ne désigne plus rien — ou
+    /// d'une cible qui n'en annonce aucune. Le garder ferait croire la copie connue, et refuser
+    /// l'annulation d'une ligne qui attendrait alors pour toujours. **L'appelant retire d'abord
+    /// de la source la marque `\Deleted`** : une ligne sans UID de copie n'en porte jamais de
+    /// nôtre, et c'est ce qui rend son annulation sûre sans parler au serveur.
+    ///
+    /// La même phrase ne se réécrit pas, comme pour [`Store::note_move_errors`]. Rend le nombre de
+    /// lignes encore `copied`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn hold_unknown_copies(&self, seen: &[Move], reason: &str, now: i64) -> Result<usize> {
+        if seen.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.connection().unchecked_transaction()?;
+        let mut held = 0;
+        {
+            let mut write = tx.prepare_cached(
+                "UPDATE moves SET last_error = ?2, tried_at = ?3,
+                        copied_uid = NULL, copied_validity = NULL
+                  WHERE id = ?1 AND state = 'copied'
+                    AND copied_uid IS ?4 AND copied_validity IS ?5
+                    AND (copied_uid IS NOT NULL OR last_error IS NOT ?2)",
+            )?;
+            let mut still = tx.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM moves WHERE id = ?1 AND state = 'copied')",
+            )?;
+            for row in seen {
+                if write.execute(params![
+                    row.id.0,
+                    reason,
+                    now,
+                    row.copied.map(|it| it.uid),
+                    row.copied.map(|it| it.uidvalidity),
+                ])? == 1
+                    || still.query_row(params![row.id.0], |it| it.get::<_, bool>(0))?
+                {
+                    held += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(held)
     }
 
     /// Une cible à créer existe maintenant : les lignes `pending` vers ce chemin pointent le
@@ -902,17 +1057,57 @@ impl Store {
         Ok(finished)
     }
 
-    /// Annule une ligne **pas commencée** — `pending` ou `refused`. Le refus est dans le `WHERE`.
+    /// Annule une ligne **pas commencée** — `pending` ou `refused` —, ou une ligne `copied` dont
+    /// **aucune copie n'est désignée**. Le refus est dans le `WHERE`.
+    ///
+    /// ## La ligne `copied` sans copie connue
+    ///
+    /// Le serveur a dit avoir copié sans dire où (`COPYUID`), et la poussée n'a retrouvé aucune
+    /// copie aux mêmes octets : elle attend sans purger ni recopier
+    /// ([`Store::hold_unknown_copies`]). Sans ce geste, elle attendrait pour toujours, le message
+    /// masqué de la source. L'oublier le rend à la source, et **il n'y a rien à défaire chez le
+    /// serveur** : une telle ligne ne porte jamais notre `\Deleted` — la purge ne part qu'après
+    /// [`Store::confirm_copies`], qui lui donne un UID, et une ligne dont l'UID ne vaut plus n'en
+    /// perd l'UID qu'une fois la marque retirée. Une copie peut rester dans la cible : l'appelant
+    /// le dit.
+    ///
+    /// Les autres lignes prises restent refusées : `moving` et `copying` ont peut-être une
+    /// commande en vol, et une ligne `copied` dont la copie est connue se termine d'elle-même —
+    /// l'oublier laisserait la copie dans la cible **et** le message dans la source, purgé ou non
+    /// selon que la marque était posée.
+    ///
+    /// [`Move::cancellable`] dit la même règle, pour un client.
     ///
     /// # Errors
     ///
     /// [`Error::Sqlite`].
     pub fn cancel_move(&self, id: MoveId) -> Result<bool> {
-        let changed = self.connection().execute(
-            "DELETE FROM moves WHERE id = ?1 AND state IN ('pending', 'refused')",
-            params![id.0],
-        )?;
-        Ok(changed == 1)
+        Ok(self.cancel_move_saying(id)?.is_some())
+    }
+
+    /// [`Store::cancel_move`], qui rend l'état de la ligne retirée — `None` si rien ne l'a été.
+    ///
+    /// L'état est celui que **la suppression elle-même** a vu (`RETURNING`), pas une lecture
+    /// d'avant : entre les deux, la poussée peut avoir pris une ligne `pending` et l'avoir copiée.
+    /// Un client qui doit dire « une copie peut rester dans la cible » le dit d'après ceci.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`], [`Error::CorruptRow`].
+    pub fn cancel_move_saying(&self, id: MoveId) -> Result<Option<MoveState>> {
+        let state: Option<String> = self
+            .connection()
+            .query_row(
+                "DELETE FROM moves
+                  WHERE id = ?1
+                    AND (state IN ('pending', 'refused')
+                         OR (state = 'copied' AND copied_uid IS NULL))
+              RETURNING state",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        state.as_deref().map(MoveState::parse).transpose()
     }
 
     /// Relance une ligne refusée : `refused` → `pending`. Seulement depuis `refused`, qui ne
@@ -2353,5 +2548,174 @@ mod tests {
         assert!(plan.contains("moves_by_ref"), "{plan}");
         assert!(!plan.contains("SCAN r"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "un tri a réapparu : {plan}");
+    }
+
+    /// Une ligne du premier message, mise de force dans un état et avec une copie — ou sans.
+    fn row_in(f: &Fixture, state: MoveState, copied: Option<CopiedAs>) -> Move {
+        f.store
+            .connection()
+            .execute("DELETE FROM moves", [])
+            .unwrap();
+        f.store
+            .request_moves(&request(f, &f.messages[..1], Destination::Trash), 10, false)
+            .unwrap();
+        let id = f.store.all_moves().unwrap()[0].id;
+        f.store
+            .connection()
+            .execute(
+                "UPDATE moves SET state = ?2, copied_uid = ?3, copied_validity = ?4 WHERE id = ?1",
+                params![
+                    id.0,
+                    state.as_str(),
+                    copied.map(|it| it.uid),
+                    copied.map(|it| it.uidvalidity)
+                ],
+            )
+            .unwrap();
+        f.store.move_by_id(id).unwrap().unwrap()
+    }
+
+    /// La règle de l'annulation vit à deux endroits — le `WHERE` de `cancel_move` et
+    /// `Move::cancellable`, que `moves.list` rend aux clients. Ils doivent être d'accord, état par
+    /// état, copie connue ou non.
+    #[test]
+    fn cancelling_agrees_with_what_a_client_is_told_in_every_state() {
+        let f = fixture();
+        let copy = Some(CopiedAs {
+            uid: 5,
+            uidvalidity: 2_000,
+        });
+        for state in [
+            MoveState::Pending,
+            MoveState::Moving,
+            MoveState::Copying,
+            MoveState::Copied,
+            MoveState::Refused,
+        ] {
+            for copied in [None, copy] {
+                let row = row_in(&f, state, copied);
+                assert_eq!(
+                    f.store.cancel_move(row.id).unwrap(),
+                    row.cancellable(),
+                    "{state:?}, copie {copied:?}"
+                );
+            }
+        }
+        // Et ce qu'ils disent : une commande en vol, ou une copie connue, ne s'annule pas.
+        assert!(!row_in(&f, MoveState::Moving, None).cancellable());
+        assert!(!row_in(&f, MoveState::Copying, None).cancellable());
+        assert!(!row_in(&f, MoveState::Copied, copy).cancellable());
+        assert!(row_in(&f, MoveState::Copied, None).cancellable());
+    }
+
+    #[test]
+    fn a_held_copy_cancelled_brings_the_message_back_to_the_list() {
+        let f = fixture();
+        let row = row_in(&f, MoveState::Copied, None);
+        assert!(!shown(&f).contains(&row.message), "précondition : masqué");
+
+        assert!(f.store.cancel_move(row.id).unwrap());
+
+        assert!(shown(&f).contains(&row.message));
+        assert!(f.store.all_moves().unwrap().is_empty());
+    }
+
+    /// La course entre la poussée qui vient de retrouver la copie et l'utilisateur qui annule :
+    /// la première écriture gagne, et la seconde ne trouve plus la ligne telle qu'elle l'a lue.
+    #[test]
+    fn a_confirmation_and_a_cancel_exclude_each_other() {
+        let f = fixture();
+        let found = CopiedAs {
+            uid: 9,
+            uidvalidity: 2_000,
+        };
+
+        // L'annulation d'abord : la poussée ne confirme rien, donc ne purgera rien.
+        let read = row_in(&f, MoveState::Copied, None);
+        assert!(f.store.cancel_move(read.id).unwrap());
+        assert!(
+            f.store
+                .confirm_copies(&[(read.clone(), found)], 11)
+                .unwrap()
+                .is_empty(),
+            "une ligne annulée a été confirmée : elle serait purgée"
+        );
+
+        // La confirmation d'abord : la copie est connue, l'annulation est refusée.
+        let read = row_in(&f, MoveState::Copied, None);
+        let confirmed = f
+            .store
+            .confirm_copies(&[(read.clone(), found)], 12)
+            .unwrap();
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].copied, Some(found));
+        assert!(!f.store.cancel_move(read.id).unwrap());
+        assert_eq!(
+            f.store.move_by_id(read.id).unwrap().unwrap().copied,
+            Some(found)
+        );
+
+        // Lue avec une autre copie que celle du store : pas confirmée.
+        let stale = Move {
+            copied: Some(CopiedAs { uid: 4, ..found }),
+            ..read.clone()
+        };
+        assert!(
+            f.store
+                .confirm_copies(&[(stale, found)], 13)
+                .unwrap()
+                .is_empty()
+        );
+        // Une ligne qui n'est pas `copied` ne se confirme pas.
+        let copying = row_in(&f, MoveState::Copying, None);
+        assert!(
+            f.store
+                .confirm_copies(&[(copying, found)], 14)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn holding_an_unknown_copy_forgets_its_uid_keeps_it_copied_and_does_not_rewrite() {
+        let f = fixture();
+        let stale = CopiedAs {
+            uid: 5,
+            uidvalidity: 1_999,
+        };
+        let read = row_in(&f, MoveState::Copied, Some(stale));
+        assert!(!read.cancellable());
+
+        assert_eq!(
+            f.store
+                .hold_unknown_copies(std::slice::from_ref(&read), "introuvable", 20)
+                .unwrap(),
+            1
+        );
+
+        let held = f.store.move_by_id(read.id).unwrap().unwrap();
+        assert_eq!(held.state, MoveState::Copied);
+        assert_eq!(held.copied, None, "l'UID d'une ancienne validité est resté");
+        assert_eq!(held.last_error.as_deref(), Some("introuvable"));
+        assert!(held.cancellable());
+        // La même phrase ne se réécrit pas, et la ligne compte encore.
+        assert_eq!(
+            f.store
+                .hold_unknown_copies(std::slice::from_ref(&held), "introuvable", 30)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.store.move_by_id(read.id).unwrap().unwrap().tried_at,
+            Some(20)
+        );
+        // Une ligne qui n'est pas `copied` ne s'y prête pas.
+        let pending = row_in(&f, MoveState::Pending, None);
+        assert_eq!(
+            f.store
+                .hold_unknown_copies(&[pending], "introuvable", 40)
+                .unwrap(),
+            0
+        );
     }
 }

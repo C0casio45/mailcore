@@ -365,8 +365,8 @@ enum Command {
     /// Les numéros sont ceux que `mail search` affiche. `--dry-run` liste ce qui partirait sans
     /// rien écrire ni ouvrir de connexion : c'est le premier essai à faire.
     ///
-    /// `--pending` montre la file, `--cancel` retire un déplacement pas commencé, `--retry`
-    /// relance un déplacement refusé.
+    /// `--pending` montre la file, `--cancel` retire un déplacement pas commencé — ou copié sans
+    /// copie retrouvée —, `--retry` relance un déplacement refusé.
     #[command(name = "move")]
     Move {
         /// Le compte, tel que `mail account list` l'affiche.
@@ -396,7 +396,10 @@ enum Command {
         /// La file des déplacements : ce qui attend, ce qui a été refusé et pourquoi.
         #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "cancel", "retry", "ids"])]
         pending: bool,
-        /// Annuler un déplacement **pas commencé** — en attente ou refusé.
+        /// Annuler un déplacement **pas commencé** — en attente ou refusé —, ou **copié sans copie
+        /// retrouvée** : le serveur a dit avoir copié sans dire où, et la copie n'est pas dans la
+        /// cible telle qu'on la cherche. Le message revient dans la source ; une copie peut exister
+        /// dans la cible.
         #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "retry", "ids"])]
         cancel: Option<i64>,
         /// Relancer un déplacement **refusé**. Un refus n'a rien laissé chez le serveur, et la présence

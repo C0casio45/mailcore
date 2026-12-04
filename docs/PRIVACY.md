@@ -384,7 +384,9 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
   messages de la cible pour les comparer : elle le fait par `BODY.PEEK[]`. Un `BODY[]` poserait
   `\Seen`, et dirait au fournisseur qu'un message a été lu alors que personne ne l'a ouvert. La
-  question de présence demande `FLAGS`, qui ne pose rien non plus.
+  question de présence demande `FLAGS`, qui ne pose rien non plus. Quand la taille ne désigne
+  rien, la cible est cherchée par `UID SEARCH HEADER Message-ID` : l'identifiant envoyé est celui
+  d'un message que le fournisseur héberge déjà, dans une boîte du même compte.
 - **La seule marque que mailcore retire est la sienne.** Quand la copie faite dans la cible a
   disparu, `UID STORE … -FLAGS.SILENT (\Deleted)` retire de la source le `\Deleted` que la purge y
   avait posé — sur les UID de ses propres lignes `copied`, jamais ailleurs. Un message qu'un autre

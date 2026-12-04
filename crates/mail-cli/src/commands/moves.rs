@@ -196,7 +196,9 @@ pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `mail move --cancel <n>` : retire une ligne **pas commencée**.
+/// `mail move --cancel <n>` : retire une ligne **pas commencée**, ou une ligne copiée dont la
+/// copie n'a pas été retrouvée — le message revient alors dans la source, et la phrase dit qu'une
+/// copie peut rester dans la cible.
 ///
 /// # Errors
 ///
@@ -206,18 +208,42 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
     let id = mailcore::store::moves::MoveId(id);
     let state = store.move_by_id(id)?.map(|it| it.state);
-    if store.cancel_move(id)? {
-        println!("Déplacement #{} annulé : le message reste où il est.", id.0);
-        return Ok(());
+    match store.cancel_move_saying(id)? {
+        Some(MoveState::Copied) => {
+            println!("{}", copy_may_remain(id.0));
+            return Ok(());
+        }
+        Some(_) => {
+            println!("Déplacement #{} annulé : le message reste où il est.", id.0);
+            return Ok(());
+        }
+        None => {}
     }
     match state {
         None => bail!("aucun déplacement #{}", id.0),
+        Some(MoveState::Copied) => bail!(
+            "le déplacement #{} est {} et sa copie est connue : il se termine de lui-même, il \
+             ne s'annule pas",
+            id.0,
+            state_label(MoveState::Copied)
+        ),
         Some(state) => bail!(
             "le déplacement #{} est {} : la poussée l'a pris, il ne s'annule plus",
             id.0,
             state_label(state)
         ),
     }
+}
+
+/// La phrase d'une annulation qui retire une ligne `copied` : le message revient, **et une copie
+/// peut exister dans la cible** — le serveur a dit avoir copié, sans dire où. Composée à un seul
+/// endroit, pour le store local comme pour le démon.
+fn copy_may_remain(id: i64) -> String {
+    format!(
+        "Déplacement #{id} annulé : le message revient dans le dossier source. Le serveur avait \
+         dit l'avoir copié sans dire où, et la copie n'a pas été retrouvée : une copie peut \
+         exister dans la cible — à supprimer à la main si elle y est."
+    )
 }
 
 /// `mail move --retry <n>` : remet en file une ligne **refusée**, puis pousse.
@@ -319,7 +345,11 @@ pub fn remote_queue(daemon: &str, cancel: Option<i64>, retry: Option<i64>) -> Re
                 "le déplacement #{id} ne s'annule plus : la poussée l'a pris, ou il n'existe pas"
             );
         }
-        println!("Déplacement #{id} annulé.");
+        if answer["copy_may_exist"] == json!(true) {
+            println!("{}", copy_may_remain(id));
+        } else {
+            println!("Déplacement #{id} annulé.");
+        }
         return Ok(());
     }
     if let Some(id) = retry {
@@ -715,5 +745,55 @@ mod tests {
         let error = cancel(Some(&root), row.id.0).unwrap_err().to_string();
         assert!(error.contains("aucun déplacement"), "{error}");
         assert!(store.all_moves().unwrap().is_empty());
+    }
+
+    /// Une ligne copiée s'annule tant qu'aucune copie n'est désignée, et la phrase dit qu'une
+    /// copie peut rester ; avec une copie connue, le refus dit pourquoi.
+    #[test]
+    fn a_copied_row_cancels_only_without_a_known_copy_and_says_a_copy_may_remain() {
+        use mailcore::store::moves::CopiedAs;
+
+        let (_dir, root, account, message) = store();
+        let store = Store::open(&root).unwrap();
+        let ids = [MessageId(message)];
+        for copy in [
+            None,
+            Some(CopiedAs {
+                uid: 7,
+                uidvalidity: 2_000,
+            }),
+        ] {
+            store
+                .request_moves(
+                    &MoveRequest {
+                        account: AccountId(account),
+                        from: None,
+                        messages: &ids,
+                        to: Destination::Trash,
+                    },
+                    1,
+                    false,
+                )
+                .unwrap();
+            let rows = store.all_moves().unwrap();
+            let claimed = store
+                .claim_moves(&rows, MoveState::Copying, None, 2)
+                .unwrap();
+            store.mark_copied(&[(claimed[0].id, copy)], 3).unwrap();
+            let id = claimed[0].id.0;
+
+            match copy {
+                None => {
+                    cancel(Some(&root), id).unwrap();
+                    assert!(store.all_moves().unwrap().is_empty());
+                }
+                Some(_) => {
+                    let error = cancel(Some(&root), id).unwrap_err().to_string();
+                    assert!(error.contains("copie est connue"), "{error}");
+                    assert_eq!(store.all_moves().unwrap().len(), 1);
+                }
+            }
+        }
+        assert!(copy_may_remain(4).contains("une copie peut exister dans la cible"));
     }
 }

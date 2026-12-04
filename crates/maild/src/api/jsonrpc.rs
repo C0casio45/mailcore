@@ -1276,7 +1276,13 @@ impl Api {
         encode(&rows)
     }
 
-    /// `moves.cancel` : retire une ligne **pas commencée**. Le refus est dans le `WHERE`.
+    /// `moves.cancel` : retire une ligne **pas commencée**, ou `copied` sans copie désignée. Le
+    /// refus est dans le `WHERE`.
+    ///
+    /// `copy_may_exist` est vrai quand la ligne retirée était `copied` : le serveur a dit avoir
+    /// copié sans dire où, et le message revient dans la source alors qu'une copie peut rester dans
+    /// la cible. Lu dans la suppression même, pas avant : un client qui l'affiche ne ment pas sur
+    /// une ligne que la poussée aurait prise entre-temps.
     async fn moves_cancel(&self, params: Value) -> Result<Value, Error> {
         let params: mailapi::dispatch::MoveIdParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
@@ -1284,7 +1290,7 @@ impl Api {
             .read(move |mailbox| {
                 mailbox
                     .store()
-                    .cancel_move(mailcore::store::moves::MoveId(params.id))
+                    .cancel_move_saying(mailcore::store::moves::MoveId(params.id))
                     .map_err(|source| {
                         tracing::warn!(%source, "annulation de déplacement non écrite");
                         Error::new(
@@ -1295,7 +1301,10 @@ impl Api {
             })
             .await?;
         // `false` : la poussée l'a prise, ou elle n'existe plus. Une course perdue, pas une panne.
-        encode(&json!({ "cancelled": cancelled }))
+        encode(&json!({
+            "cancelled": cancelled.is_some(),
+            "copy_may_exist": cancelled == Some(mailcore::store::moves::MoveState::Copied),
+        }))
     }
 
     /// `moves.retry` : remet en file une ligne **refusée**, et met une synchronisation en file.
@@ -2114,9 +2123,54 @@ mod tests {
         // panne.
         let again = call(&api, "moves.cancel", json!({"id": id})).await;
         assert_eq!(again["cancelled"], json!(false));
+        assert_eq!(cancelled["copy_may_exist"], json!(false));
         let retried = call(&api, "moves.retry", json!({"id": id})).await;
         assert_eq!(retried["retried"], json!(false));
         assert_eq!(retried["job"], Value::Null);
+    }
+
+    /// Une ligne `copied` sans copie désignée — le serveur a copié sans dire où, la poussée ne l'a
+    /// pas retrouvée — s'annule, et la réponse dit qu'une copie peut rester ; avec une copie
+    /// connue, elle ne s'annule pas, et la liste le disait déjà.
+    #[tokio::test]
+    async fn a_copied_row_without_a_known_copy_cancels_and_says_a_copy_may_exist() {
+        use mailcore::store::moves::{CopiedAs, MoveId, MoveState};
+
+        let (dir, api, account, copied) = move_api();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        for copy in [
+            None,
+            Some(CopiedAs {
+                uid: 9,
+                uidvalidity: 2_000,
+            }),
+        ] {
+            call(
+                &api,
+                "messages.move",
+                json!({"account": account, "ids": [copied], "trash": true}),
+            )
+            .await;
+            let store = Store::open(&root).unwrap();
+            let rows = store.all_moves().unwrap();
+            let claimed = store
+                .claim_moves(&rows, MoveState::Copying, None, 2)
+                .unwrap();
+            store.mark_copied(&[(claimed[0].id, copy)], 3).unwrap();
+            let id = claimed[0].id.0;
+
+            let listed = call(&api, "moves.list", json!({})).await;
+            assert_eq!(listed[0]["state"], json!("copied"));
+            assert_eq!(listed[0]["cancellable"], json!(copy.is_none()));
+            let answer = call(&api, "moves.cancel", json!({"id": id})).await;
+            assert_eq!(answer["cancelled"], json!(copy.is_none()), "{copy:?}");
+            assert_eq!(answer["copy_may_exist"], json!(copy.is_none()), "{copy:?}");
+            assert_eq!(
+                store.move_by_id(MoveId(id)).unwrap().is_some(),
+                copy.is_some(),
+                "{copy:?}"
+            );
+        }
     }
 
     #[tokio::test]

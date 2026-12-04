@@ -1446,14 +1446,320 @@ fn a_copy_answered_ok_without_copyuid_is_verified_before_any_purge() {
     assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
     assert!(on_server(&server, "INBOX").contains(&"devis".to_owned()));
 
-    // Le passage suivant cherche la copie, ne la trouve pas — et la source n'a pas de marque à
-    // retirer —, copie de nouveau, puis purge.
+    // Le passage suivant cherche la copie et ne la trouve pas. Il **ne recopie pas** — réécrit le
+    // 2026-12-04. Ce test attendait une seconde copie, avec pour motif « la recherche n'a rien
+    // trouvé, donc rien n'a été copié ». Le motif ne couvre que ce serveur-ci : celui dont la
+    // taille annoncée ment a la copie et ne la montre pas, et la recopie y faisait un doublon par
+    // passage. Les deux ne se distinguent pas depuis le client ; la ligne attend, et c'est
+    // l'utilisateur qui tranche — `a_held_copy_is_cancelled_and_the_message_comes_back_unmarked`.
     sync(&server, &store).unwrap();
-    assert!(sent(&server, "UID STORE 2 -FLAGS").is_empty());
+    assert_eq!(
+        sent(&server, "UID COPY").len(),
+        1,
+        "la recherche vide a recopié"
+    );
+    assert!(sent(&server, "UID STORE").is_empty() && sent(&server, "UID EXPUNGE").is_empty());
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Copied);
+    assert!(row.cancellable(), "{row:?}");
+    assert!(row.last_error.unwrap().contains("--cancel"));
+    assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
+    no_mailbox_purge(&server);
+}
+
+// --- 38 à 42 : une copie qu'on ne retrouve pas ------------------------------------------------
+//
+// La relecture du 2026-12-04, seconde partie : un `UID COPY` répondu `OK` **sans `COPYUID`**, chez
+// un serveur dont le `RFC822.SIZE` ne vaut pas la longueur qu'il rend. La recherche par taille ne
+// trouvait rien, la ligne était dite « copie disparue », rendue à `pending` et recopiée : un
+// doublon de plus dans la cible à chaque passage, la source jamais purgée, le message masqué, et
+// aucun geste pour en sortir.
+
+/// Le serveur du défaut : il copie sans dire où, et ses tailles sont fausses de quelques octets.
+fn lying_server() -> Config {
+    copy_server()
+        .with_fault(Fault::CopiesWithoutCopyUid)
+        .with_fault(Fault::MisreportsSize { delta: 3 })
+}
+
+/// Un message sans `Message-ID` : ni la taille ni l'identifiant ne désignent sa copie.
+fn without_message_id(uid: u32, subject: &str) -> Message {
+    let simple = Message::simple(uid, subject);
+    let body = String::from_utf8(simple.body.clone())
+        .unwrap()
+        .replace(&format!("Message-ID: <{uid}@exemple.fr>\r\n"), "");
+    assert!(!body.contains("Message-ID"));
+    Message {
+        body: body.into_bytes(),
+        ..simple
+    }
+}
+
+/// Le nombre de copies d'un sujet dans une boîte du serveur.
+fn copies_of(server: &Server, name: &str, subject: &str) -> usize {
+    on_server(server, name)
+        .iter()
+        .filter(|it| *it == subject)
+        .count()
+}
+
+#[test]
+fn a_copy_that_cannot_be_found_is_never_made_a_second_time() {
+    // Le scénario de la relecture, sur quatre passages, et sous les deux façons de ne pas
+    // retrouver la copie : un message sans `Message-ID`, un serveur qui refuse la recherche.
+    let silent = lying_server().with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![
+                Message::simple(1, "facture"),
+                without_message_id(2, "devis"),
+            ],
+        ),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ]);
+    let refusing = lying_server().with_fault(Fault::RefusesCommand {
+        command: "UID SEARCH".to_owned(),
+    });
+    for (case, config) in [("sans Message-ID", silent), ("SEARCH refusé", refusing)] {
+        let (server, _dir, store) = world(config);
+        let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+        gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+        for pass in 1..=4 {
+            sync(&server, &store).unwrap();
+            assert_eq!(
+                copies_of(&server, "Archives", "devis"),
+                1,
+                "{case}, passage {pass} : {:?}",
+                server.commands()
+            );
+        }
+
+        assert_eq!(sent(&server, "UID COPY").len(), 1, "{case}");
+        assert!(
+            sent(&server, "UID STORE").is_empty() && sent(&server, "UID EXPUNGE").is_empty(),
+            "{case} : une purge est partie sans copie établie : {:?}",
+            server.commands()
+        );
+        let row = store.all_moves().unwrap().remove(0);
+        assert_eq!(row.state, MoveState::Copied, "{case}");
+        assert_eq!(row.copied, None, "{case}");
+        let reason = row.last_error.unwrap();
+        assert!(
+            reason.contains("ni recopiée") && reason.contains("--cancel"),
+            "{case} : {reason}"
+        );
+        assert!(
+            !listed(&store, inbox).contains(&"devis".to_owned()),
+            "{case}"
+        );
+        assert!(on_server(&server, "INBOX").contains(&"devis".to_owned()));
+        no_mailbox_purge(&server);
+    }
+}
+
+#[test]
+fn a_copy_the_size_hides_is_found_by_its_message_id_and_the_move_completes() {
+    let (server, _dir, store) = world(lying_server());
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    sync(&server, &store).unwrap();
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 1, "{:?}", server.commands());
+    assert_eq!(
+        sent(&server, "UID SEARCH"),
+        [r#"UID SEARCH HEADER Message-ID "<2@exemple.fr>""#]
+    );
+    assert_eq!(sent(&server, "UID COPY").len(), 1);
+    assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
     assert_eq!(on_server(&server, "Archives"), ["devis"]);
     assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
     assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(listed(&store, archives), ["devis"]);
+    // La copie lue pour la vérifier n'a pas été marquée lue.
+    assert!(!flags_on_server(&server, "Archives", "devis").contains(&"\\Seen".to_owned()));
+
+    for pass in 3..=4 {
+        sync(&server, &store).unwrap();
+        assert_eq!(copies_of(&server, "Archives", "devis"), 1, "passage {pass}");
+    }
     no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_same_message_id_with_other_bytes_or_a_deleted_mark_is_not_a_copy() {
+    // La cible a déjà deux messages au `Message-ID` du nôtre : le même courrier reçu par une liste
+    // — d'autres octets —, et une copie identique qu'un autre client a marquée supprimée. Le `COPY`
+    // répond `OK` sans rien copier : la seule copie « trouvable » serait une de ces deux-là.
+    let listed_twin = Message {
+        uid: 1,
+        ..Message::simple(2, "devis (liste)")
+    };
+    let mut deleted_twin = Message::simple(2, "devis");
+    deleted_twin.flags.push("\\Deleted".to_owned());
+    let config = lying_server()
+        .with_fault(Fault::AnswersOkWithoutExecuting {
+            command: "UID COPY".to_owned(),
+        })
+        .with_mailboxes(vec![
+            Mailbox::new(
+                "INBOX",
+                1_000,
+                vec![Message::simple(1, "facture"), Message::simple(2, "devis")],
+            ),
+            Mailbox::new("Archives", 3_000, vec![listed_twin, deleted_twin]),
+        ]);
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    sync(&server, &store).unwrap();
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        sent(&server, "UID SEARCH").len(),
+        1,
+        "la recherche par Message-ID n'a pas été faite : {:?}",
+        server.commands()
+    );
+    assert!(
+        on_server(&server, "INBOX").contains(&"devis".to_owned()),
+        "la source a été purgée sur la foi d'un homonyme : {:?}",
+        server.commands()
+    );
+    assert!(sent(&server, "UID STORE").is_empty() && sent(&server, "UID EXPUNGE").is_empty());
+    assert_eq!(sent(&server, "UID COPY").len(), 1);
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!((row.state, row.copied), (MoveState::Copied, None));
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_held_copy_is_cancelled_and_the_message_comes_back_unmarked() {
+    let config = copy_server().with_fault(Fault::AnswersOkWithoutExecuting {
+        command: "UID COPY".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    sync(&server, &store).unwrap();
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!((row.state, row.copied), (MoveState::Copied, None));
+    assert_eq!(listed(&store, inbox), ["facture", "relance"]);
+
+    assert!(store.cancel_move(row.id).unwrap(), "{row:?}");
+
+    assert!(store.all_moves().unwrap().is_empty());
+    assert_eq!(listed(&store, inbox), ["devis", "facture", "relance"]);
+    assert!(flags_on_server(&server, "INBOX", "devis").is_empty());
+    // Plus rien ne part pour lui.
+    let before = writes(&server).len();
+    sync(&server, &store).unwrap();
+    assert_eq!(
+        writes(&server)[before..]
+            .iter()
+            .filter(|it| !it.starts_with("SELECT"))
+            .count(),
+        0,
+        "{:?}",
+        server.commands()
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_held_copy_that_had_our_mark_is_unmarked_before_it_can_be_cancelled() {
+    // La purge est refusée : la ligne est `copied` avec un `COPYUID`, la source porte **notre**
+    // `\Deleted`. Puis la cible est renumérotée et sa copie supprimée : sous une autre validité,
+    // l'UID ne désigne plus rien, et la recherche par contenu ne trouve rien. Ce n'est pas une
+    // absence décisive — la ligne attend —, mais l'UID part, donc la ligne devient annulable :
+    // notre marque doit partir avant, sur notre seul UID.
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let (inbox, archives) = (folder(&store, "INBOX"), folder(&store, "Archives"));
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    assert!(flags_on_server(&server, "INBOX", "devis").contains(&"\\Deleted".to_owned()));
+
+    let mut boxes = snapshot(&server, &["INBOX", "Corbeille", "Archives"]);
+    boxes[2].uidvalidity = 3_001;
+    boxes[2].messages.clear();
+    let renumbered = Server::start(Config::with_inbox().with_mailboxes(boxes)).unwrap();
+
+    sync(&renumbered, &store).unwrap();
+
+    assert_eq!(
+        sent(&renumbered, "UID STORE"),
+        [r"UID STORE 2 -FLAGS.SILENT (\Deleted)"],
+        "notre marque n'a pas été retirée, ou pas seulement la nôtre"
+    );
+    assert!(
+        sent(&renumbered, "UID COPY").is_empty(),
+        "une absence supposée a recopié"
+    );
+    assert!(sent(&renumbered, "UID EXPUNGE").is_empty());
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!((row.state, row.copied), (MoveState::Copied, None));
+
+    assert!(store.cancel_move(row.id).unwrap());
+    assert!(listed(&store, inbox).contains(&"devis".to_owned()));
+    assert!(
+        flags_on_server(&renumbered, "INBOX", "devis").is_empty(),
+        "le message revenu porte encore \\Deleted"
+    );
+    assert_eq!(
+        on_server(&renumbered, "INBOX"),
+        ["devis", "facture", "relance"]
+    );
+    no_mailbox_purge(&renumbered);
+}
+
+#[test]
+fn cancel_is_still_refused_while_a_command_may_be_in_flight_or_the_copy_is_known() {
+    let cases = [
+        (
+            "moving",
+            move_server().with_fault(Fault::CutAfterExecuting {
+                command: "UID MOVE".to_owned(),
+            }),
+            MoveState::Moving,
+        ),
+        (
+            "copying",
+            copy_server().with_fault(Fault::CutAfterExecuting {
+                command: "UID COPY".to_owned(),
+            }),
+            MoveState::Copying,
+        ),
+        (
+            "copied, copie connue",
+            copy_server().with_fault(Fault::RefusesCommand {
+                command: "UID EXPUNGE".to_owned(),
+            }),
+            MoveState::Copied,
+        ),
+    ];
+    for (case, config, state) in cases {
+        let (server, _dir, store) = world(config);
+        let archives = folder(&store, "Archives");
+        gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+        let _ = sync(&server, &store);
+        let row = store.all_moves().unwrap().remove(0);
+        assert_eq!(row.state, state, "{case}");
+        assert!(!row.cancellable(), "{case}");
+
+        assert!(!store.cancel_move(row.id).unwrap(), "{case} : annulée");
+
+        assert_eq!(store.all_moves().unwrap().len(), 1, "{case}");
+        no_mailbox_purge(&server);
+    }
 }
 
 #[test]

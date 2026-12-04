@@ -663,6 +663,24 @@ impl Store {
         Ok(found.map(|size| u64::try_from(size).unwrap_or(0)))
     }
 
+    /// L'en-tête `Message-ID` d'un message, tel que la moisson l'a lu — sans ses chevrons, comme
+    /// `mail-parser` le rend. `None` pour un message inconnu ou qui n'en a pas.
+    ///
+    /// Pour la poussée des déplacements, qui cherche par lui une copie que ni `COPYUID` ni la
+    /// taille ne désignent. Ce n'est **pas** un identifiant : deux messages peuvent le partager.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn rfc822_id(&self, id: MessageId) -> Result<Option<String>> {
+        let mut statement = self
+            .connection()
+            .prepare_cached("SELECT message_id FROM messages WHERE id = ?1")?;
+        let found: Option<Option<String>> =
+            statement.query_row([id.0], |row| row.get(0)).optional()?;
+        Ok(found.flatten().filter(|it| !it.trim().is_empty()))
+    }
+
     /// Tout ce dont la passe de threading a besoin, dans l'ordre chronologique.
     ///
     /// Trié par date puis par identifiant : la racine d'un fil est son message le plus

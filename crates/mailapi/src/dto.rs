@@ -994,9 +994,12 @@ pub struct Move {
     /// Le chemin d'un dossier **à créer**, quand la cible n'existe pas encore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create: Option<String>,
-    /// Vrai si une poussée a pris la ligne : aucun geste ne la touche plus.
+    /// Vrai si une poussée a pris la ligne : aucun geste ne la touche plus, sauf l'annulation
+    /// d'une ligne `copied` dont la copie n'a pas été retrouvée — voir `cancellable`.
     pub in_progress: bool,
-    /// Vrai si `moves.cancel` marchera : `pending` ou `refused`.
+    /// Vrai si `moves.cancel` marchera : `pending`, `refused`, ou `copied` sans copie désignée —
+    /// le serveur a dit avoir copié sans dire où, et la copie n'a pas été retrouvée. La règle est
+    /// celle du store (`Move::cancellable`), jamais recopiée ici.
     pub cancellable: bool,
     /// Vrai si `moves.retry` marchera : `refused`, qui ne s'atteint qu'avant toute écriture.
     pub retryable: bool,
@@ -1024,7 +1027,7 @@ impl Move {
             target,
             create,
             in_progress: it.state.in_progress(),
-            cancellable: matches!(it.state, MoveState::Pending | MoveState::Refused),
+            cancellable: it.cancellable(),
             retryable: it.state == MoveState::Refused,
             asked_at: it.asked_at,
             last_error: it.last_error.clone(),

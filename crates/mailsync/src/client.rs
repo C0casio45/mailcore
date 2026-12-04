@@ -985,6 +985,43 @@ impl<S: Read + Write> Client<S> {
         Ok(())
     }
 
+    /// `UID SEARCH HEADER <champ> "<valeur>"` (RFC 3501 §6.4.4) dans la boîte courante : les UID
+    /// dont l'en-tête `field` **contient** `value`, sans casse.
+    ///
+    /// ## Une sous-chaîne, pas une identité
+    ///
+    /// C'est la règle de la RFC : sans ses chevrons, `1@x` trouve aussi `11@x`, et même avec, un
+    /// en-tête qui porte deux identifiants. Le résultat désigne des **candidats**, que l'appelant
+    /// doit vérifier ; il ne dit jamais qu'un message est celui qu'on cherche.
+    ///
+    /// ## Ce qui ne part pas
+    ///
+    /// Une valeur vide, ou qui ne tient pas dans une chaîne citée de la RFC 3501 — un caractère
+    /// de contrôle, un octet hors ASCII, qui demanderaient un littéral et un `CHARSET` : `None`,
+    /// sans rien envoyer. Le champ est un atome écrit par l'appelant, jamais une donnée reçue.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`]. [`Error::Refused`] chez un serveur qui ne sert pas ce critère.
+    pub fn uid_search_header(&mut self, field: &str, value: &str) -> Result<Option<Vec<u32>>> {
+        let quotable =
+            |text: &str| !text.is_empty() && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte));
+        if !quotable(value) || !field.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        let command = format!("UID SEARCH HEADER {field} {}", quote(value));
+        self.command_each(command.as_bytes(), &mut |reply| {
+            if let Some(uids) = parse_search(&reply.text) {
+                found.extend(uids);
+            }
+            Ok(())
+        })?;
+        found.sort_unstable();
+        found.dedup();
+        Ok(Some(found))
+    }
+
     /// `CREATE` (RFC 3501 §6.3.3), le nom en octets tel qu'il doit partir.
     ///
     /// # Errors
@@ -1635,6 +1672,34 @@ fn parse_copyuid(text: &str) -> Option<CopyUid> {
         uidvalidity,
         pairs: from.into_iter().zip(to).collect(),
     })
+}
+
+/// Les UID d'une réponse `* SEARCH n n …`, ou `None` si ce n'en est pas une.
+///
+/// Un mot qui n'est pas un UID non nul est **ignoré**, pas deviné : un `(MODSEQ n)` que `CONDSTORE`
+/// ajoute (RFC 7162 §3.1.5), un nombre démesuré, du bruit. Le résultat ne sert qu'à désigner des
+/// candidats que l'appelant vérifie, donc en perdre un vaut mieux qu'en inventer.
+fn parse_search(text: &str) -> Option<Vec<u32>> {
+    let rest = text.strip_prefix("* ")?;
+    let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !word.eq_ignore_ascii_case("SEARCH") {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut out = Vec::new();
+    for word in tail.split_whitespace() {
+        let opens = word.matches('(').count();
+        let closes = word.matches(')').count();
+        let inside = depth > 0 || opens > 0;
+        depth = (depth + opens).saturating_sub(closes);
+        if inside {
+            continue;
+        }
+        if let Some(uid) = word.parse::<u32>().ok().filter(|it| *it != 0) {
+            out.push(uid);
+        }
+    }
+    Some(out)
 }
 
 /// Vrai si la réponse est un `* n FETCH (…)`.
@@ -2684,6 +2749,43 @@ mod change_tests {
         // où une extension ajoute un mot qui commence pareil, on le prendrait pour l'autre.
         assert!(!announces_change("* 4 EXISTSNT"));
         assert!(!announces_change("* VANISHEDX 7"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod search {
+    use super::parse_search;
+
+    #[test]
+    fn a_search_response_gives_its_uids() {
+        assert_eq!(parse_search("* SEARCH 2 84 882"), Some(vec![2, 84, 882]));
+        assert_eq!(parse_search("* search 7"), Some(vec![7]));
+        // Aucun résultat est une réponse, pas une absence de réponse.
+        assert_eq!(parse_search("* SEARCH"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_malformed_search_response_yields_no_invented_uid() {
+        // `CONDSTORE` ajoute `(MODSEQ n)` : n n'est pas un UID.
+        assert_eq!(
+            parse_search("* SEARCH 3 5 (MODSEQ 917162500)"),
+            Some(vec![3, 5])
+        );
+        assert_eq!(
+            parse_search("* SEARCH 0 x -4 4294967296 9 (( 12"),
+            Some(vec![9])
+        );
+        assert_eq!(parse_search("* SEARCH 3 (MODSEQ\t8) 4"), Some(vec![3, 4]));
+        for text in [
+            "* 3 FETCH (UID 4)",
+            "* SEARCHING 4",
+            "m3 OK SEARCH 4",
+            "",
+            "*",
+        ] {
+            assert_eq!(parse_search(text), None, "{text}");
+        }
     }
 }
 

@@ -29,7 +29,8 @@
 //! `LIST`, `LSUB`, `SELECT`, `EXAMINE`, `STATUS`, `UID FETCH`, `ENABLE`, `IDLE`, `NOOP`,
 //! `LOGOUT`. Et les écritures que le client émet : `UID STORE` pour `\Seen`, et depuis le
 //! déplacement côté serveur (`docs/design-deplacement.md`) `UID MOVE` (RFC 6851), `UID COPY`,
-//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Pas d'`APPEND` : rien ne l'émet.
+//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Pas d'`APPEND` : rien ne l'émet. Et une seule recherche,
+//! `UID SEARCH HEADER`, celle par laquelle la poussée retrouve une copie par son `Message-ID`.
 //!
 //! **`EXPUNGE` et `CLOSE` sont servis, et purgent vraiment** — alors que le client ne doit
 //! jamais les émettre. C'est la seule façon qu'un test « le message qu'un autre client a marqué
@@ -424,6 +425,27 @@ pub enum Fault {
     /// La RFC 5530 est récente pour un vieux serveur : un client qui ne reconnaît « existe déjà »
     /// qu'à ce code refuse un dossier que le serveur a bel et bien.
     CreateExistsWithoutCode,
+
+    /// `UID COPY` et `UID MOVE` copient, et concluent `OK` **sans `COPYUID`**, à chaque fois — même
+    /// sous `UIDPLUS`.
+    ///
+    /// La RFC 4315 le permet : une boîte dont les UID ne sont pas persistants répond
+    /// `[UIDNOTSTICKY]` et ne dit rien de la copie. Le client ne sait alors pas **où** est sa
+    /// copie, ni même s'il y en a une : il doit la chercher avant de purger, et ne jamais la
+    /// refaire sur la foi d'une recherche qui n'a rien trouvé.
+    CopiesWithoutCopyUid,
+
+    /// Annonce un `RFC822.SIZE` faux de `delta` octets pour **tous** les messages, à chaque fois.
+    /// Le corps, lui, est rendu tel quel.
+    ///
+    /// Un serveur qui compte ses fins de ligne autrement qu'il ne les rend, ou qui garde une
+    /// taille d'avant une conversion. Un client qui filtre par taille avant de comparer des
+    /// contenus ne trouve alors jamais la copie qu'il cherche — et la relecture du 2026-12-04 a
+    /// montré qu'il la refaisait, un doublon de plus à chaque passage.
+    MisreportsSize {
+        /// L'écart ajouté à la taille réelle.
+        delta: i64,
+    },
 }
 
 /// Ce que le serveur annonce et ce qu'il fait.

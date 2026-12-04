@@ -370,6 +370,12 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   `OK` à `UID MOVE` ou à `UID EXPUNGE`, la présence se redemande ; seul ce que le `COPYUID` cite
   se purge dans le passage, le reste après vérification au passage suivant. Un `SELECT` répondu `[READ-ONLY]`, ou une copie source qui porte le `\Deleted` d'un
   autre client, est un refus avant toute écriture.
+- **Une copie qu'on ne retrouve pas n'est pas absente** — la seconde relecture du même jour.
+  Seul l'UID connu de la copie, parti sous la même validité, dit l'absence ; une recherche par
+  contenu — taille, puis `Message-ID` avec les mêmes octets exigés — qui ne trouve rien laisse la
+  ligne `copied` attendre, sans purge ni nouvelle copie. C'est la seule ligne prise que
+  `--cancel` retire : elle ne porte jamais notre `\Deleted`, et une copie peut rester dans la
+  cible, ce que la phrase dit.
 - **Seul un refus tranche.** Un `NO` à la commande d'une ligne la rend `refused` — elle se relance
   sans doublon chez un serveur conforme —, sauf ce que le serveur a déplacé quand même : la
   RFC 6851 §3.3 permet à un `MOVE` d'échouer au milieu d'un ensemble, chaque message déplacé ou
