@@ -1,6 +1,9 @@
 # Déplacer un message côté serveur — conception
 
-**Statut : conception, 2026-12-01. Rien n'est écrit dans le code.**
+**Statut : conception du 2026-12-01, écrite dans le code le 2026-12-04** —
+`mailcore::store::moves` (`SCHEMA_V18`), `mailsync::moves`, `mail move`, `messages.move` et
+`moves.*`. Ce que la mise en œuvre a changé ou appris est en fin de document, « Ce que la mise en
+œuvre a appris ». Les vrais comptes restent à essayer.
 
 ## Ce qui change, et ce qui ne change pas
 
@@ -484,3 +487,50 @@ Ouvertes, et qui ne se tranchent pas d'ici :
   refusera sur ces comptes, et c'est voulu ;
 - **le comportement réel de Gmail** décrit plus haut — corbeille, étiquettes, « Tous les
   messages » — à vérifier sur un message d'essai.
+
+## Ce que la mise en œuvre a appris — 2026-12-04
+
+- **`MOVE` est atomique par message, pas par lot.** La RFC 6851 §3.3 permet à un `MOVE` d'échouer
+  au milieu de son ensemble, chaque message déplacé **ou** intact, même sous un `NO`. Le tableau
+  des coupures plus haut s'appuie sur « il est atomique » : c'est vrai d'un message, pas d'un
+  ensemble. Après un `NO` à `UID MOVE`, la présence est donc redemandée ; un UID parti se termine,
+  seuls les présents sont `refused`. `COPY`, lui, est atomique : la RFC 3501 §6.4.7 oblige un
+  `COPY` refusé à rendre la cible dans son état d'avant.
+- **`refused` s'atteint aussi depuis `moving` ou `copying`**, sur un `NO` à la commande même de la
+  ligne : elle n'a rien écrit. Jamais depuis `copied`, et la clause est dans le `WHERE` de
+  `Store::refuse_moves`, pas dans un `if`.
+- **Un refus à une lecture du pré-passage ne fait pas échouer le compte.** Un `NO` à l'`UID FETCH`
+  de présence, ou à l'`EXAMINE` d'une cible pendant une reprise, remontait jusqu'à
+  `sync_account_over` : une ligne `copying` — qui ne s'annule pas — bloquait alors la
+  synchronisation de tout le compte, à chaque passage, jusqu'à ce que le serveur change d'avis. La
+  phrase va maintenant sur les lignes du dossier, qui attendent dans leur état, et la moisson
+  continue.
+- **Gmail sans `MOVE` est refusé à l'étape 0.** « Jamais le repli » était écrit comme une
+  observation ; c'est une règle, et elle a son test.
+- **La reposée après renumérotation passe par `reattach_moves`**, pas par `request_moves` : elle
+  garde état et témoin, et `request_moves` est la porte d'un **geste** — elle refuse, à juste
+  titre, une ligne prise.
+- **`harvest_watched` n'appelle pas la poussée.** Elle n'a pas le `LIST` du passage, dont la
+  poussée a besoin pour ses cibles et pour la règle Gmail, et aucun appelant de production ne
+  l'appelle seule : le pré-passage de `sync_account_over` est l'unique appelant.
+- **Les deux barrières de validité sont redondantes, et c'est voulu.** La validité du store et
+  celle de chaque ligne sont comparées au `SELECT`. Les contrôles négatifs le montrent : retirer
+  l'une **ou** l'autre ne fait tomber aucun test ; retirer les deux fait tomber
+  `a_renumbered_source_sends_nothing_and_the_intent_follows_its_message`.
+- **Un passage coupé pendant la moisson d'un dossier renuméroté** perd les gestes des messages
+  pas encore relus : `forget_copies` a effacé leurs lignes, et la reposée vient après la moisson.
+  Le message réapparaît dans la source, et le journal le compte ; refaire le geste suffit.
+- **`--all` et `--dry-run` ne passent pas par le démon.** `--dry-run` lit le store sans l'écrire,
+  ce qui n'a de sens que là où est le store ; `--all` demanderait au démon de lister un dossier
+  entier pour un client. `messages.move` prend le compte, et `create` y est un chemin plutôt
+  qu'un drapeau.
+
+Ce qui reste ouvert :
+
+- **la reprise d'un `copying` filtre par `RFC822.SIZE`** avant de hacher. Un serveur dont la
+  taille annoncée n'est pas la longueur que rend `BODY.PEEK[]` ne trouverait jamais la copie
+  perdue, et la referait : un doublon dans la cible, pas une perte. À vérifier sur les vrais
+  serveurs ;
+- **une ligne prise dont la cible a disparu** attend, masquée de la liste : elle ne s'annule pas
+  (elle est prise) et ne se refuse pas (sa commande a peut-être porté). Il lui faudra une sortie ;
+- **Linux** n'est vérifié que par la CI.

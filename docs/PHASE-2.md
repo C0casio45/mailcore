@@ -56,6 +56,12 @@ Dehors :
   rattrapable, et cette phase est précisément celle où les bugs de sync se trouvent. Seule
   exception discutée plus bas : le drapeau `\Seen`.
 
+  **Levé en partie le 2026-12-04, pour le déplacement seulement.** Un message se déplace chez le
+  serveur — vers un dossier ou la corbeille —, parce qu'un déplacement se rattrape : le message
+  est ailleurs, pas parti. La suppression définitive reste dehors, et l'argument ci-dessus la
+  tient toujours. Voir `docs/design-deplacement.md` et `docs/ARCHITECTURE.md`, « Ce que mailcore
+  écrit chez le serveur IMAP ».
+
 ## Ce que la phase 1 a déjà payé, et qu'il faut vérifier
 
 Le diagnostic de `docs/VISION.md` mesurait, sur **un seul** compte Gmail, 3,3 Go stockés pour

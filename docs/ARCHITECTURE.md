@@ -335,6 +335,50 @@ rangé dans le store puis relisible par `search.query`. Le démon n'a aucun moye
 qui est légitime ; l'opérateur, si.
 
 
+## Ce que mailcore écrit chez le serveur IMAP — 2026-12-04
+
+Deux sortes d'écritures, et rien d'autre : le drapeau `\Seen` (poussé depuis la phase 3), et
+depuis le 2026-12-04 le **déplacement** d'un message vers un autre dossier du même compte — un
+dossier existant, la corbeille, ou un dossier créé pour l'occasion. **Jamais une suppression
+définitive** : « supprimer » est un déplacement vers la corbeille, et la vider reste un geste fait
+hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
+`docs/design-deplacement.md` ; voici les règles qui tiennent le code.
+
+- **Le geste est une ligne du store, le serveur l'apprend ensuite.** `Store::request_moves` écrit
+  la table `moves` (`SCHEMA_V18`) ; la vue `shown_refs` retire aussitôt le message de la liste
+  source ; le pré-passage de chaque synchronisation (`mailsync::moves::push_account`, après
+  `discover`, avant `LIST-STATUS`, le `\Seen` de la source d'abord) le pousse. Ni l'interface ni
+  `messages.move` n'attendent le réseau — règle 3 —, et l'intention survit à un redémarrage.
+- **Jamais une purge de boîte.** `EXPUNGE` et `CLOSE` purgent tout ce qui porte `\Deleted`, y
+  compris ce qu'un autre client y a marqué — Thunderbird tourne en parallèle. Le chemin est
+  `UID MOVE` (RFC 6851) ; à défaut `UID COPY`, `\Deleted` sur **nos** UID, puis `UID EXPUNGE` sur
+  **nos** UID (RFC 4315, `UIDPLUS`). Ni l'un ni l'autre : refus avant toute commande. Le client
+  IMAP n'a aucune méthode qui enverrait `EXPUNGE` ou `CLOSE`, et chaque test de
+  `crates/mailsync/tests/deplacement.rs` vérifie qu'aucun n'est au journal du serveur.
+- **Une ligne ne part que sous sa validité**, comparée avant toute écriture à celle que rend le
+  `SELECT` de la source : celle du store **et** celle de la ligne — deux barrières, dont chacune
+  suffit seule. À la renumérotation, l'intention suit son message, comme une marque `\Seen`.
+- **Un état incertain se tranche en demandant, jamais en refaisant.** Chaque prise — `moving`,
+  `copying` avec un témoin `UIDNEXT` de la cible — est validée **avant** la commande qu'elle
+  décrit. La reprise demande : la source a-t-elle encore l'UID ? Sinon c'est fait. La cible a-t-elle,
+  au-dessus du témoin, une copie de même taille et de même empreinte ? Alors c'est copié. Un second
+  `UID COPY` ne part jamais avant cette question.
+- **Seul un refus tranche.** Un `NO` à la commande d'une ligne la rend `refused` — elle se relance
+  sans risque de doublon — sauf ce que le serveur a déplacé quand même : la RFC 6851 §3.3 permet à
+  un `MOVE` d'échouer au milieu d'un ensemble, chaque message déplacé ou intact. Après un `NO` à
+  `UID MOVE`, la présence est donc redemandée, et un UID parti se termine. Une ligne `copied`
+  n'est jamais refusée. Toute autre erreur laisse les lignes dans leur état et arrête le passage.
+- **Un seul pousseur par store**, sous `moves.lock`, pris sans attendre : la coquille et
+  `mail move` sur le même store ne copient pas deux fois.
+- **Gmail** : un dossier y est une étiquette. Le chemin est `UID MOVE`, jamais le repli, dont la
+  purge suit un réglage du compte qu'on ne lit pas ; sortir de « Tous les messages » ne se fait que
+  vers la corbeille, et une vue (`\All`, `\Flagged`, `\Important`) n'est pas une cible. C'est la
+  documentation de Gmail, pas une mesure.
+
+Exposé par `mail move` et par quatre méthodes du démon — `messages.move`, `moves.list`,
+`moves.cancel`, `moves.retry`. **Aucun outil MCP ne déplace** : la liste des outils est close, et un
+test le vérifie.
+
 ## Le serveur MCP
 
 Exposé par `maild`, en stdio (client sur la même machine) **et** en HTTP streamable
