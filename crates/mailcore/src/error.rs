@@ -236,6 +236,18 @@ pub enum Error {
         /// La colonne visée.
         what: &'static str,
     },
+
+    /// Une demande de déplacement impossible **en entier** : cible hors du compte, corbeille
+    /// absente ou ambiguë, dossier à créer sans nom. Rien n'a été écrit.
+    ///
+    /// Un refus qui ne porte que sur certains messages n'est pas une erreur : il est rendu dans
+    /// `store::moves::MovePlan::refused`, à côté de ce qui a été mis en file. La phrase est
+    /// composée pour l'utilisateur, et dit quoi faire.
+    #[error("déplacement refusé : {reason}")]
+    MoveRefused {
+        /// La phrase.
+        reason: String,
+    },
 }
 
 impl Error {

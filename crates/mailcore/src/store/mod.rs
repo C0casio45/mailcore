@@ -8,7 +8,8 @@
 //! ├── outbox.lock              verrou de remise — voir `outbox::DeliveryLock`
 //! ├── outbox.sending           la ligne que le détenteur du verrou remet — voir
 //! │                            `Store::in_flight`
-//! └── tmp/                     temporaires d'écriture, même volume que blobs/
+//! ├── moves.lock               verrou de poussée des déplacements — voir `moves::MovesLock`
+//! └── tmp/                    temporaires d'écriture, même volume que blobs/
 //! ```
 //!
 //! ## La frontière
@@ -23,6 +24,7 @@ pub mod db;
 pub mod drafts;
 pub mod flags;
 pub mod migrations;
+pub mod moves;
 pub mod outbox;
 pub mod pdfs;
 pub mod read;

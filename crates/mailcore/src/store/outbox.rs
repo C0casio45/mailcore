@@ -649,7 +649,10 @@ impl Store {
     /// Le retour à `NORMAL` a lieu même si l'écriture échoue. Le laisser à `FULL` ne serait pas
     /// faux, seulement lent : un import ultérieur sur la même connexion paierait un `fsync` par
     /// transaction.
-    fn durably<T>(&self, write: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn durably<T>(
+        &self,
+        write: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+    ) -> Result<T> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         let outcome = (|| {
             let tx = self.conn.unchecked_transaction()?;

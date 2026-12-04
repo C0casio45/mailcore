@@ -779,6 +779,9 @@ pub fn opaque(source: mailcore::Error) -> Error {
         // Une valeur refusée par la mise en forme rangée, à l'écriture. Le sens inverse est
         // toléré par le store, donc ce chemin ne se rencontre pas en lecture.
         mailcore::Error::Unserialisable { .. } => "une valeur n'a pas pu être enregistrée",
+        // `messages.move` rend la phrase elle-même, qui ne nomme ni dossier ni message : elle
+        // n'arrive ici que par un chemin qui ne l'a pas fait, et reste alors générique.
+        mailcore::Error::MoveRefused { .. } => "le déplacement a été refusé",
     };
     Error::new(jsonrpc::INTERNAL_ERROR, message)
 }
