@@ -1347,6 +1347,38 @@ fn a_copy_the_server_says_it_did_not_make_is_not_purged() {
 }
 
 #[test]
+fn a_copy_answered_ok_without_copyuid_is_verified_before_any_purge() {
+    // Écrit avec la correction, pas avant : sans `COPYUID`, l'ancienne poussée purgeait sur la
+    // foi du seul `OK`. Ici l'`OK` ne copie rien — un serveur qui répond sans exécuter.
+    let config = copy_server().with_fault(Fault::AnswersOkWithoutExecuting {
+        command: "UID COPY".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert!(
+        sent(&server, "UID STORE").is_empty() && sent(&server, "UID EXPUNGE").is_empty(),
+        "une purge est partie sur un OK sans COPYUID : {:?}",
+        server.commands()
+    );
+    assert_eq!(report.moved, 0);
+    assert_eq!(store.all_moves().unwrap()[0].state, MoveState::Copied);
+    assert!(on_server(&server, "INBOX").contains(&"devis".to_owned()));
+
+    // Le passage suivant cherche la copie, ne la trouve pas — et la source n'a pas de marque à
+    // retirer —, copie de nouveau, puis purge.
+    sync(&server, &store).unwrap();
+    assert!(sent(&server, "UID STORE 2 -FLAGS").is_empty());
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&server);
+}
+
+#[test]
 fn a_target_copy_already_harvested_keeps_its_server_flags_when_the_purge_finishes() {
     let config = copy_server().with_fault(Fault::CutAfterExecuting {
         command: "UID STORE".to_owned(),

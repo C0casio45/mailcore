@@ -383,7 +383,12 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
   la vide selon sa propre rétention, pas mailcore.
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
   messages de la cible pour les comparer : elle le fait par `BODY.PEEK[]`. Un `BODY[]` poserait
-  `\Seen`, et dirait au fournisseur qu'un message a été lu alors que personne ne l'a ouvert.
+  `\Seen`, et dirait au fournisseur qu'un message a été lu alors que personne ne l'a ouvert. La
+  question de présence demande `FLAGS`, qui ne pose rien non plus.
+- **La seule marque que mailcore retire est la sienne.** Quand la copie faite dans la cible a
+  disparu, `UID STORE … -FLAGS.SILENT (\Deleted)` retire de la source le `\Deleted` que la purge y
+  avait posé — sur les UID de ses propres lignes `copied`, jamais ailleurs. Un message qu'un autre
+  client a marqué supprimé n'est, lui, ni déplacé ni démarqué : le geste est refusé.
 - **Le journal ne nomme ni dossier ni message.** Le nom d'un dossier créé est tapé par
   l'utilisateur, celui d'un dossier existant aussi, et la phrase d'un refus du serveur peut citer
   une boîte : le journal ne porte que des numéros — dossier, nombre de lignes. La phrase va dans la

@@ -382,7 +382,9 @@ enum Command {
         /// La corbeille du compte — le dossier que le serveur déclare `\Trash`, et un seul.
         #[arg(long)]
         trash: bool,
-        /// Créer le dossier cible chez le serveur s'il n'existe pas.
+        /// Créer le dossier cible chez le serveur s'il n'existe pas — même quand le store garde un
+        /// dossier de ce nom, que le serveur a peut-être perdu. `/` sépare les sous-dossiers ; un
+        /// nom qui contient le séparateur propre au serveur (souvent `.`) est refusé.
         #[arg(long, requires = "to")]
         create: bool,
         /// Tous les messages du dossier source.

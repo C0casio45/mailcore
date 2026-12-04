@@ -89,7 +89,7 @@ même contenu. Il sert l'affichage (masquer la référence) et le report après 
 | `pending` | rien n'est parti | geste (recible, annule), poussée (prend) |
 | `moving` | `UID MOVE` peut-être parti | poussée seule |
 | `copying` | `UID COPY` peut-être parti | poussée seule |
-| `copied` | une copie existe dans la cible (`copied_uid`) ; la source reste à purger | poussée seule |
+| `copied` | une copie a été faite dans la cible (`copied_uid`) ; la source reste à purger, **après vérification** | poussée seule |
 | `refused` | le serveur, ou une règle, a refusé **avant toute écriture** ; rien n'a bougé | geste (recible, annule, `--retry`) |
 
 **`refused` ne s'atteint qu'avant la première écriture chez le serveur.** Un `NO` sur `UID MOVE`
@@ -101,6 +101,15 @@ règle, `--retry` ferait `refused` → `pending` → un second `COPY`, le doublo
 existe pour empêcher. Une telle ligne masque le message dans la source — sa copie y est marquée
 `\Deleted`, et la cible l'a — et `mail move --pending` dit « copié, purge refusée » avec la phrase
 du serveur.
+
+**`copied` dit qu'une copie a été faite, pas qu'elle est encore là.** Entre deux passages — une
+purge refusée, une coupure —, un autre client peut supprimer la copie de la cible, ou le dossier
+entier. Purger alors effaçait le seul exemplaire. Chaque passage **revérifie donc la copie avant de
+purger** (étape 3 bis) ; absente, la poussée retire de la source le `\Deleted` qu'elle y avait posé,
+puis rend la ligne à `pending` (`Store::release_copied`) : l'état du serveur est de nouveau celui
+d'avant le geste, et le passage copie de nouveau — ou refuse, si la cible a disparu. C'est la seule
+sortie de `copied` qui ne termine pas, elle n'a lieu que sur une **réponse** du serveur, et aucun
+geste n'y mène.
 
 Une ligne réussie **disparaît**, dans la transaction qui oublie la copie source : il n'y a pas
 d'état `done`, comme `flag_pushes` n'a pas de ligne « poussée ».
@@ -118,8 +127,12 @@ Une fonction, appelée par la CLI et par l'API, dans **une transaction** :
 2. **refuse**, avec une phrase, ce qui ne se déplace pas :
    - un message sans copie côté serveur — un import mbox n'est jamais « déplacé » ;
    - un dossier jamais synchronisé (pas d'`UIDVALIDITY`) ;
-   - une cible dans un autre compte, ou égale à la source ;
+   - une cible dans un autre compte, ou égale à la source — un chemin `--create` compris ;
    - une ligne déjà en `moving`, `copying` ou `copied` : « déplacement en cours » ;
+   - un message dont une copie porte `\Deleted` — posé par un autre client et relu par la
+     moisson : `MOVE` et `COPY` gardent les drapeaux, et la copie arriverait marquée dans la cible,
+     que la première purge de n'importe quel client viderait. La poussée refait la question au
+     serveur (étape 3), pour une marque posée depuis ;
 3. écrit ou **remplace** la ligne : `INSERT … ON CONFLICT (folder_id, uid) DO UPDATE … WHERE
    moves.state IN ('pending', 'refused')`. Le dernier geste remplace le précédent, comme pour
    `\Seen` ; le refus d'une ligne prise est **dans le `WHERE`**, pas dans un `if` après lecture.
@@ -132,6 +145,11 @@ serveur l'annonce, le nom sinon (`FolderKind::guess` reconnaît `Trash` et `Corb
 refus, « nommez la corbeille avec `--to` ». **Plusieurs : refus aussi** — choisir à la place de
 l'utilisateur où va son courrier est exactement ce qu'un rôle deviné ne doit pas faire. Pas de
 colonne de configuration de corbeille par compte : `--to` suffit au cas ambigu.
+
+**`--create` reste un chemin**, même quand le store connaît un dossier de ce nom. Le store garde
+les dossiers que le serveur n'annonce plus — la découverte n'en retire aucun —, et résoudre le chemin
+au geste faisait refuser la ligne à la poussée, « relancez avec `--create` », sur une commande qui
+le portait déjà. C'est la poussée, qui a le `LIST` du passage, qui sait si le dossier existe.
 
 ## Ce que la liste montre entre le geste et la poussée
 
@@ -223,35 +241,56 @@ moisson.
    le serveur sur une ligne qui dit « rien n'a été touché ». Une ligne déjà `copied` n'est pas
    concernée : elle reprend à la purge, qui demande `UIDPLUS` et qu'elle a eu.
 1. **`SELECT` de la source** — le droit d'écrire, au dernier moment, pour ce dossier seulement.
+   **`[READ-ONLY]` dans la réponse étiquetée est un refus**, avant toute écriture : le serveur peut
+   accepter le `SELECT` d'une boîte où ce compte ne peut pas écrire (RFC 3501 §6.3.1). Sans ce
+   refus, la copie partait, la purge était refusée, et la cible gardait un double que rien ne
+   termine.
 2. **Validité** : l'`UIDVALIDITY` rendue doit être celle de la ligne **et** celle du store. Sinon,
    rien ne part (voir plus bas).
-3. **Présence** : `UID FETCH <ensemble> (UID)`. Un UID absent est **déjà parti** — déplacé par nous
-   avant une coupure, ou par un autre client. Dans les deux cas la source ne l'a plus : la ligne se
-   termine en oubliant la copie, sans commande. C'est ce qui rend toute reprise idempotente sans
-   dépendre de la façon dont un serveur répond à un `UID MOVE` sur un ensemble vide.
+3. **Présence** : `UID FETCH <ensemble> (UID FLAGS)`. Un UID absent est **déjà parti** — déplacé par
+   nous avant une coupure, ou par un autre client. Dans les deux cas la source ne l'a plus : la
+   ligne se termine en oubliant la copie, sans commande. C'est ce qui rend toute reprise idempotente
+   sans dépendre de la façon dont un serveur répond à un `UID MOVE` sur un ensemble vide. Un UID
+   présent qui porte `\Deleted` sur une ligne qui n'est pas `copied` — la marque d'un autre client,
+   posée après la moisson — ne part pas : refus, « marqué supprimé ».
+
+   **3 bis. Ce que la cible a**, avant de refaire et avant de purger : pour un `copying`, la copie
+   a-t-elle eu lieu (tableau des coupures) ; pour un `copied` d'un passage précédent, la copie y
+   est-elle **encore**. Par son UID sous la validité du `COPYUID`, par contenu sinon. Absente : la
+   marque `\Deleted` de la source est retirée (`UID STORE … -FLAGS.SILENT (\Deleted)`), **puis** la
+   ligne revient à `pending` — dans cet ordre, sinon la copie refaite emporterait la marque.
 4. **La cible existe**, seulement s'il reste quelque chose à déplacer : elle a un `remote_name`.
    Pour un `target_path` (`--create`) : `CREATE`, avec
    le chemin converti au séparateur que le `LIST` du passage annonce et encodé en UTF-7 modifié ;
    un « existe déjà » (`[ALREADYEXISTS]`, ou un `NO` suivi d'un `LIST` qui la montre) vaut succès ;
-   puis `upsert_folder`, `set_remote_name`, et les lignes pointent le dossier. Sans `--create`, un
+   puis `upsert_folder` sous le chemin que la découverte lui donnera, `set_remote_name`, et les
+   lignes pointent le dossier. **Un seul `CREATE` par chemin et par passage**, d'une source à
+   l'autre. Un niveau du nom qui contient le séparateur du serveur est refusé avant le `CREATE` :
+   « Projet v1.2 » sur un serveur à `.` créerait `Projet v1` et son enfant `2`. Sans `--create`, un
    `[TRYCREATE]` du serveur est un refus : « le dossier n'existe pas sur le serveur ; relancez avec
    `--create` ».
 5. **Selon les capacités**, relues après authentification :
    - **`MOVE`** : ligne → `moving` (validée), puis `UID MOVE <ensemble> <cible>`. Le `COPYUID` arrive
-     en réponse non étiquetée quand le serveur a aussi `UIDPLUS` ;
+     en réponse non étiquetée quand le serveur a aussi `UIDPLUS`. **L'`OK` ne vaut pas une source
+     vide** : la présence se redemande, et un UID encore là reste `moving` ;
    - **`UIDPLUS` sans `MOVE`** : témoin d'abord — `STATUS <cible> (UIDNEXT UIDVALIDITY)`, écrit avec
-     l'état `copying` et validé —, puis `UID COPY`. Le `COPYUID` de la réponse étiquetée passe la
-     ligne en `copied` (validé). Puis `UID STORE <ensemble> +FLAGS.SILENT (\Deleted)` et
-     `UID EXPUNGE <ensemble>`, sur **nos** UID seulement ;
+     l'état `copying` et validé —, puis `UID COPY`. Le `COPYUID` de la réponse étiquetée passe en
+     `copied` (validé) **les seules lignes qu'il cite** : un UID qu'il ne cite pas reste `copying`,
+     et le passage suivant le cherche avant d'en refaire une copie. Sans `COPYUID` du tout, les
+     lignes passent à `copied` et leur purge attend la vérification du passage suivant. Puis
+     `UID STORE <ensemble> +FLAGS.SILENT (\Deleted)` et `UID EXPUNGE <ensemble>`, sur **nos** UID
+     seulement — et la présence redemandée après l'`OK`, comme pour `MOVE` ;
    - **ni l'un ni l'autre** : déjà `refused` à l'étape 0, avec « le serveur n'annonce ni MOVE ni
      UIDPLUS : déplacer demanderait une purge qui emporterait aussi les messages qu'un autre client
      a marqués supprimés. Rien n'a été touché. »
 6. **Le store**, dans une transaction : `forget_copy` de chaque copie source (la référence part
    avec la dernière), suppression des lignes **telles qu'elles ont été prises** — état et cible
    compris, comme `forget_pending_seen` n'oublie que le sens poussé —, et, si un `COPYUID` est
-   connu **et** que la validité qu'il annonce est celle que le store a de la cible :
-   `record_copy` dans la cible avec les drapeaux de la copie source, `insert_ref`,
-   `refresh_ref_flags`. Sans ça, vider un dossier de dix mille messages vers la corbeille
+   connu **et** que la validité qu'il annonce est celle que le store a de la cible **et** que le
+   store ne connaît pas déjà cette copie : `record_copy` dans la cible avec les drapeaux de la
+   copie source **moins `\Deleted`**, `insert_ref`, `refresh_ref_flags`. Une copie déjà moissonnée
+   garde les drapeaux du serveur — un autre client l'a peut-être lue entre la copie et la purge, et
+   sous `CONDSTORE` rien ne la ferait relire. Sans ça, vider un dossier de dix mille messages vers la corbeille
    retéléchargerait les dix mille corps à la moisson suivante de la corbeille — la dédup
    n'écrirait aucun blob, mais la bande passante serait repayée. Sans `COPYUID`, ou sous une autre
    validité, la moisson de la cible les trouve, comme n'importe quelle arrivée.
@@ -275,7 +314,7 @@ au moins une fois, la source ne l'a plus, et la cible ne l'a pas deux fois de no
 | `moving` validé, `UID MOVE` pas parti ou pas répondu | `moving` | présence (étape 3) : absent → fini ; présent → `MOVE` n'a pas eu lieu (il est atomique), on le refait |
 | `MOVE` fait, store pas écrit | `moving` | absent → fini ; la cible trouve la copie à sa moisson |
 | `copying` validé, `UID COPY` exécuté, réponse perdue | `copying` | **on ne recopie pas avant d'avoir demandé** : sous la validité du témoin, `UID FETCH <uidnext_before>:* (UID RFC822.SIZE)` dans la cible, puis `BODY.PEEK[]` des seules tailles égales, hachées et comparées au `blob_hash` du message. Trouvé → `copied` ; absent → `COPY` refait. Validité de la cible changée : même recherche sur tout le dossier |
-| `copied`, avant `\Deleted` ou avant `UID EXPUNGE` | `copied` | pas de `COPY` ; `STORE +FLAGS (\Deleted)` et `UID EXPUNGE` refaits — tous deux idempotents |
+| `copied`, avant `\Deleted` ou avant `UID EXPUNGE` | `copied` | la copie se revérifie dans la cible (étape 3 bis). Présente : pas de `COPY` ; `STORE +FLAGS (\Deleted)` et `UID EXPUNGE` refaits — tous deux idempotents. Absente — supprimée par un autre client entre-temps : `-FLAGS (\Deleted)` sur la source, puis `pending` |
 | `UID EXPUNGE` fait, store pas écrit | `copied` | présence : absent → fini |
 
 La vérification par contenu ne demande pas que la copie trouvée soit **la nôtre** : la propriété
@@ -283,8 +322,8 @@ est « au moins une copie dans la cible », et une copie identique déjà prése
 l'adressage par contenu appliqué à la reprise.
 
 Pendant la fenêtre `copied`, la source porte des messages `\Deleted` : Thunderbird peut les
-afficher barrés, ou les purger lui-même. Les deux sont sans dommage — une copie existe déjà dans la
-cible.
+afficher barrés, ou les purger lui-même. Les deux sont sans dommage tant qu'une copie existe dans
+la cible — et c'est ce que l'étape 3 bis revérifie avant chaque purge.
 
 ## `UIDVALIDITY`
 
@@ -436,6 +475,25 @@ Chaque test lit le journal du faux serveur.
 23. journal : aucun nom de dossier ni sujet dans un `tracing` — des numéros (`docs/PRIVACY.md` §8) ;
 24. `mailfake` : `UIDNEXT` ne recule pas après la purge du dernier UID.
 
+Ajoutés par la relecture du 2026-12-04, chacun écrit **avant** sa correction et tombé dessus :
+
+25. **une copie `copied` disparue de la cible n'est jamais purgée à l'aveugle** : elle est refaite,
+    une fois, sans `\Deleted` ; un dossier cible disparu rend le message à la source, sans marque ;
+26. **une source `[READ-ONLY]`** est refusée sans `COPY` ni `STORE` ;
+27. **un `OK` sans effet** à `UID MOVE` ou à `UID EXPUNGE` n'est pas cru : la ligne attend, le
+    passage suivant termine ;
+28. **un `\Deleted` d'un autre client** : refusé à la poussée s'il est posé après la moisson, au
+    geste sinon ;
+29. **un `COPYUID` partiel** : seul l'UID cité est purgé ; l'autre est cherché puis copié, une fois ;
+30. **les drapeaux d'une copie déjà moissonnée** survivent à la fin de la purge ;
+31. **`--create` sur un dossier que le store garde et que le serveur a perdu** le recrée ;
+32. **un nom à créer qui contient le séparateur du serveur** est refusé, sans dossier fantôme ;
+33. **deux sources vers le même dossier à créer** : un seul `CREATE` ;
+34. **un dossier créé par un autre client entre le `LIST` et le `CREATE`** est pris, avec ou sans
+    `[ALREADYEXISTS]` ;
+35. **un `UID COPY` répondu `OK` sans `COPYUID`** n'est purgé qu'après vérification : ici l'`OK`
+    n'a rien copié, et le passage suivant copie avant de purger. Écrit avec la correction.
+
 Puis, sur les vrais comptes et seulement là : `mail account probe` pour lire ce que les deux
 serveurs annoncent, un `--dry-run`, un déplacement d'un message vers un dossier créé pour l'essai,
 sa vérification dans Thunderbird, et le retour. Les mesures écrites dans `docs/` sont
@@ -498,7 +556,8 @@ Ouvertes, et qui ne se tranchent pas d'ici :
   `COPY` refusé à rendre la cible dans son état d'avant.
 - **`refused` s'atteint aussi depuis `moving` ou `copying`**, sur un `NO` à la commande même de la
   ligne : elle n'a rien écrit. Jamais depuis `copied`, et la clause est dans le `WHERE` de
-  `Store::refuse_moves`, pas dans un `if`.
+  `Store::refuse_moves`, pas dans un `if`. Une ligne `copied` dont la copie a disparu passe
+  d'abord par `pending`, la marque de la source retirée — voir la relecture, plus bas.
 - **Un refus à une lecture du pré-passage ne fait pas échouer le compte.** Un `NO` à l'`UID FETCH`
   de présence, ou à l'`EXAMINE` d'une cible pendant une reprise, remontait jusqu'à
   `sync_account_over` : une ligne `copying` — qui ne s'annule pas — bloquait alors la
@@ -525,16 +584,57 @@ Ouvertes, et qui ne se tranchent pas d'ici :
   entier pour un client. `messages.move` prend le compte, et `create` y est un chemin plutôt
   qu'un drapeau.
 
+### La relecture du même jour
+
+Trois relectures ont trouvé douze défauts, tous reproduits par un test **avant** d'être corrigés
+(tests 25 à 34), et ils ont une forme commune : **un `OK` ou un état local cru sur parole là où le
+serveur pouvait être interrogé.**
+
+- **`copied` était une certitude, c'est un souvenir.** La purge d'une ligne `copied` d'un passage
+  précédent ne redemandait pas si la copie était encore dans la cible. Thunderbird montre le
+  message deux fois pendant une purge refusée — l'utilisateur supprime le double de la cible —, le
+  serveur cesse de refuser, et la purge effaçait le seul exemplaire. D'où l'étape 3 bis, et la
+  seule sortie de `copied` qui ne termine pas : `Store::release_copied`, **après** avoir retiré la
+  marque de la source.
+- **un `OK` dit que la commande est acceptée, pas ce qu'elle a fait.** `UID MOVE` et `UID EXPUNGE`
+  sont suivis d'une question de présence, comme un `NO` l'était déjà ; un `COPYUID` dit ce qui a
+  été copié, et seul ce qu'il cite se purge.
+- **`[READ-ONLY]` est dans la réponse étiquetée**, que `select` jetait avec le reste de la réponse
+  étiquetée. Le serveur prévenait ; personne n'écoutait.
+- **un drapeau qui voyage est un drapeau qu'on transporte.** `MOVE` et `COPY` gardent `\Deleted` :
+  un message marqué par un autre client arrivait marqué dans la cible. Et à la fin de la purge,
+  `finish_moves` écrasait les drapeaux d'une copie déjà moissonnée par ceux de la source — notre
+  `\Deleted` compris.
+- **le store garde ce que le serveur a perdu.** `--create` résolu au geste vers un dossier que
+  le store gardait ne recréait rien, et conseillait `--create`. Un nom à créer est un chemin
+  jusqu'à la poussée, rangé sous le nom que la découverte lui donnera — un chemin tapé avec le
+  séparateur du serveur aurait fait un fantôme jamais moissonné.
+- **le texte de conception le disait déjà**, pour le `NO` suivi d'un `LIST` : la mise en œuvre
+  ne l'avait pas fait. Relire le document contre le code, pas seulement le code.
+
+Une remarque de la relecture n'a été retenue qu'en partie : « un passage sans déplacement écrit
+quand même ». C'est vrai, mais pas à cause des déplacements — `up_to_date` réécrit `synced_at` de
+chaque dossier sauté à chaque passage, donc `data_version` change à chaque passage, avec ou sans
+file. Ce qui revenait aux déplacements est corrigé : `note_move_errors` ne réécrit plus une phrase
+identique, qu'une purge refusée durablement réécrivait à chaque passage.
+
 Ce qui reste ouvert :
 
-- **la reprise d'un `copying` filtre par `RFC822.SIZE`** avant de hacher. Un serveur dont la
-  taille annoncée n'est pas la longueur que rend `BODY.PEEK[]` ne trouverait jamais la copie
-  perdue, et la referait : un doublon dans la cible, pas une perte. À vérifier sur les vrais
-  serveurs ;
+- **la recherche par contenu filtre par `RFC822.SIZE`** avant de hacher — pour un `copying`, et
+  pour un `copied` sans `COPYUID` utilisable. Un serveur dont la taille annoncée n'est pas la
+  longueur que rend `BODY.PEEK[]` ne trouverait jamais la copie, et la referait : un doublon dans
+  la cible, pas une perte. À vérifier sur les vrais serveurs ;
+- **entre la vérification d'une copie et la purge**, quelques allers-retours : un autre client
+  qui supprimerait la copie pile dans cette fenêtre ne serait pas vu. La fenêtre est celle d'un
+  passage, plus celle de jours qu'elle remplace ;
+- **une copie arrivée avec `\Deleted`** — le message marqué par un autre client entre la
+  question de présence et le `MOVE` — n'est pas détectée ;
 - **un `MOVE` partiel chez un serveur non conforme** : la RFC 6851 §3.3 dit qu'un message ne
   *devrait* pas rester dans les deux boîtes après un échec partiel — un *SHOULD NOT*. Un serveur
   qui l'y laisserait garderait l'UID dans la source, la ligne serait `refused`, et la relancer
   ferait un second exemplaire dans la cible : un doublon, pas une perte ;
-- **une ligne prise dont la cible a disparu** attend, masquée de la liste : elle ne s'annule pas
-  (elle est prise) et ne se refuse pas (sa commande a peut-être porté). Il lui faudra une sortie ;
+- **une ligne `moving` ou `copying` dont la cible a disparu** attend, masquée de la liste : elle
+  ne s'annule pas (elle est prise) et ne se refuse pas (sa commande a peut-être porté). Il lui
+  faudra une sortie. Une ligne `copied` en a une depuis la relecture : la copie disparue avec son
+  dossier, la ligne revient à `pending`, puis est refusée faute de cible ;
 - **Linux** n'est vérifié que par la CI.

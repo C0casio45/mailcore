@@ -364,6 +364,12 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   décrit. La reprise demande : la source a-t-elle encore l'UID ? Sinon c'est fait. La cible a-t-elle,
   au-dessus du témoin, une copie de même taille et de même empreinte ? Alors c'est copié. Un second
   `UID COPY` ne part jamais avant cette question.
+- **Un `OK` ni un état local ne remplacent la question** — la relecture du 2026-12-04. Une ligne
+  `copied` revérifie sa copie dans la cible avant chaque purge ; absente, la marque `\Deleted` de
+  la source est retirée **puis** la ligne revient à `pending` (`Store::release_copied`). Après un
+  `OK` à `UID MOVE` ou à `UID EXPUNGE`, la présence se redemande ; seul ce que le `COPYUID` cite
+  se purge dans le passage, le reste après vérification au passage suivant. Un `SELECT` répondu `[READ-ONLY]`, ou une copie source qui porte le `\Deleted` d'un
+  autre client, est un refus avant toute écriture.
 - **Seul un refus tranche.** Un `NO` à la commande d'une ligne la rend `refused` — elle se relance
   sans doublon chez un serveur conforme —, sauf ce que le serveur a déplacé quand même : la
   RFC 6851 §3.3 permet à un `MOVE` d'échouer au milieu d'un ensemble, chaque message déplacé ou
