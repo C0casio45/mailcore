@@ -116,18 +116,7 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
 
     // Le bilan **depuis le store** : une ligne disparue est faite, une ligne restante dit son
     // état et sa phrase.
-    let left = store.all_moves()?;
-    let mut done = 0;
-    let mut pending = Vec::new();
-    for staged in &plan.staged {
-        match left
-            .iter()
-            .find(|it| it.folder == staged.folder && it.uid == staged.uid)
-        {
-            Some(row) => pending.push(row.clone()),
-            None => done += 1,
-        }
-    }
+    let (done, pending) = tally(&plan.staged, &store.all_moves()?);
     println!();
     println!("Déplacés           {done}");
     for row in &pending {
@@ -141,6 +130,32 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
         );
     }
     Ok(synced && plan.refused.is_empty() && pending.is_empty())
+}
+
+/// Le bilan d'un geste après la poussée : les messages déplacés, et les lignes qui restent.
+///
+/// **Par message, pas par UID.** Une ligne désigne une copie par son UID, et le passage peut
+/// l'avoir reposée sous un autre — un dossier renuméroté, `reattach_moves` : comparée par UID, elle
+/// était comptée « déplacée » alors qu'elle attendait. Et un message à deux copies dans la source
+/// a deux lignes, mais c'est **un** message déplacé — le compte que le geste affiche.
+fn tally(
+    staged: &[mailcore::store::moves::Planned],
+    left: &[mailcore::store::moves::Move],
+) -> (usize, Vec<mailcore::store::moves::Move>) {
+    let mut asked: Vec<(FolderId, MessageId)> =
+        staged.iter().map(|it| (it.folder, it.message)).collect();
+    asked.sort_by_key(|(folder, message)| (folder.0, message.0));
+    asked.dedup();
+    let pending: Vec<mailcore::store::moves::Move> = left
+        .iter()
+        .filter(|it| asked.contains(&(it.folder, it.message)))
+        .cloned()
+        .collect();
+    let done = asked
+        .iter()
+        .filter(|key| !pending.iter().any(|row| (row.folder, row.message) == **key))
+        .count();
+    (done, pending)
 }
 
 /// `mail move --pending` : la file, refus compris.
@@ -437,7 +452,7 @@ fn path_of(folders: &[Folder], folder: FolderId) -> String {
 fn target_label(folders: &[Folder], target: &MoveTarget) -> String {
     match target {
         MoveTarget::Folder(folder) => path_of(folders, *folder),
-        MoveTarget::Create(path) => format!("{path} (à créer)"),
+        MoveTarget::Create(path) => format!("{path} (créé s'il manque chez le serveur)"),
     }
 }
 
@@ -629,6 +644,49 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, older, "l'essai à blanc a migré le store");
+    }
+
+    #[test]
+    fn the_summary_counts_messages_and_follows_a_row_reposed_under_another_uid() {
+        use mailcore::store::moves::{Move, MoveId, Planned};
+        let (inbox, trash) = (FolderId(1), FolderId(2));
+        let planned = |uid, message| Planned {
+            folder: inbox,
+            uid,
+            message: MessageId(message),
+            target: MoveTarget::Folder(trash),
+        };
+        // Le message 10 a deux copies dans la source ; le 11, une ; le 12, une.
+        let staged = [
+            planned(3, 10),
+            planned(4, 10),
+            planned(5, 11),
+            planned(6, 12),
+        ];
+        // Le passage a renuméroté la source : la ligne du 11 attend sous l'UID 40.
+        let left = [Move {
+            id: MoveId(1),
+            folder: inbox,
+            uid: 40,
+            uidvalidity: 9,
+            message: MessageId(11),
+            target: MoveTarget::Folder(trash),
+            state: MoveState::Pending,
+            asked_at: 1,
+            tried_at: None,
+            last_error: None,
+            witness: None,
+            copied: None,
+        }];
+
+        let (done, pending) = tally(&staged, &left);
+
+        assert_eq!(
+            done, 2,
+            "deux messages déplacés : le 10, une fois, et le 12"
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message, MessageId(11));
     }
 
     #[test]
