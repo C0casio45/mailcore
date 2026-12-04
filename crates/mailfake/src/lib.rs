@@ -147,6 +147,17 @@ pub struct Mailbox {
     /// §2.3.1.1 : les UID sont strictement croissants dans une boîte). Un test de reprise après
     /// coupure, qui cherche une copie « au-delà de l'`UIDNEXT` d'avant », passerait alors à côté.
     pub next_uid: u32,
+    /// Vrai pour une boîte que ce compte ne peut ouvrir qu'en lecture : un `SELECT` y répond
+    /// `OK [READ-ONLY]` (RFC 3501 §6.3.1), et toute écriture y est refusée — mais un `COPY`
+    /// **depuis** elle reste permis.
+    ///
+    /// ## Pourquoi c'est configurable
+    ///
+    /// Une boîte partagée, ou dont l'administrateur a retiré le droit de supprimer. Le serveur
+    /// le dit **avant** toute écriture, dans la réponse au `SELECT`. Un client qui ne lit pas ce
+    /// code copie, puis découvre à la purge qu'il ne peut pas retirer le message de la source :
+    /// un doublon que rien ne termine. Sans cette boîte, le cas n'existerait qu'en production.
+    pub read_only: bool,
 }
 
 impl Mailbox {
@@ -162,7 +173,15 @@ impl Mailbox {
             expunged: Vec::new(),
             attributes: vec!["\\HasNoChildren".to_owned()],
             next_uid: 1,
+            read_only: false,
         }
+    }
+
+    /// La même, ouvrable en lecture seulement — voir [`Mailbox::read_only`].
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Ajoute un attribut `LIST`, typiquement un `SPECIAL-USE`.
@@ -380,6 +399,31 @@ pub enum Fault {
         /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
         command: String,
     },
+
+    /// Conclut par un `OK` **sans rien exécuter**. Une fois.
+    ///
+    /// Un serveur qui ment sur une écriture : un `UID MOVE` qui ne déplace rien, un
+    /// `UID EXPUNGE` qui ne purge rien — faute du droit de supprimer, ou parce qu'un autre client
+    /// a retiré `\Deleted` entre la marque et la purge. Un client qui croirait le `OK` sur parole
+    /// oublierait une copie que le serveur a encore, et aucune moisson ne la lui rendrait.
+    AnswersOkWithoutExecuting {
+        /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
+        command: String,
+    },
+
+    /// `UID COPY` ne copie que **le premier** UID de l'ensemble, et conclut `OK` avec un
+    /// `COPYUID` qui ne cite que lui. Une fois.
+    ///
+    /// La RFC 3501 §6.4.7 veut un `COPY` atomique ; `COPYUID` (RFC 4315) dit exactement ce qui a
+    /// été copié. Un client qui purgerait tout l'ensemble sur la foi du `OK` perdrait les messages
+    /// que le `COPYUID` ne cite pas.
+    CopiesPartOfTheSet,
+
+    /// `CREATE` d'une boîte qui existe répond un `NO` **sans** `[ALREADYEXISTS]`, à chaque fois.
+    ///
+    /// La RFC 5530 est récente pour un vieux serveur : un client qui ne reconnaît « existe déjà »
+    /// qu'à ce code refuse un dossier que le serveur a bel et bien.
+    CreateExistsWithoutCode,
 }
 
 /// Ce que le serveur annonce et ce qu'il fait.

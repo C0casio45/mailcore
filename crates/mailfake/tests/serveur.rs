@@ -942,6 +942,100 @@ fn a_refused_command_is_logged_and_changes_nothing() {
 }
 
 #[test]
+fn a_read_only_mailbox_answers_read_only_to_select_refuses_writes_and_still_copies() {
+    let config = Config::with_inbox().with_mailboxes(vec![
+        Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]).read_only(),
+        Mailbox::new("Trash", 2_000, Vec::new()),
+    ]);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("SELECT INBOX");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, &format!("{tag} OK [READ-ONLY]")),
+        "{:?}",
+        lines(&reply)
+    );
+    let tag = client.send("UID STORE 1 +FLAGS.SILENT (\\Deleted)");
+    assert!(has(&client.collect(&tag), &format!("{tag} NO")));
+    // Copier **depuis** une boîte en lecture seule reste permis : c'est ce qui rend le piège
+    // possible — la copie part, la purge est refusée.
+    let tag = client.send("UID COPY 1 \"Trash\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(uids(&server, "Trash"), vec![1]);
+    assert_eq!(uids(&server, "INBOX"), vec![1]);
+}
+
+#[test]
+fn an_ok_without_executing_changes_nothing_once() {
+    let config =
+        two_boxes(Config::with_inbox().with_move()).with_fault(Fault::AnswersOkWithoutExecuting {
+            command: "UID MOVE".to_owned(),
+        });
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(
+        uids(&server, "INBOX"),
+        vec![1, 2, 3],
+        "le MOVE a été exécuté"
+    );
+    assert!(uids(&server, "Trash").is_empty());
+
+    // À un coup.
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    client.collect(&tag);
+    assert_eq!(uids(&server, "INBOX"), vec![1, 3]);
+}
+
+#[test]
+fn a_partial_copy_copies_the_first_uid_and_says_only_it() {
+    let config = two_boxes(Config::with_inbox()).with_fault(Fault::CopiesPartOfTheSet);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID COPY 2:3 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, &format!("{tag} OK [COPYUID 2000 2 1]")),
+        "{:?}",
+        lines(&reply)
+    );
+    assert_eq!(uids(&server, "Trash"), vec![1], "un seul message copié");
+
+    let tag = client.send("UID COPY 2:3 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "[COPYUID 2000 2,3 2,3]"), "{:?}", lines(&reply));
+}
+
+#[test]
+fn a_created_mailbox_takes_the_server_delimiter_and_an_old_server_says_no_without_code() {
+    let mut inbox = Mailbox::new("INBOX", 1_000, Vec::new());
+    inbox.delimiter = b'.';
+    let config = Config::with_inbox()
+        .with_mailboxes(vec![inbox])
+        .with_fault(Fault::CreateExistsWithoutCode);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("CREATE \"Archives\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(
+        server.mailbox("Archives").expect("créée").delimiter,
+        b'.',
+        "une boîte créée a le séparateur du serveur"
+    );
+
+    let tag = client.send("CREATE \"Archives\"");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, &format!("{tag} NO")), "{:?}", lines(&reply));
+    assert!(!has(&reply, "ALREADYEXISTS"), "{:?}", lines(&reply));
+}
+
+#[test]
 fn body_marks_seen_under_select_but_peek_and_examine_do_not() {
     let server = Server::start(Config::with_inbox()).expect("démarrage");
     let seen = |server: &Server, uid: u32| {

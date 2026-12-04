@@ -106,6 +106,19 @@ pub(crate) fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> io::Result<
                 guard.config.faults.remove(at);
                 wire.refuse_tagged(&command.tag);
             }
+            if let Some(at) = guard.config.faults.iter().position(
+                |it| matches!(it, Fault::AnswersOkWithoutExecuting { command } if *command == key),
+            ) {
+                guard.config.faults.remove(at);
+                drop(guard);
+                if matches!(
+                    reply(&mut wire, &command.tag, "OK", &format!("{key} terminé"))?,
+                    Flow::Stop
+                ) {
+                    return Ok(());
+                }
+                continue;
+            }
             guard.config.has(&Fault::RefusesCommand { command: key })
         };
         if refused {
@@ -807,8 +820,9 @@ fn select(
     drop(guard);
 
     session.selected = Some(index);
-    // Le verbe décide du droit d'écrire. `command.name` est déjà en majuscules.
-    session.read_only = command.name.eq_ignore_ascii_case("EXAMINE");
+    // Le verbe décide du droit d'écrire — et la boîte, qui peut le refuser à ce compte : un
+    // `SELECT` y est accepté, mais répond `[READ-ONLY]`. `command.name` est déjà en majuscules.
+    session.read_only = command.name.eq_ignore_ascii_case("EXAMINE") || mailbox.read_only;
     let uidvalidity = mailbox.uidvalidity.wrapping_add(drift);
 
     let mut lines = vec![
@@ -954,15 +968,27 @@ fn create(
         .iter()
         .any(|it| it.name == name.as_bytes())
     {
+        let plain = guard.config.has(&Fault::CreateExistsWithoutCode);
         drop(guard);
+        if plain {
+            return reply(wire, tag, "NO", "la boîte existe déjà");
+        }
         return reply(wire, tag, "NO", "[ALREADYEXISTS] la boîte existe déjà");
     }
     let validity = guard.next_validity;
     guard.next_validity = validity.saturating_add(1);
-    guard
+    // **Le séparateur du serveur**, celui de ses autres boîtes : une boîte créée prend celui de
+    // la hiérarchie où elle entre. Ce serveur donnait `/` à toute boîte créée, ce qu'aucun
+    // serveur `.` ne fait — et un client qui calcule le chemin d'un dossier créé autrement que
+    // par le `LIST` ne pouvait pas être pris en défaut.
+    let delimiter = guard
         .config
         .mailboxes
-        .push(Mailbox::new(&name, validity, Vec::new()));
+        .first()
+        .map_or(b'/', |it| it.delimiter);
+    let mut created = Mailbox::new(&name, validity, Vec::new());
+    created.delimiter = delimiter;
+    guard.config.mailboxes.push(created);
     drop(guard);
     reply(wire, tag, "OK", "CREATE terminé")
 }
@@ -1078,7 +1104,18 @@ fn uid_transfer(
     };
     let uidplus = guard.config.uidplus;
     let source = guard.config.mailboxes[index].clone();
-    let uids = uid_set(range, &source);
+    let mut uids = uid_set(range, &source);
+    if !moving
+        && let Some(at) = guard
+            .config
+            .faults
+            .iter()
+            .position(|it| *it == Fault::CopiesPartOfTheSet)
+    {
+        // À un coup : le premier UID seulement, et un `COPYUID` qui ne cite que lui.
+        guard.config.faults.remove(at);
+        uids.truncate(1);
+    }
     let mut from = Vec::new();
     let mut to = Vec::new();
     for uid in &uids {
