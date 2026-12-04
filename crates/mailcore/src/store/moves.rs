@@ -1072,9 +1072,9 @@ impl Store {
     /// le dit.
     ///
     /// Les autres lignes prises restent refusées : `moving` et `copying` ont peut-être une
-    /// commande en vol, et une ligne `copied` dont la copie est connue se termine d'elle-même —
-    /// l'oublier laisserait la copie dans la cible **et** le message dans la source, purgé ou non
-    /// selon que la marque était posée.
+    /// commande en vol, et une ligne `copied` dont la copie est connue reprend à la purge à chaque
+    /// passage — l'oublier laisserait la copie dans la cible **et** le message dans la source,
+    /// purgé ou non selon que la marque était posée.
     ///
     /// [`Move::cancellable`] dit la même règle, pour un client.
     ///

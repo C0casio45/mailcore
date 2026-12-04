@@ -795,11 +795,20 @@ fn locate_copies<S: Read + Write>(
             }
         }
         let by_size = searched - wanted.len();
-        // Ce que la taille n'a pas désigné, par le `Message-ID` — et les mêmes octets.
+        // Ce que la taille n'a pas désigné, par le `Message-ID` — et les mêmes octets. Une copie
+        // de la cible ne compte que pour **une** ligne, comme par la taille : deux copies source
+        // du même message ne se purgent pas sur la foi d'un seul exemplaire.
+        let mut taken: HashSet<u32> = by_uid
+            .iter()
+            .chain(rows.iter())
+            .filter_map(|it| found.get(&it.id.0))
+            .map(|it| it.uid)
+            .collect();
         let mut by_id = 0_usize;
         for (row, blob, _) in wanted {
-            match by_message_id(client, store, row, blob)? {
+            match by_message_id(client, store, row, blob, &taken)? {
                 Some(uid) => {
+                    taken.insert(uid);
                     found.insert(
                         row.id.0,
                         CopiedAs {
@@ -827,7 +836,8 @@ fn locate_copies<S: Read + Write>(
 
 /// Cherche dans la cible — **sélectionnée** — une copie aux mêmes octets que le message d'une
 /// ligne, par son `Message-ID`. Rend son UID, ou `None` : pas de `Message-ID` utilisable, aucun
-/// candidat, aucun aux mêmes octets, ou un serveur qui refuse la recherche.
+/// candidat, aucun aux mêmes octets, ou un serveur qui refuse la recherche. Un UID de `taken` —
+/// déjà la copie d'une autre ligne — n'est pas candidat.
 ///
 /// Voir [`locate_copies`] : le `Message-ID` désigne des candidats, **les octets décident**.
 fn by_message_id<S: Read + Write>(
@@ -835,6 +845,7 @@ fn by_message_id<S: Read + Write>(
     store: &Store,
     row: &Move,
     blob: BlobHash,
+    taken: &HashSet<u32>,
 ) -> Result<Option<u32>> {
     let Some(id) = store.rfc822_id(row.message)? else {
         return Ok(None);
@@ -859,6 +870,7 @@ fn by_message_id<S: Read + Write>(
         }
         Err(error) => return Err(error),
     };
+    let uids: Vec<u32> = uids.into_iter().filter(|it| !taken.contains(it)).collect();
     let uids = &uids[uids.len().saturating_sub(MESSAGE_ID_CANDIDATES)..];
     let Some(set) = crate::sync::uid_set(uids) else {
         return Ok(None);

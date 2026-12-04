@@ -138,7 +138,10 @@ qu'une ligne sans `copied_uid` ne porte jamais notre `\Deleted` :
   annulable.
 
 `moving`, `copying` et `copied` à copie connue restent refusés : les deux premiers ont peut-être
-une commande en vol, le dernier se termine de lui-même.
+une commande en vol, le dernier reprend à la purge à chaque passage. **Une ligne dont le serveur
+refuse de retirer la marque n'a pas de sortie** : elle garde son UID, donc ne s'annule pas — l'en
+sortir rendrait à la liste un message marqué que la prochaine purge de n'importe quel client
+emporterait. Elle attend que le serveur accepte.
 
 Une ligne réussie **disparaît**, dans la transaction qui oublie la copie source : il n'y a pas
 d'état `done`, comme `flag_pushes` n'a pas de ligne « poussée ».
@@ -297,8 +300,11 @@ moisson.
    sans purger, et sa purge suivante l'emportera. Et ni trouvée ni décisivement absente — une
    recherche par contenu vide, une cible sans `UIDVALIDITY`, un message dont le store n'a plus le
    contenu — **on ne sait pas** : un `copied` attend, sans purge ni retour à `pending`, annulable.
-   Un `copying` non retrouvé est recopié : sa commande n'a peut-être jamais porté, et seule une
-   nouvelle coupure peut répéter ce cas — un doublon par coupure au pire, jamais par passage.
+   Un `copying` non retrouvé est recopié : sa commande n'a peut-être jamais porté (test 29). Le
+   résidu, dit exactement : chaque `COPY` qui laisse la ligne `copying` — réponse perdue, ou
+   `COPYUID` qui ne cite pas l'UID — peut faire un double, si la copie est introuvable par la
+   taille et par le `Message-ID` aux mêmes octets. Un serveur qui omettrait le même UID de chaque
+   `COPYUID` en ferait un par passage.
 4. **La cible existe**, seulement s'il reste quelque chose à déplacer : elle a un `remote_name`.
    Pour un `target_path` (`--create`) : `CREATE`, avec
    le chemin converti au séparateur que le `LIST` du passage annonce et encodé en UTF-7 modifié ;
@@ -354,7 +360,7 @@ au moins une fois, la source ne l'a plus, et la cible ne l'a pas deux fois de no
 | avant toute commande | `pending` | pousse normalement |
 | `moving` validé, `UID MOVE` pas parti ou pas répondu | `moving` | présence (étape 3) : absent → fini ; présent → `MOVE` n'a pas eu lieu (il est atomique), on le refait |
 | `MOVE` fait, store pas écrit | `moving` | absent → fini ; la cible trouve la copie à sa moisson |
-| `copying` validé, `UID COPY` exécuté, réponse perdue | `copying` | **on ne recopie pas avant d'avoir demandé** : sous la validité du témoin, `UID FETCH <uidnext_before>:* (UID RFC822.SIZE)` dans la cible, puis `BODY.PEEK[]` des seules tailles égales, hachées et comparées au `blob_hash` du message ; rien par la taille → par `Message-ID`, mêmes octets exigés. Trouvé → `copied` ; non trouvé → `COPY` refait — un doublon par coupure au pire. Validité de la cible changée : même recherche sur tout le dossier |
+| `copying` validé, `UID COPY` exécuté, réponse perdue | `copying` | **on ne recopie pas avant d'avoir demandé** : sous la validité du témoin, `UID FETCH <uidnext_before>:* (UID RFC822.SIZE)` dans la cible, puis `BODY.PEEK[]` des seules tailles égales, hachées et comparées au `blob_hash` du message ; rien par la taille → par `Message-ID`, mêmes octets exigés. Trouvé → `copied` ; non trouvé → `COPY` refait — un double possible à chaque `COPY` qui laisse la ligne `copying` (étape 3 bis). Validité de la cible changée : même recherche sur tout le dossier |
 | `UID COPY` répondu `OK` **sans `COPYUID`** | `copied`, sans `copied_uid` | pas de purge dans le passage. Le suivant cherche par taille puis par `Message-ID`. Trouvée aux mêmes octets : son UID est écrit (`confirm_copies`), puis purge. Non trouvée : **la ligne attend** — ni purge, ni `COPY` —, annulable, et la recherche recommence au passage suivant |
 | `copied`, avant `\Deleted` ou avant `UID EXPUNGE` | `copied` | la copie se revérifie dans la cible (étape 3 bis). Présente : pas de `COPY` ; `STORE +FLAGS (\Deleted)` et `UID EXPUNGE` refaits — tous deux idempotents. Absente de façon décisive — son UID parti sous la même validité, supprimée par un autre client entre-temps : `-FLAGS (\Deleted)` sur la source, puis `pending`. Cible renumérotée et copie non retrouvée : `-FLAGS (\Deleted)` sur notre UID, l'UID oublié, la ligne attend, annulable |
 | `UID EXPUNGE` fait, store pas écrit | `copied` | présence : absent → fini |
@@ -372,8 +378,10 @@ candidats**, jamais à conclure : `SEARCH HEADER` compare par sous-chaîne sans 
 §6.4.4), et un même `Message-ID` désigne couramment plusieurs messages différents — le même
 courrier reçu directement et par une liste, un renvoi, un brouillon et son envoi. Chaque candidat
 non marqué `\Deleted` est lu en `BODY.PEEK[]` et haché ; seul un hachage égal au `blob_hash` du
-message fait une copie. Seize candidats au plus, les plus récents. Un message sans `Message-ID`,
-ou dont l'identifiant ne tient pas dans une chaîne citée, n'est pas cherché ainsi.
+message fait une copie. Seize candidats au plus, les plus récents, et un exemplaire de la cible ne
+vaut que pour une ligne, comme par la taille. Un message sans `Message-ID`, ou dont l'identifiant ne
+tient pas dans une chaîne citée — vide, retour à la ligne, contrôle, hors ASCII —, n'est pas cherché
+ainsi : rien ne part.
 
 Pourquoi rien de plus lâche, même quand les octets ne diffèrent « que » par un en-tête ajouté :
 **une fausse correspondance purge la source alors que la cible n'a qu'un homonyme** — un autre
@@ -579,7 +587,16 @@ Ajoutés par la seconde relecture du même jour — `mailfake` gagne `CopiesWith
     validité de la cible est démarquée, sur son seul UID, avant de devenir annulable ;
 42. **l'annulation reste refusée** sur `moving`, `copying`, et `copied` à copie connue ; et dans
     le store, `cancel_move` et `Move::cancellable` d'accord sur tous les états, et une confirmation
-    et une annulation qui s'excluent.
+    et une annulation qui s'excluent ;
+43. **une marque que le serveur refuse de retirer** laisse à la ligne son UID de copie : elle
+    attend, pas annulable ;
+44. **le contrôle de la relecture** : sans `COPYUID` mais aux tailles justes, la copie se retrouve
+    par la taille au second passage, sans recherche, puis la source est purgée ;
+45. **un exemplaire de la cible ne vaut que pour une copie source** : deux copies du même message,
+    un seul exemplaire trouvé par `Message-ID`, une seule purge ;
+46. **un `Message-ID` hostile ne part pas** : vide, retour à la ligne, caractère de contrôle, octet
+    hors ASCII — rien au journal du serveur ; guillemets et barres obliques inverses partent
+    échappés, et la recherche les retrouve.
 
 Puis, sur les vrais comptes et seulement là : `mail account probe` pour lire ce que les deux
 serveurs annoncent, un `--dry-run`, un déplacement d'un message vers un dossier créé pour l'essai,
@@ -723,8 +740,9 @@ Ce qui reste ouvert :
 - ~~**la recherche par contenu filtre par `RFC822.SIZE`**~~ — fermé par la seconde relecture : ce
   n'était pas « un doublon », c'était **un doublon par passage**, sans fin, pour un `copied` sans
   `COPYUID`. La taille ne fait plus que trier ; le `Message-ID` prend le relais, et une copie non
-  retrouvée attend au lieu d'être refaite. Reste, pour un `copying` sans `Message-ID` chez un tel
-  serveur, un doublon par coupure ;
+  retrouvée attend au lieu d'être refaite. Reste le `copying` introuvable — réponse perdue, ou UID
+  que le `COPYUID` ne cite pas —, recopié à chaque `COPY` qui le laisse dans cet état (étape 3
+  bis) ;
 - **une copie que le serveur réécrit** — un en-tête ajouté à la copie, une fin de ligne changée —
   n'est jamais reconnue : ses octets ne sont plus les nôtres. La ligne attend, l'utilisateur
   l'annule, et un double reste dans la cible. Les vrais serveurs diront si le cas existe ;

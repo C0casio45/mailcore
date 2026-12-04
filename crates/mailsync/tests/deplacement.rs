@@ -1537,6 +1537,14 @@ fn a_copy_that_cannot_be_found_is_never_made_a_second_time() {
         }
 
         assert_eq!(sent(&server, "UID COPY").len(), 1, "{case}");
+        // Sans `Message-ID`, rien à chercher : aucune recherche ne part. Refusée, elle a été
+        // tentée à chaque passage qui suit la copie.
+        let searches = sent(&server, "UID SEARCH").len();
+        assert_eq!(
+            searches,
+            if case == "sans Message-ID" { 0 } else { 3 },
+            "{case}"
+        );
         assert!(
             sent(&server, "UID STORE").is_empty() && sent(&server, "UID EXPUNGE").is_empty(),
             "{case} : une purge est partie sans copie établie : {:?}",
@@ -1760,6 +1768,183 @@ fn cancel_is_still_refused_while_a_command_may_be_in_flight_or_the_copy_is_known
         assert_eq!(store.all_moves().unwrap().len(), 1, "{case}");
         no_mailbox_purge(&server);
     }
+}
+
+#[test]
+fn a_held_copy_whose_mark_the_server_will_not_remove_keeps_its_uid_and_cannot_be_cancelled() {
+    // Comme `a_held_copy_that_had_our_mark_is_unmarked_before_it_can_be_cancelled`, mais le
+    // serveur refuse désormais tout `UID STORE`. Notre marque reste sur la source : la ligne garde
+    // son UID de copie, donc **ne devient pas annulable** — annulée, elle rendrait à la liste un
+    // message marqué que la prochaine purge de n'importe quel client emporterait.
+    let config = copy_server().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    sync(&server, &store).unwrap();
+    let before = store.all_moves().unwrap().remove(0).copied;
+    assert!(before.is_some());
+
+    let mut boxes = snapshot(&server, &["INBOX", "Corbeille", "Archives"]);
+    boxes[2].uidvalidity = 3_001;
+    boxes[2].messages.clear();
+    let renumbered = Server::start(Config::with_inbox().with_mailboxes(boxes).with_fault(
+        Fault::RefusesCommand {
+            command: "UID STORE".to_owned(),
+        },
+    ))
+    .unwrap();
+
+    sync(&renumbered, &store).unwrap();
+
+    assert_eq!(
+        sent(&renumbered, "UID STORE").len(),
+        1,
+        "la marque n'a pas été demandée"
+    );
+    assert!(
+        sent(&renumbered, "UID COPY").is_empty() && sent(&renumbered, "UID EXPUNGE").is_empty()
+    );
+    let row = store.all_moves().unwrap().remove(0);
+    assert_eq!(row.state, MoveState::Copied);
+    assert_eq!(
+        row.copied, before,
+        "l'UID est parti alors que la marque est restée"
+    );
+    assert!(!row.cancellable());
+    assert!(
+        row.last_error.clone().unwrap().contains("marque"),
+        "{row:?}"
+    );
+    assert!(!store.cancel_move(row.id).unwrap());
+    assert!(flags_on_server(&renumbered, "INBOX", "devis").contains(&"\\Deleted".to_owned()));
+    no_mailbox_purge(&renumbered);
+}
+
+#[test]
+fn a_copy_without_copyuid_and_honest_sizes_is_found_by_size_and_purged_on_the_next_pass() {
+    // Le contrôle de la relecture : sans la taille fausse, la copie se retrouve par la taille, au
+    // second passage, sans recherche par `Message-ID`.
+    let config = copy_server().with_fault(Fault::CopiesWithoutCopyUid);
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    sync(&server, &store).unwrap();
+    assert!(sent(&server, "UID EXPUNGE").is_empty());
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(report.moved, 1, "{:?}", server.commands());
+    assert_eq!(sent(&server, "UID COPY").len(), 1);
+    assert!(sent(&server, "UID SEARCH").is_empty());
+    assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
+    assert!(store.all_moves().unwrap().is_empty());
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn one_target_copy_found_by_message_id_counts_for_one_source_copy_only() {
+    // Le même message a deux copies dans la source, donc deux lignes ; la cible n'en a qu'un
+    // exemplaire, et le `COPY` n'a rien copié. Un exemplaire ne justifie qu'une purge.
+    let devis = Message::simple(2, "devis");
+    let config = lying_server()
+        .with_fault(Fault::AnswersOkWithoutExecuting {
+            command: "UID COPY".to_owned(),
+        })
+        .with_mailboxes(vec![
+            Mailbox::new(
+                "INBOX",
+                1_000,
+                vec![
+                    Message::simple(1, "facture"),
+                    devis.clone(),
+                    Message {
+                        uid: 4,
+                        ..devis.clone()
+                    },
+                ],
+            ),
+            Mailbox::new("Archives", 3_000, vec![Message { uid: 1, ..devis }]),
+        ]);
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    let plan = gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    assert_eq!(plan.staged.len(), 2, "{plan:?}");
+
+    sync(&server, &store).unwrap();
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        copies_of(&server, "INBOX", "devis"),
+        1,
+        "deux copies source purgées sur la foi d'un seul exemplaire : {:?}",
+        server.commands()
+    );
+    assert_eq!(copies_of(&server, "Archives", "devis"), 1);
+    assert_eq!(sent(&server, "UID EXPUNGE").len(), 1);
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].cancellable(), "{rows:?}");
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn the_message_id_search_sends_nothing_it_cannot_quote_and_escapes_what_it_can() {
+    // Un `Message-ID` est écrit par l'expéditeur : c'est une donnée hostile qui part dans une
+    // commande. Ce qui ne tient pas dans une chaîne citée ne part pas ; le reste part échappé.
+    let quoted = Message {
+        uid: 9,
+        body: b"From: a@b.c\r\nSubject: cite\r\nMessage-ID: <\"jean\\\"x\\\\y\"@exemple.fr>\r\n\r\n.\r\n"
+            .to_vec(),
+        flags: Vec::new(),
+        modseq: 9,
+    };
+    let server = Server::start(Config::with_inbox().with_mailboxes(vec![Mailbox::new(
+        "INBOX",
+        1_000,
+        vec![Message::simple(1, "facture"), quoted],
+    )]))
+    .unwrap();
+    let mut client = connect(&server);
+    client.select(b"INBOX").unwrap();
+
+    for hostile in [
+        "",
+        "<a@b>\r\nA1 UID EXPUNGE 1:*",
+        "<a@b>\n",
+        "<a\u{0}@b>",
+        "<a\u{1b}[2J@b>",
+        "<é@exemple.fr>",
+        "<a@b>\u{7f}",
+    ] {
+        assert_eq!(
+            client.uid_search_header("Message-ID", hostile).unwrap(),
+            None,
+            "{hostile:?}"
+        );
+    }
+    assert!(
+        sent(&server, "UID SEARCH").is_empty(),
+        "une valeur qui ne se cite pas est partie : {:?}",
+        server.commands()
+    );
+    assert_eq!(
+        client
+            .uid_search_header("Message-ID", "<\"jean\\\"x\\\\y\"@exemple.fr>")
+            .unwrap(),
+        Some(vec![9])
+    );
+    assert_eq!(
+        client
+            .uid_search_header("Message-ID", "<1@exemple.fr>")
+            .unwrap(),
+        Some(vec![1])
+    );
+    assert_eq!(sent(&server, "UID SEARCH").len(), 2);
+    no_mailbox_purge(&server);
 }
 
 #[test]

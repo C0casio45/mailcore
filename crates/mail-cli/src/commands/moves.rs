@@ -222,8 +222,8 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     match state {
         None => bail!("aucun déplacement #{}", id.0),
         Some(MoveState::Copied) => bail!(
-            "le déplacement #{} est {} et sa copie est connue : il se termine de lui-même, il \
-             ne s'annule pas",
+            "le déplacement #{} est {} et sa copie est connue : chaque passage reprend à la \
+             purge, il ne s'annule pas — `mail move --pending` dit où il en est",
             id.0,
             state_label(MoveState::Copied)
         ),
