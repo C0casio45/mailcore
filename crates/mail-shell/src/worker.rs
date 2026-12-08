@@ -138,7 +138,11 @@ pub enum Request {
     /// Ranger un fichier dans le magasin, pour le joindre.
     ///
     /// Le chemin ne quitte pas ce processus : voir `Link::stage`.
-    Attach { path: camino::Utf8PathBuf },
+    Attach {
+        path: camino::Utf8PathBuf,
+        /// La fenêtre qui l'attend : voir `crate::drafting`.
+        window: u64,
+    },
     /// Compléter un début de destinataire.
     ///
     /// Une demande **par frappe**, ce qui n'est pas un abus : le critère 4 la mesure à moins
@@ -168,7 +172,7 @@ pub enum Request {
     /// **Un rang dans la liste que le service a rendue, jamais un chemin.** C'est ce qui
     /// permet de transférer un message avec ses pièces sans donner à personne la lecture d'un
     /// fichier arbitraire.
-    StagePart { id: i64, part: usize },
+    StagePart { id: i64, part: usize, window: u64 },
     /// Les brouillons connus.
     Drafts,
     /// Enregistrer un brouillon, ou mettre à jour celui qu'il porte.
@@ -281,6 +285,9 @@ pub struct Compose {
     ///
     /// `None` pour une fenêtre qui n'a jamais été enregistrée.
     pub draft: Option<i64>,
+    /// Le numéro de la fenêtre, pour que les réponses du service la retrouvent — elle et pas une
+    /// autre. Ne quitte pas la coquille. Voir `crate::drafting`.
+    pub window: u64,
 }
 
 impl Default for Compose {
@@ -303,6 +310,7 @@ impl Default for Compose {
             attachments: Vec::new(),
             sign: true,
             draft: None,
+            window: 0,
         }
     }
 }
@@ -377,8 +385,20 @@ pub enum Reply {
     /// `None` : le service ne propose pas la recherche par le sens.
     SemanticStatus(Option<Box<dto::Semantic>>),
     Accounts(Vec<dto::Account>),
-    /// Un fichier est rangé dans le magasin, prêt à être joint.
-    Attached(Box<dto::Attached>),
+    /// Un fichier est rangé dans le magasin, prêt à être joint **à cette fenêtre**.
+    Attached {
+        window: u64,
+        attached: Box<dto::Attached>,
+    },
+    /// Une pièce demandée par cette fenêtre n'a pas pu être rangée.
+    ///
+    /// À part de [`Reply::Failed`] : la fenêtre n'envoie rien tant qu'elle attend une pièce, donc un
+    /// échec qui ne dirait pas à qui il appartient la bloquerait.
+    AttachFailed {
+        window: u64,
+        message: String,
+        transport: bool,
+    },
     /// Les propositions, **avec le jeton de la demande**.
     ///
     /// Le jeton est ce qui évite d'afficher les propositions d'une frappe dépassée : le fil
@@ -420,7 +440,20 @@ pub enum Reply {
     ///
     /// L'identifiant rendu est celui à renvoyer au prochain enregistrement : sans lui, chaque
     /// enregistrement créerait une nouvelle ligne. `None` quand le brouillon était vide.
-    Saved(Option<i64>),
+    ///
+    /// La fenêtre est celle qui a enregistré, et ce n'est pas toujours celle qui est ouverte :
+    /// ouvrir un second message range le premier.
+    Saved {
+        window: u64,
+        id: Option<i64>,
+    },
+    /// Un brouillon n'a pas pu être enregistré. **Il revient avec l'échec** : sa fenêtre est
+    /// souvent déjà fermée, et ce serait le seul exemplaire de ce que l'utilisateur a écrit.
+    SaveFailed {
+        draft: Box<Compose>,
+        message: String,
+        transport: bool,
+    },
     /// La signature d'un compte, telle que le store la rend. `None` : ce compte n'en a pas.
     Signature {
         account: i64,
@@ -623,8 +656,8 @@ enum Link {
         /// magasin avant, et ce quelqu'un doit être **du côté du fichier**.
         ///
         /// En embarqué, c'est ici : le chemin ne traverse aucune frontière de processus, et
-        /// aucune capacité nouvelle n'est donnée à personne. En distant, il n'y a pas de
-        /// chemin — c'est la limite documentée des pièces jointes à distance.
+        /// aucune capacité nouvelle n'est donnée à personne. En distant, ce sont les octets qui
+        /// partent : voir [`Link::stage`].
         mailbox: std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>,
         /// Créé à la première utilisation, sur le fil qui s'en sert : `handle_message` est
         /// `async` et `store.wait` a besoin d'une horloge.
@@ -689,27 +722,35 @@ impl Link {
     /// En embarqué, c'est ce fil : le chemin ne traverse aucune frontière de processus, et
     /// aucune capacité nouvelle n'est donnée à personne.
     ///
-    /// ## En distant, c'est un refus
+    /// ## En distant, ce sont les octets qui voyagent
     ///
-    /// Et un refus qui dit pourquoi. Téléverser le fichier demanderait un protocole qui n'existe
-    /// pas encore ; le faire passer en base64 dans le JSON-RPC ferait 34 Mo de corps de requête
-    /// pour une pièce de 25 Mo. Les deux sont du travail, et prétendre le contraire ferait
-    /// échouer l'envoi au dernier moment plutôt qu'au moment de joindre.
+    /// Le fichier est lu ici et déposé chez le démon, qui rend son empreinte — voir
+    /// `mailapi::ATTACHMENTS_PATH`. Le chemin, lui, ne part pas plus qu'en embarqué.
+    ///
+    /// **Sur une connexion à lui** : le dépôt dure ce que dure la liaison, et celle des lectures
+    /// doit rester libre. [`interactive`] lui donne aussi son propre fil.
     fn stage(&mut self, path: &camino::Utf8Path) -> Result<dto::Attached, String> {
-        let Self::Embedded { mailbox, .. } = self else {
-            return Err(
-                "joindre un fichier demande un service local : un démon distant n'a pas accès \
-                 au fichier, et le téléverser n'est pas encore écrit."
-                    .to_owned(),
-            );
-        };
-
         let mut file = std::fs::File::open(path.as_std_path())
             .map_err(|source| format!("{path} illisible : {source}"))?;
         let size = file
             .metadata()
             .map_err(|source| format!("taille de {path} : {source}"))?
             .len();
+        let filename = path.file_name().unwrap_or("piece-jointe").to_owned();
+
+        let mailbox = match self {
+            Self::Embedded { mailbox, .. } => mailbox,
+            Self::Remote { host, token, .. } => {
+                let deposited = mailapi::client::Client::connect(host, token)
+                    .and_then(|client| client.deposit(&mut file, size))
+                    .map_err(|source| format!("{filename} : {source}"))?;
+                return Ok(dto::Attached {
+                    filename,
+                    blob: deposited.blob,
+                    size: deposited.size,
+                });
+            }
+        };
 
         let guard = mailbox
             .lock()
@@ -724,7 +765,7 @@ impl Link {
         drop(guard);
 
         Ok(dto::Attached {
-            filename: path.file_name().unwrap_or("piece-jointe").to_owned(),
+            filename,
             blob: put.hash.to_hex(),
             size,
         })
@@ -1061,6 +1102,13 @@ impl Link {
                     Ok(result) => Outcome::Done(result),
                     // Le service a répondu, et il a dit non.
                     Err(mailapi::client::Error::Rpc(error)) => Outcome::Refused(error.message),
+                    // Une demande trop grosse est un refus de **cette** demande, pas une panne : le
+                    // bandeau « injoignable » ferait attendre un retour qui a déjà eu lieu. La
+                    // connexion est jetée, le démon ayant pu fermer sans tout lire.
+                    Err(source @ mailapi::client::Error::Status(413)) => {
+                        *client = None;
+                        Outcome::Refused(source.to_string())
+                    }
                     Err(source) => {
                         // Panne de transport : la connexion est jetée pour que l'appel suivant
                         // en rouvre une. Sans ça, un démon redémarré resterait « injoignable »
@@ -1134,6 +1182,22 @@ fn interactive(
             continue;
         }
 
+        // **Un dépôt chez un démon distant non plus**, et pour la même raison : 25 Mo sur une liaison
+        // lente dureraient une minute, pendant laquelle aucun message ne s'ouvrirait.
+        if let (Request::Attach { .. }, Link::Remote { host, token, .. }) = (&request, &link) {
+            let mut own = Link::Remote {
+                host: host.clone(),
+                token: token.clone(),
+                client: None,
+            };
+            let (outbox, context) = (outbox.clone(), Arc::clone(context));
+            spawn_named("mailcore-shell-depot", move || {
+                let _ = outbox.send(serve(&mut own, request));
+                wake(&context);
+            });
+            continue;
+        }
+
         let at = std::time::Instant::now();
         let mut reply = serve(&mut link, request);
         if let Reply::Open(opened) = &mut reply
@@ -1144,6 +1208,12 @@ fn interactive(
         let broken = matches!(
             reply,
             Reply::Failed {
+                transport: true,
+                ..
+            } | Reply::AttachFailed {
+                transport: true,
+                ..
+            } | Reply::SaveFailed {
                 transport: true,
                 ..
             }
@@ -1418,11 +1488,14 @@ fn serve(link: &mut Link, request: Request) -> Reply {
     }
     // **Ranger une pièce jointe n'est pas un appel d'API**, et c'est le point : le chemin ne
     // traverse aucune frontière de processus. Voir `Link::stage`.
-    if let Request::Attach { path } = &request {
+    if let Request::Attach { path, window } = &request {
         return match link.stage(path) {
-            Ok(attached) => Reply::Attached(Box::new(attached)),
-            Err(message) => Reply::Failed {
-                what: "pièce jointe",
+            Ok(attached) => Reply::Attached {
+                window: *window,
+                attached: Box::new(attached),
+            },
+            Err(message) => Reply::AttachFailed {
+                window: *window,
                 message,
                 // Pas un échec de transport : rien n'a été demandé au service. Le marquer
                 // ainsi mettrait l'interface en mode dégradé pour un fichier illisible.
@@ -1440,6 +1513,32 @@ fn serve(link: &mut Link, request: Request) -> Reply {
     }
 
     let (what, method, params) = describe(&request);
+    let failed = {
+        // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
+        // brouillon refusé revient à l'interface, qui en tient sinon le seul exemplaire perdu.
+        let (window, draft) = match &request {
+            Request::StagePart { window, .. } => (Some(*window), None),
+            Request::SaveDraft(it) => (None, Some(it.clone())),
+            _ => (None, None),
+        };
+        move |message: String, transport: bool| match (window, draft) {
+            (Some(window), _) => Reply::AttachFailed {
+                window,
+                message,
+                transport,
+            },
+            (None, Some(draft)) => Reply::SaveFailed {
+                draft,
+                message,
+                transport,
+            },
+            (None, None) => Reply::Failed {
+                what,
+                message,
+                transport,
+            },
+        }
+    };
     let started = std::time::Instant::now();
     let outcome = link.call(method, params);
     tracing::debug!(
@@ -1449,21 +1548,11 @@ fn serve(link: &mut Link, request: Request) -> Reply {
     );
 
     match outcome {
-        Outcome::Done(result) => decode(request, result).unwrap_or_else(|message| Reply::Failed {
-            what,
-            message,
-            transport: false,
-        }),
-        Outcome::Refused(message) => Reply::Failed {
-            what,
-            message,
-            transport: false,
-        },
-        Outcome::Down(message) => Reply::Failed {
-            what,
-            message,
-            transport: true,
-        },
+        Outcome::Done(result) => {
+            decode(request, result).unwrap_or_else(|message| failed(message, false))
+        }
+        Outcome::Refused(message) => failed(message, false),
+        Outcome::Down(message) => failed(message, true),
     }
 }
 
@@ -1630,7 +1719,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             json!({"prefix": prefix}),
         ),
         Request::Outbox => ("file d'envoi", m::OUTBOX_LIST, Value::Null),
-        Request::StagePart { id, part } => (
+        Request::StagePart { id, part, .. } => (
             "reprise d'une pièce jointe",
             m::MESSAGES_STAGE_PART,
             json!({"id": id, "part": part}),
@@ -1793,14 +1882,20 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         Request::Outbox => Reply::Outbox(from(result)?),
         // La pièce rangée revient comme celle d'un fichier déposé : même type, même chemin
         // d'ajout au brouillon. L'interface n'a donc qu'une façon de joindre.
-        Request::StagePart { .. } => Reply::Attached(Box::new(from(result)?)),
+        Request::StagePart { window, .. } => Reply::Attached {
+            window,
+            attached: Box::new(from(result)?),
+        },
         Request::Drafts => Reply::Drafts(from(result)?),
-        Request::SaveDraft(_) => {
+        Request::SaveDraft(it) => {
             // `null` veut dire « il n'y avait rien à garder » : le service a effacé, ou n'a
             // rien créé. Le distinguer d'un identifiant est ce qui évite d'enregistrer en
             // boucle une fenêtre vide.
             let saved: Option<dto::Draft> = from(result)?;
-            Reply::Saved(saved.and_then(|it| it.id))
+            Reply::Saved {
+                window: it.window,
+                id: saved.and_then(|it| it.id),
+            }
         }
         // **La valeur compte ici, contrairement aux accusés voisins.** Une annulation refusée
         // n.est pas une panne : c.est une course perdue contre le facteur, et l.utilisateur doit
@@ -1832,7 +1927,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{Compose, Link};
+    use super::{Compose, Link, Reply, Request, serve};
     use crate::settings::{AccountForm, SubmissionForm};
 
     /// Un lien vers un démon qui n'existe pas : aucune de ces demandes n'est censée
@@ -1878,6 +1973,155 @@ mod tests {
             // Et il ne répète jamais ce qu'on lui a donné à écrire.
             assert!(!refusal.contains("jamais-transmis"));
         }
+    }
+
+    const TOKEN: &str = "jeton-de-test-suffisamment-long-pour-etre-realiste";
+
+    /// Un vrai démon HTTP sur un store jetable, avec un compte qui peut mettre en file, et le lien
+    /// qu'une coquille distante aurait vers lui. Le serveur d'envoi n'existe pas : rien ne part.
+    fn daemon(root: &camino::Utf8Path) -> (Link, i64, maild::api::http::Handle) {
+        let account = {
+            let store = mailcore::Store::open(root).unwrap();
+            let server = |host: &str, port| mailcore::Server {
+                host: host.to_owned(),
+                port,
+                username: "marie@exemple.invalid".to_owned(),
+                auth: mailcore::AuthKind::Password,
+                security: mailcore::Security::StartTls,
+            };
+            let writer = store.writer().unwrap();
+            let id = writer
+                .upsert_imap_account("marie", &server("imap.exemple.invalid", 143))
+                .unwrap();
+            writer
+                .set_submission(id, Some(&server("smtp.exemple.invalid", 587)))
+                .unwrap();
+            writer.commit().unwrap();
+            id.0
+        };
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let service =
+            maild::Service::open(root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let handle = maild::api::http::Handle::new();
+        let stopping = handle.clone();
+        let config = maild::config::Config {
+            store: root.to_owned(),
+            listen: maild::config::Listen::Tcp(address),
+            token: Some(TOKEN.to_owned()),
+            tls_cert: None,
+            tls_key: None,
+            allow_plaintext: false,
+            profiles: Vec::new(),
+            ui_dir: None,
+        };
+        std::thread::spawn(move || {
+            let mcp = maild::api::http::mcp(&service);
+            let served =
+                maild::api::http::serve(mcp, service.api.clone(), address, &config, handle);
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(served)
+                .unwrap();
+            service.stop();
+        });
+        for _ in 0..400 {
+            if std::net::TcpStream::connect(address).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let link = Link::Remote {
+            host: address.to_string(),
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        (link, account, stopping)
+    }
+
+    #[test]
+    fn a_file_dropped_on_a_remote_shell_leaves_with_its_message() {
+        // La chaîne entière, par les fonctions que la fenêtre appelle : le fichier est lu ici,
+        // déposé là-bas, désigné par son empreinte, et il est dans les octets de la file d'envoi.
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("store");
+        let (mut link, account, stopping) = daemon(&root);
+
+        let path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("relevé.bin");
+        let content: Vec<u8> = (0..300_000_u32).map(|it| (it * 7 % 253) as u8).collect();
+        std::fs::write(path.as_std_path(), &content).unwrap();
+
+        let reply = serve(&mut link, Request::Attach { path, window: 4 });
+        let Reply::Attached { window, attached } = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!((window, attached.size), (4, 300_000));
+        // Le nom, jamais le chemin.
+        assert_eq!(attached.filename, "relevé.bin");
+
+        let sent = serve(
+            &mut link,
+            Request::Send(Box::new(Compose {
+                account,
+                to: "paul@exemple.invalid".to_owned(),
+                subject: "avec sa pièce".to_owned(),
+                text: "voici".to_owned(),
+                attachments: vec![*attached],
+                ..Compose::default()
+            })),
+        );
+        assert!(matches!(sent, Reply::Queued(_)), "{sent:?}");
+
+        let store = mailcore::Store::open(&root).unwrap();
+        let queued = store.outbox().unwrap();
+        assert_eq!(queued.len(), 1);
+        let raw = store.blobs().read(queued[0].blob).unwrap();
+        let (name, bytes) = mailcore::attachment_bytes(&raw, 0).unwrap();
+        assert_eq!(name, "relevé.bin");
+        assert!(bytes == content, "la pièce a changé en route");
+
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn what_a_dead_service_could_not_take_comes_back_to_its_window() {
+        // Rien n'écoute. Le brouillon revient entier : sa fenêtre est déjà fermée.
+        let written = Compose {
+            text: "trois paragraphes".to_owned(),
+            window: 9,
+            ..Compose::default()
+        };
+        let reply = serve(&mut remote(), Request::SaveDraft(Box::new(written)));
+        let Reply::SaveFailed {
+            draft, transport, ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(
+            (draft.text.as_str(), draft.window),
+            ("trois paragraphes", 9)
+        );
+        assert!(transport);
+
+        // Une pièce qui échoue dit pour quelle fenêtre : sans ça, son bouton « Envoyer » resterait
+        // grisé pour toujours.
+        let part = Request::StagePart {
+            id: 1,
+            part: 0,
+            window: 9,
+        };
+        let reply = serve(&mut remote(), part);
+        assert!(
+            matches!(reply, Reply::AttachFailed { window: 9, .. }),
+            "{reply:?}"
+        );
     }
 
     #[test]

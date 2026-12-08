@@ -474,7 +474,7 @@ impl Shared {
 /// Le fil qui décide de la passe de fond et la lance.
 pub struct Vectoriser {
     shared: Arc<Shared>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Vectoriser {
@@ -589,7 +589,7 @@ impl Vectoriser {
         let Launch::Program(program) = launch else {
             return Self {
                 shared,
-                handle: None,
+                handle: Mutex::new(None),
             };
         };
 
@@ -609,7 +609,10 @@ impl Vectoriser {
             .spawn(move || run(&root, &program, &activity, &thread_shared, delay))
             .map_err(|error| tracing::error!(%error, "passe de fond des vecteurs non démarrée"))
             .ok();
-        Self { shared, handle }
+        Self {
+            shared,
+            handle: Mutex::new(handle),
+        }
     }
 
     /// Où en est la passe de fond.
@@ -669,9 +672,12 @@ impl Vectoriser {
     }
 
     /// Arrête le fil : tue l'enfant en cours, et attend le fil — borné, l'enfant étant mort.
-    pub fn stop(mut self) {
+    ///
+    /// Par `&self` : la passe est partagée avec l'API. Appelé deux fois, le second n'attend rien.
+    pub fn stop(&self) {
         self.halt();
-        if let Some(handle) = self.handle.take() {
+        let handle = self.handle.lock().ok().and_then(|mut it| it.take());
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }

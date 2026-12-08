@@ -904,14 +904,21 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+impl Engine {
+    /// Tue l'enfant de la recherche, s'il y en a un. Une recherche perdue se refait.
+    pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut inner) = self.inner.lock()
             && let Slot::Ready(running) = std::mem::replace(&mut inner.slot, Slot::Idle)
         {
             running.kill();
         }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

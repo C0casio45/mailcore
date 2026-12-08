@@ -21,6 +21,7 @@
 //! client qui la surveille voit un import extérieur, ce qu'aucun `broadcast` interne ne
 //! saurait faire.
 
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,27 @@ const MAX_WAIT_MS: u64 = 120_000;
 /// microsecondes. Le coût est négligeable et la latence perçue reste sous le seuil où un
 /// humain remarque un délai.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Combien de temps un dépôt peut ne rien apporter avant d'être abandonné.
+const DEPOSIT_STALL: Duration = Duration::from_secs(60);
+
+/// Pourquoi un dépôt n'a pas abouti.
+#[derive(Debug, thiserror::Error)]
+pub enum DepositError {
+    /// Tous les octets annoncés ne sont pas arrivés. Rien n'est rangé.
+    #[error("dépôt interrompu")]
+    Interrupted,
+    /// Le magasin n'a pas pu écrire. La cause est au journal, pas dans la réponse.
+    #[error("le store n'a pas pu ranger la pièce")]
+    Store,
+}
+
+impl DepositError {
+    fn store(source: impl std::fmt::Display) -> Self {
+        tracing::warn!(%source, "pièce déposée non rangée");
+        Self::Store
+    }
+}
 
 /// Le service JSON-RPC.
 #[derive(Clone)]
@@ -727,6 +749,75 @@ impl Api {
         })
         .await
     }
+    /// Range les octets qu'un client distant dépose, au fil de leur arrivée.
+    ///
+    /// `size` est la taille annoncée. **Un contenu incomplet n'existe pas** : le blob n'apparaît
+    /// qu'une fois tous ses octets reçus, donc un dépôt coupé ne laisse rien à joindre — voir
+    /// `mailcore::store::BlobSink`.
+    ///
+    /// **La boîte n'est verrouillée que le temps d'ouvrir le fichier temporaire**, jamais pendant
+    /// l'arrivée des octets : une liaison lente arrêterait sinon toutes les lectures.
+    ///
+    /// # Errors
+    ///
+    /// [`DepositError`].
+    pub async fn deposit(
+        &self,
+        size: u64,
+        mut body: axum::body::Body,
+    ) -> Result<mailapi::dto::Deposited, DepositError> {
+        // Quatre morceaux d'avance : le disque suit toujours le réseau, et s'il ne suit plus, c'est
+        // le client qui attend, pas la mémoire qui gonfle.
+        let (chunks, mut arriving) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
+        let mailbox = Arc::clone(&self.mailbox);
+        let writing = tokio::task::spawn_blocking(move || {
+            let mut sink = mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store()
+                .blobs()
+                .put_writer()
+                .map_err(DepositError::store)?;
+            let mut received = 0_u64;
+            while let Some(chunk) = arriving.blocking_recv() {
+                received = received.saturating_add(chunk.len() as u64);
+                sink.write_all(&chunk).map_err(DepositError::store)?;
+            }
+            if received != size {
+                return Err(DepositError::Interrupted);
+            }
+            let put = sink.finish().map_err(DepositError::store)?;
+            Ok(mailapi::dto::Deposited {
+                blob: put.hash.to_hex(),
+                size,
+            })
+        });
+
+        loop {
+            let next = std::future::poll_fn(|cx| {
+                axum::body::HttpBody::poll_frame(std::pin::Pin::new(&mut body), cx)
+            });
+            match tokio::time::timeout(DEPOSIT_STALL, next).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(chunk) = frame.into_data()
+                        && chunks.send(chunk).await.is_err()
+                    {
+                        // L'écriture s'est arrêtée : c'est elle qui sait pourquoi.
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Ok(Some(Err(_))) | Err(_) => break,
+            }
+        }
+        drop(chunks);
+
+        let deposited = writing.await.map_err(DepositError::store)??;
+        // La taille, et rien d'autre : ni nom — il n'est pas venu —, ni empreinte.
+        tracing::info!(size, "pièce jointe déposée par un client");
+        Ok(deposited)
+    }
+
     /// `drafts.list` : les brouillons, du plus récemment touché au plus ancien.
     async fn drafts_list(&self) -> Result<Value, Error> {
         self.read(|mailbox| {

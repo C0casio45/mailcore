@@ -148,6 +148,11 @@ impl Watchers {
         !self.stop.load(Ordering::Relaxed)
     }
 
+    /// Demande l'arrêt sans attendre les fils.
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     /// Demande l'arrêt et attend que les fils sortent.
     ///
     /// L'attente est bornée par [`TICK`] : un fil bloqué sur une lecture sort à la fin de sa
@@ -156,7 +161,7 @@ impl Watchers {
     /// Par `&self` : les veilleurs sont partagés avec l'API, qui les garde en vie — voir
     /// `Service`. Appelé deux fois, le second appel n'attend rien.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.halt();
         let handle = self
             .supervisor
             .lock()

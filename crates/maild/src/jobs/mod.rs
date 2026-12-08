@@ -44,9 +44,9 @@
 //! une commande d'import et offrir à quiconque détient le jeton la lecture de n'importe quel
 //! fichier de la machine du démon.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use mailcore::{Mailbox, Progress, Store};
@@ -387,6 +387,9 @@ pub struct Jobs {
     queue: mpsc::Sender<u64>,
     sources: Arc<Sources>,
     activity: Activity,
+    /// Vrai dès que l'arrêt est demandé. Lu et écrit **sous le verrou du registre** : un job mis
+    /// en file à côté de [`Jobs::close`] est soit annulé par elle, soit refusé — jamais oublié.
+    closed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -407,6 +410,9 @@ pub enum StartError {
     /// Le fil de travail est mort. Ne devrait pas arriver ; le dire plutôt que l'ignorer.
     #[error("le fil de travail des jobs est arrêté")]
     WorkerGone,
+    /// Le démon s'arrête : ce job serait coupé en route.
+    #[error("le démon s'arrête")]
+    Stopping,
 }
 
 impl Jobs {
@@ -435,6 +441,7 @@ impl Jobs {
             queue,
             sources: Arc::new(sources),
             activity: activity.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
         };
 
         // Le fil vit aussi longtemps que le démon. Il se termine quand le dernier `Sender`
@@ -498,6 +505,9 @@ impl Jobs {
 
         {
             let mut registry = self.lock();
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(StartError::Stopping);
+            }
             registry.push(entry);
             prune(&mut registry);
         }
@@ -592,6 +602,46 @@ impl Jobs {
             State::Done | State::Cancelled | State::Failed => {}
         }
         Some(entry.read())
+    }
+
+    /// Ferme la file : plus aucun job n'entre, ceux qui attendent sont annulés, et celui qui
+    /// tourne est prié de s'arrêter. N'attend rien — voir [`Jobs::settle`].
+    pub fn close(&self) {
+        let pending: Vec<u64> = {
+            let registry = self.lock();
+            self.closed.store(true, Ordering::Relaxed);
+            registry
+                .iter()
+                .filter(|entry| !entry.snapshot.state.is_final())
+                .map(|entry| entry.snapshot.id)
+                .collect()
+        };
+        for id in pending {
+            self.cancel(id);
+        }
+    }
+
+    /// Attend que plus aucun job ne tourne, au plus `patience`. Rend faux s'il en reste un.
+    ///
+    /// **Bornée, contrairement à l'attente du facteur** : un job coupé ne perd rien. Ses écritures
+    /// sont des transactions, et la moisson suivante reprend où il en était. Un serveur IMAP muet,
+    /// lui, retiendrait l'arrêt deux minutes.
+    #[must_use]
+    pub fn settle(&self, patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        loop {
+            let running = self
+                .lock()
+                .iter()
+                .any(|entry| entry.snapshot.state == State::Running);
+            if !running {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Le registre. Un verrou empoisonné vient d'une panique ailleurs ; l'état du registre
@@ -1231,6 +1281,38 @@ mod tests {
             matches!(snapshot.state, State::Cancelled | State::Done),
             "{snapshot:?}"
         );
+    }
+
+    #[test]
+    fn closing_stops_the_running_job_drops_the_waiting_one_and_refuses_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mailbox = Arc::new(Mutex::new(Mailbox::open(&root).unwrap()));
+        let jobs = Jobs::start(Arc::clone(&mailbox), root, Sources::default());
+
+        // Une indexation finit par remonter l'index de la boîte : tenir la boîte la fait durer
+        // autant que le test en a besoin, sans courir après un job qui finit vite.
+        let held = mailbox.lock().unwrap();
+        let running = jobs.enqueue(Kind::Index).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while jobs.get(running).unwrap().state != State::Running {
+            assert!(Instant::now() < deadline, "le job n'a pas démarré");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = jobs.enqueue(Kind::Contacts).unwrap();
+
+        jobs.close();
+        assert_eq!(jobs.get(waiting).unwrap().state, State::Cancelled);
+        assert!(matches!(
+            jobs.enqueue(Kind::Contacts),
+            Err(super::StartError::Stopping)
+        ));
+        // Le contrôle : l'attente voit bien le job qui tourne, et rend la main à son échéance.
+        assert!(!jobs.settle(Duration::from_millis(100)));
+
+        drop(held);
+        assert!(jobs.settle(Duration::from_secs(20)));
+        assert_eq!(jobs.get(running).unwrap().state, State::Cancelled);
     }
 
     #[test]

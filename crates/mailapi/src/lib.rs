@@ -70,3 +70,17 @@ pub use dispatch::{call, method};
 /// retiré, un type modifié, une sémantique déplacée. Ajouter un champ optionnel ou une
 /// méthode ne la change pas : un ancien client continue de fonctionner.
 pub const PROTOCOL: u32 = 1;
+
+/// Où un client distant dépose les octets d'une pièce jointe, avant de la désigner par son
+/// contenu dans `outbox.send` ou `drafts.save`.
+///
+/// **Hors du JSON-RPC, et c'est le point** : une pièce de 25 Mo y ferait 34 Mo de base64, tenus en
+/// mémoire des deux côtés. Ici, le corps de la requête **est** le fichier, et il coule de disque à
+/// disque. Ce qui traverse est un contenu, jamais un chemin : voir [`dto::Attached`].
+pub const ATTACHMENTS_PATH: &str = "/attachments";
+
+/// La plus grosse pièce acceptée, en octets.
+///
+/// 100 Mio : quatre fois ce que la plupart des fournisseurs laissent passer, donc jamais ce qui
+/// empêche un envoi. La borne est là pour qu'une seule requête ne remplisse pas le disque du démon.
+pub const MAX_ATTACHMENT: u64 = 100 * 1024 * 1024;

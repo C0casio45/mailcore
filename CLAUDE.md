@@ -108,7 +108,8 @@ au premier maillon qu'on remet en tampon : `Draft::write_to` → `BlobStore::put
 
 - **une pièce jointe est désignée par son contenu**, jamais par un chemin. Un chemin dans une
   demande de client donnerait la lecture de n'importe quel fichier à quiconque détient le jeton.
-  Mettre un fichier au magasin est une opération **locale** ;
+  Mettre un fichier au magasin est fait par **celui qui a le fichier** : en local, ou en déposant ses
+  octets (`POST /attachments`, depuis le 2026-12-08) ;
 - **`Stuffing` porte deux états entre deux écritures** — `at_line_start` et `pending_cr` — et
   chacun a besoin de son contrôle négatif. Vérifier qu'un point *est* doublé ne prouve rien :
   il faut aussi vérifier qu'un point de milieu de ligne ne l'est **pas** ;
@@ -446,6 +447,16 @@ puis y a lu les PDF. **Le corpus est donc au schéma 17, PDF lus**, et ses vecte
 - **les drapeaux `vectorised` sont communs à tous les fichiers de vecteurs.** Reposer à la main un
   fichier écrit avant les PDF passe tous les gardes avec 1 166 vecteurs faux. Seuls les fichiers
   `-pdf` se reposent.
+
+**Le démon distant tient toute la boîte — depuis le 2026-12-08**, et deux règles en sortent :
+
+- **une réponse du service revient à la fenêtre qui l'a demandée** (`mail-shell::drafting`). Elle
+  allait à la fenêtre *ouverte* : l'identifiant d'un brouillon rangé revenait au suivant, qui
+  l'écrasait — en local aussi —, et une pièce lente à arriver se serait jointe au message d'un autre
+  destinataire. Toute réponse qui modifie une fenêtre porte son numéro ;
+- **l'arrêt de `maild` passe par `Service::stop`**, déclenché par `SIGTERM`. L'arrêt ordonné existait,
+  écrit après `serve`, et rien ne faisait jamais rendre la main à `serve` : **un code de nettoyage se
+  teste en arrêtant le vrai processus**, pas en relisant l'ordre des lignes (`tests/arret.rs`).
 
 ## Règles absolues
 

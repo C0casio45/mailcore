@@ -1273,6 +1273,8 @@ absence de fuite**, c'est un trou dans la couverture. Cacher le trou serait pire
   la boîte** — la pièce d'un message reçu — depuis n'importe quel client, distant compris, sans
   ouvrir de champ de chemin. Le téléversement d'un fichier local depuis une machine distante
   reste à écrire.*
+
+  *Répondu en entier le 2026-12-08 : `POST /attachments`, voir `docs/ARCHITECTURE.md`.*
 - **Rien ne purge la pièce brute** après la mise en file. Elle devient orphelin et le
   diagnostic la compte, ce qui est honnête mais demande un geste.
 

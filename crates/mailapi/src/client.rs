@@ -40,6 +40,9 @@ pub const DEFAULT_PORT: u16 = 7847;
 /// et couper avant lui transformerait un abonnement qui marche en erreur périodique.
 const READ_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Combien de temps une écriture peut ne pas avancer pendant un dépôt.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Taille maximale d'une réponse acceptée.
 ///
 /// 64 Mio : bien au-delà d'un corps de message assaini, et assez bas pour qu'un démon en
@@ -77,8 +80,18 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// Le démon a refusé la requête.
-    #[error("le démon a répondu {0} — jeton absent ou invalide ?")]
+    #[error("{}", status_message(*.0))]
     Status(u16),
+
+    /// Le fichier dépasse [`crate::MAX_ATTACHMENT`]. Dit avant d'envoyer le premier octet.
+    #[error("ce fichier dépasse {} Mo, la limite du démon", crate::MAX_ATTACHMENT / 1_048_576)]
+    TooLarge,
+
+    /// Le fichier n'a plus la taille annoncée : quelqu'un l'écrit pendant qu'on l'envoie.
+    #[error(
+        "le fichier a changé pendant l'envoi : réessayer quand il n'est plus en cours d'écriture"
+    )]
+    Changed,
 
     /// La réponse n'est pas exploitable.
     #[error("réponse illisible du démon")]
@@ -87,6 +100,16 @@ pub enum Error {
     /// Le démon a rendu une erreur JSON-RPC.
     #[error("{}", .0.message)]
     Rpc(jsonrpc::Error),
+}
+
+/// Ce qu'un statut HTTP veut dire ici. Le jeton n'est accusé que quand c'est lui.
+fn status_message(status: u16) -> String {
+    match status {
+        401 => "le démon refuse le jeton : `mail daemon login` en dépose un autre".to_owned(),
+        404 | 405 => "le démon ne connaît pas cette demande : le mettre à jour".to_owned(),
+        413 => "la demande est trop grosse pour le démon".to_owned(),
+        other => format!("le démon a répondu {other}"),
+    }
 }
 
 /// Alias de commodité.
@@ -208,6 +231,68 @@ impl Client {
         params: Value,
     ) -> Result<T> {
         serde_json::from_value(self.call(method, params)?).map_err(|_| Error::Malformed)
+    }
+
+    /// Dépose les octets d'un fichier chez le démon, et rend de quoi les joindre.
+    ///
+    /// `size` est la taille annoncée. Rien n'est tenu en mémoire : le fichier coule vers la socket.
+    ///
+    /// **La connexion est consommée.** Un dépôt interrompu laisse un flux dont personne ne sait plus
+    /// où il en est ; la rendre inutilisable est plus sûr que de compter sur l'appelant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] et [`Error::Changed`] pour le fichier, les autres variantes pour le
+    /// transport.
+    pub fn deposit(mut self, source: &mut dyn Read, size: u64) -> Result<crate::dto::Deposited> {
+        if size > crate::MAX_ATTACHMENT {
+            return Err(Error::TooLarge);
+        }
+        // Un tunnel mort accepte des octets jusqu'à remplir son tampon, puis plus rien.
+        self.stream
+            .get_ref()
+            .set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: {size}\r\n\
+             Connection: close\r\n\r\n",
+            path = crate::ATTACHMENTS_PATH,
+            host = self.host,
+            token = self.token,
+        );
+
+        let sent = self.stream.get_mut().write_all(head.as_bytes());
+        let copied = sent.and_then(|()| {
+            let mut bounded = (&mut *source).take(size);
+            std::io::copy(&mut bounded, self.stream.get_mut())
+        });
+        match copied {
+            Ok(copied) if copied < size => return Err(Error::Changed),
+            Ok(_) => {}
+            // Le démon a pu refuser et fermer pendant qu'on écrivait : sa réponse dit pourquoi, et
+            // « connexion réinitialisée » ne le dirait pas.
+            Err(source) => {
+                return match self.read_response() {
+                    Ok((status, _)) if status != 200 => Err(Error::Status(status)),
+                    _ => Err(Error::Io(source)),
+                };
+            }
+        }
+        // Un octet de plus que prévu : ce qui est parti est un début de fichier.
+        if source.read(&mut [0])? > 0 {
+            return Err(Error::Changed);
+        }
+
+        let (status, payload) = self.read_response()?;
+        if status != 200 {
+            return Err(Error::Status(status));
+        }
+        let deposited: crate::dto::Deposited =
+            serde_json::from_str(&payload).map_err(|_| Error::Malformed)?;
+        if deposited.size != size {
+            return Err(Error::Malformed);
+        }
+        Ok(deposited)
     }
 
     /// Lit une réponse HTTP : statut et corps.

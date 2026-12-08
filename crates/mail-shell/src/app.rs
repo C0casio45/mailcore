@@ -291,7 +291,11 @@ pub struct Shell {
     /// reçoit deux. C'est le seul doublon de tout le chemin que la file d'envoi ne peut pas
     /// empêcher : elle garantit qu'un message part une fois, pas que l'utilisateur n'en a
     /// demandé qu'un.
-    sending: bool,
+    ///
+    /// Avec lui, les pièces en route et le numéro de chaque fenêtre : voir [`crate::drafting`].
+    flight: crate::drafting::InFlight,
+    /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
+    unsaved: Vec<Compose>,
     /// Les propositions de complétion affichées, et pour quel champ.
     ///
     /// ## Pourquoi le champ fait partie de l'état
@@ -538,7 +542,8 @@ impl Shell {
             accounts: Vec::new(),
             outbox: Vec::new(),
             compose: None,
-            sending: false,
+            flight: crate::drafting::InFlight::default(),
+            unsaved: Vec::new(),
             suggestions: Vec::new(),
             suggesting: None,
             suggest_token: 0,
@@ -943,14 +948,36 @@ impl Shell {
                 Reply::Jobs(jobs) => self.jobs = jobs,
                 Reply::SemanticStatus(said) => self.background = said.map(|said| *said),
                 Reply::Accounts(accounts) => self.accounts = accounts,
-                Reply::Attached(attached) => {
-                    // Le fichier est rangé : la fenêtre peut le joindre. Elle n'est peut-être
-                    // plus ouverte — l'utilisateur a pu la fermer entre le dépôt et la
-                    // réponse — et alors il n'y a rien à faire, sinon un blob orphelin que
-                    // `mail doctor` compte.
-                    if let Some(draft) = self.compose.as_mut() {
-                        draft.attachments.push(*attached);
+                Reply::Attached { window, attached } => {
+                    self.flight.attached(window);
+                    // **À la fenêtre qui l'a demandé, et à aucune autre.** Si elle est fermée, le
+                    // fichier n'est joint à rien, et c'est dit : un brouillon rangé sans sa pièce
+                    // ne doit pas passer pour complet. Reste un blob orphelin, que `mail doctor`
+                    // compte.
+                    match crate::drafting::addressed(&mut self.compose, window) {
+                        Some(draft) => draft.attachments.push(*attached),
+                        None => self.say(
+                            theme::Tone::Attention,
+                            format!(
+                                "« {} » est arrivé après la fermeture de son message : il n'y est \
+                                 pas joint.",
+                                attached.filename
+                            ),
+                        ),
                     }
+                }
+                Reply::AttachFailed {
+                    window,
+                    message,
+                    transport,
+                } => {
+                    self.flight.attached(window);
+                    if transport {
+                        self.offline = Some(message.clone());
+                    }
+                    // Dit même si le service est injoignable : le bandeau disparaît à son retour, et
+                    // la pièce, elle, manque toujours.
+                    self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
                 }
                 // Une écriture est passée. Le `Changed` de l'abonnement suivra et rechargera
                 // ce qu'il faut ; il n'y a rien à faire ici.
@@ -963,13 +990,48 @@ impl Shell {
                 }
                 Reply::Outbox(outbox) => self.outbox = outbox,
                 Reply::Drafts(drafts) => self.drafts = drafts,
-                Reply::Saved(id) => {
-                    // L'identifiant revient dans le brouillon ouvert, s'il l'est encore : sans
-                    // lui, l'enregistrement suivant créerait une deuxième ligne.
-                    if let Some(compose) = self.compose.as_mut() {
+                Reply::Saved { window, id } => {
+                    if self.flight.was_sent(window) {
+                        // Rangé pendant que l'envoi voyageait, et l'envoi est passé : le laisser
+                        // ferait réapparaître dans les brouillons un message qui est parti.
+                        if let Some(id) = id {
+                            self.worker.ask(Request::DeleteDraft { id });
+                        }
+                    } else if let Some(compose) =
+                        crate::drafting::addressed(&mut self.compose, window)
+                    {
+                        // L'identifiant revient dans **son** brouillon, s'il est encore ouvert :
+                        // sans lui, l'enregistrement suivant créerait une deuxième ligne. Donné à
+                        // une autre fenêtre, il lui ferait écraser celui-ci.
                         compose.draft = id;
                     }
                     self.worker.ask(Request::Drafts);
+                }
+                Reply::SaveFailed {
+                    draft,
+                    message,
+                    transport,
+                } => {
+                    if transport {
+                        self.offline = Some(message.clone());
+                        self.unsaved.push(*draft);
+                        self.say(
+                            theme::Tone::Failed,
+                            "Brouillon gardé ici en attendant le service : ne fermez pas mailcore.",
+                        );
+                    } else {
+                        // Un refus ne se répare pas en réessayant : la fenêtre revient, si la place
+                        // est libre.
+                        if self.compose.is_none() {
+                            self.compose = Some(*draft);
+                        } else {
+                            self.unsaved.push(*draft);
+                        }
+                        self.say(
+                            theme::Tone::Failed,
+                            format!("Brouillon non enregistré — {message}"),
+                        );
+                    }
                 }
                 Reply::Signature { account, found } => {
                     // La réponse d'un enregistrement passe par ici aussi : l'éditeur se ferme
@@ -990,15 +1052,21 @@ impl Shell {
                     // faux tant que le facteur n'a pas eu la réponse du serveur, et c'est
                     // exactement la confusion que le critère 2 cherche à éviter chez
                     // l'utilisateur autant que dans le code.
-                    self.sending = false;
+                    let sent = self.flight.sent();
+                    let window = sent.map(|(window, _)| window);
+                    // Seule la fenêtre **de ce message** se ferme : on a pu en ouvrir une autre
+                    // pendant qu'il voyageait.
+                    let closed = self.compose.take_if(|it| Some(it.window) == window);
                     // Le brouillon de ce message n'a plus de raison d'être : il est en file, et
                     // le laisser ferait réapparaître dans les brouillons un message qui est
                     // parti. Supprimé **après** la mise en file et jamais avant : si l'envoi
                     // avait été refusé, c'est le brouillon qui aurait sauvé la frappe.
-                    if let Some(id) = self.compose.as_ref().and_then(|it| it.draft) {
+                    let draft = closed
+                        .and_then(|it| it.draft)
+                        .or(sent.and_then(|(_, draft)| draft));
+                    if let Some(id) = draft {
                         self.worker.ask(Request::DeleteDraft { id });
                     }
-                    self.compose = None;
                     // **Le délai vient du service, jamais d'une constante d'ici.** Écrire
                     // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
                     // maintien change, et un client distant peut parler à un démon d'une autre
@@ -1097,6 +1165,11 @@ impl Shell {
                 }
                 Reply::Online => {
                     self.offline = None;
+                    // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
+                    for draft in std::mem::take(&mut self.unsaved) {
+                        self.worker.ask(Request::SaveDraft(Box::new(draft)));
+                    }
+                    self.worker.ask(Request::Outbox);
                 }
                 Reply::Failed {
                     what,
@@ -1158,7 +1231,19 @@ impl Shell {
                         // n'est pas en file — une adresse mal écrite, un compte sans serveur
                         // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
                         // punir d'une faute de frappe.
-                        self.sending = false;
+                        self.flight.refused();
+                        // **Une coupure n'est pas un refus** : le service a pu mettre le message en
+                        // file et ne pas pouvoir le dire. « Renvoyez » ferait un doublon chez le
+                        // destinataire ; la file, elle, sait.
+                        if transport {
+                            self.say(
+                                theme::Tone::Failed,
+                                "Le service s'est coupé pendant « Envoyer » : ce message est \
+                                 peut-être déjà en file. Regardez « File d'envoi » avant de le \
+                                 renvoyer.",
+                            );
+                            self.worker.ask(Request::Outbox);
+                        }
                     }
                     // **Une panne de transport n'entre pas dans la barre d'état** : le bandeau
                     // « Service injoignable » la dit déjà, et il disparaît au retour du service.
@@ -1690,6 +1775,7 @@ impl Shell {
                 sign: draft.sign,
                 attachments: draft.attachments,
                 draft: draft.id,
+                window: self.flight.open(),
             });
         }
         if let Some(id) = to_delete {
@@ -1730,6 +1816,7 @@ impl Shell {
         self.park_compose();
         self.compose = Some(Compose {
             account,
+            window: self.flight.open(),
             ..Compose::default()
         });
     }
@@ -1824,6 +1911,7 @@ impl Shell {
             text: quoted(message),
             in_reply_to: threading.in_reply_to,
             references: threading.references,
+            window: self.flight.open(),
             ..Compose::default()
         };
         self.park_compose();
@@ -1873,6 +1961,7 @@ impl Shell {
             account,
             subject,
             text: forwarded(message),
+            window: self.flight.open(),
             ..Compose::default()
         };
         if pieces > 0 {
@@ -1881,7 +1970,12 @@ impl Shell {
                 format!("Transfert : reprise de {pieces} pièce(s) jointe(s) en cours…"),
             );
             for part in 0..pieces {
-                self.worker.ask(Request::StagePart { id, part });
+                self.flight.attach(next.window);
+                self.worker.ask(Request::StagePart {
+                    id,
+                    part,
+                    window: next.window,
+                });
             }
         }
 
@@ -2220,6 +2314,8 @@ impl Shell {
             // qu'aucun autre brouillon ne l'utilise.
             draft.attachments.remove(index);
         }
+        // Un fichier déposé dans l'image même du clic : le bouton ne le savait pas encore en route.
+        let sending = pending.send && dropped.is_empty();
         for path in dropped {
             // Le rangement est un aller-retour par le fil du service : il lit le fichier et
             // le compresse, ce qui pour 25 Mo prend le temps qu'il prend. L'interface ne
@@ -2228,7 +2324,11 @@ impl Shell {
                 theme::Tone::Info,
                 format!("{} : rangement en cours…", path.as_str()),
             );
-            self.worker.ask(Request::Attach { path });
+            self.flight.attach(draft.window);
+            self.worker.ask(Request::Attach {
+                path,
+                window: draft.window,
+            });
         }
         if pending.edit_signature && self.editor.is_none() {
             self.editor = Some(crate::signature::Editor::new(
@@ -2236,8 +2336,8 @@ impl Shell {
                 self.signatures.get(&draft.account).cloned().flatten(),
             ));
         }
-        if pending.send {
-            self.sending = true;
+        if sending {
+            self.flight.send(draft.window, draft.draft);
             // **La coquille demande la signature, elle ne la compose pas.** Le brouillon porte
             // `sign`, et c'est le démon qui l'ajoute par `Draft::sign_with` — la même fonction
             // que `mail send --signature`. Une deuxième implémentation ici enverrait un jour à
@@ -2257,7 +2357,7 @@ impl Shell {
             //
             // Rien n'est attendu : la fenêtre se ferme tout de suite, et l'écriture arrive
             // par `Reply::Saved`. Règle 3 du `CLAUDE.md`.
-            if !pending.send {
+            if !sending {
                 self.worker.ask(Request::SaveDraft(Box::new(draft.clone())));
             }
             self.compose = None;
@@ -2524,7 +2624,10 @@ impl Shell {
 
         ui.separator();
         ui.horizontal(|ui| {
-            let ready = draft.is_sendable() && !self.sending;
+            // **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et
+            // personne ne le verrait avant le destinataire.
+            let awaited = self.flight.awaited(draft.window);
+            let ready = draft.is_sendable() && !self.flight.is_sending() && awaited == 0;
             if ui
                 .add_enabled(ready, primary(ui, "Envoyer", SEND_KEY))
                 .on_hover_text("Met le message dans la file d'envoi")
@@ -2533,9 +2636,14 @@ impl Shell {
             {
                 pending.send = true;
             }
-            if self.sending {
+            if self.flight.is_sending() {
                 ui.spinner();
                 ui.weak("Mise en file…");
+            } else if awaited > 0 {
+                ui.spinner();
+                ui.weak(format!(
+                    "{awaited} pièce(s) jointe(s) en route : l'envoi les attend."
+                ));
             } else if !draft.is_sendable() {
                 ui.weak("Au moins un destinataire.");
             } else {

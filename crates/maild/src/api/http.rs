@@ -49,12 +49,33 @@ const API_PATH: &str = "/api";
 
 /// Taille maximale d'une requête JSON-RPC acceptée sur `/api`.
 ///
-/// 64 Kio : la plus grosse requête légitime est une requête de recherche, qui tient dans une
-/// ligne. Le plafond existe pour qu'un client — ou quelqu'un qui a le jeton — ne puisse pas
-/// faire allouer un gigaoctet au démon avec un seul POST.
-const MAX_BODY: usize = 64 * 1024;
+/// 2 Mio : la plus grosse requête légitime est l'envoi d'une réponse qui cite un long message — le
+/// corps affiché va jusqu'à 256 Kio (`mailcore::query::MAX_BODY_TEXT`), la citation et
+/// l'échappement JSON le doublent au pire deux fois. Le plafond existe pour qu'un client — ou
+/// quelqu'un qui a le jeton — ne puisse pas faire allouer un gigaoctet au démon avec un seul POST.
+///
+/// **64 Kio jusqu'au 2026-12-08**, écrits quand la plus grosse requête était une recherche. L'envoi
+/// est venu après, et un client distant ne pouvait pas répondre à un long fil : le brouillon non
+/// plus ne s'enregistrait pas.
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
-/// Sert MCP et l'API JSON-RPC en HTTP, sur le même port et derrière le même jeton.
+/// Le serveur MCP d'un service : les mêmes cinq outils de lecture, sur la même boîte.
+#[must_use]
+pub fn mcp(service: &crate::Service) -> MailServer {
+    MailServer::from_shared(Arc::clone(&service.mailbox))
+}
+
+/// Ce qui demande l'arrêt du service HTTP, depuis un autre fil ou une autre tâche.
+pub type Handle = axum_server::Handle<SocketAddr>;
+
+/// Combien de temps une requête en cours garde sa connexion une fois l'arrêt demandé.
+///
+/// Deux secondes : assez pour répondre à un clic, et un `store.wait` — qui attend jusqu'à deux
+/// minutes par construction — ne retient pas l'arrêt. Son client se reconnecte.
+pub const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Sert MCP et l'API JSON-RPC en HTTP, sur le même port et derrière le même jeton, jusqu'à ce que
+/// `handle` demande l'arrêt.
 ///
 /// # Errors
 ///
@@ -64,6 +85,7 @@ pub async fn serve(
     api: Api,
     address: SocketAddr,
     config: &Config,
+    handle: Handle,
 ) -> Result<()> {
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -79,6 +101,7 @@ pub async fn serve(
     let protected = Router::new()
         .nest_service(MCP_PATH, service)
         .route(API_PATH, post(handle_api))
+        .route(mailapi::ATTACHMENTS_PATH, post(handle_deposit))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(api)
         // Posée en dernier, donc exécutée en premier : une requête non authentifiée
@@ -146,11 +169,13 @@ pub async fn serve(
             .with_context(|| format!("lecture du certificat {cert} et de la clé {key}"))?;
 
             axum_server::bind_rustls(address, tls)
+                .handle(handle)
                 .serve(app.into_make_service())
                 .await
                 .context("service HTTPS")
         }
         _ => axum_server::bind(address)
+            .handle(handle)
             .serve(app.into_make_service())
             .await
             .context("service HTTP"),
@@ -193,6 +218,35 @@ async fn cache_headers(request: axum::extract::Request, next: Next) -> Response 
             .insert(axum::http::header::CACHE_CONTROL, header);
     }
     response
+}
+
+/// Reçoit les octets d'une pièce jointe, et rend leur empreinte.
+///
+/// La taille annoncée est exigée : c'est elle qui permet de refuser avant le premier octet, et de
+/// reconnaître un dépôt coupé. Le corps n'est jamais assemblé en mémoire, donc `MAX_BODY` ne s'y
+/// applique pas ; [`mailapi::MAX_ATTACHMENT`] si.
+async fn handle_deposit(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    use crate::api::jsonrpc::DepositError;
+
+    let announced = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let Some(size) = announced else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    if size > mailapi::MAX_ATTACHMENT {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    match api.deposit(size, body).await {
+        Ok(deposited) => axum::Json(deposited).into_response(),
+        Err(DepositError::Interrupted) => StatusCode::BAD_REQUEST.into_response(),
+        Err(DepositError::Store) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Sert un message JSON-RPC posté sur `/api`.

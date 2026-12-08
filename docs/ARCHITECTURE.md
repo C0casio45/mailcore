@@ -258,11 +258,24 @@ authentification que sur une interface qu'il est seul à pouvoir atteindre.**
 | stdio | permissions du système de fichiers | sans objet |
 | TCP | jeton porteur, obligatoire | TLS, obligatoire hors bouclage |
 
-En TCP, les deux protocoles cohabitent sur le même port — `/mcp` et `/api` — derrière la
-**même** couche de jeton. Un seul port ouvert est un seul port à protéger, et une seule
+En TCP, les deux protocoles cohabitent sur le même port — `/mcp` et `/api`, plus `/attachments`
+pour les octets d'un fichier à joindre — derrière la **même** couche de jeton. Un seul port ouvert est un seul port à protéger, et une seule
 surface d'authentification est une surface qui ne peut pas divergrer. En stdio il faut
 choisir (`maild stdio --protocol mcp|api`) : il n'y a qu'un flux d'entrée, et rien dans un
 message ne dirait auquel des deux protocoles il appartient.
+
+**Un client distant joint un fichier en déposant ses octets — depuis le 2026-12-08.**
+`POST /attachments` reçoit le contenu au fil de l'eau, jusqu'à 100 Mio, et rend son empreinte ; l'envoi
+désigne ensuite la pièce par cette empreinte, comme toujours. Aucun chemin ne traverse, un dépôt coupé
+ne range rien, et la boîte n'est pas verrouillée pendant que les octets arrivent. Côté coquille, un
+message n'est pas envoyable tant qu'une de ses pièces voyage, et une pièce ne rejoint que la fenêtre
+qui l'a demandée (`mail-shell::drafting`).
+
+**`maild` s'arrête sur `SIGTERM` ou `Ctrl-C` — depuis le même jour** (`Service::stop`). Il cesse de
+servir, annule le job en cours, ferme ses veilles `IDLE`, et attend la fin d'un envoi en cours : le
+couper laisserait un message dont personne ne sait s'il est parti. Un superviseur doit donc lui
+laisser cinq minutes ; sans envoi, l'arrêt prend quelques secondes. Un second signal arrête tout de
+suite.
 
 **Le choix décide aussi de qui écrit — depuis le 2026-10-30.** Un store a un écrivain :
 l'application (le démon embarqué de la coquille), ou un démon complet, `maild http` ou

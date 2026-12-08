@@ -382,16 +382,74 @@ fn serve(requested: Requested, launch: maild::vectors::Launch) -> Result<()> {
         // `serve_mcp_reader`, et cette combinaison-là n'a plus de chemin.
         Listen::Local => runtime.block_on(api::stdio::serve_api(client_api)),
         Listen::Tcp(address) => {
-            let server = MailServer::from_shared(std::sync::Arc::clone(&service.mailbox));
-            runtime.block_on(api::http::serve(server, client_api, address, &config))
+            let server = api::http::mcp(&service);
+            runtime.block_on(async {
+                // **Avant la socket** : un signal arrivé entre les deux tuerait le processus.
+                let mut signals = Signals::listen().context("écoute des signaux d'arrêt")?;
+                let handle = api::http::Handle::new();
+                let stopping = handle.clone();
+                tokio::spawn(async move {
+                    signals.next().await;
+                    tracing::info!("arrêt demandé : un envoi en cours ira au bout");
+                    stopping.graceful_shutdown(Some(api::http::CLOSING));
+                    // Le second est pour un humain devant un terminal, que l'attente d'un serveur
+                    // muet retiendrait. Un superviseur, lui, a son propre délai.
+                    signals.next().await;
+                    tracing::warn!("second signal : arrêt immédiat");
+                    std::process::exit(1);
+                });
+                api::http::serve(server, client_api, address, &config, handle).await
+            })
         }
     };
 
-    // **Les veilleurs sont arrêtés avant de rendre la main**, et pas laissés à la fin du
-    // processus. Un fil tué au milieu d'un `IDLE` laisse la connexion se faire réinitialiser :
-    // le serveur d'en face le compte comme une déconnexion sale, et certains fournisseurs
-    // limitent un compte qui en accumule. Attendre les tranches coûte au pire quelques
-    // secondes, une fois, à l'arrêt.
-    service.watchers.stop();
+    // **Tout est arrêté avant de rendre la main**, et pas laissé à la fin du processus. Un fil tué
+    // au milieu d'un `IDLE` laisse la connexion se faire réinitialiser : le serveur d'en face le
+    // compte comme une déconnexion sale, et certains fournisseurs limitent un compte qui en
+    // accumule. Un envoi tué en route, lui, devient douteux. Voir `Service::stop`.
+    service.stop();
+    tracing::info!("démon arrêté");
     served
+}
+
+/// Les signaux qui demandent l'arrêt : `SIGTERM` — un superviseur, `docker stop` — et `Ctrl-C`.
+///
+/// Jusqu'au 2026-12-08, `maild` n'en écoutait aucun : `serve` ne rendait jamais la main, et l'arrêt
+/// ordonné qui la suit n'était atteint par aucun démon en service.
+struct Signals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+}
+
+impl Signals {
+    #[cfg(unix)]
+    fn listen() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    /// Attend le prochain.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+        #[cfg(windows)]
+        self.interrupt.recv().await;
+    }
 }

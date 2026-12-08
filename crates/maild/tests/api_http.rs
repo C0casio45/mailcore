@@ -799,3 +799,127 @@ fn a_notification_gets_no_content_rather_than_an_empty_body() {
     );
     assert_eq!(response.status, 204);
 }
+
+/// Envoie des octets bruts sur le chemin des dépôts, en annonçant la taille qu'on veut, et rend le
+/// statut — zéro si le démon n'a rien répondu.
+fn deposit(address: SocketAddr, token: Option<&str>, announced: u64, bytes: &[u8]) -> HttpResponse {
+    let mut stream = TcpStream::connect(address).expect("connexion au démon");
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        stream,
+        "POST {} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Length: {announced}\r\n\
+         Connection: close\r\n\r\n",
+        mailapi::ATTACHMENTS_PATH
+    )
+    .expect("en-têtes");
+    let _ = stream.write_all(bytes);
+    // Un dépôt plus court qu'annoncé est coupé, pas seulement lent. Un dépôt complet garde sa
+    // connexion : `hyper` prend une demi-fermeture pour un départ, et ne répondrait pas.
+    if (bytes.len() as u64) < announced && !bytes.is_empty() {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    HttpResponse {
+        status: raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0),
+        body: raw
+            .split_once("\r\n\r\n")
+            .map_or(String::new(), |(_, body)| body.to_owned()),
+    }
+}
+
+/// Les fichiers sous un répertoire du store.
+fn files(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|it| {
+                if it.path().is_dir() {
+                    files(&it.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    })
+}
+
+#[test]
+fn a_deposited_file_is_stored_byte_for_byte_and_only_with_the_token() {
+    let (dir, address, token, _daemon) = daemon();
+    let before = files(&dir.path().join("blobs"));
+    // Plus gros que le plafond de `/api`, et pas compressible en une ligne.
+    let content: Vec<u8> = (0..3_000_000_u32).map(|it| (it * 31 % 251) as u8).collect();
+
+    let refused = deposit(address, None, content.len() as u64, &content);
+    assert!(
+        refused.status == 401 || refused.status == 0,
+        "{}",
+        refused.status
+    );
+    assert_eq!(files(&dir.path().join("blobs")), before, "rangé sans jeton");
+
+    let accepted = deposit(address, Some(&token), content.len() as u64, &content);
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    let said: mailapi::dto::Deposited = serde_json::from_str(&accepted.body).unwrap();
+    assert_eq!(said.size, content.len() as u64);
+
+    let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+    let store = Store::open(root).unwrap();
+    let hash = mailcore::BlobHash::from_hex(&said.blob).unwrap();
+    assert!(
+        store.blobs().read(hash).unwrap() == content,
+        "contenu altéré"
+    );
+}
+
+#[test]
+fn a_cut_or_oversized_deposit_leaves_nothing_behind() {
+    let (dir, address, token, _daemon) = daemon();
+    let before = files(&dir.path().join("blobs"));
+
+    let cut = deposit(address, Some(&token), 200_000, &[7; 100_000]);
+    assert_ne!(cut.status, 200, "un fichier tronqué a été accepté");
+    let huge = deposit(address, Some(&token), mailapi::MAX_ATTACHMENT + 1, &[]);
+    assert_eq!(huge.status, 413);
+
+    // Le temporaire part avec l'écriture, qui finit juste après la réponse.
+    for _ in 0..100 {
+        if files(&dir.path().join("tmp")) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(files(&dir.path().join("tmp")), 0, "temporaire laissé");
+    assert_eq!(
+        files(&dir.path().join("blobs")),
+        before,
+        "blob tronqué rangé"
+    );
+}
+
+#[test]
+fn a_long_reply_fits_in_one_request() {
+    // Le plafond était de 64 Kio, sous la taille d'une réponse qui cite un long fil : un client
+    // distant ne pouvait ni l'envoyer ni l'enregistrer en brouillon.
+    let (_dir, address, token, _daemon) = daemon();
+    let draft = serde_json::json!({
+        "account": 1, "to": "", "cc": "", "bcc": "", "subject": "long",
+        "body": "> une ligne citée\n".repeat(20_000), "references": [], "sign": false,
+        "attachments": [],
+    });
+    let saved = post(
+        address,
+        "/api",
+        Some(&token),
+        &rpc("drafts.save", &draft.to_string()),
+    );
+    assert_eq!(saved.status, 200);
+    let saved: serde_json::Value = serde_json::from_str(&saved.body).expect("réponse");
+    assert!(saved["result"]["id"].is_i64(), "{}", saved["error"]);
+}

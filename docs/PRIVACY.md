@@ -280,6 +280,10 @@ Ce que ça ajoute comme obligations :
 - **Fail closed.** Un démon configuré pour écouter sur une interface non locale sans
   jeton **refuse de démarrer**. Pas d'avertissement dans un journal que personne ne
   lit : une mauvaise configuration doit empêcher le service de tourner.
+- **Joindre un fichier envoie ses octets au démon, et rien d'autre de la machine.** Ni son chemin, ni
+  son nom avant l'envoi du message. Le dépôt n'a lieu que sur un geste — déposer le fichier sur la
+  fenêtre —, il suit le même tunnel et le même jeton que le reste, et une pièce retirée du brouillon
+  reste chez le démon, orpheline : `mail doctor` la compte.
 - **Le cache de lecture du client est une donnée sensible.** Il contient des sujets, des
   expéditeurs et des dates, donc les métadonnées de toute la boîte. Il vit dans le
   répertoire de données de l'utilisateur, jamais dans un emplacement partagé ou

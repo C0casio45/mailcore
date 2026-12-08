@@ -56,13 +56,13 @@ pub struct Postman {
     stop: Arc<AtomicBool>,
     /// Ce sur quoi le fil dort. Le booléen est le réveil demandé.
     wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Postman {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Postman")
-            .field("en_vie", &self.handle.is_some())
+            .field("en_vie", &self.handle.lock().is_ok_and(|it| it.is_some()))
             .finish()
     }
 }
@@ -93,7 +93,11 @@ impl Postman {
                 None
             }
         };
-        Self { stop, wake, handle }
+        Self {
+            stop,
+            wake,
+            handle: Mutex::new(handle),
+        }
     }
 
     /// Réveille le facteur tout de suite.
@@ -114,22 +118,30 @@ impl Postman {
     /// **Peut attendre la fin d'une remise en cours**, et c'est voulu : couper au milieu d'un
     /// transfert laisserait un message douteux pour rien. Le pire cas est le délai de lecture
     /// SMTP, cinq minutes, sur un serveur qui ne répond plus après le point final.
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.nudge();
-        if let Some(handle) = self.handle.take() {
+    ///
+    /// Par `&self` : le facteur est partagé avec l'API. Appelé deux fois, le second appel n'attend
+    /// rien.
+    pub fn stop(&self) {
+        self.halt();
+        let handle = self.handle.lock().ok().and_then(|mut it| it.take());
+        if let Some(handle) = handle {
             // Un facteur qui a paniqué ne doit pas empêcher le démon de s'arrêter.
             drop(handle.join());
         }
         tracing::info!("facteur arrêté");
+    }
+
+    /// Demande l'arrêt sans attendre : aucun message de plus ne part après celui en cours.
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.nudge();
     }
 }
 
 impl Drop for Postman {
     /// Le drapeau est posé même si personne n'a appelé [`Postman::stop`].
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.nudge();
+        self.halt();
     }
 }
 

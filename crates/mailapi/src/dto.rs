@@ -799,7 +799,8 @@ impl Suggestion {
 /// veut. C'est la même raison qui fait que `jobs.start` prend un rang et jamais un chemin.
 ///
 /// Avec un hachage, un client ne peut référencer que du contenu **déjà** dans le magasin de
-/// blobs. Y mettre un fichier est une opération locale, faite par celui qui a le fichier.
+/// blobs. Y mettre un fichier est fait par celui qui a le fichier : sur la machine du store, ou en
+/// en déposant les octets — voir [`crate::ATTACHMENTS_PATH`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attached {
     /// Le nom montré au destinataire.
@@ -807,6 +808,15 @@ pub struct Attached {
     /// Le contenu, en hexadécimal — 64 caractères.
     pub blob: String,
     /// La taille du contenu brut, en octets. Le base64 en fera un tiers de plus.
+    pub size: u64,
+}
+
+/// Ce que le démon rend d'une pièce déposée. Le nom n'y est pas : il ne voyage qu'avec l'envoi.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Deposited {
+    /// Le contenu, en hexadécimal — 64 caractères.
+    pub blob: String,
+    /// La taille reçue, en octets.
     pub size: u64,
 }
 

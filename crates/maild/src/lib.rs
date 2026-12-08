@@ -58,6 +58,7 @@ pub mod vectors;
 pub mod watch;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use camino::Utf8Path;
@@ -94,7 +95,37 @@ pub struct Service {
     pub semantic: Arc<semantic::Engine>,
 }
 
+/// Combien de temps l'arrêt attend le job en cours — voir [`jobs::Jobs::settle`].
+///
+/// Vingt secondes : une moisson regarde l'annulation entre deux lots, et une indexation finit sa
+/// fusion. Au-delà, c'est un serveur qui ne répond plus, et couper ne perd rien.
+const JOB_PATIENCE: Duration = Duration::from_secs(20);
+
 impl Service {
+    /// Arrête tout, dans l'ordre, et attend.
+    ///
+    /// **Tout est prévenu avant que quoi que ce soit ne soit attendu** : l'arrêt dure le plus long
+    /// des délais, pas leur somme, et rien ne démarre pendant qu'on attend le reste.
+    ///
+    /// Le facteur est attendu en dernier et **sans borne de notre part** : un message coupé pendant
+    /// son transfert devient douteux, et demande à l'utilisateur une décision que personne ne
+    /// voulait (critère 2 de `docs/PHASE-3.md`). La borne est chez qui arrête le processus.
+    ///
+    /// Appelé deux fois, le second appel n'attend rien.
+    pub fn stop(&self) {
+        self.jobs.close();
+        self.watchers.halt();
+        self.postman.halt();
+        self.semantic.stop();
+
+        self.vectoriser.stop();
+        if !self.jobs.settle(JOB_PATIENCE) {
+            tracing::warn!("un job tourne encore : il est coupé, et reprendra au démarrage");
+        }
+        self.watchers.stop();
+        self.postman.stop();
+    }
+
     /// Ouvre un store et monte le service autour.
     ///
     /// `profiles` sont les profils qu'un client aura le droit de faire importer. Vide veut dire
@@ -206,5 +237,26 @@ mod tests {
             api.vectors_status().is_some(),
             "la passe de fond est morte avec le service"
         );
+    }
+
+    #[test]
+    fn a_stopped_service_starts_nothing_more_and_stops_twice_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let service = Service::open(root, Vec::new(), crate::vectors::Launch::disabled()).unwrap();
+        // Le témoin : avant l'arrêt, un job entre bien en file.
+        service.jobs.enqueue(crate::jobs::Kind::Contacts).unwrap();
+
+        service.stop();
+        assert!(!service.watchers.running());
+        assert!(format!("{:?}", service.postman).contains("en_vie: false"));
+        assert!(matches!(
+            service.jobs.enqueue(crate::jobs::Kind::Contacts),
+            Err(crate::jobs::StartError::Stopping)
+        ));
+
+        let again = std::time::Instant::now();
+        service.stop();
+        assert!(again.elapsed() < std::time::Duration::from_secs(1));
     }
 }

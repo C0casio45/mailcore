@@ -54,6 +54,7 @@
 mod app;
 mod cache;
 mod clock;
+mod drafting;
 mod failure;
 mod gesture;
 mod journal;
