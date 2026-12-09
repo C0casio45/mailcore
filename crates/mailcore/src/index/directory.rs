@@ -36,8 +36,17 @@
 //! bornée — [`WAITS`], huit essais et 635 ms d'attente en tout —, puis l'erreur remonte comme
 //! avant.
 //!
-//! Tout le reste est délégué tel quel à [`MmapDirectory`], **verrou compris**, et ce n'est pas un
-//! détail : le verrou de [`MmapDirectory`] laisse ses fichiers `.tantivy-writer.lock` et
+//! ## Le verrou de l'écrivain se réessaie aussi — depuis le 2026-12-08
+//!
+//! Sous Linux, un verrou appartient au fichier ouvert, et un programme lancé par **un autre fil** en
+//! hérite une copie jusqu'à ce qu'il ait démarré. Un écrivain lâché puis rouvert aussitôt — ce que fait
+//! une reconstruction — trouvait donc parfois son propre verrou encore pris. La CI l'a vu une fois ;
+//! avec quatre fils qui lancent des programmes, c'était 8 reconstructions sur 529, et aucune sur 613
+//! sans eux. Le démon en lance : la recherche, les vecteurs, les PDF. Un vrai second écrivain est
+//! toujours refusé, 635 ms plus tard.
+//!
+//! Tout le reste est délégué tel quel à [`MmapDirectory`], **nature du verrou comprise**, et ce n'est
+//! pas un détail : le verrou de [`MmapDirectory`] laisse ses fichiers `.tantivy-writer.lock` et
 //! `.tantivy-meta.lock` sur le disque, et le verrou par défaut du trait prend un fichier présent
 //! pour un verrou tenu. Sans cette délégation, tout store dont l'index a déjà servi refuserait
 //! chaque écrivain et ferait attendre chaque lecteur dix secondes — un test le vérifie.
@@ -281,7 +290,9 @@ impl Directory for Patient {
     }
 
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
-        self.inner.acquire_lock(lock)
+        // Un verrou bloquant attend déjà de lui-même.
+        let passing = |error: &LockError| !lock.is_blocking && matches!(error, LockError::LockBusy);
+        patiently(&WAITS, || self.inner.acquire_lock(lock), passing)
     }
 
     fn watch(&self, callback: WatchCallback) -> tantivy::Result<WatchHandle> {
@@ -551,6 +562,35 @@ mod tests {
         drop(held);
         // Et relâché, il est libre.
         drop(tantivy.acquire_lock(&at_once).unwrap());
+    }
+
+    /// Un verrou qui se libère pendant l'attente est pris ; un verrou tenu est refusé.
+    #[test]
+    fn the_writer_waits_for_a_lock_about_to_be_released_and_not_for_another_writer() {
+        use tantivy::directory::error::LockError;
+        use tantivy::directory::{Directory, INDEX_WRITER_LOCK, MmapDirectory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tantivy = MmapDirectory::open(dir.path()).unwrap();
+        let patient = super::Patient::open(dir.path()).unwrap();
+
+        let held = tantivy.acquire_lock(&INDEX_WRITER_LOCK).unwrap();
+        // Le témoin : tantivy seul n'attend pas.
+        assert!(matches!(
+            tantivy.acquire_lock(&INDEX_WRITER_LOCK),
+            Err(LockError::LockBusy)
+        ));
+        assert!(matches!(
+            patient.acquire_lock(&INDEX_WRITER_LOCK),
+            Err(LockError::LockBusy)
+        ));
+
+        let releasing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+        drop(patient.acquire_lock(&INDEX_WRITER_LOCK).unwrap());
+        releasing.join().unwrap();
     }
 
     /// Le cas trouvé en relecture : un verrou qu'on ne peut pas écrire — store protégé en écriture.
