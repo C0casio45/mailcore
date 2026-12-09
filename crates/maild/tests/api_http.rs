@@ -25,18 +25,32 @@ struct HttpResponse {
 
 /// Poste un corps sur un chemin, avec ou sans jeton.
 fn post(address: SocketAddr, path: &str, token: Option<&str>, body: &str) -> HttpResponse {
-    let mut stream = TcpStream::connect(address).expect("connexion au démon");
+    try_post(address, path, token, body, None).expect("échange avec le démon")
+}
+
+/// Comme [`post`], mais une connexion refusée, coupée ou muette au-delà de `patience` est une
+/// erreur rendue, pas une panique ni une attente sans fin : c'est ce dont l'attente du démon
+/// a besoin.
+fn try_post(
+    address: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+    patience: Option<std::time::Duration>,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(patience)?;
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          {auth}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len()
     );
-    stream.write_all(request.as_bytes()).expect("envoi");
-    stream.flush().expect("vidage");
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("lecture");
+    stream.read_to_end(&mut raw)?;
     let raw = String::from_utf8_lossy(&raw).into_owned();
 
     let status = raw
@@ -56,7 +70,7 @@ fn post(address: SocketAddr, path: &str, token: Option<&str>, body: &str) -> Htt
                 .to_owned()
         });
 
-    HttpResponse { status, body }
+    Ok(HttpResponse { status, body })
 }
 
 /// Un appel JSON-RPC, tel qu'un client l'écrirait.
@@ -148,15 +162,6 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
     writer.commit().unwrap();
     drop(store);
 
-    // Un port libre choisi par le système, puis relâché : lier `:0` dans le démon lui-même
-    // ne nous dirait pas quel port il a obtenu. La fenêtre de course est théorique sur une
-    // machine de test, et l'alternative — un port en dur — casse dès deux exécutions
-    // simultanées.
-    let address = {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
-    };
-
     // Un front minimal, dans un sous-répertoire du store : si le serveur de fichiers servait
     // un cran trop haut, le test verrait `index.sqlite` sortir par HTTP.
     let ui_dir = root.join("ui");
@@ -170,45 +175,79 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
         std::fs::write(ui_dir.join("app.js").as_std_path(), "// js du front").unwrap();
     }
 
-    let token = "jeton-de-test-suffisamment-long-pour-etre-realiste";
-    let mut arguments: Vec<String> = vec![
-        "--store".to_owned(),
-        root.to_string(),
-        "http".to_owned(),
-        "--listen".to_owned(),
-        address.to_string(),
-    ];
-    if ui {
-        arguments.insert(2, "--ui-dir".to_owned());
-        arguments.insert(3, ui_dir.to_string());
-    }
-
-    // Enveloppé tout de suite : entre le `spawn` et le premier `?` il ne doit exister aucun
-    // chemin de code qui abandonne le processus.
-    let child = Daemon(
-        std::process::Command::new(env!("CARGO_BIN_EXE_maild"))
-            .args(&arguments)
-            .env("MAILCORE_TOKEN", token)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("démarrage de maild"),
-    );
-
-    // Attendre que la socket accepte, plutôt qu'un délai fixe qui serait soit trop court
-    // sur une machine chargée, soit du temps perdu à chaque exécution.
+    // ## Un port choisi, relâché, puis pris : un autre test peut le prendre avant
     //
-    // **Le budget est monté de 5 s à 20 s le 2026-09-09**, après un échec unique de
-    // `without_a_front_directory_nothing_is_served_at_the_root` pendant un `cargo test
-    // --workspace` : seize démons se lancent en parallèle, et l'un d'eux n'avait pas ouvert sa
-    // socket en cinq secondes. La suite repassait seule et en bloc, ce qui dit que c'est le
-    // budget et non le démon. Un test qui échoue une fois sur vingt selon la charge coûte plus
-    // cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais.
-    for _ in 0..400 {
-        if TcpStream::connect(address).is_ok() {
-            return (dir, address, token.to_owned(), child);
+    // Lier `:0` dans le démon lui-même ne nous dirait pas quel port il a obtenu, donc le port
+    // est demandé au système puis relâché. La fenêtre de course n'est **pas** théorique : les
+    // tests de ce fichier lancent leurs démons en parallèle, et le système peut redonner le
+    // même port à deux sondes. Vu le 2026-12-09 sur la CI Linux : un test a trouvé « son »
+    // port ouvert — c'était le démon d'un autre test, le sien n'avait pas pu s'y lier — puis
+    // s'est vu refuser la connexion quand l'autre test a fini.
+    //
+    // Le démon n'est donc tenu pour prêt que s'il répond **avec son propre jeton**, unique à
+    // chaque démarrage : celui d'un autre test le refuse. Et s'il meurt avant — le port était
+    // pris — on recommence sur un autre port.
+    static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..5 {
+        let address = {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let token = format!(
+            "jeton-de-test-{}-{}-suffisamment-long",
+            std::process::id(),
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut arguments: Vec<String> = vec![
+            "--store".to_owned(),
+            root.to_string(),
+            "http".to_owned(),
+            "--listen".to_owned(),
+            address.to_string(),
+        ];
+        if ui {
+            arguments.insert(2, "--ui-dir".to_owned());
+            arguments.insert(3, ui_dir.to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Enveloppé tout de suite : entre le `spawn` et le premier `?` il ne doit exister aucun
+        // chemin de code qui abandonne le processus.
+        let mut child = Daemon(
+            std::process::Command::new(env!("CARGO_BIN_EXE_maild"))
+                .args(&arguments)
+                .env("MAILCORE_TOKEN", &token)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("démarrage de maild"),
+        );
+
+        // Attendre que le démon réponde, plutôt qu'un délai fixe qui serait soit trop court
+        // sur une machine chargée, soit du temps perdu à chaque exécution.
+        //
+        // **Le budget est monté de 5 s à 20 s le 2026-09-09**, après un échec unique de
+        // `without_a_front_directory_nothing_is_served_at_the_root` pendant un `cargo test
+        // --workspace` : seize démons se lancent en parallèle, et l'un d'eux n'avait pas ouvert
+        // sa socket en cinq secondes. La suite repassait seule et en bloc, ce qui dit que c'est
+        // le budget et non le démon. Un test qui échoue une fois sur vingt selon la charge
+        // coûte plus cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais.
+        for _ in 0..400 {
+            if child.0.try_wait().ok().flatten().is_some() {
+                // Mort avant d'être prêt : le port était pris. Un autre.
+                break;
+            }
+            let hello = try_post(
+                address,
+                "/api",
+                Some(&token),
+                &rpc("server.hello", "null"),
+                Some(std::time::Duration::from_secs(2)),
+            );
+            if hello.is_ok_and(|it| it.status == 200) {
+                return (dir, address, token, child);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
     panic!("le démon n'a pas ouvert sa socket");
 }
