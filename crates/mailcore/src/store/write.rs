@@ -529,42 +529,36 @@ impl<'a> Writer<'a> {
     /// qu'il fallait aller relire les autres écritures de la même passe, pas seulement celle
     /// qui avait été signalée.
     ///
-    /// `IS NOT` et non `<>` : `refs.flags` est déclaré non nul, mais la sous-requête peut
-    /// rendre `NULL` si le dossier n'a aucune copie pour ce message — et `NULL <> x` vaut
-    /// `NULL`, donc faux, ce qui masquerait la mise à jour au lieu de la faire.
+    /// ## Un passage sur le dossier, pas un par référence
+    ///
+    /// La version d'avant calculait les drapeaux par une sous-requête **corrélée** : une par
+    /// référence. Celle qui lit `remote_uids.flags` ne trouvait pas d'index qui la couvre, et
+    /// SQLite prenait la clé primaire `(folder_id, uid)` — il relisait donc **tout le
+    /// dossier** pour chaque référence. Quadratique : mesuré le 2026-12-09 sur un dossier
+    /// Gmail réel de 24 712 messages, **35 s** de calcul après une seule arrivée, verrou
+    /// d'écriture tenu pendant tout ce temps. Le facteur, qui doit écrire `sending` avant
+    /// d'ouvrir l'enveloppe, attendait ses cinq secondes de `busy_timeout` puis renonçait :
+    /// « database is locked », et l'envoi repartait au tic suivant, une fois la moisson finie.
+    ///
+    /// La réduction se fait maintenant en **un** passage groupé sur les copies du dossier, et
+    /// la mise à jour joint ce résultat aux références : 44 ms sur le même dossier, pour les
+    /// mêmes valeurs. Le test `refreshing_flags_reads_each_copy_a_bounded_number_of_times`
+    /// compte le travail de SQLite, pas le temps : un retour au quadratique le fait tomber sur
+    /// n'importe quelle machine.
+    ///
+    /// La jointure ne garde que les références qui ont **au moins une copie** dans le dossier,
+    /// ce que faisait l'`EXISTS` de la version d'avant : une référence importée d'un mbox,
+    /// sans copie, garde ses drapeaux. Et `IS NOT` plutôt que `<>` reste une précaution : il
+    /// ne coûte rien, et un `NULL` futur ne masquerait pas une mise à jour.
     ///
     /// # Errors
     ///
     /// [`crate::Error::Sqlite`].
     pub fn refresh_ref_flags(&self, folder: FolderId) -> Result<usize> {
-        // `MAX(flags & bit)` vaut `bit` dès qu'une copie le porte : c'est le OU.
-        // `MIN(flags & bit)` ne vaut `bit` que si toutes le portent : c'est le ET.
-        // SQLite n'a pas d'agrégat bit à bit, donc on assemble par drapeau.
-        let mut terms = Vec::with_capacity(MessageFlags::ANY_COPY.len() + 1);
-        for flag in MessageFlags::ANY_COPY {
-            terms.push(format!("MAX(u.flags & {})", flag.bits()));
-        }
-        for flag in MessageFlags::ALL_COPIES {
-            terms.push(format!("MIN(u.flags & {})", flag.bits()));
-        }
-        let reduced = terms.join(" | ");
-
-        let sql = format!(
-            "UPDATE refs SET flags = (
-                 SELECT {reduced} FROM remote_uids u
-                 WHERE u.folder_id = refs.folder_id AND u.message_id = refs.message_id
-             )
-             WHERE refs.folder_id = ?1
-               AND EXISTS (
-                 SELECT 1 FROM remote_uids u
-                 WHERE u.folder_id = refs.folder_id AND u.message_id = refs.message_id
-               )
-               AND refs.flags IS NOT (
-                 SELECT {reduced} FROM remote_uids u
-                 WHERE u.folder_id = refs.folder_id AND u.message_id = refs.message_id
-               )"
-        );
-        Ok(self.tx.prepare_cached(&sql)?.execute(params![folder.0])?)
+        Ok(self
+            .tx
+            .prepare_cached(&refresh_ref_flags_sql())?
+            .execute(params![folder.0])?)
     }
 
     /// Marque un message qui ne porte aucun PDF à lire — la porte de la moisson, `SCHEMA_V17`.
@@ -730,6 +724,31 @@ impl Store {
     pub fn writer(&self) -> Result<Writer<'_>> {
         Ok(Writer::new(self.connection().unchecked_transaction()?))
     }
+}
+
+/// La requête de [`Writer::refresh_ref_flags`], à part pour que son test compte son travail.
+fn refresh_ref_flags_sql() -> String {
+    // `MAX(flags & bit)` vaut `bit` dès qu'une copie le porte : c'est le OU.
+    // `MIN(flags & bit)` ne vaut `bit` que si toutes le portent : c'est le ET.
+    // SQLite n'a pas d'agrégat bit à bit, donc on assemble par drapeau.
+    let mut terms = Vec::with_capacity(MessageFlags::ANY_COPY.len() + 1);
+    for flag in MessageFlags::ANY_COPY {
+        terms.push(format!("MAX(flags & {})", flag.bits()));
+    }
+    for flag in MessageFlags::ALL_COPIES {
+        terms.push(format!("MIN(flags & {})", flag.bits()));
+    }
+    let reduced = terms.join(" | ");
+    format!(
+        "UPDATE refs SET flags = copies.flags
+           FROM (SELECT message_id, {reduced} AS flags
+                   FROM remote_uids
+                  WHERE folder_id = ?1
+                  GROUP BY message_id) AS copies
+          WHERE refs.folder_id = ?1
+            AND refs.message_id = copies.message_id
+            AND refs.flags IS NOT copies.flags"
+    )
 }
 
 #[cfg(test)]
@@ -1528,6 +1547,121 @@ mod tests {
                 assert_eq!(sql, rust, "SQL et Rust divergent sur {left:?} + {right:?}");
             }
         }
+    }
+
+    #[test]
+    fn each_reference_takes_the_flags_of_its_own_copies_and_no_other_folder_moves() {
+        // Le test de parité n'a qu'un message par dossier : une jointure qui oublierait de
+        // rapprocher une référence de **ses** copies y passerait, puisque toutes les copies
+        // sont les siennes. Trois messages aux drapeaux différents, et un second dossier qu'un
+        // recalcul du premier ne doit pas toucher.
+        let (_dir, store) = store();
+        let (inbox, read) = imap_fixture(&store);
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_imap_account("Perso", &server()).unwrap();
+        let archive = writer
+            .upsert_folder(account, "Archives", FolderKind::Other)
+            .unwrap();
+        let (unread, _) = writer.insert_message(&message(b"non lu")).unwrap();
+        let (starred, _) = writer.insert_message(&message(b"suivi")).unwrap();
+        for (message, date) in [(unread, 1_700_000_001), (starred, 1_700_000_002)] {
+            writer
+                .insert_ref(message, inbox, date, MessageFlags::empty())
+                .unwrap();
+        }
+        writer
+            .insert_ref(read, archive, 1_700_000_000, MessageFlags::empty())
+            .unwrap();
+        writer
+            .record_copy(&copy(inbox, 1, read, MessageFlags::SEEN))
+            .unwrap();
+        writer
+            .record_copy(&copy(inbox, 2, unread, MessageFlags::empty()))
+            .unwrap();
+        writer
+            .record_copy(&copy(inbox, 3, starred, MessageFlags::FLAGGED))
+            .unwrap();
+        writer
+            .record_copy(&copy(inbox, 4, starred, MessageFlags::DELETED))
+            .unwrap();
+        // La copie d'archive dit « suivi » : elle ne doit rien prêter à la boîte de réception,
+        // et le recalcul de la boîte ne doit pas la lire pour sa référence d'archive.
+        writer
+            .record_copy(&copy(archive, 1, read, MessageFlags::FLAGGED))
+            .unwrap();
+
+        assert_eq!(
+            writer.refresh_ref_flags(inbox).unwrap(),
+            2,
+            "lu et suivi changent"
+        );
+        writer.commit().unwrap();
+
+        let flags_in = |folder| -> Vec<(MessageId, MessageFlags)> {
+            let mut rows: Vec<_> = store
+                .page(folder, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|it| (it.id, it.flags))
+                .collect();
+            rows.sort_by_key(|it| it.0.0);
+            rows
+        };
+        let mut expected = vec![
+            (read, MessageFlags::SEEN),
+            (unread, MessageFlags::empty()),
+            // `\Deleted` sur une seule des deux copies : le ET le retire, le OU garde le suivi.
+            (starred, MessageFlags::FLAGGED),
+        ];
+        expected.sort_by_key(|it| it.0.0);
+        assert_eq!(flags_in(inbox), expected);
+        assert_eq!(
+            flags_in(archive),
+            vec![(read, MessageFlags::empty())],
+            "un autre dossier a bougé"
+        );
+    }
+
+    #[test]
+    fn refreshing_flags_reads_each_copy_a_bounded_number_of_times() {
+        // **Le verrou de trente-cinq secondes.** La version d'avant relisait tout le dossier
+        // pour chaque référence : sur 24 712 messages, 35 s de verrou d'écriture après une
+        // seule arrivée, et un envoi refusé « database is locked » pendant ce temps.
+        //
+        // Ce test compte les pas de la machine virtuelle de SQLite plutôt que le temps : le
+        // compte ne dépend ni de la machine ni de sa charge. À 2 000 références, la version
+        // linéaire en fait quelques dizaines par copie ; la quadratique, des milliers.
+        const N: u32 = 2_000;
+        let (_dir, store) = store();
+        let (folder, _) = imap_fixture(&store);
+        let writer = store.writer().unwrap();
+        for uid in 1..=N {
+            let content = format!("Subject: {uid}\r\n\r\ncorps {uid}\r\n");
+            let (message, _) = writer.insert_message(&message(content.as_bytes())).unwrap();
+            writer
+                .insert_ref(message, folder, 1_600_000_000, MessageFlags::empty())
+                .unwrap();
+            writer
+                .record_copy(&copy(folder, uid, message, MessageFlags::SEEN))
+                .unwrap();
+        }
+
+        let mut statement = writer.tx.prepare(&refresh_ref_flags_sql()).unwrap();
+        let changed = statement.execute(params![folder.0]).unwrap();
+        let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+        drop(statement);
+        writer.commit().unwrap();
+
+        assert_eq!(
+            changed, N as usize,
+            "chaque référence prend le drapeau de sa copie"
+        );
+        let per_copy = u64::try_from(steps).unwrap() / u64::from(N);
+        assert!(
+            per_copy < 200,
+            "{per_copy} pas par copie ({steps} en tout) : la requête relit le dossier pour \
+             chaque référence"
+        );
     }
 
     #[test]
