@@ -25,12 +25,15 @@
 //! Le fil dort sur une variable de condition, pas sur un délai. [`Postman::nudge`] le réveille
 //! quand un client vient de mettre un message en file ; sans elle, un envoi attendrait le tic
 //! suivant, et une interface qui met cinq secondes à partir donne l'impression de n'avoir rien
-//! fait. Le tic reste, comme filet : il rattrape les messages reportés par un recul, et ceux
-//! qu'un autre processus — `mail send` — a mis en file sans pouvoir nous prévenir.
+//! fait. Un message **retenu** — les dix secondes de rétractation, un recul après un refus —
+//! réveille le fil à son heure ([`Store::next_due`]) : le `nudge` d'`outbox.send` arrive
+//! pendant la rétractation, trouve une file sans rien de remettable, et sans cette heure le
+//! fil se rendormait trente secondes. Le tic reste, comme filet : il rattrape ceux qu'un autre
+//! processus — `mail send` — a mis en file sans pouvoir nous prévenir.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use mailcore::{Account, Outgoing, Store};
@@ -42,8 +45,17 @@ use mailsmtp::submit::Submitter;
 ///
 /// Trente secondes. Assez court pour qu'un message reporté par le recul minimal — une minute —
 /// ne traîne pas, assez long pour qu'un démon au repos ne relise pas la file cent fois par
-/// minute pour rien. Le cas normal ne l'utilise pas : [`Postman::nudge`] réveille tout de suite.
+/// minute pour rien. Le cas normal ne l'utilise pas : [`Postman::nudge`] réveille tout de suite,
+/// et une ligne retenue réveille à son heure — voir [`pause`].
 const TICK: Duration = Duration::from_secs(30);
+
+/// De combien se réveiller **après** l'heure d'une ligne retenue.
+///
+/// [`Store::deliverable`] compare des secondes entières : une ligne due à `t` est remettable
+/// dès que l'horloge marque `t`, à la milliseconde zéro. Se réveiller pile dessus risquerait
+/// de lire encore `t - 1` ; vingt millisecondes de plus suffisent, une seconde de plus serait
+/// une seconde de retard sur chaque envoi.
+const AFTER_DUE: Duration = Duration::from_millis(20);
 
 /// Combien de messages remettre par passage.
 ///
@@ -165,7 +177,29 @@ fn run(root: &Utf8Path, stop: &AtomicBool, wake: &(Mutex<bool>, Condvar)) {
             // que d'attendre trente secondes entre deux messages d'un même lot.
             continue;
         }
-        sleep_unless_woken(stop, wake);
+        sleep_unless_woken(stop, wake, pause(&store, SystemTime::now()));
+    }
+}
+
+/// Combien dormir : jusqu'à la prochaine ligne retenue, le tic au plus.
+///
+/// Une ligne déjà due qui n'est pas partie ne compte pas — [`Store::next_due`] ne regarde que
+/// l'avenir — donc une ligne bloquée ne fait pas tourner la boucle à vide : elle attend le tic.
+fn pause(store: &Store, at: SystemTime) -> Duration {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
+    match store.next_due(now) {
+        Ok(Some(due)) => {
+            let due = Duration::from_secs(u64::try_from(due).unwrap_or(u64::MAX));
+            due.saturating_sub(since)
+                .saturating_add(AFTER_DUE)
+                .min(TICK)
+        }
+        Ok(None) => TICK,
+        Err(source) => {
+            tracing::warn!(%source, "file illisible : le facteur attend le tic");
+            TICK
+        }
     }
 }
 
@@ -342,25 +376,25 @@ fn unauthenticated(error: &mailauth::Error) -> &'static str {
     }
 }
 
-/// Dort jusqu'au tic, jusqu'à un réveil, ou jusqu'à l'arrêt.
+/// Dort `pause` au plus, jusqu'à un réveil, ou jusqu'à l'arrêt.
 ///
 /// Le booléen est **consommé** au réveil. Sans ça, un `nudge` posé pendant un passage ferait
 /// tourner la boucle en continu : le passage suivant trouverait le drapeau encore levé, ne
 /// dormirait pas, et recommencerait.
-fn sleep_unless_woken(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar)) {
+fn sleep_unless_woken(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar), pause: Duration) {
     let (posted, condvar) = wake;
     let Ok(mut held) = posted.lock() else {
         // Le mutex est empoisonné : un autre fil a paniqué en le tenant. Dormir sans lui plutôt
         // que de tourner à vide — la boucle continue de fonctionner, seulement sans réveil
         // immédiat.
-        std::thread::sleep(TICK);
+        std::thread::sleep(pause);
         return;
     };
     if *held {
         *held = false;
         return;
     }
-    let outcome = condvar.wait_timeout(held, TICK);
+    let outcome = condvar.wait_timeout(held, pause);
     if let Ok((mut held, _)) = outcome {
         *held = false;
     }
@@ -380,12 +414,148 @@ fn now() -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{Postman, TICK, sleep_unless_woken};
+    use super::{AFTER_DUE, Postman, TICK, pause, sleep_unless_woken};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn wake() -> Arc<(Mutex<bool>, Condvar)> {
         Arc::new((Mutex::new(false), Condvar::new()))
+    }
+
+    /// Un store avec un vrai compte de lecture **sans serveur d'envoi**, et un message au
+    /// magasin. Un compte sans serveur du tout est tenu pour incohérent et écarté avant, ce qui
+    /// exercerait une autre branche. Le facteur ne peut rien remettre pour lui : il met la
+    /// ligne de côté en disant pourquoi, ce qui se voit sans serveur SMTP.
+    fn without_submission() -> (
+        tempfile::TempDir,
+        camino::Utf8PathBuf,
+        mailcore::Store,
+        mailcore::AccountId,
+        mailcore::BlobHash,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let store = mailcore::Store::open(&root).unwrap();
+        let account = {
+            let writer = store.writer().unwrap();
+            let id = writer
+                .upsert_imap_account(
+                    "marie@exemple.fr",
+                    &mailcore::Server {
+                        host: "imap.exemple.invalid".to_owned(),
+                        port: 993,
+                        username: "marie@exemple.fr".to_owned(),
+                        auth: mailcore::AuthKind::Password,
+                        security: mailcore::Security::Tls,
+                    },
+                )
+                .unwrap();
+            writer.commit().unwrap();
+            id
+        };
+        let blob = store
+            .blobs()
+            .put(b"From: marie@exemple.fr\r\n\r\nbonjour\r\n")
+            .unwrap()
+            .hash;
+        (dir, root, store, account, blob)
+    }
+
+    #[test]
+    fn a_held_line_wakes_the_postman_at_its_time_not_at_the_tick() {
+        // **Le message qui partait au bout de trente secondes.** `outbox.send` retient dix
+        // secondes et réveille le facteur, qui ne trouve alors rien de remettable et se
+        // rendormait son tic entier. Mesuré le 2026-12-09 sur le démon du serveur : 30 à 31 s
+        // entre la mise en file et le départ, sur cinq comptes.
+        //
+        // La ligne est retenue deux secondes. Le facteur, démarré avant, doit la prendre
+        // d'elle-même à son heure ; sans serveur d'envoi, la prendre se voit à sa phrase.
+        let (_dir, root, store, account, blob) = without_submission();
+        let held_until = super::now() + 2;
+        let id = store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                super::now(),
+                Some(held_until),
+            )
+            .unwrap();
+        let postman = Postman::start(&root);
+
+        let started = std::time::Instant::now();
+        let taken = loop {
+            let line = store.outgoing(id).unwrap().unwrap();
+            if line.last_error.is_some() {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(8) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        postman.stop();
+        assert!(
+            taken,
+            "la ligne retenue n'a pas été prise à son heure : le facteur dort son tic"
+        );
+        assert!(
+            super::now() >= held_until,
+            "la ligne a été prise avant la fin de sa rétractation"
+        );
+    }
+
+    #[test]
+    fn the_pause_runs_to_the_next_held_line_and_never_past_the_tick() {
+        let (_dir, _root, store, account, blob) = without_submission();
+        let at = |seconds: u64, millis: u64| {
+            UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis)
+        };
+        let hold = |until: Option<i64>| {
+            store
+                .enqueue(
+                    account,
+                    blob,
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    1_000,
+                    until,
+                )
+                .unwrap()
+        };
+
+        assert_eq!(pause(&store, at(1_000, 0)), TICK, "file vide : le tic");
+
+        // Une ligne due qui n'est pas partie ne raccourcit rien : sinon une ligne bloquée ferait
+        // tourner la boucle à vide.
+        hold(Some(1_000));
+        assert_eq!(pause(&store, at(1_000, 400)), TICK);
+
+        // Due à 1 010 : réveil juste après 1 010,000, pas à 1 010,400 ni à 1 011.
+        hold(Some(1_010));
+        assert_eq!(
+            pause(&store, at(1_000, 400)),
+            Duration::from_millis(9_600) + AFTER_DUE
+        );
+
+        // Le tic reste le plafond : une ligne retenue loin ne fait pas dormir plus longtemps
+        // que le filet qui rattrape les autres processus.
+        let (_dir2, _root2, far, account2, blob2) = without_submission();
+        far.enqueue(
+            account2,
+            blob2,
+            "marie@exemple.fr",
+            &["jean@ailleurs.fr".to_owned()],
+            42,
+            1_000,
+            Some(1_000 + 3_600),
+        )
+        .unwrap();
+        assert_eq!(pause(&far, at(1_000, 0)), TICK);
     }
 
     #[test]
@@ -400,7 +570,7 @@ mod tests {
         let stop = AtomicBool::new(false);
 
         let started = std::time::Instant::now();
-        sleep_unless_woken(&stop, &wake);
+        sleep_unless_woken(&stop, &wake, TICK);
         assert!(
             started.elapsed() < TICK / 2,
             "le réveil posé d'avance a été perdu : {:?}",
@@ -417,7 +587,7 @@ mod tests {
             *posted = true;
         }
         let stop = AtomicBool::new(false);
-        sleep_unless_woken(&stop, &wake);
+        sleep_unless_woken(&stop, &wake, TICK);
 
         assert!(
             !*wake.0.lock().unwrap(),
@@ -439,7 +609,7 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        sleep_unless_woken(&stop, &wake);
+        sleep_unless_woken(&stop, &wake, TICK);
         assert!(
             started.elapsed() < TICK / 2,
             "le dormeur n'a pas été réveillé : {:?}",
@@ -463,33 +633,7 @@ mod tests {
         // test ne peut pas fabriquer sans trousseau : la branche est la même. Le facteur ne le
         // disait qu'à son journal ; la ligne restait « EN ATTENTE » sans phrase, et dix lignes
         // ainsi suffisaient à remplir chaque lot : plus rien ne partait, d'aucun compte.
-        let dir = tempfile::tempdir().unwrap();
-        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let store = mailcore::Store::open(&root).unwrap();
-        // Un vrai compte de lecture, sans serveur d'envoi : un compte sans serveur du tout est
-        // tenu pour incohérent et écarté avant, ce qui exercerait une autre branche.
-        let account = {
-            let writer = store.writer().unwrap();
-            let id = writer
-                .upsert_imap_account(
-                    "marie@exemple.fr",
-                    &mailcore::Server {
-                        host: "imap.exemple.invalid".to_owned(),
-                        port: 993,
-                        username: "marie@exemple.fr".to_owned(),
-                        auth: mailcore::AuthKind::Password,
-                        security: mailcore::Security::Tls,
-                    },
-                )
-                .unwrap();
-            writer.commit().unwrap();
-            id
-        };
-        let blob = store
-            .blobs()
-            .put(b"From: marie@exemple.fr\r\n\r\nbonjour\r\n")
-            .unwrap()
-            .hash;
+        let (_dir, _root, store, account, blob) = without_submission();
         let start = super::now();
         let ids: Vec<mailcore::OutboxId> = (0..11)
             .map(|_| {

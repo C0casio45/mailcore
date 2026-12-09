@@ -29,6 +29,17 @@ use crate::error::Result;
 use crate::model::{AccountId, BlobHash, OutboxId, Outgoing, SendState};
 use crate::store::Store;
 
+/// Les états qu'une remise peut prendre, écrits **une fois** pour [`Store::deliverable`] et
+/// [`Store::next_due`]. Deux copies de cette clause divergeraient un jour, et un `committing`
+/// qui se glisserait dans l'une serait un doublon chez le destinataire.
+/// [`SendState::is_deliverable`] dit la même chose côté Rust — voir le test
+/// `the_sql_filter_and_the_rust_predicate_agree`.
+macro_rules! deliverable_state {
+    () => {
+        "state IN ('queued', 'sending')"
+    };
+}
+
 impl Store {
     /// Met un message dans la file, à l'état [`SendState::Queued`].
     ///
@@ -551,18 +562,43 @@ impl Store {
     /// [`crate::Error::Sqlite`] si la lecture échoue, [`crate::Error::UnknownSendState`] si une
     /// ligne porte un état que ce binaire ne connaît pas.
     pub fn deliverable(&self, now: i64, limit: u32) -> Result<Vec<Outgoing>> {
-        let mut statement = self.conn.prepare_cached(
+        let mut statement = self.conn.prepare_cached(concat!(
             "SELECT id, account_id, blob_hash, sender, recipients, state, attempts,
                     size,
                     queued_at, tried_at, last_error, retry_after, resendable
                FROM outbox
-              WHERE state IN ('queued', 'sending')
+              WHERE ",
+            deliverable_state!(),
+            "
                 AND (retry_after IS NULL OR retry_after <= ?1)
               ORDER BY id
-              LIMIT ?2",
-        )?;
+              LIMIT ?2"
+        ))?;
         let rows = statement.query_map(params![now, limit], row_to_outgoing)?;
         collect(rows)
+    }
+
+    /// Quand la prochaine ligne retenue devient remettable : le plus proche `retry_after`
+    /// **strictement après** `now`, parmi les états que [`Store::deliverable`] prend.
+    ///
+    /// C'est l'heure à laquelle le facteur doit se réveiller. Sans elle, il dormait son tic de
+    /// trente secondes : un message mis en file avec ses dix secondes de rétractation partait
+    /// au bout de trente, et un message reporté par un recul attendait le tic suivant.
+    ///
+    /// **Strictement** après : une ligne déjà due qui n'est pas partie — compte inutilisable,
+    /// erreur de lecture — ne doit pas raccourcir le sommeil, sinon la boucle tournerait à vide
+    /// jusqu'à ce que quelque chose change. Elle attend le tic, comme avant.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`] si la lecture échoue.
+    pub fn next_due(&self, now: i64) -> Result<Option<i64>> {
+        let mut statement = self.conn.prepare_cached(concat!(
+            "SELECT MIN(retry_after) FROM outbox WHERE ",
+            deliverable_state!(),
+            " AND retry_after > ?1"
+        ))?;
+        Ok(statement.query_row([now], |row| row.get(0))?)
     }
 
     /// Les messages dont personne ne sait s'ils sont partis.
@@ -1052,6 +1088,10 @@ mod tests {
         // Deux endroits disent quels états sont remettables : la clause `WHERE` de
         // `deliverable` et `SendState::is_deliverable`. S'ils divergent, l'un des deux devient
         // un mensonge — et selon le sens, c'est un doublon ou une perte.
+        //
+        // `next_due` partage la clause de `deliverable` ; elle est vérifiée ici aussi, parce
+        // qu'une ligne `committing` qui avancerait le réveil du facteur serait le premier pas
+        // vers une remise qu'il ne doit jamais faire.
         let (_dir, store, account) = store();
         for state in [
             SendState::Queued,
@@ -1072,7 +1112,62 @@ mod tests {
                 state.is_deliverable(),
                 "{state:?} : le SQL et le prédicat Rust ne disent pas la même chose"
             );
+
+            let (_dir, store, account) = self::store();
+            let held = store
+                .enqueue(
+                    account,
+                    BlobHash::from_bytes([7_u8; 32]),
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    1_000,
+                    Some(2_000),
+                )
+                .unwrap();
+            store.commit_outgoing(held, state).unwrap();
+            assert_eq!(
+                store.next_due(1_000).unwrap().is_some(),
+                state.is_deliverable(),
+                "{state:?} : le réveil du facteur et le prédicat Rust ne disent pas la même chose"
+            );
         }
+    }
+
+    #[test]
+    fn the_next_due_line_is_the_nearest_one_still_ahead() {
+        let (_dir, store, account) = store();
+        let hold = |until: Option<i64>| {
+            store
+                .enqueue(
+                    account,
+                    BlobHash::from_bytes([7_u8; 32]),
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    1_000,
+                    until,
+                )
+                .unwrap()
+        };
+        assert_eq!(store.next_due(1_000).unwrap(), None, "file vide");
+
+        // Ni une ligne sans délai, ni une ligne déjà due : elles sont l'affaire du passage en
+        // cours, et les compter ferait tourner le facteur à vide.
+        hold(None);
+        hold(Some(900));
+        hold(Some(1_000));
+        assert_eq!(store.next_due(1_000).unwrap(), None);
+
+        hold(Some(1_030));
+        hold(Some(1_010));
+        assert_eq!(store.next_due(1_000).unwrap(), Some(1_010));
+        assert_eq!(
+            store.next_due(1_010).unwrap(),
+            Some(1_030),
+            "la borne est stricte"
+        );
+        assert_eq!(store.next_due(1_030).unwrap(), None);
     }
 
     #[test]
