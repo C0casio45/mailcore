@@ -258,6 +258,47 @@ fn the_stdio_mcp_server_answers_and_writes_nothing() {
     let folders = response(&mut stdout, 4);
     assert!(folders.to_string().contains("INBOX"), "{folders}");
 
+    // Chaque réponse est un objet, comme MCP l'exige d'un `structuredContent` : une liste ou un
+    // `null` nus font refuser le serveur entier par un client strict (voir `mailmcp::dto`).
+    let id = found["result"]["structuredContent"]["messages"][0]["id"].clone();
+    assert!(id.is_i64(), "{found}");
+    send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "get_message", "arguments": { "message_id": id } }
+        }),
+    );
+    let opened = response(&mut stdout, 5);
+    send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "get_message", "arguments": { "message_id": 999_999 } }
+        }),
+    );
+    let absent = response(&mut stdout, 6);
+    for (outil, reponse) in [
+        ("search_mail", &found),
+        ("list_folders", &folders),
+        ("get_message", &opened),
+        ("get_message absent", &absent),
+    ] {
+        assert!(
+            reponse["result"]["structuredContent"].is_object(),
+            "{outil} : {reponse}"
+        );
+    }
+    assert_eq!(
+        opened["result"]["structuredContent"]["message"]["summary"]["subject"], "sujet de test",
+        "{opened}"
+    );
+    assert_eq!(
+        absent["result"]["structuredContent"],
+        serde_json::json!({ "message": null }),
+        "{absent}"
+    );
+
     // Le temps qu'une passe de fond, montée, aurait mis à démarrer — dix fois.
     if let Some(left) = LIFETIME.checked_sub(started.elapsed()) {
         std::thread::sleep(left);

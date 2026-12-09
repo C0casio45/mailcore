@@ -362,6 +362,11 @@ Outils exposés : `search_mail`, `get_thread`, `get_message`, `list_folders`,
 `get_contact_history`. En lecture seule au départ — l'écriture (répondre, envoyer)
 arrive en phase 3 et devra passer par une confirmation explicite de l'utilisateur.
 
+**Chaque outil rend un objet**, décrit par un `outputSchema` de type `object` : c'est ce que MCP
+exige, et un client strict — le SDK Python officiel — refuse toute la liste dès qu'un outil s'en
+écarte. `get_message` rend `{ "message": … }`, `null` dedans s'il n'existe pas ; `list_folders`
+rend `{ "folders": […], "count": n }`. Un test de `mailmcp` vérifie la règle pour chaque outil.
+
 En stdio, **le processus aussi est en lecture seule**, pas seulement ses outils : voir
 « Transports et authentification ». En HTTP, les outils sont servis par le démon complet, qui
 écrit — c'est lui l'écrivain de ce store.

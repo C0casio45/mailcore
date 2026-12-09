@@ -124,15 +124,18 @@ impl MailServer {
         name = "get_message",
         description = "Ouvre un message : en-têtes, corps en texte brut, pièces jointes \
                        listées, et les dossiers qui le contiennent. Le corps est aplati en \
-                       texte — le balisage HTML, les URL et les scripts sont retirés."
+                       texte — le balisage HTML, les URL et les scripts sont retirés. Rend \
+                       `message: null` si l'identifiant ne désigne aucun message."
     )]
     async fn get_message(
         &self,
         Parameters(params): Parameters<MessageParams>,
-    ) -> Result<Json<Option<dto::Message>>, ErrorData> {
+    ) -> Result<Json<dto::Opened>, ErrorData> {
         let id = MessageId(params.message_id);
         let found = self.read(move |mailbox| mailbox.message(id)).await?;
-        Ok(Json(found.map(message)))
+        Ok(Json(dto::Opened {
+            message: found.map(message),
+        }))
     }
 
     #[tool(
@@ -161,21 +164,24 @@ impl MailServer {
                        plusieurs dossiers : c'est le même contenu référencé plusieurs fois, \
                        pas une duplication."
     )]
-    async fn list_folders(&self) -> Result<Json<Vec<dto::Folder>>, ErrorData> {
-        let folders = self.read(mailcore::Mailbox::folders).await?;
-        Ok(Json(
-            folders
-                .into_iter()
-                .map(|summary| dto::Folder {
-                    id: summary.folder.id.0,
-                    account: summary.account_name,
-                    path: summary.folder.path,
-                    kind: summary.folder.kind.as_str().to_owned(),
-                    total: summary.total,
-                    unread: summary.unread,
-                })
-                .collect(),
-        ))
+    async fn list_folders(&self) -> Result<Json<dto::Folders>, ErrorData> {
+        let folders: Vec<dto::Folder> = self
+            .read(mailcore::Mailbox::folders)
+            .await?
+            .into_iter()
+            .map(|summary| dto::Folder {
+                id: summary.folder.id.0,
+                account: summary.account_name,
+                path: summary.folder.path,
+                kind: summary.folder.kind.as_str().to_owned(),
+                total: summary.total,
+                unread: summary.unread,
+            })
+            .collect();
+        Ok(Json(dto::Folders {
+            count: folders.len(),
+            folders,
+        }))
     }
 
     #[tool(
@@ -356,6 +362,27 @@ fn iso_date(unix_seconds: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCP : `Tool.outputSchema` est un schéma de `type: "object"`. Le SDK Python officiel
+    /// rejette **toute** la liste d'outils si un seul s'en écarte, et l'agent n'en voyait aucun.
+    #[test]
+    fn every_tool_describes_an_object_as_mcp_requires() {
+        let tools = MailServer::tool_router().list_all();
+        assert_eq!(tools.len(), 5);
+        for tool in &tools {
+            let schema = tool
+                .output_schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} : aucun outputSchema", tool.name));
+            assert_eq!(
+                schema.get("type").and_then(serde_json::Value::as_str),
+                Some("object"),
+                "{} : {}",
+                tool.name,
+                serde_json::Value::Object((**schema).clone())
+            );
+        }
+    }
 
     #[test]
     fn formats_dates_the_way_a_model_can_read_them() {

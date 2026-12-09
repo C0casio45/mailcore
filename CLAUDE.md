@@ -458,6 +458,12 @@ puis y a lu les PDF. **Le corpus est donc au schéma 17, PDF lus**, et ses vecte
   écrit après `serve`, et rien ne faisait jamais rendre la main à `serve` : **un code de nettoyage se
   teste en arrêtant le vrai processus**, pas en relisant l'ordre des lignes (`tests/arret.rs`).
 
+Et une leçon du 2026-12-09, payée en branchant un agent sur `/mcp` : **un client indulgent cache
+une non-conformité.** `get_message` rendait un message ou `null`, `list_folders` une liste ; MCP
+exige un objet. Le client des phases précédentes acceptait, le SDK Python officiel refusait **toute** la
+liste d'outils, et l'agent qui s'en sert n'en voyait aucun. Un protocole se vérifie contre sa norme, par un test
+(`mailmcp::server::tests`), pas contre le premier client qui l'accepte.
+
 ## Règles absolues
 
 1. **Ne jamais écrire dans le profil Thunderbird.** Il est en production, l'utilisateur

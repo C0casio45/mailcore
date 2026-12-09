@@ -9,9 +9,23 @@
 //!   faire et qu'il révélerait la structure du stockage.
 //! - **Les descriptions comptent autant que les données.** Un champ nommé `date` sans unité
 //!   se fait mal interpréter ; les `schemars` portent l'explication.
+//!
+//! Et **chaque outil rend un objet**, jamais une liste ni un `null` nus : MCP exige qu'un
+//! `outputSchema` soit de type `object`, et un `structuredContent` un objet JSON. Un client
+//! indulgent acceptait les deux autres formes ; le SDK Python officiel refusait toute la liste
+//! d'outils dès qu'un seul s'en écartait (2026-12-09). D'où [`Opened`] et [`Folders`].
 
 use rmcp::schemars;
 use serde::Serialize;
+
+/// Tous les dossiers de tous les comptes.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Folders {
+    /// Les dossiers, compte par compte.
+    pub folders: Vec<Folder>,
+    /// Nombre de dossiers.
+    pub count: usize,
+}
 
 /// Un dossier et ses compteurs.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -60,6 +74,13 @@ pub struct Attachment {
     pub mime: String,
     /// La taille en octets, après décodage.
     pub size: u64,
+}
+
+/// Ce que rend l'ouverture d'un message.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Opened {
+    /// Le message, ou `null` si l'identifiant ne désigne aucun message.
+    pub message: Option<Message>,
 }
 
 /// Un message ouvert.
