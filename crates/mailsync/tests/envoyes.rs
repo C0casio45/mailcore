@@ -367,3 +367,85 @@ fn only_a_sent_line_is_filed() {
     assert_eq!(report.filed, mailsync::sent::Filed::default());
     assert!(on_server(&server, "Sent").is_empty());
 }
+
+#[test]
+fn a_sent_folder_that_will_not_open_counts_a_refusal_and_never_stops_receiving() {
+    let config = with_sent(Vec::new()).with_fault(Fault::RefusesMailbox {
+        name: "Sent".to_owned(),
+    });
+    let server = Server::start(config).unwrap();
+    let (_dir, store, account) = store();
+    let id = sent(&store, account, &composed("ferme.11@exemple.fr", "x\r\n"));
+
+    for round in 1..FILING_REFUSALS {
+        let report = sync(&server, &store, account).unwrap();
+        assert_eq!(report.filed.refusals, 1, "passage {round}");
+        assert_eq!(store.filing(id).unwrap(), None, "passage {round}");
+    }
+    sync(&server, &store, account).unwrap();
+    assert_eq!(store.filing(id).unwrap(), Some(Filing::Refused));
+    // L'`INBOX` a été moissonnée malgré le refus.
+    let inbox = store
+        .folders()
+        .unwrap()
+        .into_iter()
+        .find(|it| it.kind == FolderKind::Inbox)
+        .unwrap();
+    assert_eq!(store.page(inbox.id, None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_missing_from_the_disk_counts_a_refusal_and_never_stops_receiving() {
+    let server = Server::start(with_sent(Vec::new())).unwrap();
+    let (_dir, store, account) = store();
+    let id = store
+        .enqueue(
+            account,
+            mailcore::BlobHash::from_bytes([9_u8; 32]),
+            "marie@exemple.fr",
+            &["jean@ailleurs.fr".to_owned()],
+            120,
+            1_000,
+            None,
+        )
+        .unwrap();
+    store.commit_outgoing(id, SendState::Sent).unwrap();
+
+    for round in 1..FILING_REFUSALS {
+        let report = sync(&server, &store, account).unwrap();
+        assert_eq!(report.filed.refusals, 1, "passage {round}");
+    }
+    sync(&server, &store, account).unwrap();
+    assert_eq!(store.filing(id).unwrap(), Some(Filing::Refused));
+    assert!(on_server(&server, "Sent").is_empty());
+}
+
+#[test]
+fn nothing_is_written_after_an_append_broken_mid_literal_not_even_a_logout() {
+    // `sync_account` déconnecte même après une erreur. Un `LOGOUT` écrit au milieu du littéral
+    // devient des octets du message ; s'il comble juste le manque, le serveur range un message
+    // terminé par lui. Le manque est essayé à chaque longueur autour de celle de `mN LOGOUT`.
+    let rfc822 = composed("coupe.12@exemple.fr", "Coupé.\r\n");
+    for missing in 1..=16_u64 {
+        let server = Server::start(with_sent(Vec::new())).unwrap();
+        let mut client = connect(&server);
+        let announced = rfc822.len() as u64 + missing;
+        let error = client
+            .append(b"Sent", announced, &mut rfc822.as_slice())
+            .unwrap_err();
+        assert!(
+            matches!(error, mailsync::Error::SizeMismatch { .. }),
+            "{missing}"
+        );
+        client.logout();
+        assert!(
+            client.command("NOOP").is_err(),
+            "{missing} : une connexion abandonnée n'écrit plus"
+        );
+        drop(client);
+        assert!(
+            on_server(&server, "Sent").is_empty(),
+            "manque de {missing} octets"
+        );
+    }
+}

@@ -717,6 +717,13 @@ fn select(
         drop(guard);
         return reply(wire, tag, "NO", "boîte inconnue");
     };
+    let closed = guard
+        .config
+        .find(|it| matches!(it, Fault::RefusesMailbox { name } if *name == wanted));
+    if closed.is_some() {
+        drop(guard);
+        return reply(wire, tag, "NO", "[NOPERM] boîte fermée");
+    }
 
     // **La dérive d'UIDVALIDITY.** Elle est calculée à partir du nombre de `SELECT` servis,
     // donc deux `SELECT` de la même boîte dans la même session rendent deux valeurs — ce qui

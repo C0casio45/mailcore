@@ -108,6 +108,14 @@ pub enum Error {
         actual: u64,
     },
 
+    /// Le message à déposer par `APPEND` ne se lit pas — un blob abîmé. Comme
+    /// [`Error::SizeMismatch`], la connexion est abandonnée au milieu du littéral.
+    #[error("le message à déposer ne se lit pas : {source}")]
+    Unreadable {
+        /// La cause.
+        source: std::io::Error,
+    },
+
     /// Le store a refusé une écriture.
     #[error("le store a refusé : {0}")]
     Store(#[from] mailcore::Error),
@@ -151,6 +159,7 @@ impl Error {
             | Self::Malformed { .. }
             | Self::LiteralTooLarge { .. }
             | Self::SizeMismatch { .. }
+            | Self::Unreadable { .. }
             | Self::MissingCapability { .. }
             | Self::NotSyncable { .. }
             | Self::InvalidHost { .. } => false,

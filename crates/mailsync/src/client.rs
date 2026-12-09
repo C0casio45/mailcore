@@ -292,6 +292,10 @@ pub struct Client<S> {
     /// serveur a parlé **après** elle.
     announced: bool,
     limit: usize,
+    /// Vrai après un `APPEND` cassé au milieu de son littéral. Le serveur attend encore des octets
+    /// du message : tout ce qui serait écrit ensuite — un `LOGOUT` compris — en ferait partie, et
+    /// pourrait compléter un message que le serveur rangerait. Plus rien n'est écrit.
+    broken: bool,
 }
 
 impl<S: Read + Write> Client<S> {
@@ -309,6 +313,7 @@ impl<S: Read + Write> Client<S> {
             capabilities: Vec::new(),
             announced: false,
             limit: MESSAGE_LIMIT,
+            broken: false,
         };
         let greeting = client.read_response()?;
         if !greeting.text.starts_with("* OK") {
@@ -345,6 +350,7 @@ impl<S: Read + Write> Client<S> {
             capabilities: Vec::new(),
             announced: false,
             limit: MESSAGE_LIMIT,
+            broken: false,
         }
     }
 
@@ -541,8 +547,20 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
+    /// Refuse d'écrire sur une connexion laissée au milieu d'un littéral — voir `broken`.
+    fn usable(&self) -> Result<()> {
+        if self.broken {
+            return Err(Error::Malformed {
+                reason: "connexion abandonnée au milieu d'un APPEND : plus rien n'y est écrit"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Écrit une ligne brute, terminée par `CRLF`, sans rien journaliser.
     fn raw_line(&mut self, line: &str) -> Result<()> {
+        self.usable()?;
         let mut bytes = line.as_bytes().to_vec();
         bytes.extend_from_slice(b"\r\n");
         self.io.get_mut().write_all(&bytes)?;
@@ -975,7 +993,11 @@ impl<S: Read + Write> Client<S> {
     /// plus long ferait lire sa fin comme une commande. Les deux s'arrêtent **avant** le `CRLF`
     /// final, qui ne part pas : [`Error::SizeMismatch`], la connexion est laissée au milieu du
     /// littéral, et le serveur ne range rien d'un message qu'il n'a pas reçu en entier.
-    /// L'appelant ne doit plus s'en servir.
+    ///
+    /// **La connexion refuse ensuite toute écriture**, `LOGOUT` compris. Un `LOGOUT` écrit au
+    /// milieu du littéral deviendrait des octets du message, et s'il comblait juste le manque, le
+    /// serveur rangerait un message terminé par lui. `sync_account` déconnecte même après une
+    /// erreur : le refus est donc dans le client, pas chez chaque appelant.
     ///
     /// ## Les octets tels quels
     ///
@@ -985,9 +1007,10 @@ impl<S: Read + Write> Client<S> {
     /// # Errors
     ///
     /// [`Error::Refused`] sur un refus, [`Error::SizeMismatch`] si `body` ne rend pas `size`
-    /// octets, [`Error::Network`] sur le socket, [`Error::Malformed`] sur un dialogue hors de la
-    /// RFC.
+    /// octets, [`Error::Unreadable`] si `body` ne se lit pas, [`Error::Network`] sur le socket,
+    /// [`Error::Malformed`] sur un dialogue hors de la RFC ou une connexion déjà abandonnée.
     pub fn append(&mut self, mailbox: &[u8], size: u64, body: &mut dyn Read) -> Result<()> {
+        self.usable()?;
         self.tag += 1;
         let tag = format!("m{}", self.tag);
         let mut line = tag.clone().into_bytes();
@@ -1024,39 +1047,17 @@ impl<S: Read + Write> Client<S> {
             self.absorb_capabilities(&reply.text);
         }
 
-        // Un octet de plus que l'annonce est lu exprès : c'est ce qui voit un message trop long.
-        let mut limited = body.take(size.saturating_add(1));
-        let mut buffer = vec![0_u8; 64 * 1024];
-        let mut written = 0_u64;
-        loop {
-            let read = match limited.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(source) => return Err(Error::Network(source)),
-            };
-            let room = usize::try_from(size - written).unwrap_or(usize::MAX);
-            if read > room {
-                return Err(Error::SizeMismatch {
-                    announced: size,
-                    actual: written + read as u64,
-                });
-            }
-            self.io.get_mut().write_all(&buffer[..read])?;
-            written += read as u64;
+        if let Err(error) = self.write_literal(size, body) {
+            self.broken = true;
+            return Err(error);
         }
-        if written != size {
-            return Err(Error::SizeMismatch {
-                announced: size,
-                actual: written,
-            });
-        }
-        self.io.get_mut().write_all(b"\r\n")?;
-        self.io.get_mut().flush()?;
 
         loop {
             let reply = self.read_response()?;
             if reply.text.starts_with('+') {
+                // Le serveur demande encore des octets : il n'a pas lu le message comme on l'a
+                // écrit, et rien de ce qu'on écrirait ensuite ne serait lu comme une commande.
+                self.broken = true;
                 return Err(Error::Malformed {
                     reason: "demande de continuation après le message".to_owned(),
                 });
@@ -1078,6 +1079,41 @@ impl<S: Read + Write> Client<S> {
             }
             self.absorb_capabilities(&reply.text);
         }
+    }
+
+    /// Écrit le littéral d'un `APPEND` : exactement `size` octets de `body`, puis la fin de ligne.
+    /// Une erreur ici laisse le serveur au milieu du littéral — l'appelant marque la connexion.
+    fn write_literal(&mut self, size: u64, body: &mut dyn Read) -> Result<()> {
+        // Un octet de plus que l'annonce est lu exprès : c'est ce qui voit un message trop long.
+        let mut limited = body.take(size.saturating_add(1));
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut written = 0_u64;
+        loop {
+            let read = match limited.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(Error::Unreadable { source }),
+            };
+            let room = usize::try_from(size - written).unwrap_or(usize::MAX);
+            if read > room {
+                return Err(Error::SizeMismatch {
+                    announced: size,
+                    actual: written + read as u64,
+                });
+            }
+            self.io.get_mut().write_all(&buffer[..read])?;
+            written += read as u64;
+        }
+        if written != size {
+            return Err(Error::SizeMismatch {
+                announced: size,
+                actual: written,
+            });
+        }
+        self.io.get_mut().write_all(b"\r\n")?;
+        self.io.get_mut().flush()?;
+        Ok(())
     }
 
     /// `LOGOUT`. Les échecs sont ignorés : la connexion se ferme de toute façon.
@@ -1301,6 +1337,7 @@ impl<S: Read + Write> Client<S> {
         command: &[u8],
         on: &mut dyn FnMut(Raw) -> Result<()>,
     ) -> Result<()> {
+        self.usable()?;
         self.tag += 1;
         let tag = format!("m{}", self.tag);
 

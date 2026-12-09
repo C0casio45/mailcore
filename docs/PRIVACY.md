@@ -386,8 +386,10 @@ message qu'il a remis (`docs/ARCHITECTURE.md`, « La copie dans « Envoyés » �
 - **La recherche d'une copie existante n'envoie que son `Message-ID`**, celui d'un message que le
   fournisseur héberge déjà ou va héberger, dans une boîte du même compte. Rien n'est déclenché par
   le contenu d'un message reçu : le dépôt suit un envoi, qui est un geste de l'utilisateur.
-- **Le journal ne cite pas le serveur.** La phrase d'un refus peut nommer une boîte : le journal
-  ne garde que le numéro de la ligne de file et le fait du refus.
+- **La phrase d'un refus de dépôt n'est pas journalisée.** Elle vient du serveur et peut nommer
+  une boîte : `mailsync::sent` ne journalise que le numéro de la ligne de file et le fait du
+  refus. Une erreur qui arrête la synchronisation — coupure, taille fausse, dialogue hors
+  protocole — remonte comme toute erreur de synchronisation, avec sa phrase.
 
 ## Test de non-régression obligatoire
 

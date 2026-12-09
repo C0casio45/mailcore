@@ -80,6 +80,9 @@ pub struct Filed {
 ///   littéral ;
 /// - un dialogue **hors protocole** compte un refus et remonte : la connexion n'est plus sûre,
 ///   et cinq synchronisations ratées au plus, pas une infinité ;
+/// - un « Envoyés » qui **ne s'ouvre pas**, ou un message **illisible**, compte un refus ; un
+///   message qui devient illisible au milieu de son dépôt remonte en plus, comme une taille
+///   fausse ;
 /// - une **coupure** remonte sans rien compter : elle ne dit rien du serveur.
 ///
 /// # Errors
@@ -132,7 +135,23 @@ pub fn file_sent<S: Read + Write>(
         return Ok(filed);
     };
 
-    client.examine(&target.remote_name)?;
+    // Une boîte qu'on ne peut pas ouvrir est un refus pour chaque ligne, compté : sans ça, un
+    // « Envoyés » fermé ferait échouer chaque synchronisation avant la moisson, pour toujours.
+    if let Err(error) = client.examine(&target.remote_name) {
+        let Error::Refused { .. } = error else {
+            return Err(error);
+        };
+        for line in &pending {
+            filed.refusals += 1;
+            store.refuse_filing(line.id)?;
+        }
+        tracing::warn!(
+            account = account.0,
+            count = pending.len(),
+            "Envoyés ne s'ouvre pas : dépôt refusé"
+        );
+        return Ok(filed);
+    }
     for line in &pending {
         match file_one(client, store, &target.remote_name, line) {
             Ok(Outcome::Appended) => {
@@ -154,6 +173,13 @@ pub fn file_sent<S: Read + Write>(
                     "Message-ID introuvable ou impossible à chercher : copie non déposée"
                 );
             }
+            Ok(Outcome::Unreadable) => {
+                // Un blob absent ou abîmé ne se répare pas tout seul, mais un disque peut
+                // revenir : compté, comme un refus — cinq passages, pas un blocage.
+                filed.refusals += 1;
+                let gave_up = store.refuse_filing(line.id)?;
+                tracing::warn!(job = line.id.0, gave_up, "message à déposer illisible");
+            }
             Err(error) => match error {
                 Error::Refused { .. } => {
                     filed.refusals += 1;
@@ -163,6 +189,15 @@ pub fn file_sent<S: Read + Write>(
                 Error::SizeMismatch { .. } => {
                     store.record_filing(line.id, Filing::Refused)?;
                     tracing::warn!(job = line.id.0, %error, "copie abandonnée");
+                    return Err(error);
+                }
+                Error::Unreadable { .. } => {
+                    let gave_up = store.refuse_filing(line.id)?;
+                    tracing::warn!(
+                        job = line.id.0,
+                        gave_up,
+                        "message illisible en cours de dépôt"
+                    );
                     return Err(error);
                 }
                 Error::Malformed { .. } => {
@@ -185,6 +220,8 @@ enum Outcome {
     Found,
     /// Son `Message-ID` ne se lit pas ou ne se cherche pas : rien n'est déposé.
     Unsearchable,
+    /// Son blob ne s'ouvre pas ou ne se lit pas.
+    Unreadable,
 }
 
 /// Cherche la copie d'une ligne dans la boîte déjà ouverte, puis la dépose si elle n'y est pas.
@@ -194,7 +231,14 @@ fn file_one<S: Read + Write>(
     mailbox: &[u8],
     line: &Unfiled,
 ) -> Result<Outcome> {
-    let Some(id) = message_id(&mut store.blobs().open(line.blob)?)? else {
+    let id = match store.blobs().open(line.blob) {
+        Ok(mut reader) => match message_id(&mut reader) {
+            Ok(id) => id,
+            Err(_) => return Ok(Outcome::Unreadable),
+        },
+        Err(_) => return Ok(Outcome::Unreadable),
+    };
+    let Some(id) = id else {
         return Ok(Outcome::Unsearchable);
     };
     match client.uid_search_header("Message-ID", &id)? {
@@ -203,17 +247,24 @@ fn file_one<S: Read + Write>(
         Some(_) => {}
     }
     let size = match line.size {
-        0 => measure(store, line.blob)?,
+        0 => match measure(store, line.blob) {
+            Some(size) => size,
+            None => return Ok(Outcome::Unreadable),
+        },
         known => known,
     };
-    client.append(mailbox, size, &mut store.blobs().open(line.blob)?)?;
+    let Ok(mut body) = store.blobs().open(line.blob) else {
+        return Ok(Outcome::Unreadable);
+    };
+    client.append(mailbox, size, &mut body)?;
     Ok(Outcome::Appended)
 }
 
-/// La taille d'un blob dont la file ne la connaît pas, comptée en le lisant par morceaux.
-fn measure(store: &Store, blob: BlobHash) -> Result<u64> {
-    let mut reader = store.blobs().open(blob)?;
-    std::io::copy(&mut reader, &mut std::io::sink()).map_err(Error::Network)
+/// La taille d'un blob dont la file ne la connaît pas, comptée en le lisant par morceaux. `None`
+/// s'il ne se lit pas.
+fn measure(store: &Store, blob: BlobHash) -> Option<u64> {
+    let mut reader = store.blobs().open(blob).ok()?;
+    std::io::copy(&mut reader, &mut std::io::sink()).ok()
 }
 
 /// Le `Message-ID` d'un message, chevrons compris, lu dans ses seuls en-têtes.

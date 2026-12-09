@@ -293,6 +293,13 @@ pub enum Fault {
         command: String,
     },
 
+    /// Refuse par un `NO` le `SELECT` et l'`EXAMINE` d'une boîte, à chaque fois — une boîte dont
+    /// les droits ont changé. Les autres s'ouvrent normalement.
+    RefusesMailbox {
+        /// Le nom de la boîte, tel que le client l'envoie.
+        name: String,
+    },
+
     /// Répond au `RETURN (STATUS …)`, mais pour une boîte sur deux.
     ///
     /// **La RFC 5819 §2 l'autorise explicitement** : le serveur peut omettre le `STATUS`

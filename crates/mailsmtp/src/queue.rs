@@ -977,6 +977,36 @@ mod tests {
     }
 
     #[test]
+    fn the_queued_size_is_the_length_of_the_stored_message() {
+        // La copie dans « Envoyés » annonce cette taille au serveur (`APPEND {n}`) et abandonne
+        // le dépôt si le blob ne la fait pas : elle doit être celle du blob, octet pour octet,
+        // pièce jointe et texte non ASCII compris.
+        let (_dir, store, account, _blob) = fixture();
+        let attached: Vec<u8> = (0..70_000_u32).map(|it| (it % 251) as u8).collect();
+        let piece = store.blobs().put(&attached).unwrap().hash;
+        let mut draft = crate::compose::Draft::new(
+            crate::compose::Address::parse("marie@exemple.fr", Some("Marie Lefèvre")).unwrap(),
+            vec![crate::compose::Address::parse("jean@ailleurs.fr", None).unwrap()],
+            "Réunion — ordre du jour",
+            "Bonjour,\n\nvoici l'ordre du jour : café, thé, œufs.\n.\n..\n",
+        );
+        draft.attachments.push(crate::compose::Attachment {
+            filename: "compte rendu été.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            blob: piece,
+            size: attached.len() as u64,
+        });
+
+        let (id, size) = stage(&store, account, &draft, 1_000, 0).unwrap();
+
+        let line = store.outgoing(id).unwrap().unwrap();
+        let stored = store.blobs().read(line.blob).unwrap();
+        assert_eq!(line.size, size);
+        assert_eq!(size, stored.len() as u64);
+        assert!(size > 70_000, "la pièce jointe est dans le compte");
+    }
+
+    #[test]
     fn staging_with_a_hold_keeps_the_postman_away_for_exactly_that_long() {
         // Le câblage : `hold` en secondes chez l'appelant devient un instant dans le store, et
         // c'est la porte de `deliverable` qui l'applique. Sans ce test, une inversion de signe
