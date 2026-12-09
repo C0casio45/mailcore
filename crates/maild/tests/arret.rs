@@ -52,6 +52,42 @@ fn daemon(root: &std::path::Path) -> (Daemon, SocketAddr) {
     panic!("le démon n'a pas ouvert sa socket");
 }
 
+/// Un client installé dans un `store.wait` de deux minutes, qui attend vraiment.
+///
+/// La révision du store bouge **d'elle-même** juste après le démarrage : elle porte l'état de
+/// l'index plein texte, qui s'ouvre dans un fil (`Mailbox::revision`, depuis le 2026-10-20). Une
+/// révision lue avant la fin de cette ouverture est déjà périmée, et l'attente revient aussitôt :
+/// 11 échecs sur 40 sous Linux, le 2026-12-09. On relit donc la révision jusqu'à ce qu'une attente
+/// tienne une demi-seconde — et un démon dont aucune attente ne tient fait toujours échouer le test.
+fn waiting_client(address: SocketAddr) -> TcpStream {
+    for _ in 0..20 {
+        let said = mailapi::client::Client::connect(&address.to_string(), TOKEN)
+            .unwrap()
+            .call(mailapi::method::STORE_REVISION, serde_json::Value::Null)
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": mailapi::method::STORE_WAIT,
+            "params": {"revision": said["revision"], "timeout_ms": 120_000},
+        })
+        .to_string();
+        let mut waiting = TcpStream::connect(address).unwrap();
+        write!(
+            waiting,
+            "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        waiting
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        if waiting.read(&mut [0; 64]).is_err() {
+            return waiting;
+        }
+    }
+    panic!("aucune attente ne tient : le client n'attend pas, et le test ne dirait rien");
+}
+
 #[test]
 fn a_term_signal_stops_everything_in_order_even_with_a_client_waiting() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,30 +95,7 @@ fn a_term_signal_stops_everything_in_order_even_with_a_client_waiting() {
 
     // Un client installé dans un `store.wait` de deux minutes : c'est l'état ordinaire d'une
     // coquille ouverte, et il ne doit pas retenir l'arrêt.
-    let said = mailapi::client::Client::connect(&address.to_string(), TOKEN)
-        .unwrap()
-        .call(mailapi::method::STORE_REVISION, serde_json::Value::Null)
-        .unwrap();
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": mailapi::method::STORE_WAIT,
-        "params": {"revision": said["revision"], "timeout_ms": 120_000},
-    })
-    .to_string();
-    let mut waiting = TcpStream::connect(address).unwrap();
-    write!(
-        waiting,
-        "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Authorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    waiting
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    assert!(
-        waiting.read(&mut [0; 64]).is_err(),
-        "le client n'attend pas : le test ne dirait rien"
-    );
+    let _waiting = waiting_client(address);
 
     let asked = Instant::now();
     let sent = Command::new("kill")
