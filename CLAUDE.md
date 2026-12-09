@@ -382,6 +382,18 @@ Et une leçon sur les modèles : **la fenêtre du tokeniseur ne dépasse jamais 
 modèle.** Elle était fixée à 256 ; un modèle qui en aurait eu moins échouait sur tout courrier un
 peu long, à chaque passe, sans fin.
 
+**La copie de ce qui part est déposée dans « Envoyés » depuis le 2026-12-09** (`mailsync::sent`,
+`SCHEMA_V18`), et trois règles en sortent, à ne pas défaire :
+
+- **jamais un `APPEND` sans avoir cherché la copie** par son `Message-ID`, chevrons compris. Un
+  `OK` perdu laisse la ligne en attente : seule cette question empêche la seconde copie ;
+- **jamais un octet au-delà de la taille annoncée** dans le littéral. Un excédent qui commence par
+  une fin de ligne fait ranger un message tronqué et lire sa suite comme une commande. Le contrôle
+  final ne suffit pas : il voit l'erreur après l'avoir écrite ;
+- **la copie ne touche jamais à l'envoi.** Sa décision vit dans `outbox.filed`, et un dépôt raté ne
+  fait ni un message « à renvoyer » ni une arrivée manquée : un refus se compte et le passage
+  continue. Le facteur ne dépose rien lui-même — il met une synchronisation du compte en file.
+
 **Le texte des PDF joints est lu depuis le 2026-10-20** (`maild::attachments`, `SCHEMA_V17`,
 pdf-inspector retenu par un banc à règle gelée), et quatre règles en sortent, à ne pas défaire :
 
@@ -517,6 +529,7 @@ liste d'outils, et l'agent qui s'en sert n'en voyait aucun. Un protocole se vér
   (`mail-ui`) est gardée : elle est le seul endroit où une CSP de moteur est mise à l'épreuve.
 - Le serveur MCP est le premier frontend, avant l'UI.
 - Phase 2 : pas d'écriture côté serveur IMAP, sauf le drapeau `\Seen`. Voir `docs/PHASE-2.md`.
+  Depuis le 2026-12-09, s'y ajoute la copie dans « Envoyés » (`APPEND`) — voir plus haut.
 - **Éditeur riche = `egui::TextEdit` plus un `layouter`.** Le champ édite une `String`, donc
   curseur, sélection, collage et annulation viennent gratuitement ; le layouter fait le gras et
   l'italique ; `mailhtml::rich::Document::reconcile` rattrape le document sur le tampon à chaque

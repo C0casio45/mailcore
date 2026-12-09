@@ -26,7 +26,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::Result;
-use crate::model::{AccountId, BlobHash, OutboxId, Outgoing, SendState};
+use crate::model::{AccountId, BlobHash, Filing, OutboxId, Outgoing, SendState, Unfiled};
 use crate::store::Store;
 
 /// Les états qu'une remise peut prendre, écrits **une fois** pour [`Store::deliverable`] et
@@ -34,6 +34,11 @@ use crate::store::Store;
 /// qui se glisserait dans l'une serait un doublon chez le destinataire.
 /// [`SendState::is_deliverable`] dit la même chose côté Rust — voir le test
 /// `the_sql_filter_and_the_rust_predicate_agree`.
+/// Combien de refus du serveur avant de renoncer à déposer la copie d'un envoi — voir
+/// [`Store::refuse_filing`]. Cinq moissons : assez pour qu'un quota plein un matin ne coûte pas la
+/// copie, assez peu pour ne pas demander indéfiniment ce que le serveur refuse.
+pub const FILING_REFUSALS: i64 = 5;
+
 macro_rules! deliverable_state {
     () => {
         "state IN ('queued', 'sending')"
@@ -429,6 +434,12 @@ impl Store {
     /// n'appelle cette fonction tout seul. L'historique d'envoi est un journal, et un journal
     /// qui se purge de lui-même ne sert à rien le jour où on le consulte.
     ///
+    /// ## Une copie à déposer y renonce
+    ///
+    /// Oublier une ligne `sent` dont la copie dans « Envoyés » n'est pas encore déposée renonce à
+    /// la copie : c'est la ligne qui la portait. La fenêtre est celle d'une moisson — la suivante
+    /// dépose —, et le geste est celui de l'utilisateur.
+    ///
     /// ## Le blob n'est pas supprimé ici
     ///
     /// Il devient orphelin, et `Store::orphan_blobs` le compte — `mail doctor` le dit. Le
@@ -599,6 +610,112 @@ impl Store {
             " AND retry_after > ?1"
         ))?;
         Ok(statement.query_row([now], |row| row.get(0))?)
+    }
+
+    /// Les messages partis de ce compte dont la copie dans « Envoyés » reste à déposer, du plus
+    /// ancien au plus récent — voir [`Filing`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`] si la lecture échoue, [`crate::Error::CorruptRow`] sur une
+    /// empreinte illisible.
+    pub fn unfiled(&self, account: AccountId) -> Result<Vec<Unfiled>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, blob_hash, size FROM outbox
+              WHERE account_id = ?1 AND state = 'sent' AND filed IS NULL
+              ORDER BY id",
+        )?;
+        let rows = statement.query_map([account.0], |row| {
+            Ok((
+                OutboxId(row.get(0)?),
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, raw, size) = row?;
+            let bytes: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| crate::Error::CorruptRow { what: "blob_hash" })?;
+            out.push(Unfiled {
+                id,
+                blob: BlobHash::from_bytes(bytes),
+                size: u64::try_from(size).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Range la décision sur la copie d'un message parti. Rend faux si elle était déjà prise, ou
+    /// si la ligne n'est plus là.
+    ///
+    /// **Une décision ne se reprend pas** : la clause `filed IS NULL` est dans le `WHERE`. Et
+    /// seule `filed` change — l'état d'envoi, ses tentatives et sa phrase sont à la remise.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`] si l'écriture échoue.
+    pub fn record_filing(&self, id: OutboxId, filing: Filing) -> Result<bool> {
+        self.durably(|conn| {
+            let changed = conn.execute(
+                "UPDATE outbox SET filed = ?2
+                  WHERE id = ?1 AND state = 'sent' AND filed IS NULL",
+                params![id.0, filing.as_str()],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// La décision prise sur la copie d'une ligne, ou `None` tant qu'elle est à prendre — ou si la
+    /// ligne n'existe pas.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`] si la lecture échoue, [`crate::Error::CorruptRow`] sur une
+    /// étiquette inconnue.
+    pub fn filing(&self, id: OutboxId) -> Result<Option<Filing>> {
+        let label: Option<String> = self
+            .conn
+            .query_row("SELECT filed FROM outbox WHERE id = ?1", [id.0], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        label
+            .map(|it| {
+                Filing::parse(&it).ok_or(crate::Error::CorruptRow {
+                    what: "outbox.filed",
+                })
+            })
+            .transpose()
+    }
+
+    /// Compte un refus du serveur de déposer la copie. Au [`FILING_REFUSALS`]-ième, la copie est
+    /// abandonnée — [`Filing::Refused`] — et la fonction rend vrai.
+    ///
+    /// Un refus, pas une coupure : un `NO` est la réponse d'un serveur qui a lu la demande — un
+    /// quota plein, un dossier en lecture seule —, et la répéter à chaque moisson pour toujours
+    /// n'apprendrait rien. Une connexion coupée ne dit rien du serveur, et ne passe pas par ici.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`] si l'écriture échoue.
+    pub fn refuse_filing(&self, id: OutboxId) -> Result<bool> {
+        self.durably(|conn| {
+            conn.execute(
+                "UPDATE outbox SET filing_refusals = filing_refusals + 1
+                  WHERE id = ?1 AND state = 'sent' AND filed IS NULL",
+                params![id.0],
+            )?;
+            let gave_up = conn.execute(
+                "UPDATE outbox SET filed = ?2
+                  WHERE id = ?1 AND state = 'sent' AND filed IS NULL
+                    AND filing_refusals >= ?3",
+                params![id.0, Filing::Refused.as_str(), FILING_REFUSALS],
+            )?;
+            Ok(gave_up == 1)
+        })
     }
 
     /// Les messages dont personne ne sait s'ils sont partis.
@@ -1132,6 +1249,96 @@ mod tests {
                 "{state:?} : le réveil du facteur et le prédicat Rust ne disent pas la même chose"
             );
         }
+    }
+
+    #[test]
+    fn only_a_sent_line_waits_for_its_copy_until_a_decision_is_recorded() {
+        let (_dir, store, account) = store();
+        let other = {
+            let writer = store.writer().unwrap();
+            let id = writer
+                .upsert_account(AccountKind::Imap.as_str(), "autre")
+                .unwrap();
+            writer.commit().unwrap();
+            id
+        };
+        let mut lines = Vec::new();
+        for state in [
+            SendState::Queued,
+            SendState::Sending,
+            SendState::Committing,
+            SendState::Sent,
+            SendState::Failed,
+        ] {
+            let id = queued(&store, account);
+            store.commit_outgoing(id, state).unwrap();
+            lines.push((id, state));
+        }
+        let elsewhere = queued(&store, other);
+        store.commit_outgoing(elsewhere, SendState::Sent).unwrap();
+
+        let sent = lines[3].0;
+        let pending: Vec<OutboxId> = store
+            .unfiled(account)
+            .unwrap()
+            .iter()
+            .map(|it| it.id)
+            .collect();
+        assert_eq!(
+            pending,
+            vec![sent],
+            "seul un message parti, de ce compte, a une copie"
+        );
+        assert_eq!(store.unfiled(account).unwrap()[0].size, 42);
+
+        // Un état non parti ne prend pas de décision : il n'a pas de copie.
+        assert!(!store.record_filing(lines[0].0, Filing::Filed).unwrap());
+        assert!(store.record_filing(sent, Filing::Filed).unwrap());
+        assert!(store.unfiled(account).unwrap().is_empty());
+        // Une décision ne se reprend pas.
+        assert!(!store.record_filing(sent, Filing::Nowhere).unwrap());
+        assert_eq!(store.filing(sent).unwrap(), Some(Filing::Filed));
+        // Et la remise n'a rien vu passer.
+        let line = store.outgoing(sent).unwrap().unwrap();
+        assert_eq!(line.state, SendState::Sent);
+        assert!(!line.resendable);
+    }
+
+    #[test]
+    fn a_copy_is_given_up_at_the_last_refusal_and_not_before() {
+        let (_dir, store, account) = store();
+        let id = queued(&store, account);
+        store.commit_outgoing(id, SendState::Sent).unwrap();
+        for refusal in 1..FILING_REFUSALS {
+            assert!(
+                !store.refuse_filing(id).unwrap(),
+                "abandonnée au refus {refusal}"
+            );
+            assert_eq!(store.unfiled(account).unwrap().len(), 1);
+        }
+        assert!(store.refuse_filing(id).unwrap());
+        assert!(store.unfiled(account).unwrap().is_empty());
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(
+            line.state,
+            SendState::Sent,
+            "un dépôt refusé ne touche pas à l'envoi"
+        );
+        assert!(
+            !line.resendable,
+            "un message parti ne devient jamais « à renvoyer »"
+        );
+        assert_eq!(line.last_error, None);
+    }
+
+    #[test]
+    fn forgetting_a_sent_line_gives_up_its_copy() {
+        let (_dir, store, account) = store();
+        let id = queued(&store, account);
+        store.commit_outgoing(id, SendState::Sent).unwrap();
+        assert!(store.forget_outgoing(id).unwrap());
+        assert!(store.unfiled(account).unwrap().is_empty());
+        assert!(!store.record_filing(id, Filing::Filed).unwrap());
     }
 
     #[test]

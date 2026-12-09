@@ -415,12 +415,15 @@ where
 
 /// Met une synchronisation du compte en file, sauf s'il y en a déjà une qui le couvre.
 ///
+/// Appelée par un veilleur sur une annonce, et par le facteur après un envoi — la
+/// synchronisation dépose la copie dans « Envoyés », `mailsync::sent`.
+///
 /// ## Pourquoi la garde existe
 ///
 /// Un veilleur peut être réveillé plusieurs fois pendant qu'une synchronisation tourne — dix
 /// messages qui arrivent d'affilée, c'est dix annonces. Sans garde, la file accumulerait dix
 /// jobs qui feraient dix fois le même travail, dont neuf sur un store déjà à jour.
-fn trigger(id: i64, jobs: &Jobs) {
+pub(crate) fn trigger(id: i64, jobs: &Jobs) {
     if covered(&jobs.list(), id) {
         tracing::debug!(compte = id, "synchronisation déjà en file");
         return;

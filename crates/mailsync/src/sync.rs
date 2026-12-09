@@ -59,7 +59,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use mailcore::{
-    Account, AccountId, AuthKind, FolderId, MessageFlags, Progress, RemoteCopy, Store, SyncState,
+    Account, AccountId, AuthKind, FolderId, FolderKind, MessageFlags, Progress, RemoteCopy, Store,
+    SyncState,
 };
 
 use mailcore::store::flags::PendingSeen;
@@ -235,6 +236,9 @@ pub struct Discovered {
     pub remote_name: Vec<u8>,
     /// Le chemin affiché, décodé.
     pub path: String,
+    /// Son rôle, tel que la découverte l'a rangé — c'est ce qui désigne « Envoyés » au dépôt des
+    /// copies, [`crate::sent::file_sent`].
+    pub kind: FolderKind,
 }
 
 /// Demande au serveur quels dossiers existent, et les crée dans le store.
@@ -291,7 +295,8 @@ pub fn discover<S: Read + Write>(
         }
 
         let path = display_path(mailbox);
-        let folder = writer.upsert_folder(account, &path, mailbox.kind(&path))?;
+        let kind = mailbox.kind(&path);
+        let folder = writer.upsert_folder(account, &path, kind)?;
         // Le nom du serveur est écrit tout de suite, **sans toucher aux compteurs** : c'est
         // `harvest` qui les remplira. Un `set_sync_state` complet ici remettrait à zéro
         // l'`UIDVALIDITY` d'un dossier déjà synchronisé, donc déclencherait une moisson
@@ -301,6 +306,7 @@ pub fn discover<S: Read + Write>(
             folder,
             remote_name: mailbox.name.clone(),
             path,
+            kind,
         });
     }
     writer.commit()?;
@@ -365,6 +371,8 @@ pub struct AccountReport {
     pub failures: Vec<String>,
     /// Vrai si le passage a été interrompu à la demande.
     pub cancelled: bool,
+    /// Ce que le dépôt des copies dans « Envoyés » a décidé pendant ce passage.
+    pub filed: crate::sent::Filed,
 }
 
 impl AccountReport {
@@ -432,8 +440,14 @@ pub fn sync_account_over<S: Read + Write>(
         "extensions négociées"
     );
 
+    // **Avant la moisson, sur la même session.** La moisson qui suit relit « Envoyés » et y
+    // trouve ce qui vient d'y être déposé ; et un dépôt raté ne fait pas manquer d'arrivée — ses
+    // erreurs sont triées par `file_sent`, et seule une connexion devenue inutilisable remonte.
+    let filed = crate::sent::file_sent(client, store, account, &folders)?;
+
     let mut report = AccountReport {
         folders: folders.len(),
+        filed,
         ..AccountReport::default()
     };
 

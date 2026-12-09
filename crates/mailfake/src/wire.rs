@@ -84,6 +84,23 @@ impl Wire {
         Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
     }
 
+    /// Lit exactement `count` octets : le littéral d'un `APPEND`.
+    ///
+    /// Rend `None` si le client raccroche avant la fin — un message reçu à moitié n'est pas un
+    /// message, et le serveur n'en range rien.
+    ///
+    /// # Errors
+    ///
+    /// L'erreur d'`io` de la lecture, délai d'attente compris.
+    pub(crate) fn read_exact(&mut self, count: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut bytes = vec![0_u8; count];
+        match std::io::Read::read_exact(&mut self.reader, &mut bytes) {
+            Ok(()) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Écrit des octets bruts, en respectant le budget.
     ///
     /// # Errors
@@ -136,10 +153,10 @@ pub(crate) struct Command {
 /// qu'un nom de boîte contient des espaces — `"[Gmail]/Tous les messages"` est le cas
 /// ordinaire, pas l'exception.
 ///
-/// Il ne gère **pas** les littéraux en entrée (`{12}` suivi d'octets). C'est délibéré : les
-/// commandes qu'une synchronisation en lecture émet n'en contiennent pas, et un analyseur de
-/// littéraux dont aucun test ne se sert serait du code non couvert qui prétend l'être. Le jour
-/// où `APPEND` arrive, il faudra l'écrire — et il aura ses tests.
+/// Il ne lit **pas** les littéraux en entrée (`{12}` suivi d'octets) : le `{n}` reste le dernier
+/// argument, et c'est la commande qui en a un — `APPEND`, depuis le 2026-12-09 — qui demande la
+/// suite par [`Wire::read_exact`], après son `+`. Un littéral au milieu d'une ligne n'est servi
+/// nulle part : aucune commande du client n'en envoie.
 ///
 /// Rend `None` sur une ligne vide ou sans nom de commande.
 pub(crate) fn parse(line: &str) -> Option<Command> {

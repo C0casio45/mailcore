@@ -372,6 +372,23 @@ Ce qui est **écrit pour ne pas le croire absent** : un texte invisible dans un 
 blanc, hors de la page — peut faire remonter un message dans une recherche, comme un texte caché
 dans un HTML aujourd'hui. Il ne montre rien à personne, mais il classe.
 
+## 8 ter. La copie de ce qui part — 2026-12-09
+
+Depuis le 2026-12-09, `maild` dépose dans le dossier « Envoyés » du compte la copie de chaque
+message qu'il a remis (`docs/ARCHITECTURE.md`, « La copie dans « Envoyés » »). Ce que ça change :
+
+- **Le fournisseur IMAP reçoit le message parti.** C'est ce que fait tout client de courrier, et
+  ce que l'utilisateur attend d'un dossier « Envoyés ». Quand le serveur d'envoi du compte est
+  celui du même fournisseur — le cas courant —, il n'apprend rien qu'il n'ait déjà relayé. Gmail
+  range lui-même sa copie : il ne reçoit rien de plus.
+- **La copie ne dit pas qui était en copie cachée.** Elle est le message tel qu'il est parti, et
+  `Bcc` n'y est jamais écrit. Ces adresses restent dans la file locale, `outbox.recipients`.
+- **La recherche d'une copie existante n'envoie que son `Message-ID`**, celui d'un message que le
+  fournisseur héberge déjà ou va héberger, dans une boîte du même compte. Rien n'est déclenché par
+  le contenu d'un message reçu : le dépôt suit un envoi, qui est un geste de l'utilisateur.
+- **Le journal ne cite pas le serveur.** La phrase d'un refus peut nommer une boîte : le journal
+  ne garde que le numéro de la ligne de file et le fait du refus.
+
 ## Test de non-régression obligatoire
 
 Un test d'intégration qui rend un message HTML contenant un pixel espion, une image

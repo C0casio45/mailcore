@@ -174,7 +174,12 @@ impl Service {
 
         // Le facteur est monté avec le reste, et **partagé avec l'API** : `outbox.send` écrit
         // la ligne puis le réveille. Sans ce partage, un envoi attendrait le tic suivant.
-        let postman = Arc::new(outbox::Postman::start(store));
+        // Un message parti demande une synchronisation de son compte : c'est elle qui dépose la
+        // copie dans « Envoyés » (`mailsync::sent`), sur la session IMAP — le facteur parle SMTP.
+        let sent_jobs = jobs.clone();
+        let postman = Arc::new(outbox::Postman::start(store, move |account| {
+            watch::trigger(account.0, &sent_jobs);
+        }));
         // Les veilleurs aussi, depuis le 2026-10-08 : la coquille embarquée ne garde que l'API et
         // la boîte, et des veilleurs tenus seulement par `Service` mouraient à son démarrage —
         // le courrier n'y arrivait que sur une moisson demandée. Une relecture l'a trouvé.

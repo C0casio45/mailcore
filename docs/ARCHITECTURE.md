@@ -348,6 +348,44 @@ rangé dans le store puis relisible par `search.query`. Le démon n'a aucun moye
 qui est légitime ; l'opérateur, si.
 
 
+## La copie dans « Envoyés » — 2026-12-09
+
+Remettre un message par SMTP n'en laisse aucune trace chez le serveur IMAP : c'est le client qui
+range sa copie. Depuis le 2026-12-09, `maild` le fait, par `APPEND` — la seconde écriture que le
+serveur IMAP reçoit, après le drapeau `\Seen`. Le code est `mailsync::sent` ; les règles qui le
+tiennent :
+
+- **Le dépôt est une étape de la synchronisation du compte**, après `ENABLE` et avant
+  `LIST-STATUS`, sur la même session. Le facteur parle SMTP et ne dépose rien : après un envoi
+  réussi, il met une synchronisation du compte en file (`watch::trigger`, coalescée comme une
+  annonce `IDLE`). La moisson qui suit le dépôt relit « Envoyés », donc la liste locale montre la
+  copie dès ce passage ; et chaque synchronisation reprend ce qui reste à déposer.
+- **La décision est rangée à part de l'envoi** : `outbox.filed` (`SCHEMA_V18`) — `filed`,
+  `server`, `nowhere`, `refused`, ou `before` pour tout ce qui était parti avant la migration,
+  qu'aucun passage ne dépose donc rétroactivement. Une copie refusée ne touche ni `state`, ni
+  `last_error`, ni `resendable` : un message parti ne devient jamais « à renvoyer » parce que sa
+  copie n'a pas pu être rangée. Une décision ne se reprend pas — `filed IS NULL` est dans le
+  `WHERE`.
+- **Jamais deux copies.** Avant tout `APPEND`, la copie est cherchée dans « Envoyés » par
+  `UID SEARCH HEADER Message-ID "<id>"`, chevrons compris — sans eux, la recherche est une
+  sous-chaîne et `<1@x>` trouverait `<11@x>`. Un `OK` perdu laisse la ligne en attente, et c'est
+  cette question qui empêche la seconde copie au passage suivant. Un message dont le `Message-ID`
+  ne se lit pas ou ne se cherche pas n'est jamais déposé.
+- **Gmail range lui-même** ce qui passe par son SMTP : un serveur qui annonce `X-GM-EXT-1` reçoit
+  `server`, jamais d'`APPEND`. Ailleurs, la cible est **le** dossier de rôle « Envoyés » que la
+  découverte a rangé ; zéro ou plusieurs, c'est `nowhere` — rien n'est deviné par un nom.
+- **Le littéral est synchronisant, et jamais plus long que l'annonce.** `{n}` et pas `{n+}` : un
+  refus — quota, dossier en lecture seule — arrive avant le message, pas après des mégaoctets. Le
+  client n'écrit jamais un octet au-delà de `n` : un excédent qui commencerait par une fin de
+  ligne ferait ranger un message tronqué, puis lire sa suite comme une commande. Une taille
+  fausse abandonne la copie et la connexion. Les octets partent tels quels, sans le doublement
+  des points de SMTP, et `\Seen` posé.
+- **Les erreurs sont triées.** Un refus est compté (cinq, `FILING_REFUSALS`, puis `refused`) et
+  le passage continue sur la même connexion : un dépôt raté ne fait jamais manquer une arrivée.
+  Une coupure remonte sans rien compter ; un dialogue hors protocole compte un refus et remonte.
+- **Oublier une ligne partie renonce à sa copie**, et la copie ne porte pas `Bcc` : le blob est
+  ce qui est parti, et `Bcc` n'y est jamais écrit.
+
 ## Le serveur MCP
 
 Exposé par `maild`, en stdio (client sur la même machine) **et** en HTTP streamable

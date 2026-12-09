@@ -106,7 +106,7 @@ enum Flow {
 /// Un verrou empoisonné rend quand même l'état : un fil de session qui a paniqué ne doit pas
 /// rendre le serveur de test inutilisable pour les tests suivants, il doit les laisser
 /// échouer sur leur propre assertion.
-fn lock(state: &Arc<Mutex<State>>) -> std::sync::MutexGuard<'_, State> {
+pub(crate) fn lock(state: &Arc<Mutex<State>>) -> std::sync::MutexGuard<'_, State> {
     match state.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -141,6 +141,9 @@ fn capabilities(config: &Config) -> String {
     }
     if config.idle || config.has(&Fault::AdvertisesIdleThenRefuses) {
         out.push("IDLE");
+    }
+    if config.gmail {
+        out.push("X-GM-EXT-1");
     }
     if config.list_status || config.has(&Fault::AdvertisesListStatusThenRefuses) {
         // `LIST-STATUS` est une option de `RETURN`, qui vient de `LIST-EXTENDED` : annoncer le
@@ -198,6 +201,8 @@ fn dispatch(
         ),
 
         "UID" => uid(command, session, state, wire),
+
+        "APPEND" => append(command, session, state, wire),
 
         other => reply(wire, tag, "BAD", &format!("commande inconnue : {other}")),
     }
@@ -896,6 +901,179 @@ fn uid_store(
     reply(wire, tag, "OK", &format!("{touched} messages marqués"))
 }
 
+/// `UID SEARCH HEADER <champ> <chaîne>` (RFC 3501 §6.4.4), **et aucun autre critère**.
+///
+/// La seule recherche que le client émet : retrouver dans une cible la copie d'un message par son
+/// `Message-ID`, quand ni `COPYUID` ni la taille ne la désignent. La correspondance est celle de
+/// la RFC — une **sous-chaîne**, sans casse, de la valeur de l'en-tête dépliée —, pas une égalité :
+/// un client qui prendrait le résultat pour une identité le découvre ici. Un autre critère rend
+/// `BAD` plutôt qu'un résultat inventé.
+fn uid_search(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    let criteria: Vec<&str> = command.args.iter().skip(1).map(String::as_str).collect();
+    let [key, field, value] = criteria.as_slice() else {
+        return reply(
+            wire,
+            tag,
+            "BAD",
+            "UID SEARCH non servi : seul HEADER <champ> <chaîne> l'est",
+        );
+    };
+    if !key.eq_ignore_ascii_case("HEADER") {
+        return reply(wire, tag, "BAD", &format!("UID SEARCH {key} non servi"));
+    }
+    let (field, needle) = (unquote(field), unquote(value));
+    let mailbox = lock(state).config.mailboxes[index].clone();
+    let found: Vec<String> = mailbox
+        .messages
+        .iter()
+        .filter(|it| header_contains(&it.body, &field, &needle))
+        .map(|it| it.uid.to_string())
+        .collect();
+    let line = if found.is_empty() {
+        "* SEARCH".to_owned()
+    } else {
+        format!("* SEARCH {}", found.join(" "))
+    };
+    if matches!(emit(wire, &line)?, Flow::Stop) {
+        return Ok(Flow::Stop);
+    }
+    reply(wire, tag, "OK", "UID SEARCH terminé")
+}
+
+/// Vrai si un en-tête `field` du message contient `needle`, sans casse — la règle de `SEARCH
+/// HEADER`. Les lignes de continuation sont dépliées ; l'en-tête s'arrête à la première ligne
+/// vide.
+fn header_contains(body: &[u8], field: &str, needle: &str) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let mut fields: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        match fields.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => last.push_str(line),
+            _ => fields.push(line.to_owned()),
+        }
+    }
+    let needle = needle.to_ascii_lowercase();
+    fields.iter().any(|it| {
+        it.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case(field) && value.to_ascii_lowercase().contains(&needle)
+        })
+    })
+}
+
+/// `APPEND <boîte> [(drapeaux)] {n}` (RFC 3501 §6.3.11), par littéral **synchronisant** seulement.
+///
+/// Le `+` n'est envoyé qu'après les contrôles — boîte connue, commande non refusée —, et c'est ce
+/// qui rend observable qu'un client sait apprendre un refus **avant** d'envoyer le message. Un
+/// `{n+}` (`LITERAL+`, jamais annoncé ici) est un `BAD`.
+///
+/// Le message n'est rangé qu'après ses `n` octets **et** la fin de ligne qui les suit : un client
+/// qui raccroche au milieu ne laisse rien. Le rangement suit la règle de la boîte — l'UID suivant,
+/// un `MODSEQ` au-dessus de tout — et la réponse porte un `APPENDUID` (RFC 4315), comme un serveur
+/// qui annonce `UIDPLUS`.
+fn append(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    if !session.authenticated {
+        return reply(wire, tag, "BAD", "il faut s'authentifier d'abord");
+    }
+    let (Some(name), Some(last)) = (command.args.first(), command.args.last()) else {
+        return reply(wire, tag, "BAD", "APPEND attend une boîte et un message");
+    };
+    let size = last
+        .strip_prefix('{')
+        .and_then(|it| it.strip_suffix('}'))
+        .and_then(|it| it.parse::<usize>().ok());
+    let (Some(size), true) = (size, command.args.len() >= 2) else {
+        return reply(
+            wire,
+            tag,
+            "BAD",
+            "APPEND attend un littéral synchronisant {n} en dernier argument",
+        );
+    };
+    let flags: Vec<String> = command.args[1..command.args.len() - 1]
+        .iter()
+        .flat_map(|it| {
+            it.trim_start_matches('(')
+                .trim_end_matches(')')
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let wanted = unquote(name);
+
+    let index = {
+        let guard = lock(state);
+        let refused = guard
+            .config
+            .find(|it| matches!(it, Fault::RefusesCommand { command } if command == "APPEND"));
+        if refused.is_some() {
+            drop(guard);
+            return reply(wire, tag, "NO", "[OVERQUOTA] APPEND refusé");
+        }
+        guard
+            .config
+            .mailboxes
+            .iter()
+            .position(|it| it.name == wanted.as_bytes())
+    };
+    let Some(index) = index else {
+        return reply(wire, tag, "NO", "[TRYCREATE] boîte inconnue");
+    };
+
+    if matches!(emit(wire, "+ prêt pour le message")?, Flow::Stop) {
+        return Ok(Flow::Stop);
+    }
+    let Some(body) = wire.read_exact(size)? else {
+        return Ok(Flow::Stop);
+    };
+    match wire.read_line()? {
+        Some(rest) if rest.is_empty() => {}
+        Some(_) => {
+            return reply(wire, tag, "BAD", "le message dépasse la taille annoncée");
+        }
+        None => return Ok(Flow::Stop),
+    }
+
+    let (uidvalidity, uid) = {
+        let mut guard = lock(state);
+        let mailbox = &mut guard.config.mailboxes[index];
+        let uid = mailbox.uidnext();
+        let modseq = mailbox.highest_modseq().saturating_add(1);
+        mailbox.messages.push(Message {
+            uid,
+            flags,
+            modseq,
+            body,
+        });
+        (mailbox.uidvalidity, uid)
+    };
+    reply(
+        wire,
+        tag,
+        "OK",
+        &format!("[APPENDUID {uidvalidity} {uid}] APPEND terminé"),
+    )
+}
+
 /// `UID FETCH`, et rien d'autre pour l'instant.
 fn uid(
     command: &Command,
@@ -909,6 +1087,9 @@ fn uid(
     };
     if sub == "STORE" {
         return uid_store(command, session, state, wire);
+    }
+    if sub == "SEARCH" {
+        return uid_search(command, session, state, wire);
     }
     if sub != "FETCH" {
         return reply(wire, tag, "BAD", &format!("UID {sub} non servi"));

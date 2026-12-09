@@ -36,7 +36,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use mailcore::{Account, Outgoing, Store};
+use mailcore::{Account, AccountId, Outgoing, Store};
 use mailsmtp::client::Credential;
 use mailsmtp::queue::{Outcome, deliver_one};
 use mailsmtp::submit::Submitter;
@@ -85,8 +85,13 @@ impl Postman {
     /// **N'ouvre pas le store sur le chemin appelant**, pour la même raison que
     /// `watch::Watchers::start` : le démon démarre derrière la première image de la coquille, et
     /// le critère 1 de la phase 2 se mesure là.
+    ///
+    /// `on_sent` est appelée une fois par compte dont au moins un message vient de partir, après
+    /// le passage : c'est ce qui met en file la synchronisation qui dépose la copie dans
+    /// « Envoyés » — `mailsync::sent`. Le facteur parle SMTP ; la copie est l'affaire d'une
+    /// session IMAP, donc d'un job, jamais de ce fil.
     #[must_use]
-    pub fn start(store: &Utf8Path) -> Self {
+    pub fn start(store: &Utf8Path, on_sent: impl Fn(AccountId) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let root: Utf8PathBuf = store.to_owned();
@@ -95,7 +100,7 @@ impl Postman {
 
         let started = std::thread::Builder::new()
             .name("mailcore-facteur".to_owned())
-            .spawn(move || run(&root, &thread_stop, &thread_wake));
+            .spawn(move || run(&root, &thread_stop, &thread_wake, &on_sent));
         let handle = match started {
             Ok(handle) => Some(handle),
             // Ne pas pouvoir créer un fil est une panne du système. La file reste remettable à
@@ -158,7 +163,12 @@ impl Drop for Postman {
 }
 
 /// La boucle : dormir, regarder la file, remettre, recommencer.
-fn run(root: &Utf8Path, stop: &AtomicBool, wake: &(Mutex<bool>, Condvar)) {
+fn run(
+    root: &Utf8Path,
+    stop: &AtomicBool,
+    wake: &(Mutex<bool>, Condvar),
+    on_sent: &dyn Fn(AccountId),
+) {
     // Le store est ouvert **une fois**, dans ce fil. Le réouvrir à chaque passage coûterait une
     // migration de schéma vérifiée trente fois par minute.
     let store = match Store::open(root) {
@@ -172,12 +182,24 @@ fn run(root: &Utf8Path, stop: &AtomicBool, wake: &(Mutex<bool>, Condvar)) {
     tracing::info!("facteur démarré");
     while !stop.load(Ordering::Relaxed) {
         let sent = round(&store, stop);
-        if sent > 0 {
+        announce(&sent, on_sent);
+        if !sent.is_empty() {
             // Quelque chose est parti : peut-être qu'il en reste. Reboucler sans dormir plutôt
             // que d'attendre trente secondes entre deux messages d'un même lot.
             continue;
         }
         sleep_unless_woken(stop, wake, pause(&store, SystemTime::now()));
+    }
+}
+
+/// Prévient une fois chaque compte dont un message est parti, dans l'ordre des départs.
+fn announce(sent: &[AccountId], on_sent: &dyn Fn(AccountId)) {
+    let mut told: Vec<AccountId> = Vec::new();
+    for account in sent {
+        if !told.contains(account) {
+            told.push(*account);
+            on_sent(*account);
+        }
     }
 }
 
@@ -203,21 +225,21 @@ fn pause(store: &Store, at: SystemTime) -> Duration {
     }
 }
 
-/// Un passage : remet ce qui est remettable, et rend combien de messages sont partis.
+/// Un passage : remet ce qui est remettable, et rend le compte de chaque message parti.
 ///
 /// Les comptes sont relus à chaque passage. C'est une lecture SQLite locale, et ça fait qu'un
 /// compte configuré pendant que le démon tourne peut envoyer sans redémarrage.
-fn round(store: &Store, stop: &AtomicBool) -> usize {
+fn round(store: &Store, stop: &AtomicBool) -> Vec<AccountId> {
     let now = now();
     let pending = match store.deliverable(now, BATCH) {
         Ok(pending) => pending,
         Err(source) => {
             tracing::warn!(%source, "file illisible");
-            return 0;
+            return Vec::new();
         }
     };
     if pending.is_empty() {
-        return 0;
+        return Vec::new();
     }
     // Un compte incohérent est écarté, pas les autres : ses messages attendent, ceux des autres
     // partent. Voir `Store::usable_accounts`.
@@ -225,11 +247,11 @@ fn round(store: &Store, stop: &AtomicBool) -> usize {
         Ok(accounts) => accounts,
         Err(source) => {
             tracing::warn!(%source, "comptes illisibles : rien ne peut partir");
-            return 0;
+            return Vec::new();
         }
     };
 
-    let mut sent = 0;
+    let mut sent = Vec::new();
     for job in pending {
         if stop.load(Ordering::Relaxed) {
             // L'arrêt est relu **entre** deux messages, jamais au milieu d'un. Interrompre une
@@ -237,7 +259,7 @@ fn round(store: &Store, stop: &AtomicBool) -> usize {
             break;
         }
         if deliver(store, &accounts, &job, now) {
-            sent += 1;
+            sent.push(job.account);
         }
     }
     sent
@@ -414,7 +436,7 @@ fn now() -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{AFTER_DUE, Postman, TICK, pause, sleep_unless_woken};
+    use super::{AFTER_DUE, Postman, TICK, announce, pause, sleep_unless_woken};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, UNIX_EPOCH};
@@ -463,6 +485,18 @@ mod tests {
     }
 
     #[test]
+    fn each_account_that_sent_is_told_once_in_the_order_of_departures() {
+        let told = std::cell::RefCell::new(Vec::new());
+        let sent = [3, 1, 3, 3, 2, 1].map(mailcore::AccountId);
+        announce(&sent, &|account| told.borrow_mut().push(account.0));
+        assert_eq!(told.into_inner(), vec![3, 1, 2]);
+
+        let told = std::cell::RefCell::new(Vec::new());
+        announce(&[], &|account| told.borrow_mut().push(account.0));
+        assert!(told.into_inner().is_empty(), "rien de parti, rien à dire");
+    }
+
+    #[test]
     fn a_held_line_wakes_the_postman_at_its_time_not_at_the_tick() {
         // **Le message qui partait au bout de trente secondes.** `outbox.send` retient dix
         // secondes et réveille le facteur, qui ne trouve alors rien de remettable et se
@@ -484,7 +518,7 @@ mod tests {
                 Some(held_until),
             )
             .unwrap();
-        let postman = Postman::start(&root);
+        let postman = Postman::start(&root, |_| {});
 
         let started = std::time::Instant::now();
         let taken = loop {
@@ -621,9 +655,10 @@ mod tests {
     fn a_postman_on_an_unreadable_store_stops_by_itself_without_panicking() {
         // Un store illisible est une panne du système, pas une raison de faire tomber le démon :
         // le reste de l'API sert encore ce qui est déjà chargé.
-        let postman = Postman::start(camino::Utf8Path::new(
-            "F:/ce-chemin-n-existe-pas/mailcore-test",
-        ));
+        let postman = Postman::start(
+            camino::Utf8Path::new("F:/ce-chemin-n-existe-pas/mailcore-test"),
+            |_| {},
+        );
         postman.stop();
     }
 
@@ -652,7 +687,7 @@ mod tests {
             .collect();
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        assert_eq!(super::round(&store, &stop), 0);
+        assert!(super::round(&store, &stop).is_empty());
 
         for id in &ids[..10] {
             let line = store.outgoing(*id).unwrap().unwrap();
@@ -697,7 +732,7 @@ mod tests {
     fn stopping_a_postman_that_never_started_is_not_a_panic() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let postman = Postman::start(&root);
+        let postman = Postman::start(&root, |_| {});
         // Deux `nudge` avant l'arrêt : l'un pendant que le fil s'installe, l'autre après.
         postman.nudge();
         postman.nudge();

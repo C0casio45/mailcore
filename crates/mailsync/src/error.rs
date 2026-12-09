@@ -97,6 +97,17 @@ pub enum Error {
         reason: String,
     },
 
+    /// Le message à déposer par `APPEND` n'a pas la taille annoncée au serveur : la connexion est
+    /// abandonnée au milieu du littéral, et le serveur n'a rien rangé.
+    #[error("le message à déposer fait {actual} octets pour {announced} annoncés")]
+    SizeMismatch {
+        /// La taille annoncée dans `{n}`.
+        announced: u64,
+        /// Ce que la source a réellement donné — au plus un octet de plus que l'annonce, la
+        /// lecture s'arrêtant là.
+        actual: u64,
+    },
+
     /// Le store a refusé une écriture.
     #[error("le store a refusé : {0}")]
     Store(#[from] mailcore::Error),
@@ -139,6 +150,7 @@ impl Error {
             | Self::Refused { .. }
             | Self::Malformed { .. }
             | Self::LiteralTooLarge { .. }
+            | Self::SizeMismatch { .. }
             | Self::MissingCapability { .. }
             | Self::NotSyncable { .. }
             | Self::InvalidHost { .. } => false,

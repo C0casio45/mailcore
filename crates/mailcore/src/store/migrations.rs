@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// La version de schéma que ce binaire sait lire et écrire.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 18;
 
 /// Le schéma initial.
 ///
@@ -791,6 +791,40 @@ ALTER TABLE messages ADD COLUMN attach_rev INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX messages_unscanned ON messages (id) WHERE attachments_scanned = 0;
 ";
 
+/// v18 — la copie d'un envoi dans le dossier « Envoyés » du serveur : `outbox.filed`, depuis le
+/// 2026-12-09.
+///
+/// ## Pourquoi une colonne
+///
+/// Un serveur de soumission SMTP remet le message ; il ne le range nulle part. Gmail le range de
+/// lui-même dans ses envoyés, la plupart des autres non : un message parti de la boîte d'un
+/// domaine à soi n'apparaissait dans aucun « Envoyés », ni ici, ni dans un autre client, ni sur
+/// le téléphone. La moisson le dépose donc par `APPEND` — la deuxième écriture côté serveur du
+/// projet après `\Seen`, décidée le même jour —, et cette colonne dit où en est chaque envoi.
+///
+/// ## Ce qu'elle vaut
+///
+/// - `NULL` sur une ligne `sent` : la copie reste à déposer. Sur tout autre état, rien à dire :
+///   seul un message parti a une copie.
+/// - `filed` : déposée, ou trouvée déjà là par son `Message-ID`.
+/// - `server` : le serveur range lui-même ses envoyés (`X-GM-EXT-1`).
+/// - `nowhere` : le compte n'a pas exactement un dossier « Envoyés » — aucun, ou plusieurs, et
+///   deviner lequel serait écrire au mauvais endroit.
+/// - `refused` : le serveur a refusé le dépôt plusieurs fois, ou le message n'a pas de
+///   `Message-ID` qui permette de vérifier qu'il n'y est pas déjà.
+/// - `before` : parti avant cette version. La migration ne dépose rien après coup : des envois
+///   d'avant n'ont pas à réapparaître d'un coup dans les envoyés, dans le désordre.
+///
+/// `filing_refusals` compte les refus du serveur, et rien d'autre : une coupure ne compte pas,
+/// la moisson suivante réessaie. La remise n'y touche jamais — `state`, `attempts`,
+/// `retry_after` et `resendable` restent à elle, pour qu'un dépôt raté ne fasse jamais passer un
+/// message parti pour un message à renvoyer.
+const SCHEMA_V18: &str = r"
+ALTER TABLE outbox ADD COLUMN filed TEXT;
+ALTER TABLE outbox ADD COLUMN filing_refusals INTEGER NOT NULL DEFAULT 0;
+UPDATE outbox SET filed = 'before' WHERE state = 'sent';
+";
+
 /// v16 — `outbox.id` en `AUTOINCREMENT` : un numéro d'envoi ne désigne qu'un seul message, pour
 /// toujours.
 ///
@@ -901,7 +935,7 @@ pub fn apply(conn: &Connection) -> Result<()> {
 const STEPS: [&str; SCHEMA_VERSION as usize] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
     SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
-    SCHEMA_V17,
+    SCHEMA_V17, SCHEMA_V18,
 ];
 
 /// Migre **jusqu'au schéma `target` seulement**, par les pas de [`apply`] : pour les tests, qui ont
@@ -1877,7 +1911,7 @@ mod tests {
         {
             let conn = Connection::open(&path).unwrap();
             db::apply_pragmas(&conn).unwrap();
-            migrated_to(&conn, 16);
+            migrated_to(&conn, SCHEMA_VERSION - 1);
         }
         // La première ouverture tient le verrou d'écriture pendant qu'elle migre — fabriquée à la
         // main, pour que la seconde arrive **pendant**, à coup sûr.
@@ -1887,8 +1921,10 @@ mod tests {
             let conn = Connection::open(&first_path).unwrap();
             db::apply_pragmas(&conn).unwrap();
             conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-            conn.execute_batch(SCHEMA_V17).unwrap();
-            conn.pragma_update(None, "user_version", 17_u32).unwrap();
+            conn.execute_batch(STEPS[SCHEMA_VERSION as usize - 1])
+                .unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
             taken.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(300));
             conn.execute_batch("COMMIT").unwrap();
@@ -1902,6 +1938,41 @@ mod tests {
             outcome.is_ok(),
             "la seconde ouverture a rejoué la migration : {outcome:?}"
         );
-        assert_eq!(user_version(&second).unwrap(), 17);
+        assert_eq!(user_version(&second).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// Un store au schéma 17 : un envoi déjà parti n'est pas déposé après coup, et ceux qui ne
+    /// sont pas partis n'ont rien à dire.
+    #[test]
+    fn a_store_at_v17_files_nothing_already_sent() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::apply_pragmas(&conn).unwrap();
+        migrated_to(&conn, 17);
+        conn.execute_batch(
+            "INSERT INTO accounts (id, kind, display_name) VALUES (1, 'imap', 'a');
+             INSERT INTO outbox (account_id, blob_hash, sender, recipients, state, queued_at)
+             VALUES (1, x'01', 'a@b', 'c@d', 'sent', 1),
+                    (1, x'02', 'a@b', 'c@d', 'queued', 2),
+                    (1, x'03', 'a@b', 'c@d', 'failed', 3);",
+        )
+        .unwrap();
+
+        apply(&conn).unwrap();
+
+        let rows: Vec<(String, Option<String>, i64)> = conn
+            .prepare("SELECT state, filed, filing_refusals FROM outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("sent".to_owned(), Some("before".to_owned()), 0),
+                ("queued".to_owned(), None, 0),
+                ("failed".to_owned(), None, 0),
+            ]
+        );
     }
 }

@@ -283,6 +283,16 @@ pub enum Fault {
     /// tranches d'attente, un démon posé là attendrait le prochain message pour s'éteindre.
     IdleStaysSilent,
 
+    /// Refuse la commande par un `NO`, sans rien exécuter, à chaque fois.
+    ///
+    /// `command` est le nom de la commande en majuscules. Servi pour `"APPEND"` : un quota plein,
+    /// un dossier où l'on ne peut pas déposer. Le refus arrive **à la place** du `+` : le client
+    /// n'a pas à envoyer le message pour l'apprendre.
+    RefusesCommand {
+        /// La commande visée.
+        command: String,
+    },
+
     /// Répond au `RETURN (STATUS …)`, mais pour une boîte sur deux.
     ///
     /// **La RFC 5819 §2 l'autorise explicitement** : le serveur peut omettre le `STATUS`
@@ -349,6 +359,8 @@ pub struct Config {
     /// Le cas « le serveur se tait » a sa panne à lui, [`Fault::IdleStaysSilent`], et c'est
     /// celle qui exerce l'attente par tranches.
     pub idle_announces: Option<String>,
+    /// Annonce `X-GM-EXT-1`, comme Gmail — qui range lui-même ce qu'on envoie par son SMTP.
+    pub gmail: bool,
     /// Les pannes à provoquer.
     pub faults: Vec<Fault>,
 }
@@ -376,6 +388,7 @@ impl Config {
             list_status: true,
             idle: true,
             idle_announces: None,
+            gmail: false,
             faults: Vec::new(),
         }
     }
@@ -447,6 +460,13 @@ impl Config {
         self
     }
 
+    /// Un serveur qui annonce `X-GM-EXT-1`, comme Gmail.
+    #[must_use]
+    pub fn as_gmail(mut self) -> Self {
+        self.gmail = true;
+        self
+    }
+
     /// Remplace les boîtes.
     #[must_use]
     pub fn with_mailboxes(mut self, mailboxes: Vec<Mailbox>) -> Self {
@@ -484,6 +504,7 @@ pub(crate) struct State {
 pub struct Server {
     address: SocketAddr,
     stopping: Arc<AtomicBool>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Server {
@@ -499,6 +520,7 @@ impl Server {
         let address = listener.local_addr()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State { config, selects: 0 }));
+        let kept = Arc::clone(&state);
 
         let flag = Arc::clone(&stopping);
         std::thread::spawn(move || {
@@ -522,13 +544,31 @@ impl Server {
         });
 
         tracing::debug!(%address, "mailfake en écoute");
-        Ok(Self { address, stopping })
+        Ok(Self {
+            address,
+            stopping,
+            state: kept,
+        })
     }
 
     /// L'adresse à donner au client.
     #[must_use]
     pub const fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// L'état d'une boîte **chez le serveur**, au moment de l'appel.
+    ///
+    /// Pour regarder le résultat d'une écriture là où il compte, plutôt que de le déduire d'une
+    /// seconde moisson — qui le relirait par le code même qu'on cherche à vérifier.
+    #[must_use]
+    pub fn mailbox(&self, name: &str) -> Option<Mailbox> {
+        session::lock(&self.state)
+            .config
+            .mailboxes
+            .iter()
+            .find(|it| it.name == name.as_bytes())
+            .cloned()
     }
 }
 

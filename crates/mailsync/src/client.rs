@@ -921,6 +921,165 @@ impl<S: Read + Write> Client<S> {
         })
     }
 
+    /// `UID SEARCH HEADER <champ> "<valeur>"` (RFC 3501 §6.4.4) dans la boîte courante : les UID
+    /// dont l'en-tête `field` **contient** `value`, sans casse.
+    ///
+    /// ## Une sous-chaîne, pas une identité
+    ///
+    /// C'est la règle de la RFC : sans ses chevrons, `1@x` trouve aussi `11@x`, et même avec, un
+    /// en-tête qui porte deux identifiants. Le résultat désigne des **candidats**, que l'appelant
+    /// doit vérifier ; il ne dit jamais qu'un message est celui qu'on cherche.
+    ///
+    /// ## Ce qui ne part pas
+    ///
+    /// Une valeur vide, ou qui ne tient pas dans une chaîne citée de la RFC 3501 — un caractère
+    /// de contrôle, un octet hors ASCII, qui demanderaient un littéral et un `CHARSET` : `None`,
+    /// sans rien envoyer. Le champ est un atome écrit par l'appelant, jamais une donnée reçue.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`]. [`Error::Refused`] chez un serveur qui ne sert pas ce critère.
+    pub fn uid_search_header(&mut self, field: &str, value: &str) -> Result<Option<Vec<u32>>> {
+        let quotable =
+            |text: &str| !text.is_empty() && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte));
+        if !quotable(value) || !field.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        let command = format!("UID SEARCH HEADER {field} {}", quote(value));
+        self.command_each(command.as_bytes(), &mut |reply| {
+            if let Some(uids) = parse_search(&reply.text) {
+                found.extend(uids);
+            }
+            Ok(())
+        })?;
+        found.sort_unstable();
+        found.dedup();
+        Ok(Some(found))
+    }
+
+    /// `APPEND` (RFC 3501 §6.3.11) : dépose dans `mailbox` les `size` octets que `body` rend,
+    /// marqués `\Seen`.
+    ///
+    /// ## Un littéral synchronisant
+    ///
+    /// `{n}`, et non le `{n+}` de `LITERAL+` : le serveur répond `+` avant de recevoir le message,
+    /// et peut refuser avant — un dossier qui n'existe pas, un quota plein. Un littéral non
+    /// synchronisant enverrait des mégaoctets de pièces jointes pour apprendre ensuite qu'ils
+    /// n'étaient pas voulus. Un `NO` ou un `BAD` à la place du `+` est un [`Error::Refused`], pas
+    /// une attente.
+    ///
+    /// ## La taille annoncée est la taille écrite
+    ///
+    /// Le serveur lit exactement `n` octets. Un message plus court le ferait attendre la suite ; un
+    /// plus long ferait lire sa fin comme une commande. Les deux s'arrêtent **avant** le `CRLF`
+    /// final, qui ne part pas : [`Error::SizeMismatch`], la connexion est laissée au milieu du
+    /// littéral, et le serveur ne range rien d'un message qu'il n'a pas reçu en entier.
+    /// L'appelant ne doit plus s'en servir.
+    ///
+    /// ## Les octets tels quels
+    ///
+    /// Ni points doublés — c'est SMTP —, ni fins de ligne converties : ce qui est déposé est ce
+    /// qui est parti. Le message est lu et écrit par morceaux, jamais tenu en entier.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] sur un refus, [`Error::SizeMismatch`] si `body` ne rend pas `size`
+    /// octets, [`Error::Network`] sur le socket, [`Error::Malformed`] sur un dialogue hors de la
+    /// RFC.
+    pub fn append(&mut self, mailbox: &[u8], size: u64, body: &mut dyn Read) -> Result<()> {
+        self.tag += 1;
+        let tag = format!("m{}", self.tag);
+        let mut line = tag.clone().into_bytes();
+        line.extend_from_slice(b" APPEND ");
+        line.extend_from_slice(&quote_bytes(mailbox));
+        line.extend_from_slice(format!(" (\\Seen) {{{size}}}\r\n").as_bytes());
+        self.io.get_mut().write_all(&line)?;
+        self.io.get_mut().flush()?;
+
+        // Le `+`, ou la raison de son absence.
+        loop {
+            let reply = self.read_response()?;
+            if reply.text.starts_with('+') {
+                break;
+            }
+            if let Some((status, text)) = tagged(&reply.text, &tag) {
+                return Err(match status {
+                    Status::No | Status::Bad => Error::Refused {
+                        command: "APPEND".to_owned(),
+                        reason: text,
+                    },
+                    // Un `OK` sans avoir demandé le message : le serveur dit avoir rangé ce qu'il
+                    // n'a pas reçu. Le croire marquerait déposée une copie qui n'existe pas.
+                    Status::Ok => Error::Malformed {
+                        reason: "APPEND conclu avant l'envoi du message".to_owned(),
+                    },
+                });
+            }
+            if let Some(other) = other_tag(&reply.text, &tag) {
+                return Err(Error::Malformed {
+                    reason: format!("réponse étiquetée {other} alors qu'on attend {tag}"),
+                });
+            }
+            self.absorb_capabilities(&reply.text);
+        }
+
+        // Un octet de plus que l'annonce est lu exprès : c'est ce qui voit un message trop long.
+        let mut limited = body.take(size.saturating_add(1));
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut written = 0_u64;
+        loop {
+            let read = match limited.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(Error::Network(source)),
+            };
+            let room = usize::try_from(size - written).unwrap_or(usize::MAX);
+            if read > room {
+                return Err(Error::SizeMismatch {
+                    announced: size,
+                    actual: written + read as u64,
+                });
+            }
+            self.io.get_mut().write_all(&buffer[..read])?;
+            written += read as u64;
+        }
+        if written != size {
+            return Err(Error::SizeMismatch {
+                announced: size,
+                actual: written,
+            });
+        }
+        self.io.get_mut().write_all(b"\r\n")?;
+        self.io.get_mut().flush()?;
+
+        loop {
+            let reply = self.read_response()?;
+            if reply.text.starts_with('+') {
+                return Err(Error::Malformed {
+                    reason: "demande de continuation après le message".to_owned(),
+                });
+            }
+            if let Some((status, text)) = tagged(&reply.text, &tag) {
+                self.absorb_capabilities(&reply.text);
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No | Status::Bad => Err(Error::Refused {
+                        command: "APPEND".to_owned(),
+                        reason: text,
+                    }),
+                };
+            }
+            if let Some(other) = other_tag(&reply.text, &tag) {
+                return Err(Error::Malformed {
+                    reason: format!("réponse étiquetée {other} alors qu'on attend {tag}"),
+                });
+            }
+            self.absorb_capabilities(&reply.text);
+        }
+    }
+
     /// `LOGOUT`. Les échecs sont ignorés : la connexion se ferme de toute façon.
     pub fn logout(&mut self) {
         let _ = self.command("LOGOUT");
@@ -1347,6 +1506,34 @@ fn quote_bytes(value: &[u8]) -> Vec<u8> {
     }
     out.push(b'"');
     out
+}
+
+/// Les UID d'une réponse `* SEARCH n n …`, ou `None` si ce n'en est pas une.
+///
+/// Un mot qui n'est pas un UID non nul est **ignoré**, pas deviné : un `(MODSEQ n)` que `CONDSTORE`
+/// ajoute (RFC 7162 §3.1.5), un nombre démesuré, du bruit. Le résultat ne sert qu'à désigner des
+/// candidats que l'appelant vérifie, donc en perdre un vaut mieux qu'en inventer.
+fn parse_search(text: &str) -> Option<Vec<u32>> {
+    let rest = text.strip_prefix("* ")?;
+    let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !word.eq_ignore_ascii_case("SEARCH") {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut out = Vec::new();
+    for word in tail.split_whitespace() {
+        let opens = word.matches('(').count();
+        let closes = word.matches(')').count();
+        let inside = depth > 0 || opens > 0;
+        depth = (depth + opens).saturating_sub(closes);
+        if inside {
+            continue;
+        }
+        if let Some(uid) = word.parse::<u32>().ok().filter(|it| *it != 0) {
+            out.push(uid);
+        }
+    }
+    Some(out)
 }
 
 /// La longueur annoncée par un `{n}` terminant une ligne.
@@ -2455,5 +2642,42 @@ mod change_tests {
         // où une extension ajoute un mot qui commence pareil, on le prendrait pour l'autre.
         assert!(!announces_change("* 4 EXISTSNT"));
         assert!(!announces_change("* VANISHEDX 7"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod search {
+    use super::parse_search;
+
+    #[test]
+    fn a_search_response_gives_its_uids() {
+        assert_eq!(parse_search("* SEARCH 2 84 882"), Some(vec![2, 84, 882]));
+        assert_eq!(parse_search("* search 7"), Some(vec![7]));
+        // Aucun résultat est une réponse, pas une absence de réponse.
+        assert_eq!(parse_search("* SEARCH"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_malformed_search_response_yields_no_invented_uid() {
+        // `CONDSTORE` ajoute `(MODSEQ n)` : n n'est pas un UID.
+        assert_eq!(
+            parse_search("* SEARCH 3 5 (MODSEQ 917162500)"),
+            Some(vec![3, 5])
+        );
+        assert_eq!(
+            parse_search("* SEARCH 0 x -4 4294967296 9 (( 12"),
+            Some(vec![9])
+        );
+        assert_eq!(parse_search("* SEARCH 3 (MODSEQ\t8) 4"), Some(vec![3, 4]));
+        for text in [
+            "* 3 FETCH (UID 4)",
+            "* SEARCHING 4",
+            "m3 OK SEARCH 4",
+            "",
+            "*",
+        ] {
+            assert_eq!(parse_search(text), None, "{text}");
+        }
     }
 }

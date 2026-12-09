@@ -45,6 +45,7 @@ pub mod error;
 pub mod headers;
 pub mod mutf7;
 pub mod sasl;
+pub mod sent;
 pub mod sync;
 pub mod tls;
 

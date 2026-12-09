@@ -725,6 +725,53 @@ pub enum SendState {
     Failed,
 }
 
+/// Où en est la copie d'un message parti dans le dossier « Envoyés » de son compte — `outbox.filed`,
+/// `SCHEMA_V18`.
+///
+/// Une ligne `sent` sans valeur est **à déposer** ; chacune de ces valeurs est une décision prise,
+/// que la moisson ne reprend pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filing {
+    /// Déposée par `APPEND`, ou trouvée déjà là par son `Message-ID`.
+    Filed,
+    /// Le serveur range lui-même ses envoyés : rien à déposer.
+    Server,
+    /// Le compte n'a pas exactement un dossier « Envoyés ».
+    Nowhere,
+    /// Refusée par le serveur trop de fois, ou impossible à vérifier sans doublon.
+    Refused,
+    /// Partie avant que le dépôt existe : jamais déposée après coup.
+    Before,
+}
+
+impl Filing {
+    /// L'étiquette persistée dans `outbox.filed`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Filed => "filed",
+            Self::Server => "server",
+            Self::Nowhere => "nowhere",
+            Self::Refused => "refused",
+            Self::Before => "before",
+        }
+    }
+
+    /// L'inverse de [`Filing::as_str`] ; `None` sur une étiquette inconnue.
+    #[must_use]
+    pub fn parse(label: &str) -> Option<Self> {
+        [
+            Self::Filed,
+            Self::Server,
+            Self::Nowhere,
+            Self::Refused,
+            Self::Before,
+        ]
+        .into_iter()
+        .find(|it| it.as_str() == label)
+    }
+}
+
 impl SendState {
     /// L'étiquette persistée dans `outbox.state`.
     #[must_use]
@@ -777,6 +824,17 @@ impl SendState {
     pub const fn is_deliverable(self) -> bool {
         matches!(self, Self::Queued | Self::Sending)
     }
+}
+
+/// Un message parti dont la copie dans « Envoyés » reste à déposer — voir [`Filing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfiled {
+    /// La ligne de la file.
+    pub id: OutboxId,
+    /// Les octets remis au `DATA`, tels quels : c'est eux que la copie dépose.
+    pub blob: BlobHash,
+    /// Leur taille, `0` si elle est inconnue.
+    pub size: u64,
 }
 
 /// Un message qui attend de partir, ou qui a fini de partir.
