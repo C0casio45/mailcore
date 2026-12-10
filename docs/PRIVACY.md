@@ -399,9 +399,9 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
 
 - **Le fournisseur n'apprend rien qu'il n'héberge déjà.** Il a le message et voit les connexions
   IMAP ; un déplacement lui dit qu'un message a été rangé, ce que Thunderbird lui dit aussi. Aucun
-  accusé ne part vers l'**expéditeur**, et rien n'est déclenché par le contenu d'un message : un
-  déplacement est toujours un geste de l'utilisateur, un clic ou une commande — la règle 5 est
-  intacte.
+  accusé ne part vers l'**expéditeur**. Un déplacement est un geste de l'utilisateur, un clic ou
+  une commande — **ou, depuis la version 20, une règle qu'il a écrite** (§8 quinquies) : la règle
+  5 est intacte, aucune requête ne part ailleurs que chez son propre fournisseur.
 - **Rien n'est supprimé définitivement.** La corbeille garde le message ; c'est le fournisseur qui
   la vide selon sa propre rétention, pas mailcore.
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
@@ -422,6 +422,38 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
   passage qui crée un dossier, et y cherche le nom du dossier et le sujet du message.
 - **Aucun outil MCP ne déplace.** Un modèle qui lit le courrier ne peut pas le ranger : il faudrait
   un geste de l'utilisateur, et la liste des outils est vérifiée close par un test.
+
+## 8 quinquies. Les filtres — 2026-12-10
+
+Depuis la version 20 du schéma, `maild` range le courrier qui arrive selon des règles que
+l'utilisateur a écrites — « de tel expéditeur, vers tel dossier » (`docs/design-filtres.md`). La
+règle 5 interdit une requête réseau **déclenchée par le contenu d'un message** ; un filtre en
+déclenche une, un déplacement, et c'est le contenu — l'expéditeur, le sujet — qui le décide. Pourquoi
+ce n'est pas la fuite que la règle 5 empêche :
+
+- **la requête ne va que chez le fournisseur qui héberge déjà le message.** Rien ne part vers
+  l'expéditeur ni vers un tiers : le fournisseur apprend qu'un message a été rangé, ce que les
+  filtres de Thunderbird lui disent aussi ;
+- **la décision est de l'utilisateur.** Un filtre est une consigne permanente, écrite, visible dans
+  un écran et révocable ; aucun n'existe par défaut, et aucun n'est repris d'un autre client ;
+- **un expéditeur peut orienter le rangement**, parce qu'un `From` se falsifie : quelqu'un qui
+  connaît un filtre peut y faire ranger son message, ou faire sortir le sien de la boîte de
+  réception. C'est vrai de tout client qui filtre, et c'est pour ça qu'un filtre **ne fait que
+  déplacer** — ce qui se rattrape — jamais supprimer, marquer lu ni répondre. Ni vers la
+  corbeille, ni vers les indésirables : le fournisseur vide les deux, et y ranger serait
+  supprimer à terme — le refus est au store, à l'écriture du filtre ;
+- **ce qui était là n'est jamais rangé sans geste.** La première fois qu'une boîte de réception est
+  vue — à la migration, pour un compte ajouté —, rien n'est déplacé, et une boîte dont aucune
+  moisson n'est allée au bout n'est pas regardée du tout ; seul le bouton « Appliquer
+  maintenant » d'un filtre touche à l'existant, après avoir dit combien de messages il prendrait ;
+- **les destinataires se lisent dans les en-têtes, et seulement eux** : les 64 premiers Kio du
+  message, quand un filtre en a besoin. Le corps n'est jamais lu par un filtre ;
+- **le journal ne porte que des nombres** — examinés, mis en file, refusés. Ni la valeur d'une
+  condition, qui est une adresse ou un nom, ni le dossier cible. Un test
+  (`crates/mailsync/tests/filtres_journal.rs`) capture le journal d'une passe et d'une application
+  à la main, et y cherche l'une et l'autre ;
+- **aucun outil MCP ne lit ni n'écrit un filtre** : un modèle qui lit le courrier ne peut pas
+  poser une règle qui le rangerait à la place de l'utilisateur.
 
 ## Test de non-régression obligatoire
 

@@ -22,6 +22,7 @@
 pub mod blobs;
 pub mod db;
 pub mod drafts;
+pub mod filters;
 pub mod flags;
 pub mod migrations;
 pub mod moves;

@@ -220,6 +220,10 @@ pub struct MoveRequest<'a> {
     pub messages: &'a [MessageId],
     /// La cible.
     pub to: Destination,
+    /// Le filtre qui demande, `None` pour un geste : ses refus se lisent sur le filtre
+    /// (`moves.filter_id`, `SCHEMA_V20`). Un geste qui remplace une ligne d'un filtre la reprend
+    /// à son compte, et l'inverse.
+    pub filter: Option<crate::store::filters::FilterId>,
 }
 
 /// Une ligne que le geste écrit, ou écrirait sous `--dry-run`.
@@ -393,7 +397,7 @@ impl Store {
             TransactionBehavior::Immediate,
         )?;
         let plan = plan_moves(&tx, request)?;
-        let plan = stage(&tx, plan, now)?;
+        let plan = stage(&tx, plan, now, request.filter)?;
         tx.commit()?;
         if !plan.staged.is_empty() {
             tracing::info!(
@@ -413,17 +417,23 @@ impl Store {
 /// transaction immédiate de [`Store::request_moves`], c'est impossible, et la planification refuse
 /// déjà une ligne prise. Ce `WHERE` est la seconde barrière, et sans ce découpage aucun test ne
 /// pourrait tomber s'il manquait.
-fn stage(tx: &rusqlite::Connection, mut plan: MovePlan, now: i64) -> Result<MovePlan> {
+fn stage(
+    tx: &rusqlite::Connection,
+    mut plan: MovePlan,
+    now: i64,
+    filter: Option<crate::store::filters::FilterId>,
+) -> Result<MovePlan> {
     let mut kept = Vec::with_capacity(plan.staged.len());
     let mut raced: Vec<MessageId> = Vec::new();
     {
         let mut upsert = tx.prepare_cached(
             "INSERT INTO moves (folder_id, uid, uidvalidity, message_id, target_id,
-                                    target_path, state, asked_at)
-                 SELECT ?1, ?2, uidvalidity, ?3, ?4, ?5, 'pending', ?6
+                                    target_path, state, asked_at, filter_id)
+                 SELECT ?1, ?2, uidvalidity, ?3, ?4, ?5, 'pending', ?6, ?7
                    FROM folders WHERE id = ?1 AND uidvalidity IS NOT NULL
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                      uidvalidity = excluded.uidvalidity,
+                     filter_id   = excluded.filter_id,
                      message_id  = excluded.message_id,
                      target_id   = excluded.target_id,
                      target_path = excluded.target_path,
@@ -437,6 +447,15 @@ fn stage(tx: &rusqlite::Connection, mut plan: MovePlan, now: i64) -> Result<Move
                      copied_validity = NULL
                   WHERE moves.state IN ('pending', 'refused')",
         )?;
+        // Un geste vers la boîte de réception veut dire « garde-le là » : le message reçoit le
+        // drapeau des filtres, sinon sa copie neuve — un UID au-dessus du repère — serait prise
+        // pour une arrivée et rangée aussitôt ailleurs. Un filtre, lui, ne vise jamais la boîte
+        // de réception (`save_filter` le refuse).
+        let mut keep_in_inbox = tx.prepare_cached(
+            "UPDATE messages SET filtered = 1
+              WHERE id = ?1 AND filtered = 0
+                AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')",
+        )?;
         for row in plan.staged.drain(..) {
             let (target_id, target_path) = target_columns(&row.target);
             let changed = upsert.execute(params![
@@ -445,7 +464,8 @@ fn stage(tx: &rusqlite::Connection, mut plan: MovePlan, now: i64) -> Result<Move
                 row.message.0,
                 target_id,
                 target_path,
-                now
+                now,
+                filter.map(|it| it.0)
             ])?;
             if changed == 0 {
                 // Prise entre la planification et l'écriture : la poussée l'a.
@@ -453,6 +473,9 @@ fn stage(tx: &rusqlite::Connection, mut plan: MovePlan, now: i64) -> Result<Move
                     raced.push(row.message);
                 }
             } else {
+                if let (None, Some(target)) = (filter, target_id) {
+                    keep_in_inbox.execute(params![row.message.0, target])?;
+                }
                 kept.push(row);
             }
         }
@@ -1593,6 +1616,7 @@ mod tests {
             from: Some(f.inbox),
             messages,
             to,
+            filter: None,
         }
     }
 
@@ -1791,7 +1815,7 @@ mod tests {
             .claim_moves(&rows, MoveState::Moving, None, 11)
             .unwrap();
 
-        let staged = stage(f.store.connection(), plan, 12).unwrap();
+        let staged = stage(f.store.connection(), plan, 12, None).unwrap();
         assert!(staged.staged.is_empty(), "{staged:?}");
         assert!(staged.refused[0].reason.contains("en cours"), "{staged:?}");
         let row = f.store.move_by_id(rows[0].id).unwrap().unwrap();

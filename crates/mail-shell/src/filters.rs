@@ -1,0 +1,1136 @@
+//! L'écran des filtres — `docs/design-filtres.md`, « La surface ».
+//!
+//! Un filtre range le courrier qui **arrive** : c'est `maild` qui l'applique, là où il tourne, et
+//! l'écran ne fait qu'écrire des règles. Il passe donc par l'API — `filters.*` —, contrairement
+//! à la page des comptes : une règle ne porte aucun secret, et c'est le démon distant qui tient
+//! le store.
+//!
+//! ## Ce que la page ne fait jamais seule
+//!
+//! Une page que personne n'a cliquée ne demande rien : la liste est demandée par la coquille à
+//! l'ouverture de la fenêtre, et ensuite par un clic. Et **rien ne déplace sans avoir dit
+//! combien** : « Appliquer à la boîte de réception » commence par un essai à blanc, et seul le
+//! second clic met en file.
+//!
+//! ## La validation est chez le démon
+//!
+//! Comme pour la rédaction : l'écran montre le refus, il ne le rejoue pas. Une deuxième copie de
+//! la règle divergerait, et du mauvais côté — le démon sert aussi d'autres clients. Le seul
+//! bouton grisé est celui qu'on ne saurait pas même envoyer : un filtre sans dossier cible.
+
+use mailapi::dto;
+use mailcore::store::filters::{Field, Operator};
+
+/// Les champs qu'une condition regarde, dans l'ordre du menu.
+const FIELDS: [(Field, &str); 3] = [
+    (Field::From, "Expéditeur"),
+    (Field::Recipients, "Destinataires (À, Cc)"),
+    (Field::Subject, "Sujet"),
+];
+
+/// Les comparaisons, dans l'ordre du menu.
+const OPERATORS: [(Operator, &str); 3] = [
+    (Operator::Is, "est"),
+    (Operator::Contains, "contient"),
+    (Operator::EndsWith, "finit par"),
+];
+
+fn field_label(field: Field) -> &'static str {
+    FIELDS
+        .iter()
+        .find(|it| it.0 == field)
+        .map_or("?", |it| it.1)
+}
+
+fn operator_label(operator: Operator) -> &'static str {
+    OPERATORS
+        .iter()
+        .find(|it| it.0 == operator)
+        .map_or("?", |it| it.1)
+}
+
+/// Le formulaire d'un filtre, neuf ou existant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    /// `None` pour un filtre neuf.
+    pub id: Option<i64>,
+    /// Le compte du filtre. Il ne change pas : le démon le refuserait.
+    pub account: i64,
+    /// Le nom, tel que tapé.
+    pub name: String,
+    /// Actif.
+    pub enabled: bool,
+    /// Toutes les conditions, ou l'une d'elles.
+    pub match_all: bool,
+    /// Les conditions, telles que tapées.
+    pub conditions: Vec<dto::FilterCondition>,
+    /// Le dossier cible.
+    pub target: Option<i64>,
+}
+
+impl Form {
+    /// Un filtre neuf pour un compte : une condition vide, pour qu'il y ait où taper.
+    #[must_use]
+    pub fn new(account: i64) -> Self {
+        Self {
+            id: None,
+            account,
+            name: String::new(),
+            enabled: true,
+            match_all: true,
+            conditions: vec![dto::FilterCondition {
+                field: Field::From,
+                operator: Operator::Is,
+                value: String::new(),
+            }],
+            target: None,
+        }
+    }
+
+    /// Le formulaire d'un filtre existant.
+    #[must_use]
+    pub fn of(filter: &dto::Filter) -> Self {
+        Self {
+            id: Some(filter.id),
+            account: filter.account,
+            name: filter.name.clone(),
+            enabled: filter.enabled,
+            match_all: filter.match_all,
+            conditions: filter.conditions.clone(),
+            target: filter.target,
+        }
+    }
+}
+
+/// Un essai à blanc rendu, en attente de confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// Le filtre essayé.
+    pub filter: i64,
+    /// Les messages de la boîte de réception qui correspondent.
+    pub matched: u64,
+    /// Ceux qui seraient mis en file.
+    pub staged: u64,
+    /// Ceux qui seraient refusés.
+    pub refused: u64,
+    /// La phrase du dernier refus.
+    pub last_refusal: Option<String>,
+}
+
+/// Une application en cours chez le démon : un job, suivi par son numéro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// Le job.
+    pub job: u64,
+    /// Le filtre appliqué.
+    pub filter: i64,
+    /// Un comptage, ou une application réelle.
+    pub dry_run: bool,
+    /// L'état du job au dernier relevé : `queued` attend une autre tâche.
+    pub state: String,
+    /// Messages examinés.
+    pub done: u64,
+    /// Messages à examiner.
+    pub total: u64,
+}
+
+/// Ce que la page demande à la coquille.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Outcome {
+    /// Rien à faire.
+    #[default]
+    Idle,
+    /// Lire les filtres d'un compte — un autre compte a été choisi.
+    Load(i64),
+    /// Enregistrer un filtre.
+    Save(Box<Form>),
+    /// Supprimer un filtre. Ce qu'il a déjà mis en file reste en file.
+    Delete(i64),
+    /// Le nouvel ordre complet des filtres d'un compte.
+    Reorder {
+        /// Le compte.
+        account: i64,
+        /// Tous ses filtres, dans le nouvel ordre.
+        ids: Vec<i64>,
+    },
+    /// Compter ce qu'un filtre prendrait dans la boîte de réception, sans rien écrire.
+    Try(i64),
+    /// Mettre en file ce qu'un filtre prend dans la boîte de réception.
+    Apply(i64),
+}
+
+/// L'état de la page.
+#[derive(Debug, Default)]
+pub struct Page {
+    /// Le compte montré.
+    pub account: Option<i64>,
+    /// Ses filtres, dans l'ordre ; `None` tant que la liste n'est pas arrivée.
+    pub filters: Option<Vec<dto::Filter>>,
+    /// Le formulaire ouvert.
+    pub editing: Option<Form>,
+    /// Le filtre dont la suppression attend sa confirmation.
+    pub deleting: Option<i64>,
+    /// L'essai à blanc qui attend sa confirmation.
+    pub preview: Option<Preview>,
+    /// L'application en cours chez le démon.
+    pub pending: Option<Pending>,
+    /// Une demande est partie, la réponse n'est pas arrivée : les boutons d'écriture attendent.
+    pub busy: bool,
+    /// Ce que la dernière réponse a dit.
+    pub message: Option<String>,
+    /// Vrai si c'était un refus.
+    pub failed: bool,
+}
+
+impl Page {
+    /// Une page ouverte sur un compte, en attente de sa liste.
+    #[must_use]
+    pub fn on(account: Option<i64>) -> Self {
+        Self {
+            account,
+            ..Self::default()
+        }
+    }
+
+    /// Dessine la page et rend ce qu'elle demande.
+    ///
+    /// `folders` est la liste de tous les dossiers ; la page n'offre en cible que ceux du compte
+    /// montré, boîte de réception exceptée.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        accounts: &[dto::Account],
+        folders: &[dto::Folder],
+    ) -> Outcome {
+        let mut outcome = Outcome::Idle;
+
+        ui.label(
+            "Un filtre range le courrier qui arrive dans la boîte de réception : quand ses \
+             conditions correspondent, le message est déplacé chez le serveur vers le dossier \
+             choisi. C'est le démon qui l'applique — s'il tourne sur un serveur, le courrier se \
+             range ordinateur éteint. Le courrier déjà là ne bouge que par « Appliquer à la \
+             boîte de réception ». Un filtre ne fait que déplacer : jamais supprimer.",
+        );
+        ui.add_space(4.0);
+        ui.weak(
+            "Les filtres de Thunderbird continuent de tourner de leur côté : un filtre recréé \
+             ici rangerait le même courrier depuis les deux.",
+        );
+        ui.add_space(8.0);
+
+        self.account_choice(ui, accounts, &mut outcome);
+
+        if let Some(message) = &self.message {
+            let color = if self.failed {
+                crate::theme::error(ui.ctx())
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.colored_label(color, message);
+            ui.add_space(6.0);
+        }
+
+        if let Some(pending) = &self.pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let what = if pending.dry_run {
+                    "Comptage"
+                } else {
+                    "Rangement"
+                };
+                if pending.state == "queued" {
+                    ui.label(format!(
+                        "{what} en attente : une autre tâche du démon tourne (une \
+                         synchronisation, le plus souvent). Il partira derrière."
+                    ));
+                } else if pending.total > 0 {
+                    ui.label(format!(
+                        "{what} en cours : {} message(s) examiné(s) sur {}.",
+                        pending.done.min(pending.total),
+                        pending.total
+                    ));
+                } else {
+                    ui.label(format!("{what} en cours…"));
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        let Some(account) = self.account else {
+            ui.weak("Aucun compte : il n'y a rien à filtrer.");
+            return outcome;
+        };
+        let targets: Vec<&dto::Folder> = folders
+            .iter()
+            .filter(|it| is_target(it) && belongs(it, account, accounts))
+            .collect();
+
+        if self.editing.is_some() {
+            self.form(ui, &targets, &mut outcome);
+            return outcome;
+        }
+        self.list(ui, account, &targets, &mut outcome);
+        outcome
+    }
+
+    /// Le choix du compte : un clic, donc une lecture demandée.
+    fn account_choice(
+        &mut self,
+        ui: &mut egui::Ui,
+        accounts: &[dto::Account],
+        outcome: &mut Outcome,
+    ) {
+        if accounts.is_empty() {
+            return;
+        }
+        let shown = self
+            .account
+            .and_then(|id| accounts.iter().find(|it| it.id == id))
+            .map_or_else(|| "—".to_owned(), account_label);
+        ui.horizontal(|ui| {
+            ui.label("Compte");
+            egui::ComboBox::from_id_salt("filtres-compte")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for it in accounts {
+                        if ui
+                            .selectable_label(self.account == Some(it.id), account_label(it))
+                            .clicked()
+                            && self.account != Some(it.id)
+                        {
+                            self.account = Some(it.id);
+                            self.filters = None;
+                            self.editing = None;
+                            self.deleting = None;
+                            self.preview = None;
+                            self.message = None;
+                            *outcome = Outcome::Load(it.id);
+                        }
+                    }
+                });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        account: i64,
+        targets: &[&dto::Folder],
+        outcome: &mut Outcome,
+    ) {
+        // Une copie : le dessin écrit dans la page pendant qu'il parcourt la liste. Il y a peu
+        // de filtres, et la liste ne vit qu'une image.
+        let Some(filters) = self.filters.clone() else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Lecture des filtres…");
+            });
+            return;
+        };
+        if filters.is_empty() {
+            ui.weak("Aucun filtre sur ce compte.");
+        } else {
+            ui.weak(
+                "Dans l'ordre où ils sont essayés : le premier dont les conditions \
+                 correspondent range le message, les suivants ne le voient pas.",
+            );
+        }
+        let ids: Vec<i64> = filters.iter().map(|it| it.id).collect();
+        let last = filters.len().saturating_sub(1);
+        for (rank, filter) in filters.iter().enumerate() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                let up = ui
+                    .add_enabled(rank > 0 && !self.busy, egui::Button::new("↑").small())
+                    .on_hover_text("Essayer ce filtre avant le précédent");
+                let down = ui
+                    .add_enabled(rank < last && !self.busy, egui::Button::new("↓").small())
+                    .on_hover_text("Essayer ce filtre après le suivant");
+                if up.clicked() || down.clicked() {
+                    let mut order = ids.clone();
+                    let other = if up.clicked() { rank - 1 } else { rank + 1 };
+                    order.swap(rank, other);
+                    self.busy = true;
+                    *outcome = Outcome::Reorder {
+                        account,
+                        ids: order,
+                    };
+                }
+                ui.label(egui::RichText::new(&filter.name).strong());
+                if !filter.enabled {
+                    ui.weak("(inactif)");
+                }
+            });
+            ui.label(summary(filter, targets));
+            let counted = match filter.moved {
+                0 => "Rien rangé pour l'instant.".to_owned(),
+                1 => "1 message rangé.".to_owned(),
+                n => format!("{n} messages rangés."),
+            };
+            ui.weak(counted);
+            if filter.target.is_none() {
+                ui.colored_label(
+                    crate::theme::warn(ui.ctx()),
+                    "Son dossier cible n'existe plus : le filtre ne range rien tant qu'un \
+                     autre dossier n'est pas choisi.",
+                );
+            }
+            let refused = filter.refused + filter.server_refused;
+            if refused > 0 {
+                let reason = filter
+                    .server_last_refusal
+                    .as_deref()
+                    .or(filter.last_refusal.as_deref())
+                    .unwrap_or("sans phrase");
+                ui.colored_label(
+                    crate::theme::warn(ui.ctx()),
+                    format!(
+                        "{refused} déplacement(s) refusé(s) — les messages sont restés dans la \
+                         boîte de réception. Dernier refus : {reason}"
+                    ),
+                );
+            }
+
+            if self
+                .preview
+                .as_ref()
+                .is_some_and(|it| it.filter == filter.id)
+            {
+                self.preview_panel(ui, filter, targets, outcome);
+            } else if self.deleting == Some(filter.id) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        "Supprimer ce filtre ? Ce qu'il a déjà demandé de déplacer le sera quand \
+                         même.",
+                    );
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Supprimer"))
+                        .clicked()
+                    {
+                        self.busy = true;
+                        self.deleting = None;
+                        *outcome = Outcome::Delete(filter.id);
+                    }
+                    if ui.button("Garder").clicked() {
+                        self.deleting = None;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("Modifier…").clicked() {
+                        self.editing = Some(Form::of(filter));
+                        self.message = None;
+                    }
+                    let usable = filter.enabled && filter.target.is_some();
+                    if ui
+                        .add_enabled(
+                            usable && !self.busy,
+                            egui::Button::new("Appliquer à la boîte de réception…"),
+                        )
+                        .on_hover_text(
+                            "Dit d'abord combien de messages déjà là il rangerait ; rien ne \
+                             bouge avant le second clic.",
+                        )
+                        .on_disabled_hover_text(
+                            "Un filtre inactif, ou sans dossier cible, ne range rien.",
+                        )
+                        .clicked()
+                    {
+                        self.busy = true;
+                        self.message = None;
+                        *outcome = Outcome::Try(filter.id);
+                    }
+                    if ui.button("Supprimer…").clicked() {
+                        self.deleting = Some(filter.id);
+                    }
+                });
+            }
+        }
+        ui.separator();
+        if ui
+            .add_enabled(!self.busy, egui::Button::new("＋ Nouveau filtre"))
+            .clicked()
+        {
+            self.editing = Some(Form::new(account));
+            self.message = None;
+        }
+    }
+
+    /// Ce qu'un essai à blanc a compté, et le second clic.
+    fn preview_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        filter: &dto::Filter,
+        targets: &[&dto::Folder],
+        outcome: &mut Outcome,
+    ) {
+        let Some(preview) = self.preview.clone() else {
+            return;
+        };
+        let target = target_name(filter.target, targets);
+        if preview.staged == 0 {
+            let said = if preview.matched == 0 {
+                "Aucun message de la boîte de réception ne correspond.".to_owned()
+            } else {
+                format!(
+                    "{} message(s) correspondent, mais aucun ne peut être déplacé{}.",
+                    preview.matched,
+                    preview
+                        .last_refusal
+                        .as_deref()
+                        .map(|it| format!(" — {it}"))
+                        .unwrap_or_default()
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.label(said);
+                if ui.button("Fermer").clicked() {
+                    self.preview = None;
+                }
+            });
+            return;
+        }
+        let mut said = format!(
+            "{} message(s) de la boîte de réception partiraient vers « {target} ».",
+            preview.staged
+        );
+        if preview.refused > 0 {
+            said.push_str(&format!(
+                " {} autre(s) correspondent mais ne peuvent pas l'être.",
+                preview.refused
+            ));
+        }
+        ui.label(said);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Les déplacer"))
+                .clicked()
+            {
+                self.busy = true;
+                *outcome = Outcome::Apply(preview.filter);
+                self.preview = None;
+            }
+            if ui.button("Annuler").clicked() {
+                self.preview = None;
+            }
+        });
+    }
+
+    fn form(&mut self, ui: &mut egui::Ui, targets: &[&dto::Folder], outcome: &mut Outcome) {
+        let busy = self.busy;
+        let Some(form) = &mut self.editing else {
+            return;
+        };
+        let mut close = false;
+        ui.label(
+            egui::RichText::new(if form.id.is_some() {
+                "Modifier le filtre"
+            } else {
+                "Nouveau filtre"
+            })
+            .strong(),
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("filtre-formulaire")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Nom");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"),
+                );
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut form.enabled, "Actif");
+                ui.end_row();
+                ui.label("Si");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut form.match_all, true, "toutes les conditions");
+                    ui.radio_value(&mut form.match_all, false, "l'une des conditions");
+                });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+
+        let mut removed = None;
+        let single = form.conditions.len() == 1;
+        for (rank, condition) in form.conditions.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("filtre-champ", rank))
+                    .selected_text(field_label(condition.field))
+                    .show_ui(ui, |ui| {
+                        for (field, label) in FIELDS {
+                            ui.selectable_value(&mut condition.field, field, label);
+                        }
+                    });
+                egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
+                    .selected_text(operator_label(condition.operator))
+                    .show_ui(ui, |ui| {
+                        for (operator, label) in OPERATORS {
+                            ui.selectable_value(&mut condition.operator, operator, label);
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut condition.value)
+                        .desired_width(260.0)
+                        .hint_text(match condition.field {
+                            Field::Subject => "un mot du sujet",
+                            _ => "adresse, domaine ou nom",
+                        }),
+                );
+                if ui
+                    .add_enabled(!single, egui::Button::new("✕").small())
+                    .on_hover_text("Retirer cette condition")
+                    .clicked()
+                {
+                    removed = Some(rank);
+                }
+            });
+        }
+        if let Some(rank) = removed {
+            form.conditions.remove(rank);
+        }
+        if ui.button("＋ Condition").clicked() {
+            form.conditions.push(dto::FilterCondition {
+                field: Field::From,
+                operator: Operator::Is,
+                value: String::new(),
+            });
+        }
+        if form
+            .conditions
+            .iter()
+            .any(|it| it.operator == Operator::EndsWith && it.field != Field::Subject)
+        {
+            // Le point 7 de la conception : le suffixe est celui de Thunderbird, et l'écran le
+            // dit plutôt que de laisser découvrir le cas de `nonexemple.fr`.
+            ui.weak(
+                "« finit par » compare la fin de l'adresse : « @exemple.fr » désigne le \
+                 domaine ; « exemple.fr » prend aussi « nonexemple.fr ».",
+            );
+        }
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Déplacer vers");
+            egui::ComboBox::from_id_salt("filtre-cible")
+                .selected_text(match form.target {
+                    Some(_) => target_name(form.target, targets),
+                    None => "choisir un dossier".to_owned(),
+                })
+                .show_ui(ui, |ui| {
+                    for folder in targets {
+                        ui.selectable_value(&mut form.target, Some(folder.id), &folder.path);
+                    }
+                });
+        });
+        if targets.is_empty() {
+            ui.colored_label(
+                crate::theme::warn(ui.ctx()),
+                "Ce compte n'a pas d'autre dossier que la boîte de réception : synchronisez-le, \
+                 ou créez le dossier dans votre messagerie.",
+            );
+        }
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    form.target.is_some() && !busy,
+                    egui::Button::new("Enregistrer"),
+                )
+                .on_disabled_hover_text("Choisissez le dossier où ranger.")
+                .clicked()
+            {
+                *outcome = Outcome::Save(Box::new(form.clone()));
+            }
+            if ui.button("Annuler").clicked() {
+                close = true;
+            }
+        });
+        if matches!(outcome, Outcome::Save(_)) {
+            self.busy = true;
+            self.message = None;
+        }
+        if close {
+            self.editing = None;
+        }
+    }
+
+    /// La liste d'un compte est arrivée.
+    pub fn listed(&mut self, account: i64, filters: Vec<dto::Filter>) {
+        // Une réponse pour un compte qu'on ne regarde plus est jetée : la page a changé de
+        // compte pendant qu'elle voyageait.
+        if self.account == Some(account) {
+            self.filters = Some(filters);
+            self.busy = false;
+        }
+    }
+
+    /// Un enregistrement a réussi : le formulaire se ferme sur ce qui a été rangé.
+    pub fn saved(&mut self, filter: &dto::Filter) {
+        self.busy = false;
+        self.failed = false;
+        self.message = Some(format!("Filtre « {} » enregistré.", filter.name));
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|it| it.id.is_none() || it.id == Some(filter.id))
+        {
+            self.editing = None;
+        }
+    }
+
+    /// Le démon a mis l'application en file : la page suit ce job.
+    pub fn started(&mut self, filter: i64, dry_run: bool, job: &dto::Job) {
+        self.busy = true;
+        self.failed = false;
+        self.message = None;
+        self.pending = Some(Pending {
+            job: job.id,
+            filter,
+            dry_run,
+            state: job.state.clone(),
+            done: job.done,
+            total: job.total,
+        });
+    }
+
+    /// Relit le job suivi dans la liste des jobs. Rend vrai quand une application **réelle**
+    /// vient de finir : la liste des filtres est alors à relire, ses compteurs ont bougé.
+    ///
+    /// Un job absent de la liste — le démon a redémarré, l'historique l'a oublié — n'est pas
+    /// attendu pour toujours : la page le dit et rend la main.
+    pub fn follow(&mut self, jobs: &[dto::Job]) -> bool {
+        let Some(pending) = &mut self.pending else {
+            return false;
+        };
+        let Some(job) = jobs.iter().find(|it| it.id == pending.job) else {
+            self.pending = None;
+            self.refused(
+                "Le démon a perdu la trace de cette application — il a peut-être redémarré. \
+                 Rien n'indique ce qui a été fait : relisez la boîte de réception, puis \
+                 recommencez si besoin."
+                    .to_owned(),
+            );
+            return false;
+        };
+        pending.state.clone_from(&job.state);
+        pending.done = job.done;
+        pending.total = job.total;
+        let (filter, dry_run) = (pending.filter, pending.dry_run);
+        match (job.state.as_str(), &job.filter) {
+            ("queued" | "running", _) => false,
+            ("done", Some(applied)) => {
+                self.pending = None;
+                self.applied(filter, dry_run, applied, job.message.as_deref());
+                !dry_run
+            }
+            ("cancelled", _) => {
+                self.pending = None;
+                self.refused("Application annulée : rien n'a été mis en file.".to_owned());
+                false
+            }
+            _ => {
+                self.pending = None;
+                self.refused(
+                    job.message
+                        .clone()
+                        .unwrap_or_else(|| "L'application du filtre a échoué.".to_owned()),
+                );
+                !dry_run
+            }
+        }
+    }
+
+    /// Une application est finie, et voici ses nombres.
+    fn applied(
+        &mut self,
+        filter: i64,
+        dry_run: bool,
+        applied: &dto::FilterApplied,
+        said: Option<&str>,
+    ) {
+        self.busy = false;
+        self.failed = false;
+        if dry_run {
+            self.preview = Some(Preview {
+                filter,
+                matched: applied.matched,
+                staged: applied.staged,
+                refused: applied.refused,
+                last_refusal: applied.last_refusal.clone(),
+            });
+            return;
+        }
+        self.preview = None;
+        // La phrase du job dit si la poussée a eu lieu : elle est composée après la décision,
+        // par celui qui l'a prise.
+        self.message = Some(match (applied.staged, said) {
+            (0, _) => "Rien n'a été mis en file : la boîte de réception a changé depuis le \
+                       comptage."
+                .to_owned(),
+            (_, Some(said)) => format!("{said}."),
+            (n, None) => format!("{n} message(s) mis en file."),
+        });
+    }
+
+    /// Un refus du démon, ou une coupure.
+    pub fn refused(&mut self, message: String) {
+        self.busy = false;
+        self.failed = true;
+        self.message = Some(message);
+        // Un essai à blanc refusé ne laisse pas un « Les déplacer » qui ne repose sur rien.
+        self.preview = None;
+    }
+}
+
+/// Un dossier qu'un filtre peut viser : ni la boîte de réception, ni ce que le fournisseur vide
+/// — le démon refuserait, et l'écran ne propose pas ce qui serait refusé.
+fn is_target(folder: &dto::Folder) -> bool {
+    !matches!(folder.kind.as_str(), "inbox" | "trash" | "junk")
+}
+
+/// Le nom d'un compte dans le menu : son adresse, à défaut son nom.
+fn account_label(account: &dto::Account) -> String {
+    account
+        .address
+        .clone()
+        .unwrap_or_else(|| account.name.clone())
+}
+
+/// Ce dossier est-il de ce compte ? Par numéro ; à défaut — un démon d'avant les filtres —, par
+/// nom, ce qui ne sert qu'à afficher puisqu'un tel démon ne sert pas `filters.*`.
+fn belongs(folder: &dto::Folder, account: i64, accounts: &[dto::Account]) -> bool {
+    match folder.account_id {
+        Some(id) => id == account,
+        None => accounts
+            .iter()
+            .any(|it| it.id == account && it.name == folder.account),
+    }
+}
+
+/// Le dossier cible, par son chemin, ou ce qu'on en sait.
+fn target_name(target: Option<i64>, targets: &[&dto::Folder]) -> String {
+    match target {
+        None => "aucun dossier".to_owned(),
+        Some(id) => targets
+            .iter()
+            .find(|it| it.id == id)
+            .map_or_else(|| format!("dossier #{id}"), |it| it.path.clone()),
+    }
+}
+
+/// Une phrase pour un filtre : ses conditions, et où il range.
+fn summary(filter: &dto::Filter, targets: &[&dto::Folder]) -> String {
+    let joint = if filter.match_all { " et " } else { " ou " };
+    let conditions: Vec<String> = filter
+        .conditions
+        .iter()
+        .map(|it| {
+            format!(
+                "{} {} « {} »",
+                field_label(it.field),
+                operator_label(it.operator),
+                it.value
+            )
+        })
+        .collect();
+    format!(
+        "Si {} → {}",
+        conditions.join(joint),
+        target_name(filter.target, targets)
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn account() -> dto::Account {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "Perso",
+            "address": "marie@exemple.fr",
+            "can_send": true,
+            "enabled": true,
+        }))
+        .unwrap()
+    }
+
+    fn folder(id: i64, path: &str, kind: &str, account: Option<i64>) -> dto::Folder {
+        dto::Folder {
+            id,
+            account: "Perso".to_owned(),
+            account_id: account,
+            path: path.to_owned(),
+            kind: kind.to_owned(),
+            total: 0,
+            unread: 0,
+        }
+    }
+
+    fn folders() -> Vec<dto::Folder> {
+        vec![
+            folder(1, "INBOX", "inbox", Some(1)),
+            folder(2, "Lettres", "other", Some(1)),
+            folder(3, "Ailleurs", "other", Some(2)),
+            folder(5, "Corbeille", "trash", Some(1)),
+            folder(6, "Spam", "junk", Some(1)),
+        ]
+    }
+
+    fn a_filter() -> dto::Filter {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "account": 1,
+            "name": "lettres",
+            "position": 1,
+            "enabled": true,
+            "match_all": false,
+            "conditions": [
+                {"field": "from", "operator": "ends_with", "value": "@ailleurs.fr"},
+                {"field": "subject", "operator": "contains", "value": "lettre"}
+            ],
+            "target": 2,
+            "moved": 3,
+            "refused": 0,
+            "server_refused": 1,
+            "server_last_refusal": "dossier introuvable",
+        }))
+        .unwrap()
+    }
+
+    fn draw(page: &mut Page) -> Outcome {
+        let mut outcome = Outcome::Idle;
+        egui::__run_test_ui(|ui| {
+            outcome = page.show(ui, &[account()], &folders());
+        });
+        outcome
+    }
+
+    fn states() -> Vec<Page> {
+        let listed = |filters| Page {
+            account: Some(1),
+            filters: Some(filters),
+            ..Page::default()
+        };
+        vec![
+            Page::default(),
+            Page::on(Some(1)),
+            listed(Vec::new()),
+            listed(vec![
+                a_filter(),
+                dto::Filter {
+                    id: 8,
+                    enabled: false,
+                    target: None,
+                    ..a_filter()
+                },
+            ]),
+            Page {
+                editing: Some(Form::new(1)),
+                ..listed(Vec::new())
+            },
+            Page {
+                editing: Some(Form::of(&a_filter())),
+                busy: true,
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                deleting: Some(7),
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                preview: Some(Preview {
+                    filter: 7,
+                    matched: 4,
+                    staged: 3,
+                    refused: 1,
+                    last_refusal: Some("déjà en cours".to_owned()),
+                }),
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                preview: Some(Preview {
+                    filter: 7,
+                    matched: 2,
+                    staged: 0,
+                    refused: 2,
+                    last_refusal: None,
+                }),
+                message: Some("un refus".to_owned()),
+                failed: true,
+                ..listed(vec![a_filter()])
+            },
+            // Une application suivie, en attente puis en cours.
+            Page {
+                pending: Some(Pending {
+                    job: 3,
+                    filter: 7,
+                    dry_run: true,
+                    state: "queued".to_owned(),
+                    done: 0,
+                    total: 0,
+                }),
+                busy: true,
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                pending: Some(Pending {
+                    job: 3,
+                    filter: 7,
+                    dry_run: false,
+                    state: "running".to_owned(),
+                    done: 12,
+                    total: 40,
+                }),
+                busy: true,
+                ..listed(vec![a_filter()])
+            },
+        ]
+    }
+
+    #[test]
+    fn every_state_of_the_page_draws_without_panicking() {
+        for mut page in states() {
+            draw(&mut page);
+        }
+    }
+
+    #[test]
+    fn a_page_that_nobody_clicked_asks_for_nothing() {
+        // Une page qui rendrait `Apply` sans clic déplacerait du courrier à chaque image.
+        for mut page in states() {
+            assert_eq!(draw(&mut page), Outcome::Idle, "{page:?}");
+        }
+    }
+
+    #[test]
+    fn drawing_twice_keeps_the_form_and_the_preview() {
+        let mut page = Page {
+            editing: Some(Form {
+                name: "en cours".to_owned(),
+                ..Form::new(1)
+            }),
+            ..states().remove(2)
+        };
+        draw(&mut page);
+        draw(&mut page);
+        assert_eq!(page.editing.as_ref().unwrap().name, "en cours");
+        let mut page = states().remove(7);
+        draw(&mut page);
+        draw(&mut page);
+        assert!(page.preview.is_some());
+    }
+
+    #[test]
+    fn only_folders_of_the_account_and_never_its_inbox_are_targets() {
+        let accounts = [account()];
+        let all = folders();
+        let targets: Vec<i64> = all
+            .iter()
+            .filter(|it| is_target(it) && belongs(it, 1, &accounts))
+            .map(|it| it.id)
+            .collect();
+        assert_eq!(targets, [2]);
+        // Un démon d'avant les filtres ne donne pas le numéro : le nom sert alors.
+        let old = folder(4, "Vieux", "other", None);
+        assert!(belongs(&old, 1, &accounts));
+        assert!(!belongs(&old, 2, &accounts));
+    }
+
+    fn job(id: u64, state: &str, filter: Option<dto::FilterApplied>, said: &str) -> dto::Job {
+        dto::Job {
+            filter,
+            ..serde_json::from_value(serde_json::json!({
+                "id": id,
+                "kind": "filter",
+                "state": state,
+                "done": 10,
+                "total": 40,
+                "message": said,
+                "queued_at": 1,
+            }))
+            .unwrap()
+        }
+    }
+
+    fn numbers() -> dto::FilterApplied {
+        dto::FilterApplied {
+            matched: 4,
+            staged: 3,
+            refused: 1,
+            last_refusal: None,
+        }
+    }
+
+    #[test]
+    fn a_count_waits_for_its_job_then_shows_a_preview_and_says_nothing_moved() {
+        let mut page = states().remove(3);
+        page.started(7, true, &job(40, "queued", None, ""));
+        assert!(page.busy);
+        assert!(!page.follow(&[job(40, "queued", None, "")]));
+        assert!(!page.follow(&[job(40, "running", None, "")]));
+        assert_eq!(page.pending.as_ref().map(|it| it.done), Some(10));
+        assert!(
+            page.preview.is_none(),
+            "un comptage pas fini a montré un résultat"
+        );
+        assert!(!page.follow(&[job(40, "done", Some(numbers()), "4 correspondent")]));
+        assert_eq!(page.preview.as_ref().map(|it| it.staged), Some(3));
+        assert!(page.pending.is_none() && !page.busy);
+        assert!(
+            page.message.is_none(),
+            "un essai à blanc a parlé de déplacement"
+        );
+    }
+
+    #[test]
+    fn a_real_run_says_what_its_job_said_and_asks_for_the_list_again() {
+        let mut page = states().remove(3);
+        page.started(7, false, &job(41, "queued", None, ""));
+        let said = "3 message(s) mis en file par le filtre, puis poussés chez le serveur";
+        assert!(page.follow(&[job(41, "done", Some(numbers()), said)]));
+        assert!(page.message.as_deref().unwrap().contains("poussés"));
+        assert!(!page.failed && !page.busy);
+    }
+
+    #[test]
+    fn a_lost_cancelled_or_failed_job_gives_the_hand_back_with_a_sentence() {
+        for (jobs, phrase) in [
+            (Vec::new(), "perdu la trace"),
+            (vec![job(42, "cancelled", None, "")], "annulée"),
+            (
+                vec![job(42, "failed", None, "ce filtre n'existe plus")],
+                "n'existe plus",
+            ),
+        ] {
+            let mut page = states().remove(3);
+            page.preview = None;
+            page.started(7, true, &job(42, "queued", None, ""));
+            page.follow(&jobs);
+            assert!(page.pending.is_none() && !page.busy && page.failed);
+            assert!(
+                page.message.as_deref().unwrap().contains(phrase),
+                "{:?}",
+                page.message
+            );
+            assert!(
+                page.preview.is_none(),
+                "pas de « Les déplacer » sur un échec"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_for_an_account_no_longer_shown_is_dropped() {
+        let mut page = Page::on(Some(1));
+        page.listed(2, vec![a_filter()]);
+        assert!(page.filters.is_none());
+        page.listed(1, vec![a_filter()]);
+        assert_eq!(page.filters.as_ref().map(Vec::len), Some(1));
+    }
+}

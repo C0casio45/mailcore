@@ -115,6 +115,21 @@ pub enum Kind {
     /// [`Jobs::follow`], et jamais deux à la fois. Un job, et pas un travail de la passe de fond,
     /// parce que l'index n'a qu'un écrivain et que les jobs sont ce qui le sérialise.
     Follow,
+    /// Applique un filtre à toute la boîte de réception de son compte — depuis le 2026-12-10.
+    ///
+    /// Un job, et pas une méthode servie en ligne : une condition sur les destinataires lit les
+    /// en-têtes de chaque message, et le banc `measure-filters` a mesuré six à neuf secondes sur
+    /// une boîte de trente mille. Servi sous le verrou de la boîte, c'était autant de secondes
+    /// sans une page ni un message pour tous les clients — la règle 3. Mis en file par
+    /// `filters.apply` seulement, jamais par `jobs.start`. Le bilan chiffré revient dans
+    /// [`Snapshot::filter`] ; à blanc, rien n'est écrit. Sinon, ce qui a été mis en file est
+    /// poussé dans le même job, par une synchronisation du compte.
+    FilterApply {
+        /// Le filtre.
+        filter: i64,
+        /// Compter sans rien écrire.
+        dry_run: bool,
+    },
 }
 
 impl Kind {
@@ -128,6 +143,7 @@ impl Kind {
             Self::Contacts => "contacts",
             Self::Sync { .. } => "sync",
             Self::Follow => "follow",
+            Self::FilterApply { .. } => "filter",
         }
     }
 }
@@ -189,6 +205,8 @@ pub struct Snapshot {
     pub queued_at: i64,
     /// Instant de fin, en secondes Unix. Absent tant que le job n'est pas terminé.
     pub finished_at: Option<i64>,
+    /// Le bilan chiffré d'un [`Kind::FilterApply`] fini. Absent pour tout autre job.
+    pub filter: Option<mailapi::dto::FilterApplied>,
 }
 
 /// Les profils que l'opérateur autorise à importer.
@@ -499,6 +517,7 @@ impl Jobs {
                 message: None,
                 queued_at: now(),
                 finished_at: None,
+                filter: None,
             },
             progress: None,
         };
@@ -692,7 +711,8 @@ impl Worker {
         };
 
         tracing::info!(id, kind = kind.as_str(), "job démarré");
-        let outcome = self.execute(kind, &progress);
+        let mut filter = None;
+        let outcome = self.execute(kind, &progress, &mut filter);
 
         let (state, message) = match outcome {
             Ok(summary) if progress.is_cancelled() => (State::Cancelled, Some(summary)),
@@ -710,6 +730,7 @@ impl Worker {
                 entry.snapshot.state = state;
                 entry.snapshot.message = message;
                 entry.snapshot.finished_at = Some(now());
+                entry.snapshot.filter = filter;
                 entry.progress = None;
             }
         }
@@ -720,13 +741,26 @@ impl Worker {
     ///
     /// Les deux traversent le réseau : ni chemin de fichier, ni fragment de message. La
     /// cause réelle est journalisée ici, côté démon.
-    fn execute(&self, kind: Kind, progress: &Progress) -> Result<String, String> {
+    fn execute(
+        &self,
+        kind: Kind,
+        progress: &Progress,
+        filter: &mut Option<mailapi::dto::FilterApplied>,
+    ) -> Result<String, String> {
         let store = Store::open(&self.store).map_err(|source| {
             tracing::error!(%source, "ouverture du store pour un job");
             "le store est inutilisable".to_owned()
         })?;
 
         match kind {
+            Kind::FilterApply {
+                filter: id,
+                dry_run,
+            } => {
+                let (said, applied) = apply_filter(&store, id, dry_run, progress)?;
+                *filter = Some(applied);
+                Ok(said)
+            }
             Kind::Import {
                 source,
                 dry_run,
@@ -833,6 +867,42 @@ impl Worker {
                 // chaque message.
                 let mut said = said;
 
+                // **Les filtres, depuis le 2026-12-10** (`docs/design-filtres.md`). Juste après la
+                // moisson : ce qui vient d'arriver dans une boîte de réception est examiné, et
+                // ce qu'une règle range est mis en file. Puis, pour chaque compte où quelque
+                // chose a été mis en file, **un second passage** de synchronisation : la poussée
+                // est le pré-passage d'une synchronisation, et sans lui le message attendrait la
+                // prochaine arrivée. Il ne boucle pas — au second passage, tout est examiné.
+                //
+                // Comme les trois passes qui suivent, un échec ici ne fait pas échouer la
+                // moisson : le courrier est arrivé.
+                match mailcore::filters::update(&store, account.map(mailcore::AccountId), now()) {
+                    Ok(stats) => {
+                        if stats.staged > 0 {
+                            said.push_str(&format!(
+                                " — {} message(s) rangé(s) par les filtres",
+                                stats.staged
+                            ));
+                        }
+                        for pushed in stats.accounts {
+                            if progress.is_cancelled() {
+                                break;
+                            }
+                            if let Err(reason) = sync(&store, Some(pushed.0), progress) {
+                                tracing::warn!(compte = pushed.0, "rangement non poussé");
+                                said.push_str(&format!(
+                                    " — rangement en attente de la prochaine synchronisation \
+                                     ({reason})"
+                                ));
+                            }
+                        }
+                    }
+                    Err(source) => {
+                        tracing::warn!(%source, "filtres non appliqués après la moisson");
+                        said.push_str(" — filtres non appliqués, voir le journal");
+                    }
+                }
+
                 // **L'index suit aussi**, et pour la même raison : sans lui, le courrier
                 // arrivait et la recherche l'ignorait jusqu'à une réindexation à la main.
                 // L'index d'abord, parce que c'est lui qu'on interroge en premier après une
@@ -935,6 +1005,68 @@ fn prune(registry: &mut Vec<Entry>) {
         }
         true
     });
+}
+
+/// Le corps du job [`Kind::FilterApply`] : le bilan, et la phrase qui le dit.
+///
+/// Un refus du store — filtre supprimé entre-temps, cible disparue — est une phrase pour
+/// l'utilisateur : elle est rendue telle quelle. Tout autre échec est journalisé ici et rendu
+/// sans détail, comme pour les autres jobs.
+fn apply_filter(
+    store: &Store,
+    id: i64,
+    dry_run: bool,
+    progress: &Progress,
+) -> Result<(String, mailapi::dto::FilterApplied), String> {
+    let filter = mailcore::store::filters::FilterId(id);
+    let account = store.filter(filter).ok().flatten().map(|it| it.account);
+    let applied = mailcore::filters::apply_now(store, filter, dry_run, now(), progress).map_err(
+        |source| match source {
+            mailcore::Error::FilterRefused { reason } | mailcore::Error::MoveRefused { reason } => {
+                reason
+            }
+            other => {
+                tracing::error!(source = %other, "application d'un filtre en échec");
+                "le filtre n'a pas pu être appliqué : voir le journal du démon".to_owned()
+            }
+        },
+    )?;
+    let numbers = mailapi::dto::FilterApplied {
+        matched: applied.matched,
+        staged: applied.staged,
+        refused: u64::try_from(applied.refused.len()).unwrap_or(u64::MAX),
+        last_refusal: applied.refused.last().map(|it| it.1.clone()),
+    };
+    if progress.is_cancelled() {
+        return Ok(("annulé avant toute mise en file".to_owned(), numbers));
+    }
+    if dry_run {
+        return Ok((
+            format!(
+                "{} message(s) de la boîte de réception correspondent, {} partiraient",
+                numbers.matched, numbers.staged
+            ),
+            numbers,
+        ));
+    }
+    let mut said = format!("{} message(s) mis en file par le filtre", numbers.staged);
+    // **Poussé dans le même job**, comme le second passage d'une synchronisation : sans lui, les
+    // messages quittaient la liste et attendaient la prochaine arrivée pour partir chez le
+    // serveur. Les jobs sont sériels, donc aucune autre synchronisation ne tourne en même temps.
+    if numbers.staged > 0
+        && let Some(account) = account
+    {
+        match sync(store, Some(account.0), progress) {
+            Ok(_) => said.push_str(", puis poussés chez le serveur"),
+            Err(reason) => {
+                tracing::warn!(compte = account.0, "application d'un filtre non poussée");
+                said.push_str(&format!(
+                    " — poussée en attente de la prochaine synchronisation ({reason})"
+                ));
+            }
+        }
+    }
+    Ok((said, numbers))
 }
 
 /// Synchronise les comptes IMAP actifs. Le corps du job [`Kind::Sync`].
@@ -1170,6 +1302,7 @@ mod tests {
                     message: None,
                     queued_at: 0,
                     finished_at: None,
+                    filter: None,
                 },
                 progress: None,
             });
@@ -1464,6 +1597,7 @@ mod tests {
                     message: None,
                     queued_at: 0,
                     finished_at: None,
+                    filter: None,
                 },
                 progress: None,
             })

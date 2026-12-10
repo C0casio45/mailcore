@@ -153,6 +153,7 @@ fn gesture(store: &Store, from: &str, subjects: &[&str], to: Destination) -> Mov
                 from: Some(folder(store, from)),
                 messages: &messages,
                 to,
+                filter: None,
             },
             1_000,
             false,

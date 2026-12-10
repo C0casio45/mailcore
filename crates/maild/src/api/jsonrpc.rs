@@ -279,6 +279,11 @@ impl Api {
             m::MOVES_LIST => self.moves_list().await,
             m::MOVES_CANCEL => self.moves_cancel(params).await,
             m::MOVES_RETRY => self.moves_retry(params).await,
+            m::FILTERS_LIST => self.filters_list(params).await,
+            m::FILTERS_SAVE => self.filters_save(params).await,
+            m::FILTERS_DELETE => self.filters_delete(params).await,
+            m::FILTERS_REORDER => self.filters_reorder(params).await,
+            m::FILTERS_APPLY => self.filters_apply(params).await,
             other => Err(Error::method_not_found(other)),
         }
     }
@@ -1301,6 +1306,7 @@ impl Api {
                             from: params.folder.map(mailcore::FolderId),
                             messages: &messages,
                             to,
+                            filter: None,
                         },
                         unix_now(),
                         false,
@@ -1434,6 +1440,148 @@ impl Api {
             _ => None,
         };
         encode(&json!({ "retried": retried, "job": job }))
+    }
+
+    /// `filters.list` : les filtres, avec les refus que le serveur a opposés à leurs déplacements.
+    async fn filters_list(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FiltersListParams = if params.is_null() {
+            mailapi::dispatch::FiltersListParams::default()
+        } else {
+            serde_json::from_value(params).map_err(Error::invalid_params)?
+        };
+        let filters = self
+            .read(move |mailbox| listed(mailbox.store(), params.account.map(mailcore::AccountId)))
+            .await?;
+        encode(&filters)
+    }
+
+    /// `filters.save` : crée ou remplace un filtre, et rend ce que le store a rangé — les valeurs
+    /// sans leurs blancs, la position choisie.
+    async fn filters_save(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FilterSaveParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let saved = self
+            .read(move |mailbox| {
+                let store = mailbox.store();
+                let spec = mailcore::store::filters::FilterSpec {
+                    account: mailcore::AccountId(params.account),
+                    name: params.name,
+                    enabled: params.enabled,
+                    match_all: params.match_all,
+                    conditions: params.conditions.iter().map(Into::into).collect(),
+                    target: mailcore::FolderId(params.target),
+                };
+                let filter = store
+                    .save_filter(
+                        params.id.map(mailcore::store::filters::FilterId),
+                        &spec,
+                        unix_now(),
+                    )
+                    .map_err(filter_error)?;
+                let server = store.filter_refusals(filter.id).map_err(filter_error)?;
+                Ok(mailapi::dto::Filter::new(&filter, &server))
+            })
+            .await?;
+        encode(&saved)
+    }
+
+    /// `filters.delete`.
+    async fn filters_delete(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FilterIdParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let deleted = self
+            .read(move |mailbox| {
+                mailbox
+                    .store()
+                    .delete_filter(mailcore::store::filters::FilterId(params.id))
+                    .map_err(filter_error)
+            })
+            .await?;
+        encode(&json!({ "deleted": deleted }))
+    }
+
+    /// `filters.reorder` : rend les filtres du compte dans leur nouvel ordre.
+    async fn filters_reorder(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FiltersReorderParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let filters = self
+            .read(move |mailbox| {
+                let account = mailcore::AccountId(params.account);
+                let order: Vec<mailcore::store::filters::FilterId> = params
+                    .ids
+                    .iter()
+                    .copied()
+                    .map(mailcore::store::filters::FilterId)
+                    .collect();
+                mailbox
+                    .store()
+                    .reorder_filters(account, &order)
+                    .map_err(filter_error)?;
+                listed(mailbox.store(), Some(account))
+            })
+            .await?;
+        encode(&filters)
+    }
+
+    /// `filters.apply` : met en file le job qui applique le filtre à toute la boîte de réception
+    /// de son compte, et rend ce job. **Rien n'est fait ici**, pas même la vérification que le
+    /// filtre existe : sous le verrou de la boîte, une condition sur les destinataires coûtait des
+    /// secondes (`Kind::FilterApply`), et le job dit lui-même un filtre disparu.
+    async fn filters_apply(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FilterApplyParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let id = self
+            .jobs
+            .enqueue(crate::jobs::Kind::FilterApply {
+                filter: params.id,
+                dry_run: params.dry_run,
+            })
+            .map_err(|source| {
+                tracing::warn!(?source, "application d'un filtre non mise en file");
+                Error::new(
+                    jsonrpc::INTERNAL_ERROR,
+                    "l'application du filtre n'a pas pu être mise en file",
+                )
+            })?;
+        match self.jobs.get(id) {
+            Some(snapshot) => encode(&job(&snapshot)),
+            None => Err(Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "l'application du filtre a disparu de la file",
+            )),
+        }
+    }
+}
+
+/// Les filtres d'un compte, ou de tous, avec les refus du serveur relus pour chacun.
+fn listed(
+    store: &mailcore::Store,
+    account: Option<mailcore::AccountId>,
+) -> Result<Vec<mailapi::dto::Filter>, Error> {
+    let filters = store.filters(account).map_err(filter_error)?;
+    filters
+        .iter()
+        .map(|it| {
+            let server = store.filter_refusals(it.id).map_err(filter_error)?;
+            Ok(mailapi::dto::Filter::new(it, &server))
+        })
+        .collect()
+}
+
+/// Une erreur du store sur un filtre. Un refus porte sa phrase, composée pour l'utilisateur et
+/// sans valeur de condition ; le reste est journalisé ici et reste générique sur le fil.
+fn filter_error(source: mailcore::Error) -> Error {
+    match source {
+        mailcore::Error::FilterRefused { reason } | mailcore::Error::MoveRefused { reason } => {
+            Error::invalid_params(reason)
+        }
+        other => {
+            tracing::warn!(source = %other, "filtre non lu ou non écrit");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "les filtres n'ont pas pu être lus ou écrits",
+            )
+        }
     }
 }
 
@@ -1607,6 +1755,7 @@ fn job(snapshot: &crate::jobs::Snapshot) -> mailapi::dto::Job {
         message: snapshot.message.clone(),
         queued_at: snapshot.queued_at,
         finished_at: snapshot.finished_at,
+        filter: snapshot.filter.clone(),
     }
 }
 
@@ -2261,6 +2410,153 @@ mod tests {
                 copy.is_some(),
                 "{copy:?}"
             );
+        }
+    }
+
+    /// Les cinq méthodes des filtres, dans l'ordre où un écran s'en sert : écrire, relire,
+    /// essayer à blanc, appliquer, supprimer. Ce que le store refuse revient avec sa phrase.
+    #[tokio::test]
+    async fn filters_are_written_read_tried_applied_and_deleted_through_the_api() {
+        let (dir, api, account, copied) = move_api();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let store = Store::open(&root).unwrap();
+        // Un dossier ordinaire : la corbeille du fixture est refusée en cible, un filtre ne
+        // supprime jamais.
+        let writer = store.writer().unwrap();
+        let classement = writer
+            .upsert_folder(
+                mailcore::AccountId(account),
+                "Classement",
+                FolderKind::Other,
+            )
+            .unwrap();
+        writer
+            .set_sync_state(
+                classement,
+                &mailcore::SyncState {
+                    remote_name: b"Classement".to_vec(),
+                    uidvalidity: Some(3_000),
+                    ..mailcore::SyncState::default()
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        let folders = store.folders().unwrap();
+        let inbox = folders.iter().find(|it| it.path == "INBOX").unwrap().id.0;
+        let target = classement.0;
+
+        let saved = call(
+            &api,
+            "filters.save",
+            json!({
+                "account": account,
+                "name": " Rangement ",
+                "conditions": [{"field": "from", "operator": "is", "value": " A@B.C "}],
+                "target": target,
+            }),
+        )
+        .await;
+        // Ce qui est relu : le nom et la valeur sans leurs blancs, les défauts posés.
+        assert_eq!(saved["name"], json!("Rangement"));
+        assert_eq!(saved["conditions"][0]["value"], json!("A@B.C"));
+        assert_eq!(saved["enabled"], json!(true));
+        assert_eq!(saved["match_all"], json!(true));
+        assert_eq!(saved["server_refused"], json!(0));
+        let id = saved["id"].clone();
+        assert_eq!(call(&api, "filters.list", json!({})).await, json!([saved]));
+        assert_eq!(
+            call(&api, "filters.list", json!({"account": account + 1})).await,
+            json!([])
+        );
+
+        for (params, phrase) in [
+            (
+                json!({"account": account, "name": "x", "conditions": [], "target": target}),
+                "condition",
+            ),
+            (
+                json!({"account": account, "name": "x", "target": inbox,
+                       "conditions": [{"field": "subject", "operator": "contains", "value": "x"}]}),
+                "boîte de réception",
+            ),
+        ] {
+            let message = refusal(&api, "filters.save", params).await;
+            assert!(message.contains(phrase), "{message}");
+        }
+
+        // **Un job, jamais le bilan en ligne** : sous le verrou de la boîte, une condition sur
+        // les destinataires coûtait des secondes. À blanc : le nombre dans le job, rien d'écrit.
+        let tried = call(&api, "filters.apply", json!({"id": id, "dry_run": true})).await;
+        assert_eq!(tried["kind"], json!("filter"));
+        assert_eq!(tried["filter"], Value::Null, "un bilan avant la fin du job");
+        let tried = finished(&api, &tried["id"]).await;
+        assert_eq!(tried["state"], json!("done"), "{tried}");
+        assert_eq!(tried["filter"]["matched"], json!(1));
+        assert_eq!(tried["filter"]["staged"], json!(1));
+        assert_eq!(call(&api, "moves.list", json!({})).await, json!([]));
+
+        let applied = call(&api, "filters.apply", json!({"id": id})).await;
+        let applied = finished(&api, &applied["id"]).await;
+        assert_eq!(applied["filter"]["staged"], json!(1), "{applied}");
+        let queued = call(&api, "moves.list", json!({})).await;
+        assert_eq!(queued[0]["message"], json!(copied));
+        assert_eq!(
+            call(&api, "filters.list", json!({})).await[0]["moved"],
+            json!(1)
+        );
+
+        // Un ordre qui oublie un filtre est refusé ; le bon passe.
+        let message = refusal(
+            &api,
+            "filters.reorder",
+            json!({"account": account, "ids": []}),
+        )
+        .await;
+        assert!(message.contains("ordre"), "{message}");
+        call(
+            &api,
+            "filters.reorder",
+            json!({"account": account, "ids": [id]}),
+        )
+        .await;
+
+        // Supprimer le filtre ne défait pas ce qu'il a demandé.
+        let deleted = call(&api, "filters.delete", json!({"id": id})).await;
+        assert_eq!(deleted["deleted"], json!(true));
+        assert_eq!(call(&api, "filters.list", json!({})).await, json!([]));
+        assert_eq!(
+            call(&api, "moves.list", json!({}))
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let again = call(&api, "filters.delete", json!({"id": id})).await;
+        assert_eq!(again["deleted"], json!(false));
+        // Un filtre disparu se dit dans le job, avec la phrase du store.
+        let gone = call(&api, "filters.apply", json!({"id": id, "dry_run": true})).await;
+        let gone = finished(&api, &gone["id"]).await;
+        assert_eq!(gone["state"], json!("failed"));
+        assert!(
+            gone["message"].as_str().unwrap().contains("n'existe plus"),
+            "{gone}"
+        );
+    }
+
+    /// Relit un job jusqu'à son état final — dix secondes au plus, sinon le test le dit.
+    async fn finished(api: &Api, id: &Value) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let job = call(api, "jobs.get", json!({"id": id})).await;
+            if matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+                return job;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "le job n'a pas fini : {job}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 

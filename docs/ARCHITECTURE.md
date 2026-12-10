@@ -445,6 +445,46 @@ Exposé par `mail move` et par quatre méthodes du démon — `messages.move`, `
 `moves.cancel`, `moves.retry`. **Aucun outil MCP ne déplace** : la liste des outils est close, et un
 test le vérifie.
 
+## Les filtres — 2026-12-10
+
+Un filtre est une règle écrite par l'utilisateur — des conditions sur l'expéditeur, les
+destinataires ou le sujet, « toutes » ou « l'une », et un dossier cible du même compte — que `maild`
+applique au courrier qui **arrive**. Il ne fait que demander un déplacement, par le chemin de la
+section précédente : aucune commande IMAP de plus, et rien d'autre que ranger. Conception :
+`docs/design-filtres.md` ; confidentialité : `docs/PRIVACY.md` §8 quinquies.
+
+- **Une arrivée est une copie de la boîte de réception au-dessus du repère**
+  (`folders.filter_mark`, sous la validité `folders.filter_validity`), **dont le message n'a jamais
+  été examiné** (`messages.filtered`, `SCHEMA_V20`). Le repère choisit les candidats, le drapeau
+  dit la vérité : « un message neuf dans le store » serait faux chez Gmail, où « Tous les
+  messages » est moissonné avant `INBOX`. Un message remis dans la boîte de réception — par un geste
+  vers elle, ou après qu'un filtre l'a rangé — porte le drapeau et n'en ressort pas.
+- **La première vue d'une boîte de réception pose le repère et ne déplace rien** — à la migration,
+  pour un compte ajouté —, et elle attend une moisson allée au bout (`folders.synced_at`) : une
+  première moisson coupée laisse le début de l'historique, et le reste passerait pour des
+  arrivées. L'existant ne bouge que par `filters.apply`, qui dit d'abord combien.
+- **Ni la corbeille ni les indésirables en cible** : le fournisseur les vide, et un filtre ne
+  supprime jamais (`Store::save_filter`).
+- **La passe vit dans le job de synchronisation de `maild`**, après la moisson
+  (`mailcore::filters::update`). Bornée par le plus grand UID présent à son début ; le premier
+  filtre qui correspond, dans l'ordre de `position`, gagne ; un message déjà promis à un
+  déplacement n'est pas candidat — un filtre ne remplace jamais la cible d'un geste. Ce qu'elle met
+  en file est poussé par une seconde synchronisation du compte, dans le même job : le courrier se
+  range sans attendre l'échéance suivante. Un échec de la passe ne fait pas échouer la moisson.
+- **Un filtre qui échoue se voit sur le filtre, et le message reste visible.** Un refus à la mise
+  en file se compte sur la ligne `filters` ; un refus à la poussée reste une ligne `moves` en
+  `refused`, qui porte son filtre (`moves.filter_id`) et que `shown_refs` ne cache pas.
+- **Les destinataires se lisent dans les 64 premiers Kio du blob**, et seulement si un filtre
+  actif du compte en a besoin. Un en-tête malformé ne correspond à rien et n'arrête pas la passe.
+- **Le journal ne porte que des nombres**, vérifié par `crates/mailsync/tests/filtres_journal.rs`.
+
+Exposé par cinq méthodes du démon — `filters.list`, `filters.save`, `filters.reorder`,
+`filters.delete`, `filters.apply` — et par la fenêtre « Filtres » de la coquille. `filters.apply`
+**met un job en file** (`Kind::FilterApply`) et rend ce job, dont le bilan chiffré arrive dans
+`Job::filter` : lire les destinataires de toute une boîte se compte en secondes, et servi en ligne
+sous le verrou de la boîte, ce temps-là était pris à tous les clients.
+**Aucun outil MCP** ne lit ni n'écrit un filtre.
+
 ## Le serveur MCP
 
 Exposé par `maild`, en stdio (client sur la même machine) **et** en HTTP streamable

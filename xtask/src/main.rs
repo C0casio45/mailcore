@@ -19,6 +19,7 @@ mod browser;
 mod calendar;
 mod client;
 mod corpus;
+mod filters;
 mod findq;
 mod followup;
 mod guard;
@@ -119,6 +120,16 @@ enum Command {
     MeasureFollowup {
         /// Taille du corpus synthétique.
         #[arg(long, default_value_t = 20_000)]
+        messages: usize,
+    },
+
+    /// Ce que coûtent les filtres : la passe après une moisson, et « Appliquer à la boîte de
+    /// réception » — servie sous le verrou de la boîte — sur une grosse boîte de réception.
+    ///
+    /// **Aucun `--store`**, pour la même raison que `measure-followup` : le banc écrit.
+    MeasureFilters {
+        /// Taille de la boîte de réception synthétique.
+        #[arg(long, default_value_t = 30_000)]
         messages: usize,
     },
 
@@ -1107,6 +1118,7 @@ fn run() -> Result<()> {
         Command::MeasureInvitations { store, gaps } => calendar::measure(&store, gaps),
         Command::MeasureReplies { store, limit } => replies::measure(&store, limit),
         Command::MeasureFollowup { messages } => followup::measure(messages),
+        Command::MeasureFilters { messages } => filters::measure(messages),
         Command::MeasureMerge {
             store,
             arrivals,

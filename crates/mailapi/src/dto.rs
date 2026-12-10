@@ -150,6 +150,11 @@ pub struct Folder {
     pub id: i64,
     /// Le compte auquel il appartient, tel que l'utilisateur le nomme.
     pub account: String,
+    /// Le numéro de ce compte — celui de `accounts.list` et des filtres. Deux comptes peuvent
+    /// porter le même nom ; un écran qui propose les dossiers **d'un** compte a besoin de ça.
+    /// Absent d'un démon d'avant les filtres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<i64>,
     /// Chemin complet, séparé par `/`.
     pub path: String,
     /// Rôle deviné : `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`, `other`.
@@ -165,6 +170,7 @@ impl From<FolderSummary> for Folder {
         Self {
             id: summary.folder.id.0,
             account: summary.account_name,
+            account_id: Some(summary.folder.account.0),
             path: summary.folder.path,
             kind: summary.folder.kind.as_str().to_owned(),
             total: summary.total,
@@ -538,6 +544,13 @@ pub struct Job {
     /// Fin, en secondes Unix. Absente tant que la tâche n'est pas terminée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// Le bilan **chiffré** d'une application de filtre (`kind` `filter`), une fois finie.
+    ///
+    /// Typé, et pas lu dans `message` : l'écran décide sur ces nombres — « Les déplacer » ne
+    /// s'offre que si quelque chose partirait —, et chercher un nombre dans une phrase française
+    /// est la faute que `outbox.resendable` évite déjà.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterApplied>,
 }
 
 /// La réponse à `store.wait` : le mécanisme d'abonnement aux changements.
@@ -1065,4 +1078,113 @@ pub struct Moved {
     /// couvrait déjà.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<u64>,
+}
+
+/// Une condition d'un filtre, telle qu'elle traverse le fil.
+///
+/// `field` : `from`, `recipients` ou `subject` ; `operator` : `is`, `contains` ou `ends_with`. Les
+/// mêmes noms que le store, qui les range en JSON : une seule orthographe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterCondition {
+    /// Ce que la condition regarde.
+    pub field: mailcore::store::filters::Field,
+    /// Comment elle compare.
+    pub operator: mailcore::store::filters::Operator,
+    /// La valeur.
+    pub value: String,
+}
+
+impl From<&mailcore::store::filters::Condition> for FilterCondition {
+    fn from(it: &mailcore::store::filters::Condition) -> Self {
+        Self {
+            field: it.field,
+            operator: it.operator,
+            value: it.value.clone(),
+        }
+    }
+}
+
+impl From<&FilterCondition> for mailcore::store::filters::Condition {
+    fn from(it: &FilterCondition) -> Self {
+        Self {
+            field: it.field,
+            operator: it.operator,
+            value: it.value.clone(),
+        }
+    }
+}
+
+/// Un filtre, tel que `filters.list` et `filters.save` le rendent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    /// L'identifiant.
+    pub id: i64,
+    /// Le compte.
+    pub account: i64,
+    /// Le nom affiché.
+    pub name: String,
+    /// L'ordre dans le compte : le premier qui correspond gagne.
+    pub position: i64,
+    /// Appliqué au courrier qui arrive.
+    pub enabled: bool,
+    /// Toutes les conditions, ou l'une.
+    pub match_all: bool,
+    /// Les conditions.
+    pub conditions: Vec<FilterCondition>,
+    /// Le dossier cible. Absent : il a disparu, et le filtre ne déplace plus rien.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<i64>,
+    /// Les déplacements mis en file par ce filtre.
+    pub moved: u64,
+    /// Les messages refusés à la mise en file depuis la dernière modification.
+    pub refused: u64,
+    /// La phrase du dernier de ces refus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<String>,
+    /// Les déplacements de ce filtre que le serveur a refusés — une cible supprimée ou renommée
+    /// chez lui. Le message est resté dans la boîte de réception.
+    pub server_refused: u64,
+    /// La phrase du dernier de ces refus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_last_refusal: Option<String>,
+}
+
+impl Filter {
+    /// Le filtre du store, et les refus du serveur que `Store::filter_refusals` a relus.
+    #[must_use]
+    pub fn new(
+        it: &mailcore::store::filters::Filter,
+        server: &[(mailcore::MessageId, Option<String>)],
+    ) -> Self {
+        Self {
+            id: it.id.0,
+            account: it.account.0,
+            name: it.name.clone(),
+            position: it.position,
+            enabled: it.enabled,
+            match_all: it.match_all,
+            conditions: it.conditions.iter().map(FilterCondition::from).collect(),
+            target: it.target.map(|target| target.0),
+            moved: it.moved,
+            refused: it.refused,
+            last_refusal: it.last_refusal.clone(),
+            server_refused: u64::try_from(server.len()).unwrap_or(u64::MAX),
+            server_last_refusal: server.iter().rev().find_map(|(_, reason)| reason.clone()),
+        }
+    }
+}
+
+/// Le bilan d'une application de filtre à la boîte de réception — le résultat du job que
+/// `filters.apply` met en file, lu dans [`Job::filter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterApplied {
+    /// Les messages de la boîte de réception qui correspondent.
+    pub matched: u64,
+    /// Ceux qui sont mis en file — ou le seraient, à blanc.
+    pub staged: u64,
+    /// Ceux qui sont refusés.
+    pub refused: u64,
+    /// La phrase du dernier refus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<String>,
 }

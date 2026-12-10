@@ -333,6 +333,8 @@ pub struct Shell {
     source: Option<SourceView>,
     /// La page de paramètres, quand sa fenêtre est ouverte.
     settings: Option<crate::settings::Page>,
+    /// L'écran des filtres, quand sa fenêtre est ouverte.
+    filters: Option<crate::filters::Page>,
 
     /// Le relevé des deux actions tentées hors ligne — banc du critère 9.
     probe: Probe,
@@ -553,6 +555,7 @@ impl Shell {
             editor: None,
             source: None,
             settings: None,
+            filters: None,
         }
     }
 
@@ -945,9 +948,65 @@ impl Shell {
                     }
                 }
                 Reply::Sources(sources) => self.sources = sources,
-                Reply::Jobs(jobs) => self.jobs = jobs,
+                Reply::Jobs(jobs) => {
+                    self.jobs = jobs;
+                    if let Some(page) = &mut self.filters
+                        && page.follow(&self.jobs)
+                        && let Some(account) = page.account
+                    {
+                        // Une application réelle a fini : les compteurs du filtre ont bougé.
+                        self.worker.ask(Request::Filters { account });
+                    }
+                }
                 Reply::SemanticStatus(said) => self.background = said.map(|said| *said),
-                Reply::Accounts(accounts) => self.accounts = accounts,
+                Reply::Accounts(accounts) => {
+                    self.accounts = accounts;
+                    // L'écran des filtres ouvert avant que les comptes soient connus attend
+                    // celui-ci pour savoir quoi montrer : sa lecture fait partie du clic qui l'a
+                    // ouvert.
+                    if let Some(page) = &mut self.filters
+                        && page.account.is_none()
+                        && let Some(first) = self.accounts.first()
+                    {
+                        page.account = Some(first.id);
+                        self.worker.ask(Request::Filters { account: first.id });
+                    }
+                }
+                Reply::Filters { account, found } => {
+                    if let Some(page) = &mut self.filters {
+                        page.listed(account, found);
+                    }
+                }
+                Reply::FilterSaved(filter) => {
+                    if let Some(page) = &mut self.filters {
+                        page.saved(&filter);
+                    }
+                    self.worker.ask(Request::Filters {
+                        account: filter.account,
+                    });
+                }
+                Reply::FilterDeleted { account, deleted } => {
+                    if let Some(page) = &mut self.filters {
+                        page.busy = false;
+                        page.failed = false;
+                        page.message = Some(if deleted {
+                            "Filtre supprimé.".to_owned()
+                        } else {
+                            "Ce filtre n'existait déjà plus.".to_owned()
+                        });
+                    }
+                    self.worker.ask(Request::Filters { account });
+                }
+                Reply::FilterJob { id, dry_run, job } => {
+                    if let Some(page) = &mut self.filters {
+                        page.started(id, dry_run, &job);
+                    }
+                    // **La relève suit ce job même activité fermée** : `poll_jobs` ne relève que
+                    // si un job de la liste est actif, et la liste ne le connaît pas encore.
+                    self.jobs.insert(0, *job);
+                    self.jobs_polled = None;
+                    self.worker.ask(Request::Jobs);
+                }
                 Reply::Attached { window, attached } => {
                     self.flight.attached(window);
                     // **À la fenêtre qui l'a demandé, et à aucune autre.** Si elle est fermée, le
@@ -1218,6 +1277,13 @@ impl Shell {
                         // aucun bouton pour recommencer.
                         page.consent_url = None;
                     }
+                    if what == "filtres"
+                        && let Some(page) = &mut self.filters
+                    {
+                        // Dans la fenêtre : un refus de « Enregistrer » montré dans la barre
+                        // d'état de la fenêtre principale passerait inaperçu.
+                        page.refused(message.clone());
+                    }
                     if what == "source"
                         && let Some(view) = &mut self.source
                     {
@@ -1392,6 +1458,7 @@ impl eframe::App for Shell {
             self.signature_window(&ctx);
             self.source_window(&ctx);
             self.settings_window(&ctx);
+            self.filters_window(&ctx);
             self.keyboard(&ctx);
         }
 
@@ -1540,6 +1607,18 @@ impl Shell {
                         self.settings = None;
                     } else {
                         self.open_settings();
+                    }
+                }
+                // De droite à gauche : « Filtres » se dessine à gauche de « ⚙ ».
+                if ui
+                    .selectable_label(self.filters.is_some(), "Filtres")
+                    .on_hover_text("Ranger le courrier qui arrive dans des dossiers")
+                    .clicked()
+                {
+                    if self.filters.is_some() {
+                        self.filters = None;
+                    } else {
+                        self.open_filters();
                     }
                 }
                 // « Écrire » est le seul bouton plein de l'interface : c'est l'action, le reste
@@ -2132,6 +2211,75 @@ impl Shell {
         }
 
         self.settings = if open { Some(page) } else { None };
+    }
+
+    /// La fenêtre des filtres. Elle passe par l'API, contrairement aux paramètres : une règle ne
+    /// porte aucun secret, et c'est le démon — distant ou non — qui l'applique.
+    fn filters_window(&mut self, ctx: &egui::Context) {
+        let Some(mut page) = self.filters.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut outcome = crate::filters::Outcome::Idle;
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("Filtres")
+            .with_inner_size([760.0, 620.0])
+            .with_min_inner_size([480.0, 360.0]);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("mailcore-filters"),
+            viewport,
+            |window, _class| {
+                if window.input(|it| it.viewport().close_requested()) {
+                    open = false;
+                }
+                egui::CentralPanel::default().show(window, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            outcome = page.show(ui, &self.accounts, &self.folders);
+                        });
+                });
+            },
+        );
+        match outcome {
+            crate::filters::Outcome::Idle => {}
+            crate::filters::Outcome::Load(account) => {
+                self.worker.ask(Request::Filters { account });
+            }
+            crate::filters::Outcome::Save(form) => {
+                self.worker.ask(Request::SaveFilter(form));
+            }
+            crate::filters::Outcome::Delete(id) => {
+                if let Some(account) = page.account {
+                    self.worker.ask(Request::DeleteFilter { account, id });
+                }
+            }
+            crate::filters::Outcome::Reorder { account, ids } => {
+                self.worker.ask(Request::ReorderFilters { account, ids });
+            }
+            crate::filters::Outcome::Try(id) => {
+                self.worker.ask(Request::ApplyFilter { id, dry_run: true });
+            }
+            crate::filters::Outcome::Apply(id) => {
+                self.worker.ask(Request::ApplyFilter { id, dry_run: false });
+            }
+        }
+        self.filters = if open { Some(page) } else { None };
+    }
+
+    /// Ouvre l'écran des filtres sur le premier compte, et demande sa liste.
+    fn open_filters(&mut self) {
+        let account = self.accounts.first().map(|it| it.id);
+        self.filters = Some(crate::filters::Page::on(account));
+        match account {
+            Some(account) => self.worker.ask(Request::Filters { account }),
+            // Les comptes ne sont pas encore là : leur réponse choisira le premier et demandera
+            // sa liste.
+            None => self.worker.ask(Request::Accounts),
+        }
+        // Les dossiers cibles viennent de la liste des dossiers ; relue, pour qu'un dossier créé
+        // depuis le démarrage soit proposé.
+        self.worker.ask(Request::Folders);
     }
 
     /// Ouvre la page de paramètres et demande l'état des comptes.

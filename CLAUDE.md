@@ -409,6 +409,32 @@ peu long, à chaque passe, sans fin.
 - **« supprimer » est un déplacement vers la corbeille**, et aucun outil MCP ne déplace : la liste
   des outils est close, vérifiée par un test.
 
+**Les filtres rangent ce qui arrive depuis le 2026-12-10** (`mailcore::filters`,
+`store::filters`, `SCHEMA_V20`, `filters.*`, l'écran « Filtres » de la coquille ; conception dans
+`docs/design-filtres.md`, confidentialité au §8 quinquies), et quatre règles en sortent, à ne pas
+défaire :
+
+- **une arrivée est une copie de la boîte de réception au-dessus du repère, dont le message n'a
+  jamais été examiné.** Le repère seul se trompe à la renumérotation, le drapeau seul se trompe
+  chez Gmail, qui moissonne « Tous les messages » avant `INBOX`. La première vue d'une boîte pose
+  le repère et **ne déplace rien**, et elle attend une moisson **allée au bout**
+  (`folders.synced_at`) : un job annulé rend la main sans erreur, et un repère posé au milieu de
+  l'historique en faisait du reste des arrivées ;
+- **un geste vers la boîte de réception pose le drapeau** (`store::moves::stage`) : sans lui, la
+  copie neuve d'un message ramené à la main passait pour une arrivée, et un filtre le renvoyait
+  d'où il venait. Le même geste fait dans Thunderbird n'est pas vu — c'est écrit, et c'est le prix
+  de Gmail ;
+- **un filtre ne fait que demander un déplacement**, par `request_moves` : pas de commande IMAP à
+  lui, pas de suppression, pas de marque, et un message déjà promis à un geste n'est pas candidat.
+  **Ni la corbeille ni les indésirables en cible** : le fournisseur les vide, donc y ranger sur un
+  `From` falsifiable serait supprimer.
+  Aucun outil MCP ne lit ni n'écrit un filtre ;
+- **le journal d'une passe ne porte que des nombres** : la valeur d'une condition est une adresse.
+
+Et une leçon de test : **un message « renuméroté » se fabrique avec les mêmes octets.** Le premier
+test de la renumérotation construisait le message avec un `Message-ID` qui portait son UID : le
+store y voyait un autre message, et le test accusait le code d'un défaut qu'il avait fabriqué.
+
 **Le texte des PDF joints est lu depuis le 2026-10-20** (`maild::attachments`, `SCHEMA_V17`,
 pdf-inspector retenu par un banc à règle gelée), et quatre règles en sortent, à ne pas défaire :
 
@@ -546,6 +572,7 @@ liste d'outils, et l'agent qui s'en sert n'en voyait aucun. Un protocole se vér
 - Phase 2 : pas d'écriture côté serveur IMAP, sauf le drapeau `\Seen`. Voir `docs/PHASE-2.md`.
   Depuis le 2026-12-09, s'y ajoute la copie dans « Envoyés » (`APPEND`), et depuis la fusion du
   2026-12-10 le déplacement (`UID MOVE`, ou `UID COPY` puis `UID EXPUNGE` sur nos UID) — voir plus haut.
+  Un déplacement est demandé par un geste, ou par un filtre que l'utilisateur a écrit (V20).
   Jamais de suppression définitive.
 - **Éditeur riche = `egui::TextEdit` plus un `layouter`.** Le champ édite une `String`, donc
   curseur, sélection, collage et annulation viennent gratuitement ; le layouter fait le gras et

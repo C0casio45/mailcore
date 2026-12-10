@@ -123,6 +123,7 @@ fn the_journal_names_no_folder_and_no_subject() {
                     from: Some(inbox),
                     messages: &messages,
                     to,
+                    filter: None,
                 },
                 1_000,
                 false,

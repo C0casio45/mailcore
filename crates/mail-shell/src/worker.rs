@@ -204,6 +204,17 @@ pub enum Request {
     SetSubmission(Box<crate::settings::SubmissionForm>),
     /// Oublier le secret d'un compte et mettre sa synchronisation en pause.
     ForgetAccount { id: i64 },
+    /// Les filtres d'un compte — `filters.list`.
+    Filters { account: i64 },
+    /// Enregistrer un filtre. **Un clic** : le formulaire part tel qu'il est à l'écran, et le
+    /// démon rend ce qu'il a rangé, ou son refus.
+    SaveFilter(Box<crate::filters::Form>),
+    /// Supprimer un filtre. **Un clic confirmé.**
+    DeleteFilter { account: i64, id: i64 },
+    /// Le nouvel ordre complet des filtres d'un compte.
+    ReorderFilters { account: i64, ids: Vec<i64> },
+    /// Appliquer un filtre à la boîte de réception : à blanc d'abord, pour le nombre.
+    ApplyFilter { id: i64, dry_run: bool },
     /// Dérouler un consentement OAuth2 et ranger les jetons.
     ///
     /// **La seule demande qui ne répond pas sur le fil du service.** Elle attend qu'un humain
@@ -453,6 +464,24 @@ pub enum Reply {
         draft: Box<Compose>,
         message: String,
         transport: bool,
+    },
+    /// Les filtres d'un compte, dans l'ordre.
+    Filters {
+        account: i64,
+        found: Vec<dto::Filter>,
+    },
+    /// Un filtre enregistré, tel que le démon l'a rangé.
+    FilterSaved(Box<dto::Filter>),
+    /// Un filtre supprimé : la liste du compte est à relire. `false` : il n'existait déjà plus.
+    FilterDeleted {
+        account: i64,
+        deleted: bool,
+    },
+    /// L'application d'un filtre est en file chez le démon : le job à suivre.
+    FilterJob {
+        id: i64,
+        dry_run: bool,
+        job: Box<dto::Job>,
     },
     /// La signature d'un compte, telle que le store la rend. `None` : ce compte n'en a pas.
     Signature {
@@ -1776,6 +1805,32 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             m::ACCOUNTS_SET_SIGNATURE,
             json!({"account": account, "signature": signature}),
         ),
+        // « filtres » pour les cinq : la page les montre toutes au même endroit.
+        Request::Filters { account } => ("filtres", m::FILTERS_LIST, json!({"account": account})),
+        Request::SaveFilter(form) => (
+            "filtres",
+            m::FILTERS_SAVE,
+            json!({
+                "id": form.id,
+                "account": form.account,
+                "name": form.name,
+                "enabled": form.enabled,
+                "match_all": form.match_all,
+                "conditions": form.conditions,
+                "target": form.target,
+            }),
+        ),
+        Request::DeleteFilter { id, .. } => ("filtres", m::FILTERS_DELETE, json!({"id": id})),
+        Request::ReorderFilters { account, ids } => (
+            "filtres",
+            m::FILTERS_REORDER,
+            json!({"account": account, "ids": ids}),
+        ),
+        Request::ApplyFilter { id, dry_run } => (
+            "filtres",
+            m::FILTERS_APPLY,
+            json!({"id": id, "dry_run": dry_run}),
+        ),
     }
 }
 
@@ -1921,6 +1976,29 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 found: from(result)?,
             }
         }
+        // L'ordre écrit revient comme une liste lue : le démon rend la liste rangée, et c'est
+        // elle que la page montre — jamais l'ordre qu'elle a demandé.
+        Request::Filters { account } | Request::ReorderFilters { account, .. } => Reply::Filters {
+            account,
+            found: from(result)?,
+        },
+        Request::SaveFilter(_) => Reply::FilterSaved(Box::new(from(result)?)),
+        Request::DeleteFilter { account, .. } => {
+            #[derive(serde::Deserialize)]
+            struct Deleted {
+                deleted: bool,
+            }
+            let it: Deleted = from(result)?;
+            Reply::FilterDeleted {
+                account,
+                deleted: it.deleted,
+            }
+        }
+        Request::ApplyFilter { id, dry_run } => Reply::FilterJob {
+            id,
+            dry_run,
+            job: Box::new(from(result)?),
+        },
     })
 }
 

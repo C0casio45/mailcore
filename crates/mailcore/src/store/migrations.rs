@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// La version de schéma que ce binaire sait lire et écrire.
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// Le schéma initial.
 ///
@@ -931,6 +931,63 @@ SELECT r.* FROM refs r
                       AND m.state <> 'refused');
 ";
 
+/// v20 — `filters` : les règles qui rangent le courrier qui arrive. Conception dans
+/// `docs/design-filtres.md` ; le module est `store::filters`, la passe `mailcore::filters`.
+///
+/// ## Une arrivée, deux faits rangés
+///
+/// - **`folders.filter_mark`** : le plus grand UID de la boîte de réception déjà examiné, sous la
+///   validité `folders.filter_validity`. Il choisit les candidats — une requête sur la clé de
+///   `remote_uids` —, donc un message qui n'entre jamais dans une boîte de réception ne coûte
+///   rien à aucune passe. `NULL` : la boîte n'a jamais été vue, et la première passe pose le
+///   repère **sans rien déplacer**.
+/// - **`messages.filtered`** : le message a été examiné **dans une boîte de réception**. C'est
+///   la vérité ; le repère ne fait que choisir. Un message remis dans la boîte de réception après
+///   un filtre y reçoit un UID neuf, au-dessus du repère, et ce drapeau l'écarte.
+///
+/// La colonne est ajoutée à 0, **puis** mise à 1 : un défaut à 1 marquerait aussi chaque message
+/// inséré ensuite, et aucune arrivée ne serait jamais filtrée. Tout ce qui est là à la migration
+/// est donc tenu pour examiné : l'existant ne bouge que sur un geste.
+///
+/// ## Pourquoi pas « un message nouveau dans le store »
+///
+/// Gmail donne à chaque arrivée deux copies, `INBOX` et « Tous les messages », moissonnées l'une
+/// après l'autre : un message vu d'abord dans la seconde aurait été marqué sans avoir été
+/// examiné, et serait resté dans la boîte de réception pour toujours.
+///
+/// ## La cible
+///
+/// `target_id` passe à `NULL` si le dossier disparaît du store, et le filtre ne déplace plus rien
+/// — il le dit. `folders.id` n'est pas en `AUTOINCREMENT` : une cascade qui supprimerait le
+/// filtre serait une surprise, et une référence qui survivrait désignerait un jour un autre
+/// dossier.
+///
+/// `moves.filter_id` dit quel filtre a demandé un déplacement, pour que ses refus se lisent sur
+/// le filtre : personne ne regarde la file des déplacements d'une règle qui tourne seule.
+const SCHEMA_V20: &str = r"
+CREATE TABLE filters (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    position     INTEGER NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    match_all    INTEGER NOT NULL DEFAULT 1,
+    conditions   TEXT NOT NULL,
+    target_id    INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    moved        INTEGER NOT NULL DEFAULT 0,
+    refused      INTEGER NOT NULL DEFAULT 0,
+    last_refusal TEXT
+);
+CREATE INDEX filters_by_account ON filters (account_id, position);
+ALTER TABLE folders ADD COLUMN filter_mark     INTEGER;
+ALTER TABLE folders ADD COLUMN filter_validity INTEGER;
+ALTER TABLE messages ADD COLUMN filtered INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET filtered = 1;
+ALTER TABLE moves ADD COLUMN filter_id INTEGER REFERENCES filters(id) ON DELETE SET NULL;
+";
+
 /// Applique les migrations manquantes.
 ///
 /// Sans effet si le store est déjà à jour — l'appeler à chaque ouverture est le mode
@@ -992,7 +1049,7 @@ pub fn apply(conn: &Connection) -> Result<()> {
 const STEPS: [&str; SCHEMA_VERSION as usize] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
     SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
-    SCHEMA_V17, SCHEMA_V18, SCHEMA_V19,
+    SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20,
 ];
 
 /// Migre **jusqu'au schéma `target` seulement**, par les pas de [`apply`] : pour les tests, qui ont
@@ -1987,6 +2044,64 @@ mod tests {
             [inbox],
         );
         assert!(neither.is_err(), "une ligne sans cible a été acceptée");
+    }
+
+    /// Un store au schéma 19 passe au 20 : aucun filtre, tout l'existant tenu pour examiné, et un
+    /// message inséré **après** la migration ne l'est pas — sans quoi aucune arrivée ne serait
+    /// jamais filtrée.
+    #[test]
+    fn a_store_at_v19_holds_everything_as_examined_and_a_later_arrival_is_not() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::apply_pragmas(&conn).unwrap();
+        migrated_to(&conn, 19);
+        let (inbox, _) = fixture(&conn);
+        for i in 1..=3 {
+            let mut blob = [0u8; 32];
+            blob[0] = u8::try_from(i).unwrap();
+            insert_message(&conn, i, &blob, i * 10);
+        }
+        assert!(
+            conn.query_row("SELECT count(*) FROM filters", [], |r| r.get::<_, i64>(0))
+                .is_err(),
+            "la table existe déjà : ce test ne mesure pas la migration"
+        );
+
+        apply(&conn).unwrap();
+
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let filters: i64 = conn
+            .query_row("SELECT count(*) FROM filters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(filters, 0);
+        let unexamined: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE filtered = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unexamined, 0, "l'existant serait filtré rétroactivement");
+        let mark: Option<i64> = conn
+            .query_row(
+                "SELECT filter_mark FROM folders WHERE id = ?1",
+                [inbox],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mark, None, "la première passe pose le repère elle-même");
+
+        let mut blob = [0u8; 32];
+        blob[0] = 9;
+        insert_message(&conn, 9, &blob, 90);
+        let arrival: i64 = conn
+            .query_row("SELECT filtered FROM messages WHERE id = 9", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            arrival, 0,
+            "une arrivée naît examinée : rien ne serait filtré"
+        );
     }
 
     /// La requête des messages à lire passe par son index partiel, sans balayer la table.

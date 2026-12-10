@@ -248,6 +248,15 @@ pub enum Error {
         /// La phrase.
         reason: String,
     },
+
+    /// Un filtre que le store refuse d'écrire ou d'appliquer : sans condition, sans nom, cible
+    /// hors du compte ou disparue. Rien n'a été écrit, et la phrase est composée pour
+    /// l'utilisateur — elle ne nomme ni dossier ni valeur de condition.
+    #[error("filtre refusé : {reason}")]
+    FilterRefused {
+        /// La phrase.
+        reason: String,
+    },
 }
 
 impl Error {

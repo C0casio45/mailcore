@@ -57,6 +57,23 @@ pub mod method {
     pub const MOVES_CANCEL: &str = "moves.cancel";
     /// Relance un déplacement **refusé**. Servie par le transport.
     pub const MOVES_RETRY: &str = "moves.retry";
+    /// Les filtres d'un compte, ou de tous, dans l'ordre d'application. Servie par le transport,
+    /// avec les quatre suivantes : un client qui lit des filtres doit pouvoir les écrire.
+    /// `docs/design-filtres.md`.
+    ///
+    /// **Aucun outil MCP ne porte les filtres** : un filtre déplace du courrier.
+    pub const FILTERS_LIST: &str = "filters.list";
+    /// Crée un filtre, ou le remplace quand `id` est donné.
+    pub const FILTERS_SAVE: &str = "filters.save";
+    /// Supprime un filtre. Ses déplacements déjà en file restent.
+    pub const FILTERS_DELETE: &str = "filters.delete";
+    /// Range les filtres d'un compte dans un ordre donné.
+    pub const FILTERS_REORDER: &str = "filters.reorder";
+    /// Applique un filtre à toute la boîte de réception de son compte — à blanc d'abord, pour
+    /// dire combien de messages partiraient. **Rend un job**, jamais le bilan : une condition sur
+    /// les destinataires lit chaque message, ce qui se compte en secondes. Le bilan est dans
+    /// `Job::filter` une fois le job fini.
+    pub const FILTERS_APPLY: &str = "filters.apply";
     /// Les octets RFC 5322 d'un message reçu, rendus lisibles.
     ///
     /// Voir [`MESSAGES_SOURCE`] et [`OUTBOX_SOURCE`] pour ce que les deux servent : c'est la
@@ -167,6 +184,11 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        FILTERS_LIST,
+        FILTERS_SAVE,
+        FILTERS_DELETE,
+        FILTERS_REORDER,
+        FILTERS_APPLY,
         MESSAGES_SOURCE,
         SEARCH_QUERY,
         SEMANTIC_STATUS,
@@ -227,6 +249,14 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        // Les filtres s'écrivent, et `filters.apply` met des déplacements et une synchronisation
+        // en file : le registre des tâches, comme `messages.move`. La lecture va avec, pour la
+        // raison des brouillons.
+        FILTERS_LIST,
+        FILTERS_SAVE,
+        FILTERS_DELETE,
+        FILTERS_REORDER,
+        FILTERS_APPLY,
         // La signature se lit et s'écrit sur `accounts`, et l'écriture est un `UPDATE` : le
         // répartiteur ne sert que des lectures. Les deux sont ensemble parce qu'un client qui
         // sait lire une signature doit savoir l'enregistrer, sinon l'éditeur n'a nulle part
@@ -413,6 +443,66 @@ pub struct MoveParams {
     /// Le chemin d'un dossier à créer s'il n'existe pas, séparé par `/`.
     #[serde(default)]
     pub create: Option<String>,
+}
+
+/// Paramètres de `filters.list`.
+#[derive(Debug, Default, Deserialize)]
+pub struct FiltersListParams {
+    /// Un compte ; tous si absent.
+    #[serde(default)]
+    pub account: Option<i64>,
+}
+
+/// Paramètres de `filters.save`. Sans `id`, un filtre neuf, placé après les autres du compte.
+#[derive(Debug, Deserialize)]
+pub struct FilterSaveParams {
+    /// Le filtre à remplacer.
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// Le compte.
+    pub account: i64,
+    /// Le nom affiché.
+    pub name: String,
+    /// Appliqué au courrier qui arrive.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Toutes les conditions (vrai), ou l'une (faux).
+    #[serde(default = "yes")]
+    pub match_all: bool,
+    /// Les conditions.
+    pub conditions: Vec<crate::dto::FilterCondition>,
+    /// Le dossier cible, du même compte.
+    pub target: i64,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// Paramètres de `filters.delete`.
+#[derive(Debug, Deserialize)]
+pub struct FilterIdParams {
+    /// Le filtre.
+    pub id: i64,
+}
+
+/// Paramètres de `filters.reorder` : **tous** les filtres du compte, dans l'ordre voulu.
+#[derive(Debug, Deserialize)]
+pub struct FiltersReorderParams {
+    /// Le compte.
+    pub account: i64,
+    /// Ses filtres, dans l'ordre.
+    pub ids: Vec<i64>,
+}
+
+/// Paramètres de `filters.apply`.
+#[derive(Debug, Deserialize)]
+pub struct FilterApplyParams {
+    /// Le filtre.
+    pub id: i64,
+    /// Vrai : ne rien écrire, dire combien de messages partiraient.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Paramètres de `moves.cancel` et `moves.retry`, servis par le transport.
@@ -837,6 +927,8 @@ pub fn opaque(source: mailcore::Error) -> Error {
         // `messages.move` rend la phrase elle-même, qui ne nomme ni dossier ni message : elle
         // n'arrive ici que par un chemin qui ne l'a pas fait, et reste alors générique.
         mailcore::Error::MoveRefused { .. } => "le déplacement a été refusé",
+        // Même raisonnement : `filters.*` rendent la phrase eux-mêmes.
+        mailcore::Error::FilterRefused { .. } => "le filtre a été refusé",
     };
     Error::new(jsonrpc::INTERNAL_ERROR, message)
 }

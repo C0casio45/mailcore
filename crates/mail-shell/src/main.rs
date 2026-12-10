@@ -56,6 +56,7 @@ mod cache;
 mod clock;
 mod drafting;
 mod failure;
+mod filters;
 mod gesture;
 mod journal;
 mod settings;

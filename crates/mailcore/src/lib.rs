@@ -14,6 +14,7 @@ pub mod attachtext;
 pub mod contacts;
 pub mod dedup;
 pub mod error;
+pub mod filters;
 pub mod fusion;
 pub mod index;
 pub mod model;
