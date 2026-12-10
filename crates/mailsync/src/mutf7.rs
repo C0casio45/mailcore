@@ -9,13 +9,19 @@
 //!
 //! `&bHp7lw-` est `決算`. `Th&AOk-orie` est `Théorie`. `&-` est un `&` littéral.
 //!
-//! ## Il n'y a pas d'encodeur ici, et c'est délibéré
+//! ## Un encodeur, pour un seul usage
 //!
-//! On n'envoie **jamais** un nom qu'on n'a pas reçu. `folders.remote_name` garde les octets
-//! tels que le serveur les a écrits, et c'est cette suite-là qui repart dans un `EXAMINE`.
-//! Écrire un encodeur créerait un deuxième chemin vers le nom d'une boîte, donc une deuxième
-//! occasion de se tromper — et le seul cas qui en aurait besoin, créer un dossier côté
-//! serveur, est hors du périmètre de la phase 2.
+//! On n'envoie **jamais** un nom qu'on n'a pas reçu — sauf celui d'un dossier à créer.
+//! `folders.remote_name` garde les octets tels que le serveur les a écrits, et c'est cette
+//! suite-là qui repart dans un `EXAMINE`. Jusqu'au déplacement côté serveur, aucun encodeur
+//! n'existait, pour ne pas ouvrir un deuxième chemin vers le nom d'une boîte. `mail move --create`
+//! en demande un : [`encode`] sert ce seul cas, et le nom créé est ensuite rangé dans
+//! `remote_name` comme s'il avait été reçu.
+//!
+//! **Tout ce qui sort de l'ASCII imprimable est encodé**, retours à la ligne compris : un nom
+//! tapé par l'utilisateur part dans une commande, et un `\r\n` laissé tel quel y terminerait la
+//! commande pour en commencer une autre — un `EXPUNGE`, par exemple. Encodé, il n'est que du
+//! Base64 entre `&` et `-`.
 //!
 //! ## Le décodage ne peut pas échouer
 //!
@@ -91,6 +97,61 @@ pub fn decode(raw: &[u8]) -> String {
 
     flush(&mut plain, &mut out);
     out
+}
+
+/// Encode un nom de boîte pour le protocole (RFC 3501 §5.1.3).
+///
+/// L'ASCII imprimable — `0x20` à `0x7E` — passe tel quel, sauf `&`, qui devient `&-`. Tout le
+/// reste, caractères de contrôle compris, part en Base64 modifié d'UTF-16BE entre `&` et `-`.
+/// [`decode`] relit exactement ce qui a été encodé ; un test le vérifie dans les deux sens.
+#[must_use]
+pub fn encode(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut run: Vec<u16> = Vec::new();
+    for character in name.chars() {
+        let printable = (' '..='~').contains(&character);
+        if printable {
+            encode_run(&mut run, &mut out);
+            if character == '&' {
+                out.extend_from_slice(b"&-");
+            } else {
+                // Imprimable, donc ASCII : l'octet est le caractère.
+                #[allow(clippy::cast_possible_truncation)]
+                out.push(character as u8);
+            }
+        } else {
+            let mut units = [0_u16; 2];
+            run.extend_from_slice(character.encode_utf16(&mut units));
+        }
+    }
+    encode_run(&mut run, &mut out);
+    out
+}
+
+/// Verse une suite d'unités UTF-16 en Base64 modifié, entre `&` et `-`, et la vide.
+fn encode_run(run: &mut Vec<u16>, out: &mut Vec<u8>) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    if run.is_empty() {
+        return;
+    }
+    out.push(b'&');
+    let bytes: Vec<u8> = run.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+    let mut bits: u32 = 0;
+    let mut held = 0_u32;
+    for byte in bytes {
+        bits = (bits << 8) | u32::from(byte);
+        held += 8;
+        while held >= 6 {
+            held -= 6;
+            out.push(ALPHABET[((bits >> held) & 0x3F) as usize]);
+        }
+    }
+    // Le reste, complété de zéros : c'est ce que [`decode_run`] exige des bits de bourrage.
+    if held > 0 {
+        out.push(ALPHABET[((bits << (6 - held)) & 0x3F) as usize]);
+    }
+    out.push(b'-');
+    run.clear();
 }
 
 /// Verse les octets ASCII accumulés dans la sortie.
@@ -338,5 +399,49 @@ mod tests {
             let _ = decode(&[b'&', byte, b'-']);
             let _ = decode(&[b'&', b'A', byte, b'-']);
         }
+    }
+
+    // --- l'encodeur, pour `mail move --create` ---
+
+    #[test]
+    fn the_encoder_writes_the_rfc_examples() {
+        assert_eq!(encode("Théorie"), b"Th&AOk-orie");
+        assert_eq!(encode("決算"), b"&bHp7lw-");
+        assert_eq!(encode("Rangement & tri"), b"Rangement &- tri");
+        assert_eq!(encode("INBOX"), b"INBOX");
+        assert_eq!(encode(""), b"");
+    }
+
+    #[test]
+    fn what_the_encoder_writes_the_decoder_reads_back() {
+        for name in [
+            "Corbeille",
+            "Éléments supprimés",
+            "Factures/2019 — été",
+            "&&&",
+            "a&é&b",
+            "🦀 crabes",
+            "fin accentuée é",
+            "ç",
+            "\u{FFFF}x",
+        ] {
+            assert_eq!(decode(&encode(name)), name, "aller-retour de {name:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_never_reaches_the_wire_as_itself() {
+        // Le cas qui compte : un nom tapé par l'utilisateur part dans une commande, et un
+        // `\r\n` laissé tel quel la terminerait pour en commencer une autre.
+        let hostile = "Archives\r\nA1 EXPUNGE";
+        let encoded = encode(hostile);
+        assert!(
+            encoded.iter().all(|it| (0x20..=0x7E).contains(it)),
+            "{encoded:?}"
+        );
+        assert!(!encoded.contains(&b'\r') && !encoded.contains(&b'\n'));
+        assert_eq!(decode(&encoded), hostile);
+        // Le contrôle inverse : l'ASCII imprimable passe tel quel, il n'est pas encodé par excès.
+        assert_eq!(encode("A1 EXPUNGE"), b"A1 EXPUNGE");
     }
 }

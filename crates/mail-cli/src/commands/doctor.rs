@@ -26,6 +26,14 @@ pub fn run(store_root: Option<&Utf8PathBuf>, purge_orphans: bool) -> Result<()> 
     println!("Contenus distincts {}", stats.messages);
     println!("Références         {}", stats.refs);
     println!("Octets RFC 5322    {}", human::bytes(stats.raw_bytes));
+    // Ce que le store a promis de dire au serveur et n'a pas encore dit. Un nombre qui ne baisse
+    // pas d'une synchronisation à l'autre est un symptôme : `mail move --pending` dit pourquoi.
+    println!(
+        "Poussées \\Seen     {}",
+        store.pending_seen_count().context("poussées en attente")?
+    );
+    let (moves, refused) = store.moves_count().context("déplacements en attente")?;
+    println!("Déplacements       {moves} en file, dont {refused} refusés");
 
     let mut findings = Vec::new();
 

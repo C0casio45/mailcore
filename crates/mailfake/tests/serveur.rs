@@ -693,3 +693,379 @@ fn two_clients_are_served_at_the_same_time() {
     let reply = busy.collect(&tag);
     assert!(has(&reply, "OK"), "le deuxième client a été bloqué");
 }
+
+// ---------------------------------------------------------------------------
+// Les écritures du déplacement côté serveur. Chaque règle que le client doit tenir —
+// jamais `EXPUNGE`, jamais un second `COPY` — n'est vérifiable que si ce serveur fait
+// vraiment ce que la commande dit, y compris quand c'est destructeur.
+// ---------------------------------------------------------------------------
+
+/// Une `INBOX` de trois messages et une `Trash` vide, avec les extensions demandées.
+fn two_boxes(config: Config) -> Config {
+    config.with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![
+                Message::simple(1, "facture"),
+                Message::simple(2, "devis"),
+                Message::simple(3, "relance"),
+            ],
+        ),
+        Mailbox::new("Trash", 2_000, Vec::new()).with_attribute("\\Trash"),
+    ])
+}
+
+/// Connecté, authentifié, `INBOX` sélectionnée en écriture.
+fn selected(server: &Server) -> Client {
+    let mut client = Client::connect(server);
+    client.line();
+    client.login();
+    let tag = client.send("SELECT INBOX");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "OK"), "{:?}", lines(&reply));
+    client
+}
+
+/// Les UID d'une boîte, chez le serveur.
+fn uids(server: &Server, name: &str) -> Vec<u32> {
+    server
+        .mailbox(name)
+        .expect("boîte connue")
+        .messages
+        .iter()
+        .map(|it| it.uid)
+        .collect()
+}
+
+#[test]
+fn select_is_read_write_and_examine_read_only() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("SELECT INBOX");
+    assert!(has(&client.collect(&tag), "[READ-WRITE]"));
+    let tag = client.send("EXAMINE INBOX");
+    assert!(has(&client.collect(&tag), "[READ-ONLY]"));
+}
+
+#[test]
+fn the_log_keeps_every_command_without_tag_and_masks_the_secret() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID EXPUNGE 2");
+    client.collect(&tag);
+
+    let log = server.commands();
+    assert_eq!(log[0], "LOGIN <masqué>", "{log:?}");
+    assert!(
+        log.iter().all(|it| !it.contains("secret")),
+        "le mot de passe est au journal : {log:?}"
+    );
+    assert!(log.contains(&"SELECT INBOX".to_owned()), "{log:?}");
+    // Sans étiquette, et avec son nom complet : un `UID EXPUNGE` ne passe jamais pour un nu.
+    assert!(log.contains(&"UID EXPUNGE 2".to_owned()), "{log:?}");
+    assert!(!log.iter().any(|it| it == "EXPUNGE"), "{log:?}");
+}
+
+#[test]
+fn a_plain_expunge_purges_every_deleted_message_and_uid_expunge_only_the_named() {
+    // Le message 1 est marqué supprimé « par un autre client » ; on marque le 2.
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    for uid in [1, 2] {
+        let tag = client.send(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"));
+        assert!(has(&client.collect(&tag), "OK"));
+    }
+
+    // `UID EXPUNGE 2` : le 1 reste, malgré son `\Deleted`.
+    let tag = client.send("UID EXPUNGE 2");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "* 2 EXPUNGE"), "{:?}", lines(&reply));
+    assert_eq!(uids(&server, "INBOX"), vec![1, 3]);
+
+    // Le contrôle inverse : `EXPUNGE` nu emporte le message de l'autre client.
+    let tag = client.send("EXPUNGE");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "* 1 EXPUNGE"), "{:?}", lines(&reply));
+    assert_eq!(uids(&server, "INBOX"), vec![3]);
+}
+
+#[test]
+fn close_purges_in_silence() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID STORE 1 +FLAGS.SILENT (\\Deleted)");
+    client.collect(&tag);
+    let tag = client.send("CLOSE");
+    let reply = client.collect(&tag);
+    assert!(!has(&reply, "EXPUNGE"), "CLOSE ne dit rien de sa purge");
+    assert_eq!(uids(&server, "INBOX"), vec![2, 3], "et purge quand même");
+}
+
+#[test]
+fn uidnext_never_goes_back_after_the_last_uid_is_purged() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID STORE 3 +FLAGS.SILENT (\\Deleted)");
+    client.collect(&tag);
+    let tag = client.send("UID EXPUNGE 3");
+    client.collect(&tag);
+
+    assert_eq!(uids(&server, "INBOX"), vec![1, 2]);
+    assert_eq!(server.mailbox("INBOX").expect("INBOX").uidnext(), 4);
+    let tag = client.send("STATUS INBOX (UIDNEXT UIDVALIDITY MESSAGES)");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, "UIDNEXT 4"),
+        "l'UID 3 serait redonné : {:?}",
+        lines(&reply)
+    );
+    assert!(has(&reply, "MESSAGES 2"), "{:?}", lines(&reply));
+}
+
+#[test]
+fn uid_move_moves_atomically_and_announces_copyuid() {
+    let server = Server::start(two_boxes(Config::with_inbox().with_move())).expect("démarrage");
+    let greeting = {
+        let mut client = Client::connect(&server);
+        client.line().expect("salut")
+    };
+    assert!(greeting.contains(" MOVE"), "{greeting}");
+
+    let mut client = selected(&server);
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, "* OK [COPYUID 2000 2 1]"),
+        "{:?}",
+        lines(&reply)
+    );
+    assert!(has(&reply, "* 2 EXPUNGE"), "{:?}", lines(&reply));
+    assert_eq!(uids(&server, "INBOX"), vec![1, 3]);
+    assert_eq!(uids(&server, "Trash"), vec![1]);
+}
+
+#[test]
+fn uid_move_is_refused_by_a_server_that_does_not_announce_it() {
+    let server = Server::start(two_boxes(Config::with_inbox())).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    assert!(has(&client.collect(&tag), "BAD"));
+    assert_eq!(uids(&server, "INBOX"), vec![1, 2, 3], "rien n'a bougé");
+}
+
+#[test]
+fn uid_copy_says_copyuid_in_its_tagged_reply_only_with_uidplus() {
+    let server = Server::start(two_boxes(Config::with_inbox())).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID COPY 1,3 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, &format!("{tag} OK [COPYUID 2000 1,3 1,2]")),
+        "{:?}",
+        lines(&reply)
+    );
+    assert_eq!(uids(&server, "INBOX"), vec![1, 2, 3], "COPY ne retire rien");
+    assert_eq!(uids(&server, "Trash"), vec![1, 2]);
+
+    let plain =
+        Server::start(two_boxes(Config::with_inbox().without_uidplus())).expect("démarrage");
+    let greeting = Client::connect(&plain).line().expect("salut");
+    assert!(!greeting.contains("UIDPLUS"), "{greeting}");
+    let mut client = selected(&plain);
+    let tag = client.send("UID COPY 1 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "OK"), "{:?}", lines(&reply));
+    assert!(!has(&reply, "COPYUID"), "{:?}", lines(&reply));
+    let tag = client.send("UID EXPUNGE 1");
+    assert!(
+        has(&client.collect(&tag), "BAD"),
+        "UID EXPUNGE sans UIDPLUS"
+    );
+}
+
+#[test]
+fn a_copy_to_an_unknown_mailbox_asks_to_create_it() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID COPY 1 \"Archives\"");
+    assert!(has(&client.collect(&tag), "NO [TRYCREATE]"));
+
+    let tag = client.send("CREATE \"Archives\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    let tag = client.send("CREATE \"Archives\"");
+    assert!(has(&client.collect(&tag), "NO [ALREADYEXISTS]"));
+
+    let tag = client.send("UID COPY 1 \"Archives\"");
+    assert!(has(&client.collect(&tag), "OK"));
+    assert_eq!(uids(&server, "Archives"), vec![1]);
+}
+
+#[test]
+fn a_cut_after_executing_applies_the_command_once_and_loses_only_the_reply() {
+    let config = two_boxes(Config::with_inbox()).with_fault(Fault::CutAfterExecuting {
+        command: "UID COPY".to_owned(),
+    });
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID COPY 2 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(
+        !lines(&reply).iter().any(|it| it.starts_with(&tag)),
+        "la réponse étiquetée est arrivée : {:?}",
+        lines(&reply)
+    );
+    assert_eq!(uids(&server, "Trash"), vec![1], "la copie a eu lieu");
+
+    // À un coup : la connexion suivante est servie normalement.
+    let mut again = selected(&server);
+    let tag = again.send("UID COPY 3 \"Trash\"");
+    assert!(has(&again.collect(&tag), "OK [COPYUID"));
+    assert_eq!(uids(&server, "Trash"), vec![1, 2]);
+}
+
+#[test]
+fn a_refused_command_is_logged_and_changes_nothing() {
+    let config = Config::with_inbox().with_fault(Fault::RefusesCommand {
+        command: "UID EXPUNGE".to_owned(),
+    });
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID STORE 1 +FLAGS.SILENT (\\Deleted)");
+    client.collect(&tag);
+    let tag = client.send("UID EXPUNGE 1");
+    assert!(has(&client.collect(&tag), "NO"));
+    assert_eq!(uids(&server, "INBOX"), vec![1, 2, 3]);
+    assert!(server.commands().contains(&"UID EXPUNGE 1".to_owned()));
+}
+
+#[test]
+fn a_read_only_mailbox_answers_read_only_to_select_refuses_writes_and_still_copies() {
+    let config = Config::with_inbox().with_mailboxes(vec![
+        Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "facture")]).read_only(),
+        Mailbox::new("Trash", 2_000, Vec::new()),
+    ]);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("SELECT INBOX");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, &format!("{tag} OK [READ-ONLY]")),
+        "{:?}",
+        lines(&reply)
+    );
+    let tag = client.send("UID STORE 1 +FLAGS.SILENT (\\Deleted)");
+    assert!(has(&client.collect(&tag), &format!("{tag} NO")));
+    // Copier **depuis** une boîte en lecture seule reste permis : c'est ce qui rend le piège
+    // possible — la copie part, la purge est refusée.
+    let tag = client.send("UID COPY 1 \"Trash\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(uids(&server, "Trash"), vec![1]);
+    assert_eq!(uids(&server, "INBOX"), vec![1]);
+}
+
+#[test]
+fn an_ok_without_executing_changes_nothing_once() {
+    let config =
+        two_boxes(Config::with_inbox().with_move()).with_fault(Fault::AnswersOkWithoutExecuting {
+            command: "UID MOVE".to_owned(),
+        });
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(
+        uids(&server, "INBOX"),
+        vec![1, 2, 3],
+        "le MOVE a été exécuté"
+    );
+    assert!(uids(&server, "Trash").is_empty());
+
+    // À un coup.
+    let tag = client.send("UID MOVE 2 \"Trash\"");
+    client.collect(&tag);
+    assert_eq!(uids(&server, "INBOX"), vec![1, 3]);
+}
+
+#[test]
+fn a_partial_copy_copies_the_first_uid_and_says_only_it() {
+    let config = two_boxes(Config::with_inbox()).with_fault(Fault::CopiesPartOfTheSet);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let tag = client.send("UID COPY 2:3 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(
+        has(&reply, &format!("{tag} OK [COPYUID 2000 2 1]")),
+        "{:?}",
+        lines(&reply)
+    );
+    assert_eq!(uids(&server, "Trash"), vec![1], "un seul message copié");
+
+    let tag = client.send("UID COPY 2:3 \"Trash\"");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, "[COPYUID 2000 2,3 2,3]"), "{:?}", lines(&reply));
+}
+
+#[test]
+fn a_created_mailbox_takes_the_server_delimiter_and_an_old_server_says_no_without_code() {
+    let mut inbox = Mailbox::new("INBOX", 1_000, Vec::new());
+    inbox.delimiter = b'.';
+    let config = Config::with_inbox()
+        .with_mailboxes(vec![inbox])
+        .with_fault(Fault::CreateExistsWithoutCode);
+    let server = Server::start(config).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("CREATE \"Archives\"");
+    assert!(has(&client.collect(&tag), &format!("{tag} OK")));
+    assert_eq!(
+        server.mailbox("Archives").expect("créée").delimiter,
+        b'.',
+        "une boîte créée a le séparateur du serveur"
+    );
+
+    let tag = client.send("CREATE \"Archives\"");
+    let reply = client.collect(&tag);
+    assert!(has(&reply, &format!("{tag} NO")), "{:?}", lines(&reply));
+    assert!(!has(&reply, "ALREADYEXISTS"), "{:?}", lines(&reply));
+}
+
+#[test]
+fn body_marks_seen_under_select_but_peek_and_examine_do_not() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let seen = |server: &Server, uid: u32| {
+        server
+            .mailbox("INBOX")
+            .expect("INBOX")
+            .messages
+            .iter()
+            .find(|it| it.uid == uid)
+            .expect("message")
+            .flags
+            .iter()
+            .any(|it| it == "\\Seen")
+    };
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let tag = client.send("EXAMINE INBOX");
+    client.collect(&tag);
+    let tag = client.send("UID FETCH 1 (UID BODY[])");
+    client.collect(&tag);
+    assert!(!seen(&server, 1), "EXAMINE a marqué lu");
+
+    let tag = client.send("SELECT INBOX");
+    client.collect(&tag);
+    let tag = client.send("UID FETCH 2 (UID BODY.PEEK[])");
+    client.collect(&tag);
+    assert!(!seen(&server, 2), "BODY.PEEK[] a marqué lu");
+
+    let tag = client.send("UID FETCH 3 (UID BODY[])");
+    client.collect(&tag);
+    assert!(seen(&server, 3), "BODY[] sous SELECT doit marquer lu");
+}

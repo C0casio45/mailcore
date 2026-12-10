@@ -165,6 +165,34 @@ impl Error {
             | Self::InvalidHost { .. } => false,
         }
     }
+
+    /// Vrai si c'est un **refus du serveur** — un `NO` ou un `BAD` étiqueté.
+    ///
+    /// ## La seule erreur dont on sait ce que le serveur a fait
+    ///
+    /// Un refus est une réponse : la commande n'a pas eu lieu. Tout le reste — une coupure, une
+    /// réponse illisible, une connexion fermée — laisse **inconnu** ce que le serveur a exécuté.
+    /// Le déplacement ne tranche que sur la première ; une coupure laisse la ligne dans son état
+    /// et le passage suivant demande au serveur. Se fier à [`Error::retryable`] ou à
+    /// [`Error::Network`] serait faux d'un système à l'autre : un processus tué donne un `RST`
+    /// sous Windows, donc une erreur réseau, et une fin de flux propre sous Linux, donc
+    /// [`Error::Malformed`] — la leçon du critère 2 de la phase 3, trouvée par la CI.
+    #[must_use]
+    pub const fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
+    /// Vrai si c'est un refus qui porte ce code de réponse : `has_code("TRYCREATE")` pour
+    /// `NO [TRYCREATE] …`. La casse est ignorée, comme le permet la RFC 3501.
+    #[must_use]
+    pub fn has_code(&self, code: &str) -> bool {
+        let Self::Refused { reason, .. } = self else {
+            return false;
+        };
+        reason
+            .to_ascii_uppercase()
+            .contains(&format!("[{}", code.to_ascii_uppercase()))
+    }
 }
 
 /// Le résultat de la moisson.

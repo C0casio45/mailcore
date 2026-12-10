@@ -391,6 +391,38 @@ message qu'il a remis (`docs/ARCHITECTURE.md`, « La copie dans « Envoyés » �
   refus. Une erreur qui arrête la synchronisation — coupure, taille fausse, dialogue hors
   protocole — remonte comme toute erreur de synchronisation, avec sa phrase.
 
+## 8 quater. Le déplacement chez le serveur — 2026-12-04
+
+Depuis le 2026-12-04, mailcore déplace des messages chez le serveur — vers un dossier, la
+corbeille, ou un dossier qu'il crée (`docs/ARCHITECTURE.md`, « Ce que mailcore écrit chez le
+serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne change pas :
+
+- **Le fournisseur n'apprend rien qu'il n'héberge déjà.** Il a le message et voit les connexions
+  IMAP ; un déplacement lui dit qu'un message a été rangé, ce que Thunderbird lui dit aussi. Aucun
+  accusé ne part vers l'**expéditeur**, et rien n'est déclenché par le contenu d'un message : un
+  déplacement est toujours un geste de l'utilisateur, un clic ou une commande — la règle 5 est
+  intacte.
+- **Rien n'est supprimé définitivement.** La corbeille garde le message ; c'est le fournisseur qui
+  la vide selon sa propre rétention, pas mailcore.
+- **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
+  messages de la cible pour les comparer : elle le fait par `BODY.PEEK[]`. Un `BODY[]` poserait
+  `\Seen`, et dirait au fournisseur qu'un message a été lu alors que personne ne l'a ouvert. La
+  question de présence demande `FLAGS`, qui ne pose rien non plus. Quand la taille ne désigne
+  rien, la cible est cherchée par `UID SEARCH HEADER Message-ID` : l'identifiant envoyé est celui
+  d'un message que le fournisseur héberge déjà, dans une boîte du même compte.
+- **La seule marque que mailcore retire est la sienne.** Quand la copie faite dans la cible a
+  disparu, `UID STORE … -FLAGS.SILENT (\Deleted)` retire de la source le `\Deleted` que la purge y
+  avait posé — sur les UID de ses propres lignes `copied`, jamais ailleurs. Un message qu'un autre
+  client a marqué supprimé n'est, lui, ni déplacé ni démarqué : le geste est refusé.
+- **Le journal ne nomme ni dossier ni message.** Le nom d'un dossier créé est tapé par
+  l'utilisateur, celui d'un dossier existant aussi, et la phrase d'un refus du serveur peut citer
+  une boîte : le journal ne porte que des numéros — dossier, nombre de lignes. La phrase va dans la
+  ligne de la file (`moves.last_error`), que `mail move --pending` et `moves.list` montrent à son
+  propriétaire. Un test (`crates/mailsync/tests/deplacement_journal.rs`) capture le journal d'un
+  passage qui crée un dossier, et y cherche le nom du dossier et le sujet du message.
+- **Aucun outil MCP ne déplace.** Un modèle qui lit le courrier ne peut pas le ranger : il faudrait
+  un geste de l'utilisateur, et la liste des outils est vérifiée close par un test.
+
 ## Test de non-régression obligatoire
 
 Un test d'intégration qui rend un message HTML contenant un pixel espion, une image

@@ -87,6 +87,55 @@ pub(crate) fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> io::Result<
             continue;
         };
 
+        // Le journal d'abord, les pannes ensuite : une commande refusée par une panne a quand
+        // même été **reçue**, et c'est ce qu'un test lit.
+        let key = command_key(&command);
+        let refused = {
+            let mut guard = lock(state);
+            guard.log.push(logged(&command));
+            if let Some(at) = guard.config.faults.iter().position(
+                |it| matches!(it, Fault::CutAfterExecuting { command } if *command == key),
+            ) {
+                // À un coup : retirée de la configuration, la connexion suivante sert normalement.
+                guard.config.faults.remove(at);
+                wire.cut_before_tagged(&command.tag);
+            }
+            if let Some(at) = guard.config.faults.iter().position(
+                |it| matches!(it, Fault::RefusesAfterExecuting { command } if *command == key),
+            ) {
+                guard.config.faults.remove(at);
+                wire.refuse_tagged(&command.tag);
+            }
+            if let Some(at) = guard.config.faults.iter().position(
+                |it| matches!(it, Fault::AnswersOkWithoutExecuting { command } if *command == key),
+            ) {
+                guard.config.faults.remove(at);
+                drop(guard);
+                if matches!(
+                    reply(&mut wire, &command.tag, "OK", &format!("{key} terminé"))?,
+                    Flow::Stop
+                ) {
+                    return Ok(());
+                }
+                continue;
+            }
+            guard.config.has(&Fault::RefusesCommand { command: key })
+        };
+        if refused {
+            if matches!(
+                reply(
+                    &mut wire,
+                    &command.tag,
+                    "NO",
+                    "[CANNOT] refusé par la panne"
+                )?,
+                Flow::Stop
+            ) {
+                return Ok(());
+            }
+            continue;
+        }
+
         match dispatch(&command, &mut session, state, &mut wire)? {
             Flow::Continue => {}
             Flow::Stop => return Ok(()),
@@ -99,6 +148,33 @@ pub(crate) fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> io::Result<
 enum Flow {
     Continue,
     Stop,
+}
+
+/// Le nom d'une commande pour les pannes et le journal : `UID COPY`, `EXPUNGE`.
+fn command_key(command: &Command) -> String {
+    match (command.name.as_str(), command.args.first()) {
+        ("UID", Some(sub)) => format!("UID {}", sub.to_ascii_uppercase()),
+        (name, _) => name.to_owned(),
+    }
+}
+
+/// La ligne du journal : sans étiquette, et sans secret.
+///
+/// Les arguments de `LOGIN` et `AUTHENTICATE` sont masqués **ici**, au point d'écriture, et pas
+/// chez chaque lecteur du journal — voir [`crate::Server::commands`].
+fn logged(command: &Command) -> String {
+    match command.name.as_str() {
+        "LOGIN" => "LOGIN <masqué>".to_owned(),
+        "AUTHENTICATE" => match command.args.first() {
+            Some(mechanism) if command.args.len() > 1 => {
+                format!("AUTHENTICATE {mechanism} <masqué>")
+            }
+            Some(mechanism) => format!("AUTHENTICATE {mechanism}"),
+            None => "AUTHENTICATE".to_owned(),
+        },
+        name if command.args.is_empty() => name.to_owned(),
+        name => format!("{name} {}", command.args.join(" ")),
+    }
 }
 
 /// Prend le verrou de l'état partagé.
@@ -118,7 +194,13 @@ pub(crate) fn lock(state: &Arc<Mutex<State>>) -> std::sync::MutexGuard<'_, State
 /// `CONDSTORE` apparaît aussi quand [`Fault::AdvertisesCondstoreThenRefuses`] est demandée —
 /// c'est tout l'intérêt de cette panne : l'annonce est vraie, la promesse ne l'est pas.
 fn capabilities(config: &Config) -> String {
-    let mut out = vec!["IMAP4rev1", "UIDPLUS"];
+    let mut out = vec!["IMAP4rev1"];
+    if config.uidplus {
+        out.push("UIDPLUS");
+    }
+    if config.move_ext {
+        out.push("MOVE");
+    }
     if config.condstore || config.has(&Fault::AdvertisesCondstoreThenRefuses) {
         out.push("CONDSTORE");
         out.push("ENABLE");
@@ -203,6 +285,13 @@ fn dispatch(
         "UID" => uid(command, session, state, wire),
 
         "APPEND" => append(command, session, state, wire),
+        "EXPUNGE" => expunge_all(command, session, state, wire),
+
+        "CLOSE" => close(command, session, state, wire),
+
+        "CREATE" => create(command, session, state, wire),
+
+        "STATUS" => status(command, session, state, wire),
 
         other => reply(wire, tag, "BAD", &format!("commande inconnue : {other}")),
     }
@@ -739,8 +828,9 @@ fn select(
     drop(guard);
 
     session.selected = Some(index);
-    // Le verbe décide du droit d'écrire. `command.name` est déjà en majuscules.
-    session.read_only = command.name.eq_ignore_ascii_case("EXAMINE");
+    // Le verbe décide du droit d'écrire — et la boîte, qui peut le refuser à ce compte : un
+    // `SELECT` y est accepté, mais répond `[READ-ONLY]`. `command.name` est déjà en majuscules.
+    session.read_only = command.name.eq_ignore_ascii_case("EXAMINE") || mailbox.read_only;
     let uidvalidity = mailbox.uidvalidity.wrapping_add(drift);
 
     let mut lines = vec![
@@ -798,20 +888,338 @@ fn select(
             return Ok(Flow::Stop);
         }
     }
-    // `READ-ONLY` même sur `SELECT` : ce serveur n'écrit rien, et l'annoncer est plus honnête
-    // que d'accepter un `STORE` qu'il ignorerait.
-    reply(wire, tag, "OK", "[READ-ONLY] SELECT terminé")
+    // Le droit annoncé est celui accordé : `[READ-WRITE]` sur un `SELECT`, depuis que ce serveur
+    // sert des écritures — `STORE`, `COPY`, `MOVE`, les purges. Il répondait `[READ-ONLY]` partout
+    // quand il n'écrivait rien.
+    if session.read_only {
+        reply(wire, tag, "OK", "[READ-ONLY] EXAMINE terminé")
+    } else {
+        reply(wire, tag, "OK", "[READ-WRITE] SELECT terminé")
+    }
 }
 
-/// `UID STORE` — la seule écriture que ce serveur serve.
+/// `EXPUNGE` : purge **tout** ce qui porte `\Deleted` dans la boîte courante.
+///
+/// ## Pourquoi un serveur de test sert une commande que le client ne doit jamais émettre
+///
+/// C'est exactement la raison. `EXPUNGE` emporte aussi les messages qu'un **autre client** a
+/// marqués supprimés et comptait garder jusqu'à sa propre purge — Thunderbird tourne en parallèle
+/// sur les comptes réels. Le test qui vérifie qu'un tel message survit à un déplacement ne peut
+/// tomber que si ce serveur purge vraiment ; un `EXPUNGE` ignoré rendrait le test vert quoi que
+/// fasse le client. Son contrôle inverse envoie la commande à la main et constate la perte.
+fn expunge_all(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    if session.read_only {
+        return reply(
+            wire,
+            tag,
+            "NO",
+            "[READ-ONLY] EXPUNGE sur une boîte en lecture seule",
+        );
+    }
+    let gone = lock(state).config.mailboxes[index].purge(is_deleted);
+    for sequence in gone {
+        if matches!(emit(wire, &format!("* {sequence} EXPUNGE"))?, Flow::Stop) {
+            return Ok(Flow::Stop);
+        }
+    }
+    reply(wire, tag, "OK", "EXPUNGE terminé")
+}
+
+/// `CLOSE` : referme la boîte **en purgeant en silence** tout ce qui porte `\Deleted`.
+///
+/// La même purge qu'`EXPUNGE`, sans une ligne pour la dire — ce qui la rend plus dangereuse, pas
+/// moins. Servie pour la même raison : un client qui l'émettrait doit le payer ici.
+fn close(
+    command: &Command,
+    session: &mut Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    if !session.read_only {
+        let _ = lock(state).config.mailboxes[index].purge(is_deleted);
+    }
+    session.selected = None;
+    reply(wire, tag, "OK", "CLOSE terminé")
+}
+
+/// `CREATE` (RFC 3501 §6.3.3), avec `[ALREADYEXISTS]` (RFC 5530) pour une boîte qui existe.
+fn create(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    if !session.authenticated {
+        return reply(wire, tag, "BAD", "il faut s'authentifier d'abord");
+    }
+    let Some(name) = command.args.first().map(|it| unquote(it)) else {
+        return reply(wire, tag, "BAD", "CREATE attend un nom de boîte");
+    };
+    let mut guard = lock(state);
+    if guard
+        .config
+        .mailboxes
+        .iter()
+        .any(|it| it.name == name.as_bytes())
+    {
+        let plain = guard.config.has(&Fault::CreateExistsWithoutCode);
+        drop(guard);
+        if plain {
+            return reply(wire, tag, "NO", "la boîte existe déjà");
+        }
+        return reply(wire, tag, "NO", "[ALREADYEXISTS] la boîte existe déjà");
+    }
+    let validity = guard.next_validity;
+    guard.next_validity = validity.saturating_add(1);
+    // **Le séparateur du serveur**, celui de ses autres boîtes : une boîte créée prend celui de
+    // la hiérarchie où elle entre. Ce serveur donnait `/` à toute boîte créée, ce qu'aucun
+    // serveur `.` ne fait — et un client qui calcule le chemin d'un dossier créé autrement que
+    // par le `LIST` ne pouvait pas être pris en défaut.
+    let delimiter = guard
+        .config
+        .mailboxes
+        .first()
+        .map_or(b'/', |it| it.delimiter);
+    let mut created = Mailbox::new(&name, validity, Vec::new());
+    created.delimiter = delimiter;
+    guard.config.mailboxes.push(created);
+    drop(guard);
+    reply(wire, tag, "OK", "CREATE terminé")
+}
+
+/// `STATUS` (RFC 3501 §6.3.10) : `MESSAGES`, `UIDNEXT`, `UIDVALIDITY`.
+fn status(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    if !session.authenticated {
+        return reply(wire, tag, "BAD", "il faut s'authentifier d'abord");
+    }
+    let (Some(raw), Some(items)) = (command.args.first(), command.args.get(1)) else {
+        return reply(wire, tag, "BAD", "STATUS attend un nom et des éléments");
+    };
+    let name = unquote(raw);
+    let Some(row) = lock(state)
+        .config
+        .mailboxes
+        .iter()
+        .find(|it| it.name == name.as_bytes())
+        .map(Row::of)
+    else {
+        return reply(wire, tag, "NO", "boîte inconnue");
+    };
+    let values: Vec<String> = items
+        .trim_matches(['(', ')'])
+        .split_whitespace()
+        .filter_map(|item| match item.to_ascii_uppercase().as_str() {
+            "MESSAGES" => Some(format!("MESSAGES {}", row.count)),
+            "UIDNEXT" => Some(format!("UIDNEXT {}", row.uidnext)),
+            "UIDVALIDITY" => Some(format!("UIDVALIDITY {}", row.uidvalidity)),
+            _ => None,
+        })
+        .collect();
+    let mut line = b"* STATUS ".to_vec();
+    line.extend_from_slice(&quote_bytes(&row.name));
+    line.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
+    if wire.write(&line)?.is_some() {
+        return Ok(Flow::Stop);
+    }
+    reply(wire, tag, "OK", "STATUS terminé")
+}
+
+/// Vrai si le message porte `\Deleted`.
+fn is_deleted(message: &Message) -> bool {
+    message
+        .flags
+        .iter()
+        .any(|it| it.eq_ignore_ascii_case("\\Deleted"))
+}
+
+/// Un ensemble d'UID pour une réponse `COPYUID` : la liste, sans plages.
+fn uid_list(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `UID COPY` et `UID MOVE` (RFC 3501 §6.4.7, RFC 6851, RFC 4315 pour `COPYUID`).
+///
+/// Une cible inconnue rend `NO [TRYCREATE]`, comme la RFC 3501 le demande. `MOVE` copie puis purge
+/// **les seuls UID nommés**, et annonce le `COPYUID` en réponse non étiquetée avant ses purges ;
+/// `COPY` le met dans la réponse étiquetée. Sans `UIDPLUS`, pas de `COPYUID`.
+fn uid_transfer(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+    moving: bool,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let verb = if moving { "UID MOVE" } else { "UID COPY" };
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    let (Some(range), Some(raw)) = (command.args.get(1), command.args.get(2)) else {
+        return reply(
+            wire,
+            tag,
+            "BAD",
+            &format!("{verb} attend un ensemble et une boîte"),
+        );
+    };
+    let wanted = unquote(raw);
+
+    let mut guard = lock(state);
+    if moving && !guard.config.move_ext {
+        drop(guard);
+        return reply(wire, tag, "BAD", "UID MOVE non servi : MOVE non annoncé");
+    }
+    if moving && session.read_only {
+        drop(guard);
+        return reply(
+            wire,
+            tag,
+            "NO",
+            "[READ-ONLY] MOVE sur une boîte en lecture seule",
+        );
+    }
+    let Some(target) = guard
+        .config
+        .mailboxes
+        .iter()
+        .position(|it| it.name == wanted.as_bytes())
+    else {
+        drop(guard);
+        return reply(wire, tag, "NO", "[TRYCREATE] la boîte cible n'existe pas");
+    };
+    // Sans `COPYUID` sous la panne : la copie est faite, le serveur ne dit pas où.
+    let uidplus = guard.config.uidplus && !guard.config.has(&Fault::CopiesWithoutCopyUid);
+    let source = guard.config.mailboxes[index].clone();
+    let mut uids = uid_set(range, &source);
+    if !moving
+        && let Some(at) = guard
+            .config
+            .faults
+            .iter()
+            .position(|it| *it == Fault::CopiesPartOfTheSet)
+    {
+        // À un coup : le premier UID seulement, et un `COPYUID` qui ne cite que lui.
+        guard.config.faults.remove(at);
+        uids.truncate(1);
+    }
+    let mut from = Vec::new();
+    let mut to = Vec::new();
+    for uid in &uids {
+        let Some(message) = source.messages.iter().find(|it| it.uid == *uid) else {
+            continue;
+        };
+        from.push(*uid);
+        to.push(guard.config.mailboxes[target].append_copy(message));
+    }
+    let validity = guard.config.mailboxes[target].uidvalidity;
+    let gone = if moving {
+        guard.config.mailboxes[index].purge(|it| from.contains(&it.uid))
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+
+    let copyuid = (uidplus && !from.is_empty())
+        .then(|| format!("[COPYUID {validity} {} {}]", uid_list(&from), uid_list(&to)));
+    if moving {
+        if let Some(code) = &copyuid
+            && matches!(emit(wire, &format!("* OK {code} copiés"))?, Flow::Stop)
+        {
+            return Ok(Flow::Stop);
+        }
+        for sequence in gone {
+            if matches!(emit(wire, &format!("* {sequence} EXPUNGE"))?, Flow::Stop) {
+                return Ok(Flow::Stop);
+            }
+        }
+        return reply(wire, tag, "OK", "UID MOVE terminé");
+    }
+    match copyuid {
+        Some(code) => reply(wire, tag, "OK", &format!("{code} UID COPY terminé")),
+        None => reply(wire, tag, "OK", "UID COPY terminé"),
+    }
+}
+
+/// `UID EXPUNGE` (RFC 4315) : purge **les seuls UID nommés** qui portent `\Deleted`.
+///
+/// C'est toute la différence avec `EXPUNGE` : un message qu'un autre client a marqué supprimé et
+/// qui n'est pas dans l'ensemble reste là.
+fn uid_expunge(
+    command: &Command,
+    session: &Session,
+    state: &Arc<Mutex<State>>,
+    wire: &mut Wire,
+) -> io::Result<Flow> {
+    let tag = command.tag.as_str();
+    let Some(index) = session.selected else {
+        return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
+    };
+    let Some(range) = command.args.get(1) else {
+        return reply(wire, tag, "BAD", "UID EXPUNGE attend un ensemble d'UID");
+    };
+    let mut guard = lock(state);
+    if !guard.config.uidplus {
+        drop(guard);
+        return reply(
+            wire,
+            tag,
+            "BAD",
+            "UID EXPUNGE non servi : UIDPLUS non annoncé",
+        );
+    }
+    if session.read_only {
+        drop(guard);
+        return reply(
+            wire,
+            tag,
+            "NO",
+            "[READ-ONLY] EXPUNGE sur une boîte en lecture seule",
+        );
+    }
+    let named = uid_set(range, &guard.config.mailboxes[index]);
+    let gone = guard.config.mailboxes[index].purge(|it| named.contains(&it.uid) && is_deleted(it));
+    drop(guard);
+    for sequence in gone {
+        if matches!(emit(wire, &format!("* {sequence} EXPUNGE"))?, Flow::Stop) {
+            return Ok(Flow::Stop);
+        }
+    }
+    reply(wire, tag, "OK", "UID EXPUNGE terminé")
+}
+
+/// `UID STORE` — `+FLAGS` et `-FLAGS`.
 ///
 /// ## Pourquoi il existe alors que la documentation du crate disait « ni `STORE` »
 ///
 /// Elle le disait parce que la phase 2 n'écrivait pas côté serveur. La phase 3 pousse `\Seen`
 /// quand l'utilisateur ouvre un message, et un serveur de test qui refuse la commande rend le
-/// test de cette poussée impossible à écrire — donc la poussée non vérifiée.
+/// test de cette poussée impossible à écrire — donc la poussée non vérifiée. Le déplacement sans
+/// `MOVE` y pose `\Deleted` sur ses propres UID, avant un `UID EXPUNGE` qui ne purge qu'eux.
 ///
-/// **Toujours pas d'`APPEND` ni d'`EXPUNGE`** : rien dans le client ne les émet.
+/// **Toujours pas d'`APPEND`** : rien dans le client ne l'émet.
 ///
 /// ## Il refuse après un `EXAMINE`, et c'est le point
 ///
@@ -1028,14 +1436,9 @@ fn append(
     let wanted = unquote(name);
 
     let index = {
+        // Un `APPEND` refusé par la panne ne vient jamais ici : le refus est servi avant
+        // l'aiguillage, pour toutes les commandes (`serve`), et toujours à la place du `+`.
         let guard = lock(state);
-        let refused = guard
-            .config
-            .find(|it| matches!(it, Fault::RefusesCommand { command } if command == "APPEND"));
-        if refused.is_some() {
-            drop(guard);
-            return reply(wire, tag, "NO", "[OVERQUOTA] APPEND refusé");
-        }
         guard
             .config
             .mailboxes
@@ -1092,8 +1495,13 @@ fn uid(
     let Some(sub) = command.args.first().map(|it| it.to_ascii_uppercase()) else {
         return reply(wire, tag, "BAD", "UID attend une sous-commande");
     };
-    if sub == "STORE" {
-        return uid_store(command, session, state, wire);
+    match sub.as_str() {
+        "STORE" => return uid_store(command, session, state, wire),
+        "COPY" => return uid_transfer(command, session, state, wire, false),
+        "MOVE" => return uid_transfer(command, session, state, wire, true),
+        "EXPUNGE" => return uid_expunge(command, session, state, wire),
+        "SEARCH" => return uid_search(command, session, state, wire),
+        _ => {}
     }
     if sub == "SEARCH" {
         return uid_search(command, session, state, wire);
@@ -1127,7 +1535,30 @@ fn uid(
         .iter()
         .skip(2)
         .any(|it| it.to_ascii_uppercase().contains("BODY"));
+    // **`BODY[]` pose `\Seen` sur une boîte ouverte en écriture** (RFC 3501 §6.4.5) ; `BODY.PEEK[]`
+    // et toute lecture sous `EXAMINE`, non. Ce serveur ne le faisait pas, et une lecture faite
+    // pendant une poussée — sous `SELECT` — qui oublierait le `.PEEK` aurait passé ses tests en
+    // marquant lu, chez le fournisseur, un message que personne n'a ouvert.
+    let peeks = command
+        .args
+        .iter()
+        .skip(2)
+        .any(|it| it.to_ascii_uppercase().contains("BODY.PEEK"));
+    let marks_seen = wants_body && !peeks && !session.read_only;
     let wanted = uid_set(range, &mailbox);
+    if marks_seen {
+        let mut guard = lock(state);
+        for message in &mut guard.config.mailboxes[index].messages {
+            if wanted.contains(&message.uid)
+                && !message
+                    .flags
+                    .iter()
+                    .any(|it| it.eq_ignore_ascii_case("\\Seen"))
+            {
+                message.flags.push("\\Seen".to_owned());
+            }
+        }
+    }
 
     for uid in wanted {
         let Some(message) = mailbox.messages.iter().find(|it| it.uid == uid) else {
@@ -1225,6 +1656,24 @@ fn fetch_one(
         .saturating_add(delta)
         .max(0);
 
+    // La taille **annoncée** : la réelle, sauf sous [`Fault::MisreportsSize`], qui ne touche ni au
+    // corps rendu ni à la longueur de son littéral.
+    let advertised = config
+        .find(|it| matches!(it, Fault::MisreportsSize { .. }))
+        .and_then(|it| match it {
+            Fault::MisreportsSize { delta } => Some(*delta),
+            _ => None,
+        })
+        .map_or(real, |delta| {
+            usize::try_from(
+                i64::try_from(real)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(delta)
+                    .max(0),
+            )
+            .unwrap_or(real)
+        });
+
     let flags = message.flags.join(" ");
     let modseq = if with_modseq {
         format!(" MODSEQ ({})", message.modseq)
@@ -1248,13 +1697,13 @@ fn fetch_one(
     // fois.
     let head = if wants_body {
         format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {real} FLAGS ({flags}){modseq} \
+            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq} \
              BODY[] {{{declared}}}\r\n",
             message.uid
         )
     } else {
         format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {real} FLAGS ({flags}){modseq})\r\n",
+            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq})\r\n",
             message.uid
         )
     };
@@ -1368,6 +1817,37 @@ mod tests {
     #[test]
     fn a_single_uid() {
         assert_eq!(uid_set("5", &inbox()), vec![5]);
+    }
+
+    #[test]
+    fn a_header_search_is_a_caseless_substring_of_the_unfolded_value() {
+        let body =
+            b"From: a@b.c\r\nMessage-ID:\r\n <AbC@exemple.fr>\r\n\r\nMessage-ID: <corps@x>\r\n";
+        assert!(header_contains(body, "message-id", "<abc@exemple.fr>"));
+        // Une sous-chaîne suffit : c'est la règle de la RFC, pas une égalité.
+        assert!(header_contains(body, "Message-ID", "bc@exemple"));
+        // Le corps n'est pas l'en-tête.
+        assert!(!header_contains(body, "Message-ID", "corps@x"));
+        assert!(!header_contains(body, "Subject", "abc"));
+    }
+
+    #[test]
+    fn a_header_search_on_a_malformed_message_finds_nothing_rather_than_panicking() {
+        for body in [
+            &b""[..],
+            b"\r\n\r\n",
+            b"pas d'en-tete du tout",
+            b"Message-ID <sans-deux-points@x>\r\n\r\n",
+            b" continuation sans champ\r\n\r\n",
+            b"\xff\xfe: \xff\r\n\r\n",
+        ] {
+            assert!(!header_contains(body, "Message-ID", "<x@y>"), "{body:?}");
+        }
+        assert!(header_contains(
+            b"Message-ID: <lf@seul>\n\nfin",
+            "Message-ID",
+            "<lf@seul>"
+        ));
     }
 
     #[test]

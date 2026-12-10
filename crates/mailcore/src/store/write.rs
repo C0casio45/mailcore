@@ -432,10 +432,18 @@ impl<'a> Writer<'a> {
     /// `None` couvre deux cas indiscernables **et sans conséquence** : l'UID n'était pas
     /// connu, ou une autre copie subsiste. Dans les deux, il n'y a pas de référence à retirer.
     ///
+    /// **Un déplacement en attente sur cette copie part avec elle** (`SCHEMA_V19`) : la source ne
+    /// l'a plus, il n'y a plus rien à déplacer — qu'on l'ait déplacée nous-mêmes avant une coupure
+    /// ou qu'un autre client l'ait fait. Garder la ligne masquerait pour toujours un message que
+    /// la moisson reposerait sous un autre UID.
+    ///
     /// # Errors
     ///
     /// [`crate::Error::Sqlite`].
     pub fn forget_copy(&self, folder: FolderId, uid: u32) -> Result<Option<MessageId>> {
+        self.tx
+            .prepare_cached("DELETE FROM moves WHERE folder_id = ?1 AND uid = ?2")?
+            .execute(params![folder.0, uid])?;
         let message: Option<i64> = self
             .tx
             .prepare_cached("SELECT message_id FROM remote_uids WHERE folder_id = ?1 AND uid = ?2")?
@@ -470,6 +478,9 @@ impl<'a> Writer<'a> {
     /// Celui qui veut garder les gestes les relit d'abord par message
     /// (`Store::pending_seen_by_message`) et les repose après la moisson.
     ///
+    /// **Les déplacements en attente aussi**, pour la même raison et avec le même remède :
+    /// `Store::pending_moves_by_message` avant, `Store::reattach_moves` après.
+    ///
     /// Rend le nombre de copies oubliées.
     ///
     /// # Errors
@@ -478,6 +489,9 @@ impl<'a> Writer<'a> {
     pub fn forget_copies(&self, folder: FolderId) -> Result<usize> {
         self.tx
             .prepare_cached("DELETE FROM flag_pushes WHERE folder_id = ?1")?
+            .execute(params![folder.0])?;
+        self.tx
+            .prepare_cached("DELETE FROM moves WHERE folder_id = ?1")?
             .execute(params![folder.0])?;
         Ok(self
             .tx

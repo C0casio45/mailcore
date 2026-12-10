@@ -1,17 +1,30 @@
-//! IMAP → store. **En lecture seule côté serveur.**
+//! IMAP → store. **La moisson lit ; seuls deux gestes de l'utilisateur écrivent chez le serveur.**
 //!
-//! ## Ce que ce crate ne fait pas, et c'est une décision
+//! ## Ce que ce crate écrit côté serveur, et ce qu'il n'écrira jamais
 //!
-//! Il ne supprime rien, ne déplace rien, ne crée aucune boîte. `docs/PHASE-2.md` :
+//! La phase 2 l'interdisait entièrement — `docs/PHASE-2.md` :
 //!
 //! > Lire, oui ; écrire dans la boîte d'un fournisseur, non. Un bug de sync qui supprime du
 //! > courrier chez Gmail n'est pas rattrapable, et cette phase est précisément celle où les
 //! > bugs de sync se trouvent.
 //!
-//! La conséquence technique est [`Client::examine`] plutôt que `SELECT` : la boîte est ouverte
-//! en lecture seule, ce qui rend l'écriture impossible au niveau du protocole et non au niveau
-//! de notre discipline. Le seul droit d'écriture prévu — le drapeau `\Seen` — viendra plus
-//! tard, avec sa préférence et son test.
+//! Deux exceptions sont venues depuis, chacune avec sa file d'intentions dans le store, sa
+//! vérification de `UIDVALIDITY` avant toute écriture, et ses tests contre `mailfake` :
+//!
+//! - **le drapeau `\Seen`** (2026-09-09) — [`sync::push_seen`] ;
+//! - **le déplacement d'un message** (`docs/design-deplacement.md`) — [`moves`] : `UID MOVE`, ou
+//!   `UID COPY` puis `\Deleted` et `UID EXPUNGE` sur nos seuls UID, et `CREATE` pour un dossier
+//!   que l'utilisateur a demandé de créer.
+//!
+//! **Il ne supprime rien.** Ni `EXPUNGE`, ni `CLOSE` — qui purgent tout ce qu'un autre client a
+//! marqué supprimé —, ni `DELETE` de boîte : le client n'a aucune méthode pour les envoyer, et un
+//! test lit le journal du faux serveur pour s'en assurer. « Supprimer », pour l'utilisateur, c'est
+//! déplacer vers la corbeille.
+//!
+//! La conséquence technique reste [`Client::examine`] pour la moisson : la boîte est ouverte en
+//! lecture seule, ce qui rend l'écriture impossible au niveau du protocole et non au niveau de
+//! notre discipline. Une boîte n'est rouverte en `SELECT` que si elle a une poussée en attente,
+//! au dernier moment et pour elle seule.
 //!
 //! ## Ce que la moisson garantit
 //!
@@ -43,6 +56,7 @@
 pub mod client;
 pub mod error;
 pub mod headers;
+pub mod moves;
 pub mod mutf7;
 pub mod sasl;
 pub mod sent;
@@ -53,6 +67,7 @@ pub use client::{
     Client, Fetched, LINE_LIMIT, MESSAGE_LIMIT, MailboxStatus, Resynced, Selected, Timed,
 };
 pub use error::{Error, Result};
+pub use moves::{MovesReport, push_account};
 pub use sync::{
     AccountReport, Credential, Discovered, Enabled, Plan, Report, discover, enable, harvest,
     harvest_watched, sync_account, sync_account_over,

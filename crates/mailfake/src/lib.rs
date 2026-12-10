@@ -24,12 +24,19 @@
 //!
 //! ## Ce qu'il parle
 //!
-//! Le sous-ensemble d'IMAP4rev1 qu'une synchronisation **en lecture** demande, plus
-//! `CONDSTORE`, `QRESYNC`, `LIST-STATUS` (RFC 5819) et `IDLE` (RFC 2177) : `CAPABILITY`,
-//! `LOGIN`, `AUTHENTICATE`, `LIST`, `LSUB`, `SELECT`, `EXAMINE`, `UID FETCH`, `ENABLE`,
-//! `IDLE`, `NOOP`, `LOGOUT`. Ni `APPEND`, ni `STORE`, ni `EXPUNGE` — la phase 2 n'écrit pas
-//! côté serveur, et un serveur de test qui accepte des commandes que le client n'émet jamais
-//! est du code non couvert qui prétend l'être.
+//! Le sous-ensemble d'IMAP4rev1 qu'une synchronisation demande, plus `CONDSTORE`, `QRESYNC`,
+//! `LIST-STATUS` (RFC 5819) et `IDLE` (RFC 2177) : `CAPABILITY`, `LOGIN`, `AUTHENTICATE`,
+//! `LIST`, `LSUB`, `SELECT`, `EXAMINE`, `STATUS`, `UID FETCH`, `ENABLE`, `IDLE`, `NOOP`,
+//! `LOGOUT`. Et les écritures que le client émet : `UID STORE` pour `\Seen`, et depuis le
+//! déplacement côté serveur (`docs/design-deplacement.md`) `UID MOVE` (RFC 6851), `UID COPY`,
+//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Pas d'`APPEND` : rien ne l'émet. Et une seule recherche,
+//! `UID SEARCH HEADER`, celle par laquelle la poussée retrouve une copie par son `Message-ID`.
+//!
+//! **`EXPUNGE` et `CLOSE` sont servis, et purgent vraiment** — alors que le client ne doit
+//! jamais les émettre. C'est la seule façon qu'un test « le message qu'un autre client a marqué
+//! supprimé survit » puisse tomber : un serveur qui les ignorerait le rendrait vert quoi que
+//! fasse le client. Chaque commande reçue est au journal ([`Server::commands`]), pour vérifier
+//! aussi ce qui **n'a pas** été envoyé.
 //!
 //! **Pas de TLS.** Il écoute sur le bouclage, dans un test, et monter une autorité de
 //! certification jetable n'éprouverait que `rustls`. Le mode de chiffrement se vérifie sur un
@@ -132,6 +139,26 @@ pub struct Mailbox {
     /// Un serveur de test qui n'annoncerait jamais d'attribut ne permettrait donc de tester
     /// que le repli, jamais le chemin principal.
     pub attributes: Vec<String>,
+    /// Le plancher de `UIDNEXT` : aucun UID déjà donné ne sera redonné.
+    ///
+    /// ## Pourquoi un plancher, depuis le déplacement côté serveur
+    ///
+    /// `UIDNEXT` se calculait sur les messages présents. Purger le dernier le faisait **reculer**,
+    /// et la copie suivante reprenait un UID déjà donné — ce qu'aucun serveur ne fait (RFC 3501
+    /// §2.3.1.1 : les UID sont strictement croissants dans une boîte). Un test de reprise après
+    /// coupure, qui cherche une copie « au-delà de l'`UIDNEXT` d'avant », passerait alors à côté.
+    pub next_uid: u32,
+    /// Vrai pour une boîte que ce compte ne peut ouvrir qu'en lecture : un `SELECT` y répond
+    /// `OK [READ-ONLY]` (RFC 3501 §6.3.1), et toute écriture y est refusée — mais un `COPY`
+    /// **depuis** elle reste permis.
+    ///
+    /// ## Pourquoi c'est configurable
+    ///
+    /// Une boîte partagée, ou dont l'administrateur a retiré le droit de supprimer. Le serveur
+    /// le dit **avant** toute écriture, dans la réponse au `SELECT`. Un client qui ne lit pas ce
+    /// code copie, puis découvre à la purge qu'il ne peut pas retirer le message de la source :
+    /// un doublon que rien ne termine. Sans cette boîte, le cas n'existerait qu'en production.
+    pub read_only: bool,
 }
 
 impl Mailbox {
@@ -146,7 +173,16 @@ impl Mailbox {
             subscribed: true,
             expunged: Vec::new(),
             attributes: vec!["\\HasNoChildren".to_owned()],
+            next_uid: 1,
+            read_only: false,
         }
+    }
+
+    /// La même, ouvrable en lecture seulement — voir [`Mailbox::read_only`].
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Ajoute un attribut `LIST`, typiquement un `SPECIAL-USE`.
@@ -156,7 +192,10 @@ impl Mailbox {
         self
     }
 
-    /// `UIDNEXT` : un de plus que le plus grand UID, au minimum 1.
+    /// `UIDNEXT` : un de plus que le plus grand UID **jamais donné**, au minimum 1.
+    ///
+    /// Le plus grand des deux : celui des messages présents, et le plancher [`Mailbox::next_uid`]
+    /// que les purges et les copies font monter.
     #[must_use]
     pub fn uidnext(&self) -> u32 {
         self.messages
@@ -164,6 +203,7 @@ impl Mailbox {
             .map(|it| it.uid)
             .max()
             .map_or(1, |it| it.saturating_add(1))
+            .max(self.next_uid)
     }
 
     /// `HIGHESTMODSEQ` : le plus grand `MODSEQ`, ou 1 pour une boîte vide.
@@ -185,10 +225,45 @@ impl Mailbox {
     /// `HIGHESTMODSEQ` avance — sans quoi le client n'aurait aucune raison de revenir.
     #[must_use]
     pub fn expunge(mut self, uid: u32) -> Self {
-        let modseq = self.highest_modseq().saturating_add(1);
-        self.messages.retain(|it| it.uid != uid);
-        self.expunged.push((uid, modseq));
+        self.purge(|it| it.uid == uid);
         self
+    }
+
+    /// Purge les messages que `pick` désigne, et rend leurs numéros de séquence **tels qu'ils
+    /// sont annoncés**, un par un : chaque `* n EXPUNGE` renumérote ceux qui suivent.
+    ///
+    /// Le plancher de `UIDNEXT` monte au-dessus de tout UID purgé, et chaque départ est daté par un
+    /// `MODSEQ` neuf — voir [`Mailbox::expunged`].
+    pub(crate) fn purge(&mut self, mut pick: impl FnMut(&Message) -> bool) -> Vec<usize> {
+        let mut announced = Vec::new();
+        let mut index = 0;
+        while index < self.messages.len() {
+            if pick(&self.messages[index]) {
+                let uid = self.messages[index].uid;
+                self.next_uid = self.uidnext().max(uid.saturating_add(1));
+                let modseq = self.highest_modseq().saturating_add(1);
+                self.messages.remove(index);
+                self.expunged.push((uid, modseq));
+                announced.push(index + 1);
+            } else {
+                index += 1;
+            }
+        }
+        announced
+    }
+
+    /// Ajoute une copie d'un message, sous un UID neuf, et rend cet UID.
+    pub(crate) fn append_copy(&mut self, message: &Message) -> u32 {
+        let uid = self.uidnext();
+        let modseq = self.highest_modseq().saturating_add(1);
+        self.messages.push(Message {
+            uid,
+            flags: message.flags.clone(),
+            modseq,
+            body: message.body.clone(),
+        });
+        self.next_uid = uid.saturating_add(1);
+        uid
     }
 }
 
@@ -285,9 +360,14 @@ pub enum Fault {
 
     /// Refuse la commande par un `NO`, sans rien exécuter, à chaque fois.
     ///
-    /// `command` est le nom de la commande en majuscules. Servi pour `"APPEND"` : un quota plein,
-    /// un dossier où l'on ne peut pas déposer. Le refus arrive **à la place** du `+` : le client
-    /// n'a pas à envoyer le message pour l'apprendre.
+    /// `command` est le nom de la commande en majuscules, sous-commande comprise pour `UID`, sous
+    /// la forme de [`Fault::CutAfterExecuting`]. Deux emplois :
+    ///
+    /// - `"APPEND"` : un quota plein, un dossier où l'on ne peut pas déposer. Le refus arrive **à
+    ///   la place** du `+` : le client n'a pas à envoyer le message pour l'apprendre ;
+    /// - les commandes du déplacement : une boîte où l'on peut lire et copier mais pas supprimer,
+    ///   ce qui rend observable un refus **après** une écriture — la copie existe, la purge est
+    ///   refusée.
     RefusesCommand {
         /// La commande visée.
         command: String,
@@ -307,6 +387,78 @@ pub enum Fault {
     /// « rien à faire » cesserait de moissonner ces boîtes-là, en silence, et personne ne le
     /// verrait avant d'avoir perdu du courrier.
     PartialListStatus,
+
+    /// Exécute la commande, puis coupe la connexion **avant la réponse étiquetée**. Une fois.
+    ///
+    /// La panne d'une écriture faite chez le serveur dont le client n'a jamais su qu'elle l'était :
+    /// un `UID COPY` exécuté, réponse perdue. [`Fault::ClosesAfter`] est un budget d'octets et ne
+    /// sait pas viser ce moment-là. Les réponses non étiquetées partent — un `UID MOVE` annonce
+    /// ses purges avant de conclure —, l'étiquetée non.
+    ///
+    /// `command` est le nom de la commande en majuscules, sous-commande comprise pour `UID` :
+    /// `"UID COPY"`, `"UID MOVE"`, `"UID STORE"`, `"UID EXPUNGE"`. **À un coup** : la connexion
+    /// suivante sert normalement, c'est ce qui permet d'écrire la reprise.
+    CutAfterExecuting {
+        /// La commande visée.
+        command: String,
+    },
+
+    /// Exécute la commande, puis conclut par un `NO` au lieu d'un `OK`. Une fois.
+    ///
+    /// L'échec partiel que la RFC 6851 §3.3 permet à `MOVE` : chaque message est déplacé **ou**
+    /// intact, même sous un `NO`. Le cas extrême est celui-ci — tout a bougé, et le serveur dit
+    /// non. Un client qui lirait ce `NO` comme « rien n'a bougé » rendrait le message à une
+    /// liste source qui ne l'a plus.
+    RefusesAfterExecuting {
+        /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
+        command: String,
+    },
+
+    /// Conclut par un `OK` **sans rien exécuter**. Une fois.
+    ///
+    /// Un serveur qui ment sur une écriture : un `UID MOVE` qui ne déplace rien, un
+    /// `UID EXPUNGE` qui ne purge rien — faute du droit de supprimer, ou parce qu'un autre client
+    /// a retiré `\Deleted` entre la marque et la purge. Un client qui croirait le `OK` sur parole
+    /// oublierait une copie que le serveur a encore, et aucune moisson ne la lui rendrait.
+    AnswersOkWithoutExecuting {
+        /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
+        command: String,
+    },
+
+    /// `UID COPY` ne copie que **le premier** UID de l'ensemble, et conclut `OK` avec un
+    /// `COPYUID` qui ne cite que lui. Une fois.
+    ///
+    /// La RFC 3501 §6.4.7 veut un `COPY` atomique ; `COPYUID` (RFC 4315) dit exactement ce qui a
+    /// été copié. Un client qui purgerait tout l'ensemble sur la foi du `OK` perdrait les messages
+    /// que le `COPYUID` ne cite pas.
+    CopiesPartOfTheSet,
+
+    /// `CREATE` d'une boîte qui existe répond un `NO` **sans** `[ALREADYEXISTS]`, à chaque fois.
+    ///
+    /// La RFC 5530 est récente pour un vieux serveur : un client qui ne reconnaît « existe déjà »
+    /// qu'à ce code refuse un dossier que le serveur a bel et bien.
+    CreateExistsWithoutCode,
+
+    /// `UID COPY` et `UID MOVE` copient, et concluent `OK` **sans `COPYUID`**, à chaque fois — même
+    /// sous `UIDPLUS`.
+    ///
+    /// La RFC 4315 le permet : une boîte dont les UID ne sont pas persistants répond
+    /// `[UIDNOTSTICKY]` et ne dit rien de la copie. Le client ne sait alors pas **où** est sa
+    /// copie, ni même s'il y en a une : il doit la chercher avant de purger, et ne jamais la
+    /// refaire sur la foi d'une recherche qui n'a rien trouvé.
+    CopiesWithoutCopyUid,
+
+    /// Annonce un `RFC822.SIZE` faux de `delta` octets pour **tous** les messages, à chaque fois.
+    /// Le corps, lui, est rendu tel quel.
+    ///
+    /// Un serveur qui compte ses fins de ligne autrement qu'il ne les rend, ou qui garde une
+    /// taille d'avant une conversion. Un client qui filtre par taille avant de comparer des
+    /// contenus ne trouve alors jamais la copie qu'il cherche — et la relecture du 2026-12-04 a
+    /// montré qu'il la refaisait, un doublon de plus à chaque passage.
+    MisreportsSize {
+        /// L'écart ajouté à la taille réelle.
+        delta: i64,
+    },
 }
 
 /// Ce que le serveur annonce et ce qu'il fait.
@@ -366,7 +518,16 @@ pub struct Config {
     /// Le cas « le serveur se tait » a sa panne à lui, [`Fault::IdleStaysSilent`], et c'est
     /// celle qui exerce l'attente par tranches.
     pub idle_announces: Option<String>,
-    /// Annonce `X-GM-EXT-1`, comme Gmail — qui range lui-même ce qu'on envoie par son SMTP.
+    /// Vrai pour annoncer et honorer `UIDPLUS` (RFC 4315) : `UID EXPUNGE` et `COPYUID`.
+    ///
+    /// Annoncé en dur jusqu'au déplacement côté serveur, sans être servi. Configurable parce que
+    /// le repli sans `MOVE` en dépend, et qu'un serveur qui n'a ni l'un ni l'autre doit exister
+    /// ici : c'est celui où le client doit **refuser** plutôt que de purger à l'aveugle.
+    pub uidplus: bool,
+    /// Vrai pour annoncer et honorer `MOVE` (RFC 6851).
+    pub move_ext: bool,
+    /// Annonce `X-GM-EXT-1`, comme Gmail — qui range lui-même ce qu'on envoie par son SMTP, et
+    /// dont les dossiers sont des étiquettes.
     pub gmail: bool,
     /// Les pannes à provoquer.
     pub faults: Vec<Fault>,
@@ -395,9 +556,32 @@ impl Config {
             list_status: true,
             idle: true,
             idle_announces: None,
+            uidplus: true,
+            move_ext: false,
             gmail: false,
             faults: Vec::new(),
         }
+    }
+
+    /// Avec `MOVE` : un déplacement est une commande, atomique, sans purge.
+    #[must_use]
+    pub fn with_move(mut self) -> Self {
+        self.move_ext = true;
+        self
+    }
+
+    /// Sans `UIDPLUS` : ni `UID EXPUNGE`, ni `COPYUID`.
+    #[must_use]
+    pub fn without_uidplus(mut self) -> Self {
+        self.uidplus = false;
+        self
+    }
+
+    /// Un serveur qui annonce `X-GM-EXT-1`, comme Gmail.
+    #[must_use]
+    pub fn as_gmail(mut self) -> Self {
+        self.gmail = true;
+        self
     }
 
     /// La même, sans `CONDSTORE` : c'est le serveur qui force le chemin de repli.
@@ -467,13 +651,6 @@ impl Config {
         self
     }
 
-    /// Un serveur qui annonce `X-GM-EXT-1`, comme Gmail.
-    #[must_use]
-    pub fn as_gmail(mut self) -> Self {
-        self.gmail = true;
-        self
-    }
-
     /// Remplace les boîtes.
     #[must_use]
     pub fn with_mailboxes(mut self, mailboxes: Vec<Mailbox>) -> Self {
@@ -502,6 +679,10 @@ pub(crate) struct State {
     pub(crate) config: Config,
     /// Le nombre de `SELECT` servis, pour faire dériver `UIDVALIDITY`.
     pub(crate) selects: u32,
+    /// Les commandes reçues, dans l'ordre, sans étiquette — voir [`Server::commands`].
+    pub(crate) log: Vec<String>,
+    /// La validité de la prochaine boîte créée par `CREATE`.
+    pub(crate) next_validity: u32,
 }
 
 /// Un serveur en écoute sur le bouclage.
@@ -526,11 +707,17 @@ impl Server {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let stopping = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(State { config, selects: 0 }));
-        let kept = Arc::clone(&state);
+        let state = Arc::new(Mutex::new(State {
+            config,
+            selects: 0,
+            log: Vec::new(),
+            next_validity: 7_000,
+        }));
 
         let flag = Arc::clone(&stopping);
+        let shared = Arc::clone(&state);
         std::thread::spawn(move || {
+            let state = shared;
             for stream in listener.incoming() {
                 if flag.load(Ordering::SeqCst) {
                     return;
@@ -554,7 +741,7 @@ impl Server {
         Ok(Self {
             address,
             stopping,
-            state: kept,
+            state,
         })
     }
 
@@ -562,6 +749,25 @@ impl Server {
     #[must_use]
     pub const fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Les commandes reçues, toutes connexions confondues, dans l'ordre d'arrivée.
+    ///
+    /// Le nom en majuscules suivi des arguments tels que reçus, **sans l'étiquette** : `UID COPY
+    /// 3 "Trash"`, `EXPUNGE`. Un `UID EXPUNGE` ne peut donc jamais passer pour un `EXPUNGE` nu.
+    ///
+    /// **Les arguments de `LOGIN` et `AUTHENTICATE` sont masqués** au point d'écriture : un
+    /// journal de test finit dans la sortie d'un échec, et un mot de passe de test y est une
+    /// mauvaise habitude qui se recopie.
+    ///
+    /// ## Pourquoi un journal
+    ///
+    /// Le déplacement côté serveur a des règles qui portent sur ce qui **n'est pas** envoyé —
+    /// jamais `EXPUNGE`, jamais `CLOSE`, jamais un second `COPY`. Un état final correct ne le
+    /// prouve pas : il faut lire ce que le serveur a reçu.
+    #[must_use]
+    pub fn commands(&self) -> Vec<String> {
+        session::lock(&self.state).log.clone()
     }
 
     /// L'état d'une boîte **chez le serveur**, au moment de l'appel.

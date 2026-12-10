@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// La version de schéma que ce binaire sait lire et écrire.
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// Le schéma initial.
 ///
@@ -419,6 +419,9 @@ CREATE INDEX contacts_rank ON contacts (seen_to DESC, last_seen DESC);
 /// ne porte donc pas de colonne « quel drapeau » : l'ajouter avant d'en avoir besoin serait
 /// deviner la forme d'un besoin futur. Une migration l'ajoutera le jour où `\Flagged` ou
 /// `\Answered` seront au programme.
+///
+/// **Vrai à sa date.** Depuis [`SCHEMA_V19`], le serveur reçoit aussi des déplacements — jamais
+/// une suppression définitive —, dans une table à part : un déplacement n'est pas un drapeau.
 const SCHEMA_V6: &str = r"
 CREATE TABLE flag_pushes (
     folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
@@ -724,7 +727,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_unvectorised
 /// Jusqu'ici, la seule chose à dire au serveur était « lu » ; la table n'avait donc pas de
 /// sens, et [`SCHEMA_V6`] expliquait pourquoi ne pas l'ajouter d'avance. « Marquer non lu »
 /// est le besoin, et c'est **toujours le drapeau `\Seen`** — la règle de la phase 2 tient :
-/// rien d'autre ne s'écrit côté serveur.
+/// rien d'autre ne s'écrit côté serveur. (Vrai à sa date : [`SCHEMA_V18`] y ajoute le dépôt des
+/// envoyés, [`SCHEMA_V19`] les
+/// déplacements.)
 ///
 /// ## Une colonne, pas une seconde table
 ///
@@ -874,6 +879,58 @@ ALTER TABLE outbox_v16 RENAME TO outbox;
 CREATE INDEX outbox_pending ON outbox (state, retry_after);
 ";
 
+/// v19 — `moves` : les déplacements à faire chez le serveur, et la vue de ce que la liste montre.
+///
+/// ## Pourquoi, depuis le 2026-12
+///
+/// Le serveur ne recevait que `\Seen`, et depuis [`SCHEMA_V18`] la copie d'un envoi dans
+/// « Envoyés ». Le besoin est de **ranger** — vider de vieilles boîtes de
+/// fournisseur d'accès, puis n'importe quel compte —, et « supprimer » y veut dire « déplacer vers
+/// la corbeille » : **jamais une suppression définitive**. La conception est écrite dans
+/// `docs/design-deplacement.md` ; le module est `store::moves`.
+///
+/// ## Une ligne par copie, la forme de `flag_pushes`
+///
+/// Le serveur connaît des UID dans des boîtes ; la clé est `(folder_id, uid)`, et l'UID ne vaut
+/// que sous la validité écrite avec lui. `id` est en `AUTOINCREMENT` pour la raison de
+/// [`SCHEMA_V16`] : `mail move --cancel <n>` désigne une ligne par son numéro, et un numéro
+/// réutilisé annulerait un autre geste. Les colonnes `target_*_before` sont le témoin d'un
+/// `UID COPY` peut-être parti ; `copied_*` ce que `COPYUID` a dit de la copie faite.
+///
+/// ## La vue `shown_refs`
+///
+/// La **seule** définition de « visible » : une référence dont une copie a un déplacement en
+/// attente quitte la liste au geste, sans que `refs` cesse d'être dérivée du serveur. Une ligne
+/// `refused` ne masque pas — le message est là, et la raison se lit dans `mail move --pending`.
+/// Annuler ou refuser fait réapparaître le message sans rien reconstruire.
+const SCHEMA_V19: &str = r"
+CREATE TABLE moves (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id     INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    uid           INTEGER NOT NULL,
+    uidvalidity   INTEGER NOT NULL,
+    message_id    INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    target_id     INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+    target_path   TEXT,
+    state         TEXT NOT NULL,
+    asked_at      INTEGER NOT NULL,
+    tried_at      INTEGER,
+    last_error    TEXT,
+    target_validity_before INTEGER,
+    target_uidnext_before  INTEGER,
+    copied_uid      INTEGER,
+    copied_validity INTEGER,
+    UNIQUE (folder_id, uid),
+    CHECK ((target_id IS NULL) <> (target_path IS NULL))
+);
+CREATE INDEX moves_by_ref ON moves (folder_id, message_id);
+CREATE VIEW shown_refs AS
+SELECT r.* FROM refs r
+ WHERE NOT EXISTS (SELECT 1 FROM moves m
+                    WHERE m.folder_id = r.folder_id AND m.message_id = r.message_id
+                      AND m.state <> 'refused');
+";
+
 /// Applique les migrations manquantes.
 ///
 /// Sans effet si le store est déjà à jour — l'appeler à chaque ouverture est le mode
@@ -935,7 +992,7 @@ pub fn apply(conn: &Connection) -> Result<()> {
 const STEPS: [&str; SCHEMA_VERSION as usize] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
     SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
-    SCHEMA_V17, SCHEMA_V18,
+    SCHEMA_V17, SCHEMA_V18, SCHEMA_V19,
 ];
 
 /// Migre **jusqu'au schéma `target` seulement**, par les pas de [`apply`] : pour les tests, qui ont
@@ -1883,6 +1940,53 @@ mod tests {
             left, 0,
             "le texte d'un PDF a survécu à son message : un orphelin en clair"
         );
+    }
+
+    /// Un store au schéma 18 passe au 19 sans rien perdre : la file des déplacements est vide, et
+    /// la vue de la liste montre exactement les références d'avant.
+    #[test]
+    fn a_store_at_v18_gains_an_empty_moves_queue_and_a_view_that_hides_nothing() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::apply_pragmas(&conn).unwrap();
+        migrated_to(&conn, 18);
+        let (inbox, _) = fixture(&conn);
+        for i in 1..=3 {
+            let mut blob = [0u8; 32];
+            blob[0] = u8::try_from(i).unwrap();
+            insert_message(&conn, i, &blob, i * 10);
+            conn.execute(
+                "INSERT INTO refs (message_id, folder_id, date) VALUES (?1, ?2, ?3)",
+                rusqlite::params![i, inbox, i * 10],
+            )
+            .unwrap();
+        }
+        assert!(
+            conn.query_row("SELECT count(*) FROM moves", [], |r| r.get::<_, i64>(0))
+                .is_err(),
+            "la table existe déjà : ce test ne mesure pas la migration"
+        );
+
+        apply(&conn).unwrap();
+
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let queued: i64 = conn
+            .query_row("SELECT count(*) FROM moves", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued, 0);
+        let shown: i64 = conn
+            .query_row("SELECT count(*) FROM shown_refs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            shown, 3,
+            "la vue cache des références sans aucun déplacement"
+        );
+        // La contrainte de la cible : un dossier, ou un chemin, jamais les deux ni aucun.
+        let neither = conn.execute(
+            "INSERT INTO moves (folder_id, uid, uidvalidity, message_id, state, asked_at)
+             VALUES (?1, 1, 1, 1, 'pending', 0)",
+            [inbox],
+        );
+        assert!(neither.is_err(), "une ligne sans cible a été acceptée");
     }
 
     /// La requête des messages à lire passe par son index partiel, sans balayer la table.

@@ -209,6 +209,10 @@ impl Store {
     /// page 1. Ici toutes les pages coûtent la même chose, et c'est ce qui rend le critère 2
     /// atteignable.
     ///
+    /// **Par la vue `shown_refs`** (`SCHEMA_V19`) : un message dont le déplacement est demandé
+    /// quitte la liste au geste, sans que `refs` cesse d'être dérivée du serveur. SQLite aplatit
+    /// la vue, et la page reste servie par `refs_folder_date` — un test le vérifie.
+    ///
     /// # Errors
     ///
     /// [`crate::Error::Sqlite`].
@@ -226,7 +230,7 @@ impl Store {
         let mut statement = self.connection().prepare_cached(
             "SELECT m.id, m.blob_hash, r.date, m.from_addr, m.from_name, m.subject,
                     m.has_attachments, r.flags
-             FROM refs r
+             FROM shown_refs r
              JOIN messages m ON m.id = r.message_id
              WHERE r.folder_id = ?1 AND (r.date, r.message_id) < (?2, ?3)
              ORDER BY r.date DESC, r.message_id DESC
@@ -657,6 +661,24 @@ impl Store {
             .query_row([id.0], |row| row.get::<_, i64>(0))
             .optional()?;
         Ok(found.map(|size| u64::try_from(size).unwrap_or(0)))
+    }
+
+    /// L'en-tête `Message-ID` d'un message, tel que la moisson l'a lu — sans ses chevrons, comme
+    /// `mail-parser` le rend. `None` pour un message inconnu ou qui n'en a pas.
+    ///
+    /// Pour la poussée des déplacements, qui cherche par lui une copie que ni `COPYUID` ni la
+    /// taille ne désignent. Ce n'est **pas** un identifiant : deux messages peuvent le partager.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn rfc822_id(&self, id: MessageId) -> Result<Option<String>> {
+        let mut statement = self
+            .connection()
+            .prepare_cached("SELECT message_id FROM messages WHERE id = ?1")?;
+        let found: Option<Option<String>> =
+            statement.query_row([id.0], |row| row.get(0)).optional()?;
+        Ok(found.flatten().filter(|it| !it.trim().is_empty()))
     }
 
     /// Tout ce dont la passe de threading a besoin, dans l'ordre chronologique.
@@ -1248,24 +1270,50 @@ impl Store {
     /// En une requête et non une par dossier : un profil réel a 96 dossiers, et
     /// `list_folders` est appelé à chaque ouverture de client.
     ///
+    /// ## Ce que la liste montre, pas ce que `refs` contient
+    ///
+    /// Un message dont le déplacement est demandé a quitté la liste (`shown_refs`, `SCHEMA_V19`) ;
+    /// les compteurs le retirent aussi. Pas par la vue : elle sonderait `moves` pour chacune des
+    /// cent mille références, sur une table presque toujours vide. Les références en partance sont
+    /// comptées **depuis `moves`** — des couples `(dossier, message)` distincts, puisqu'un message
+    /// à deux copies a deux lignes et une seule référence — et soustraites. Le prédicat est celui
+    /// de la vue, et un test vérifie que les deux s'accordent.
+    ///
     /// # Errors
     ///
     /// [`crate::Error::Sqlite`].
     pub fn folder_counts(&self) -> Result<std::collections::HashMap<FolderId, (u64, u64)>> {
-        let mut statement = self.connection().prepare_cached(
+        let counts = |sql: &str| -> Result<std::collections::HashMap<FolderId, (u64, u64)>> {
+            let mut statement = self.connection().prepare_cached(sql)?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    FolderId(row.get(0)?),
+                    (
+                        row.get::<_, i64>(1)?.unsigned_abs(),
+                        row.get::<_, i64>(2)?.unsigned_abs(),
+                    ),
+                ))
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        let mut all = counts(
             "SELECT folder_id, COUNT(*), SUM(CASE WHEN flags & 1 = 0 THEN 1 ELSE 0 END)
              FROM refs GROUP BY folder_id",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                FolderId(row.get(0)?),
-                (
-                    row.get::<_, i64>(1)?.unsigned_abs(),
-                    row.get::<_, i64>(2)?.unsigned_abs(),
-                ),
-            ))
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let leaving = counts(
+            "SELECT r.folder_id, COUNT(*), SUM(CASE WHEN r.flags & 1 = 0 THEN 1 ELSE 0 END)
+               FROM (SELECT DISTINCT folder_id, message_id FROM moves
+                      WHERE state <> 'refused') p
+               JOIN refs r ON r.folder_id = p.folder_id AND r.message_id = p.message_id
+              GROUP BY r.folder_id",
+        )?;
+        for (folder, (count, unread)) in leaving {
+            if let Some(entry) = all.get_mut(&folder) {
+                entry.0 = entry.0.saturating_sub(count);
+                entry.1 = entry.1.saturating_sub(unread);
+            }
+        }
+        Ok(all)
     }
     /// Tous les messages, avec de quoi les indexer.
     ///

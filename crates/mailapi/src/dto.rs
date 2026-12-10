@@ -982,3 +982,87 @@ pub struct Draft {
     #[serde(default)]
     pub label: String,
 }
+
+/// Une ligne de la file des déplacements, telle que `moves.list` la rend.
+///
+/// `docs/design-deplacement.md`. Les trois booléens sont **dérivés côté service**, comme
+/// [`Outgoing::doubtful`] : un client n'a pas à connaître la machine d'états pour savoir quel
+/// bouton proposer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Move {
+    /// L'identifiant de la ligne, pour `moves.cancel` et `moves.retry`.
+    pub id: i64,
+    /// Le dossier source.
+    pub folder: i64,
+    /// Le message.
+    pub message: i64,
+    /// `pending`, `moving`, `copying`, `copied` ou `refused`.
+    pub state: String,
+    /// Le dossier cible, quand il existe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<i64>,
+    /// Le chemin d'un dossier **à créer**, quand la cible n'existe pas encore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
+    /// Vrai si une poussée a pris la ligne : aucun geste ne la touche plus, sauf l'annulation
+    /// d'une ligne `copied` dont la copie n'a pas été retrouvée — voir `cancellable`.
+    pub in_progress: bool,
+    /// Vrai si `moves.cancel` marchera : `pending`, `refused`, ou `copied` sans copie désignée —
+    /// le serveur a dit avoir copié sans dire où, et la copie n'a pas été retrouvée. La règle est
+    /// celle du store (`Move::cancellable`), jamais recopiée ici.
+    pub cancellable: bool,
+    /// Vrai si `moves.retry` marchera : `refused`, qui ne s'atteint qu'avant toute écriture.
+    pub retryable: bool,
+    /// Le geste, en secondes Unix.
+    pub asked_at: i64,
+    /// La phrase d'un refus, ou d'une poussée qui attend. Peut citer ce que le serveur a dit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl Move {
+    /// Convertit une ligne du store.
+    #[must_use]
+    pub fn new(it: &mailcore::store::moves::Move) -> Self {
+        use mailcore::store::moves::{MoveState, MoveTarget};
+        let (target, create) = match &it.target {
+            MoveTarget::Folder(folder) => (Some(folder.0), None),
+            MoveTarget::Create(path) => (None, Some(path.clone())),
+        };
+        Self {
+            id: it.id.0,
+            folder: it.folder.0,
+            message: it.message.0,
+            state: it.state.as_str().to_owned(),
+            target,
+            create,
+            in_progress: it.state.in_progress(),
+            cancellable: it.cancellable(),
+            retryable: it.state == MoveState::Refused,
+            asked_at: it.asked_at,
+            last_error: it.last_error.clone(),
+        }
+    }
+}
+
+/// Un message que `messages.move` n'a pas mis en file, et pourquoi.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveRefusal {
+    /// Le message.
+    pub message: i64,
+    /// La phrase.
+    pub reason: String,
+}
+
+/// Ce que `messages.move` rend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Moved {
+    /// Les messages mis en file — une ligne par copie, donc un message peut y être deux fois.
+    pub staged: Vec<i64>,
+    /// Les messages refusés au geste, avec leur phrase.
+    pub refused: Vec<MoveRefusal>,
+    /// La synchronisation mise en file pour pousser, ou absente quand un job **en file** la
+    /// couvrait déjà.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+}

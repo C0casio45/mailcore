@@ -239,6 +239,14 @@ pub struct Discovered {
     /// Son rôle, tel que la découverte l'a rangé — c'est ce qui désigne « Envoyés » au dépôt des
     /// copies, [`crate::sent::file_sent`].
     pub kind: FolderKind,
+    /// Le séparateur de hiérarchie annoncé, `None` pour une hiérarchie plate. C'est lui qui
+    /// découpe le chemin d'un dossier à créer (`mail move --create`) : `/` dans `folders.path`,
+    /// celui du serveur dans le `CREATE`.
+    pub delimiter: Option<u8>,
+    /// Les attributs du `LIST`, `SPECIAL-USE` compris. Les règles de Gmail du déplacement les
+    /// lisent **dans le passage** plutôt que dans `folders.kind`, qui peut avoir été deviné sur un
+    /// nom.
+    pub attributes: Vec<String>,
 }
 
 /// Demande au serveur quels dossiers existent, et les crée dans le store.
@@ -307,6 +315,8 @@ pub fn discover<S: Read + Write>(
             remote_name: mailbox.name.clone(),
             path,
             kind,
+            delimiter: mailbox.delimiter,
+            attributes: mailbox.attributes.clone(),
         });
     }
     writer.commit()?;
@@ -336,8 +346,16 @@ pub fn discover<S: Read + Write>(
 /// dans l'arbre affiché — alors que l'inverse, ne pas normaliser, casse la détection de rôle
 /// sur tous les serveurs qui n'utilisent pas `/`.
 fn display_path(mailbox: &crate::client::Listed) -> String {
-    let decoded = crate::mutf7::decode(&mailbox.name);
-    match mailbox.delimiter {
+    display_path_of(&mailbox.name, mailbox.delimiter)
+}
+
+/// La même, d'un nom et d'un séparateur : ce que le déplacement range pour un dossier qu'il vient
+/// de créer. **Une seule fonction** : un dossier créé rangé sous un autre chemin que celui que la
+/// découverte lui donnera ensuite deviendrait deux dossiers dans le store, dont un fantôme jamais
+/// moissonné.
+pub(crate) fn display_path_of(name: &[u8], delimiter: Option<u8>) -> String {
+    let decoded = crate::mutf7::decode(name);
+    match delimiter {
         Some(b'/') | None => decoded,
         Some(separator) => decoded.replace(separator as char, "/"),
     }
@@ -369,6 +387,12 @@ pub struct AccountReport {
     /// remontent ici plutôt qu'en `Err`, parce que « neuf dossiers sur dix » est un résultat et
     /// pas une erreur.
     pub failures: Vec<String>,
+    /// Déplacements terminés par ce passage : la source n'a plus la copie.
+    pub moved: usize,
+    /// Déplacements refusés avant toute écriture — la phrase est sur la ligne.
+    pub moves_refused: usize,
+    /// Déplacements laissés en attente, une erreur rangée sur la ligne.
+    pub moves_waiting: usize,
     /// Vrai si le passage a été interrompu à la demande.
     pub cancelled: bool,
     /// Ce que le dépôt des copies dans « Envoyés » a décidé pendant ce passage.
@@ -440,14 +464,32 @@ pub fn sync_account_over<S: Read + Write>(
         "extensions négociées"
     );
 
+    // **Les déplacements, avant l'instantané.** `LIST-STATUS` doit voir le résultat : la source a
+    // perdu des messages, la cible en a gagné, et toutes deux sont relues dans le même passage.
+    // Pousser dans la boucle laisserait une cible déjà sautée attendre le passage suivant. Le
+    // `\Seen` de chaque source part d'abord, pour voyager avec le message. Sans ligne en attente,
+    // rien n'est ouvert — une requête sur colonne indexée par dossier.
+    let moved = crate::moves::push_account(client, store, account, &folders)?;
+    // Un dossier créé pour un `--create` n'était pas dans le `LIST` : sans une seconde découverte,
+    // la cible ne serait moissonnée qu'au passage suivant, et le message ne serait nulle part.
+    let folders = if moved.created > 0 {
+        discover(client, store, account)?
+    } else {
+        folders
+    };
+
     // **Avant la moisson, sur la même session.** La moisson qui suit relit « Envoyés » et y
     // trouve ce qui vient d'y être déposé ; et un dépôt raté ne fait pas manquer d'arrivée — ses
     // erreurs sont triées par `file_sent`, et seule une connexion devenue inutilisable remonte.
+    // Après les déplacements, sur la liste qu'ils ont peut-être refaite.
     let filed = crate::sent::file_sent(client, store, account, &folders)?;
 
     let mut report = AccountReport {
         folders: folders.len(),
         filed,
+        moved: moved.finished,
+        moves_refused: moved.refused,
+        moves_waiting: moved.waiting,
         ..AccountReport::default()
     };
 
@@ -639,6 +681,13 @@ fn up_to_date(
     if !store.pending_seen(folder.folder)?.is_empty() {
         return Ok(None);
     }
+    // **Un déplacement en attente aussi** — le second état poussable, et le point que `CLAUDE.md`
+    // désigne pour tout nouveau. Le pré-passage l'a d'ordinaire terminé ; s'il reste une ligne —
+    // verrou tenu par un autre pousseur, purge refusée, validité changée —, la moisson du dossier
+    // doit passer : c'est elle qui voit une renumérotation et repose les lignes par message.
+    if store.has_moves(folder.folder)? {
+        return Ok(None);
+    }
 
     let local = store.sync_state(folder.folder)?;
     let (plan, _) = plan(&local, remote, enabled.condstore);
@@ -820,7 +869,9 @@ pub fn harvest<S: Read + Write>(
 ///
 /// `UID STORE` sur une boîte ouverte en `EXAMINE` est refusé. Le dossier est donc rouvert en
 /// `SELECT` — mais uniquement s'il a une poussée en attente. Partout ailleurs, `EXAMINE` reste
-/// le chemin, et la règle de la phase 2 tient : rien n'écrit côté serveur sauf `\Seen`.
+/// le chemin : la moisson n'écrit rien côté serveur. Les seules écritures sont deux gestes de
+/// l'utilisateur, celui-ci et le déplacement ([`crate::moves`]), qui l'appelle d'abord pour que
+/// le drapeau voyage avec le message.
 ///
 /// ## Un échec n'interrompt pas la moisson
 ///
@@ -1004,15 +1055,20 @@ pub fn harvest_watched<S: Read + Write>(
     // ferait pousser sur d'autres messages, les jeter perdrait le geste de l'utilisateur. Elles
     // sont donc relues **par message** tant que l'ancienne numérotation est encore connue,
     // effacées avec elle, et reposées sur les nouveaux UID une fois le dossier remoissonné.
-    let carried = if matches!(
+    //
+    // **Les déplacements aussi**, pour la même raison et de la même façon : relus par message
+    // avant l'effacement — qui les emporte avec les copies —, reposés sur les nouveaux UID **en
+    // gardant leur état**. Le message qui a hérité de l'ancien UID n'est jamais touché.
+    let (carried, carried_moves) = if matches!(
         reason,
         Some(FullReason::UidvalidityChanged | FullReason::NoUidvalidity)
     ) {
         let carried = store.pending_seen_by_message(folder)?;
+        let carried_moves = store.pending_moves_by_message(folder)?;
         forget_folder(store, folder)?;
-        carried
+        (carried, carried_moves)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // **Le témoin de reprise.** Écrit *avant* de télécharger quoi que ce soit, il laisse une
@@ -1115,6 +1171,7 @@ pub fn harvest_watched<S: Read + Write>(
                 // passage interrompu se reprend au lieu de se croire fini : le témoin n'a pas
                 // avancé, donc la prochaine moisson redemandera ce qui manque.
                 remark(store, folder, &carried);
+                reattach(store, folder, &carried_moves);
                 return Ok(report);
             }
             report = fetch_bodies(client, store, folder, &chunk, report)?;
@@ -1252,9 +1309,25 @@ pub fn harvest_watched<S: Read + Write>(
     writer.set_sync_state(folder, &state)?;
     writer.commit()?;
     remark(store, folder, &carried);
+    reattach(store, folder, &carried_moves);
 
     tracing::info!(folder = folder.0, ?report, "moisson terminée");
     Ok(report)
+}
+
+/// Repose sur la nouvelle numérotation les déplacements relus avant une renumérotation.
+///
+/// Un échec ici n'arrête pas la moisson, qui a fait son travail : il est journalisé, et le message
+/// réapparaît dans la source — un geste perdu **visible**, que l'utilisateur peut refaire.
+fn reattach(store: &Store, folder: FolderId, carried: &[mailcore::store::moves::Carried]) {
+    if let Err(source) = store.reattach_moves(folder, carried) {
+        tracing::warn!(
+            folder = folder.0,
+            lignes = carried.len(),
+            %source,
+            "déplacements d'avant la renumérotation non reposés"
+        );
+    }
 }
 
 /// Repose sur la nouvelle numérotation les marques relues avant une renumérotation.
@@ -1548,7 +1621,7 @@ fn flags_of(names: &[String]) -> MessageFlags {
 /// `1,2,3,7,8` devient `1:3,7:8`. Ce n'est pas de la coquetterie : une commande IMAP a une
 /// longueur maximale en pratique, et cent UID à sept chiffres en liste plate font 800 octets
 /// contre une vingtaine en plages.
-fn uid_set(uids: &[u32]) -> Option<String> {
+pub(crate) fn uid_set(uids: &[u32]) -> Option<String> {
     let mut sorted = uids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -1617,6 +1690,7 @@ mod tests {
             uidvalidity: validity,
             uidnext,
             highest_modseq: modseq,
+            read_only: false,
         }
     }
 

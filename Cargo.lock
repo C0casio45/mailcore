@@ -4385,6 +4385,7 @@ dependencies = [
  "mailsync",
  "mailvec",
  "rpassword",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tracing",

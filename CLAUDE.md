@@ -394,6 +394,21 @@ peu long, à chaque passe, sans fin.
   fait ni un message « à renvoyer » ni une arrivée manquée : un refus se compte et le passage
   continue. Le facteur ne dépose rien lui-même — il met une synchronisation du compte en file.
 
+**Les messages se déplacent chez le serveur** — écrit le 2026-12-04, fusionné le 2026-12-10
+(`store::moves`, `mailsync::moves`, `SCHEMA_V19`, `mail move`, `messages.move` ; conception dans
+`docs/design-deplacement.md`) —, et quatre règles en sortent, à ne pas défaire :
+
+- **jamais une purge de boîte.** `EXPUNGE` et `CLOSE` purgent ce qu'un autre client a marqué
+  `\Deleted` — Thunderbird tourne en parallèle. `UID MOVE`, sinon `UID COPY` puis `UID EXPUNGE`
+  sur **nos** UID ; ni l'un ni l'autre, refus avant toute commande. Le client IMAP n'a aucune
+  méthode qui enverrait `EXPUNGE` ou `CLOSE`, et les tests lisent le journal du faux serveur ;
+- **un état incertain se tranche en demandant, jamais en refaisant.** Chaque prise est validée
+  avant sa commande ; la reprise demande au serveur si la source a encore l'UID, si la cible a la
+  copie. Une copie qu'on ne retrouve pas n'est pas absente : elle attend ;
+- **une ligne ne part que sous sa validité**, comme une marque `\Seen` ;
+- **« supprimer » est un déplacement vers la corbeille**, et aucun outil MCP ne déplace : la liste
+  des outils est close, vérifiée par un test.
+
 **Le texte des PDF joints est lu depuis le 2026-10-20** (`maild::attachments`, `SCHEMA_V17`,
 pdf-inspector retenu par un banc à règle gelée), et quatre règles en sortent, à ne pas défaire :
 
@@ -529,7 +544,9 @@ liste d'outils, et l'agent qui s'en sert n'en voyait aucun. Un protocole se vér
   (`mail-ui`) est gardée : elle est le seul endroit où une CSP de moteur est mise à l'épreuve.
 - Le serveur MCP est le premier frontend, avant l'UI.
 - Phase 2 : pas d'écriture côté serveur IMAP, sauf le drapeau `\Seen`. Voir `docs/PHASE-2.md`.
-  Depuis le 2026-12-09, s'y ajoute la copie dans « Envoyés » (`APPEND`) — voir plus haut.
+  Depuis le 2026-12-09, s'y ajoute la copie dans « Envoyés » (`APPEND`), et depuis la fusion du
+  2026-12-10 le déplacement (`UID MOVE`, ou `UID COPY` puis `UID EXPUNGE` sur nos UID) — voir plus haut.
+  Jamais de suppression définitive.
 - **Éditeur riche = `egui::TextEdit` plus un `layouter`.** Le champ édite une `String`, donc
   curseur, sélection, collage et annulation viennent gratuitement ; le layouter fait le gras et
   l'italique ; `mailhtml::rich::Document::reconcile` rattrape le document sur le tampon à chaque

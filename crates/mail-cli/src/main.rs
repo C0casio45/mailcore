@@ -354,6 +354,62 @@ enum Command {
         #[arg(long, conflicts_with_all = ["accept", "forget", "retry", "resend"])]
         cancel: Option<i64>,
     },
+    /// Déplace des messages **chez le serveur** : vers un dossier, la corbeille, ou un dossier à
+    /// créer.
+    ///
+    /// Rien n'est supprimé : « supprimer » est `--trash`, un déplacement vers la corbeille du
+    /// compte. Le geste est écrit dans le store, puis un passage de synchronisation du compte le
+    /// pousse — `UID MOVE`, ou `UID COPY` puis la purge de ces seuls messages ; un serveur qui ne
+    /// sait faire ni l'un ni l'autre est refusé, avant toute commande.
+    ///
+    /// Les numéros sont ceux que `mail search` affiche. `--dry-run` liste ce qui partirait sans
+    /// rien écrire ni ouvrir de connexion : c'est le premier essai à faire.
+    ///
+    /// `--pending` montre la file, `--cancel` retire un déplacement pas commencé — ou copié sans
+    /// copie retrouvée —, `--retry` relance un déplacement refusé.
+    #[command(name = "move")]
+    Move {
+        /// Le compte, tel que `mail account list` l'affiche.
+        #[arg(long, required_unless_present_any = ["pending", "cancel", "retry"])]
+        account: Option<i64>,
+        /// Le dossier source, par son chemin. Exigé quand un message est dans plusieurs dossiers
+        /// du compte, et avec `--all`.
+        #[arg(long)]
+        from: Option<String>,
+        /// Le dossier cible, par son chemin.
+        #[arg(long, conflicts_with = "trash")]
+        to: Option<String>,
+        /// La corbeille du compte — le dossier que le serveur déclare `\Trash`, et un seul.
+        #[arg(long)]
+        trash: bool,
+        /// Créer le dossier cible chez le serveur s'il n'existe pas — même quand le store garde un
+        /// dossier de ce nom, que le serveur a peut-être perdu. `/` sépare les sous-dossiers ; un
+        /// nom qui contient le séparateur propre au serveur (souvent `.`) est refusé.
+        #[arg(long, requires = "to")]
+        create: bool,
+        /// Tous les messages du dossier source.
+        #[arg(long, requires = "from", conflicts_with = "ids")]
+        all: bool,
+        /// Lister ce qui partirait, sans rien écrire ni ouvrir de connexion.
+        #[arg(long)]
+        dry_run: bool,
+        /// La file des déplacements : ce qui attend, ce qui a été refusé et pourquoi.
+        #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "cancel", "retry", "ids"])]
+        pending: bool,
+        /// Annuler un déplacement **pas commencé** — en attente ou refusé —, ou **copié sans copie
+        /// retrouvée** : le serveur a dit avoir copié sans dire où, et la copie n'est pas dans la
+        /// cible telle qu'on la cherche. Le message revient dans la source ; une copie peut exister
+        /// dans la cible.
+        #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "retry", "ids"])]
+        cancel: Option<i64>,
+        /// Relancer un déplacement **refusé**. Un refus n'a rien laissé chez le serveur, et la présence
+        /// est redemandée avant toute commande : chez un serveur conforme, le relancer ne fait pas
+        /// de doublon.
+        #[arg(long, conflicts_with_all = ["account", "from", "to", "trash", "create", "all", "dry_run", "ids"])]
+        retry: Option<i64>,
+        /// Les messages, par leur numéro.
+        ids: Vec<i64>,
+    },
     /// Importe un profil Thunderbird dans le store. Lecture seule sur le profil.
     ///
     /// Avec `--daemon`, l'import devient une tâche de fond du démon : `--profile` est alors
@@ -666,6 +722,45 @@ fn main() -> Result<()> {
                 follow: true,
             },
         ),
+        // Le déplacement se déclenche à distance, comme la synchronisation : le démon écrit le
+        // geste dans **son** store et pousse avec **son** trousseau.
+        (
+            Command::Move {
+                pending,
+                cancel,
+                retry,
+                ..
+            },
+            Some(daemon),
+        ) if *pending || cancel.is_some() || retry.is_some() => {
+            commands::moves::remote_queue(daemon, *cancel, *retry)
+        }
+        (
+            Command::Move {
+                account,
+                from,
+                to,
+                trash,
+                create,
+                all,
+                dry_run,
+                ids,
+                ..
+            },
+            Some(daemon),
+        ) => commands::moves::remote(
+            daemon,
+            &commands::moves::Request {
+                account: account.context("`--account` est obligatoire")?,
+                from: from.as_deref(),
+                to: to.as_deref(),
+                trash: *trash,
+                create: *create,
+                all: *all,
+                dry_run: *dry_run,
+                ids,
+            },
+        ),
         (Command::Doctor { .. }, Some(_)) => anyhow::bail!(
             "`doctor` inspecte les blobs, les orphelins et la dérive de l'index : ça demande \
              un accès au store, pas une API. L'exposer voudrait dire ouvrir un chemin de \
@@ -842,6 +937,57 @@ fn main() -> Result<()> {
                 },
             ),
             AccountCommand::Forget { id } => commands::account::forget(store, *id),
+        },
+        (
+            Command::Move {
+                account,
+                from,
+                to,
+                trash,
+                create,
+                all,
+                dry_run,
+                pending,
+                cancel,
+                retry,
+                ids,
+            },
+            None,
+        ) => match (pending, cancel, retry) {
+            (true, _, _) => commands::moves::pending(store),
+            (_, Some(id), _) => commands::moves::cancel(store, *id),
+            (_, _, Some(id)) => {
+                if commands::moves::retry(store, *id)? {
+                    Ok(())
+                } else {
+                    anyhow::bail!("la synchronisation qui devait pousser a échoué")
+                }
+            }
+            (false, None, None) => {
+                // `required_unless_present_any` garantit le compte hors des trois autres
+                // formes ; le `context` rend l'erreur lisible le jour où la contrainte bouge.
+                let account = account.context("`--account` est obligatoire")?;
+                if !*all && ids.is_empty() {
+                    anyhow::bail!("nommer au moins un message, ou `--all --from <dossier>`");
+                }
+                let request = commands::moves::Request {
+                    account,
+                    from: from.as_deref(),
+                    to: to.as_deref(),
+                    trash: *trash,
+                    create: *create,
+                    all: *all,
+                    dry_run: *dry_run,
+                    ids,
+                };
+                // Le code de sortie porte le verdict, comme pour `mail sync` : un refus ou une
+                // ligne qui attend ne rendent pas zéro.
+                if commands::moves::run(store, &request)? {
+                    Ok(())
+                } else {
+                    anyhow::bail!("au moins un déplacement a été refusé ou attend")
+                }
+            }
         },
         (Command::Sync { account }, None) => {
             // **Le code de sortie porte le verdict.** Un compte en échec ne doit pas rendre
