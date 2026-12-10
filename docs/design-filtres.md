@@ -155,8 +155,9 @@ la valeur de la condition, le nom du dossier et le sujet du message — la forme
   filtre est refusé, pour qu'un client à la liste ancienne n'en perde pas), `filters.delete`,
   `filters.apply` (`dry_run` : combien ; sinon, mis en file). **`filters.apply` rend un job**
   (`kind` `filter`), dont le bilan chiffré arrive dans `Job::filter` : servie en ligne, sous le
-  verrou de la boîte, une condition sur les destinataires coûtait six à neuf secondes sur trente
-  mille messages (`cargo xtask measure-filters`, Windows) — autant de secondes sans une page pour
+  verrou de la boîte, une condition sur les destinataires coûtait plusieurs secondes sur trente
+  mille messages (`cargo xtask measure-filters`, Windows, premier relevé pris sur une machine qui
+  n'était pas au repos : l'ordre de grandeur, pas un chiffre) — autant de secondes sans une page pour
   tous les clients. Le job réel pousse lui-même ce qu'il a mis en file ; annulé, il n'a rien
   écrit. Validation à l'écriture : la cible
   est un dossier **du même compte**, ni la boîte de réception, ni la corbeille, ni les

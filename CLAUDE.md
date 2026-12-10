@@ -411,7 +411,7 @@ peu long, à chaque passe, sans fin.
 
 **Les filtres rangent ce qui arrive depuis le 2026-12-10** (`mailcore::filters`,
 `store::filters`, `SCHEMA_V20`, `filters.*`, l'écran « Filtres » de la coquille ; conception dans
-`docs/design-filtres.md`, confidentialité au §8 quinquies), et quatre règles en sortent, à ne pas
+`docs/design-filtres.md`, confidentialité au §8 quinquies), et cinq règles en sortent, à ne pas
 défaire :
 
 - **une arrivée est une copie de la boîte de réception au-dessus du repère, dont le message n'a
@@ -429,7 +429,12 @@ défaire :
   **Ni la corbeille ni les indésirables en cible** : le fournisseur les vide, donc y ranger sur un
   `From` falsifiable serait supprimer.
   Aucun outil MCP ne lit ni n'écrit un filtre ;
-- **le journal d'une passe ne porte que des nombres** : la valeur d'une condition est une adresse.
+- **le journal d'une passe ne porte que des nombres** : la valeur d'une condition est une adresse ;
+- **appliquer un filtre à l'existant est un job** (`Kind::FilterApply`), jamais une réponse en
+  ligne : lire les destinataires de toute une boîte se compte en secondes, et servi sous le verrou
+  de la boîte, ce temps-là était pris à tous les clients. Le bilan revient dans `Job::filter`, et
+  une phrase sur ce qui a été fait se décide sur les **nombres**, pas sur l'état du job — une
+  annulation pendant la poussée a déjà mis en file.
 
 Et une leçon de test : **un message « renuméroté » se fabrique avec les mêmes octets.** Le premier
 test de la renumérotation construisait le message avec un `Message-ID` qui portait son UID : le

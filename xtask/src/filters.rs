@@ -6,8 +6,8 @@
 //! `filters.apply` lit **toute** la boîte de réception, et `maild` l'a d'abord servi sous le
 //! verrou de la boîte : pendant ce temps, aucune page, aucun message ouvert. Une condition sur
 //! les destinataires lit en plus les en-têtes de chaque message dans son blob. Le premier relevé,
-//! le 2026-12-10 — six à neuf secondes sur trente mille messages avec une condition sur les
-//! destinataires, sous Windows —, en a fait un job de fond (`maild`, `Kind::FilterApply`) avant
+//! le 2026-12-10 — plusieurs secondes sur trente mille messages avec une condition sur les
+//! destinataires, sous Windows, machine pas au repos —, en a fait un job de fond (`maild`, `Kind::FilterApply`) avant
 //! la première version publiée. Le banc reste pour la passe qui suit chaque moisson, et pour
 //! qu'un changement de `apply_now` se mesure.
 //!

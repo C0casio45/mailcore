@@ -445,7 +445,8 @@ ce n'est pas la fuite que la règle 5 empêche :
 - **ce qui était là n'est jamais rangé sans geste.** La première fois qu'une boîte de réception est
   vue — à la migration, pour un compte ajouté —, rien n'est déplacé, et une boîte dont aucune
   moisson n'est allée au bout n'est pas regardée du tout ; seul le bouton « Appliquer
-  maintenant » d'un filtre touche à l'existant, après avoir dit combien de messages il prendrait ;
+  à la boîte de réception… » d'un filtre touche à l'existant, après avoir dit combien de messages
+  il prendrait ;
 - **les destinataires se lisent dans les en-têtes, et seulement eux** : les 64 premiers Kio du
   message, quand un filtre en a besoin. Le corps n'est jamais lu par un filtre ;
 - **le journal ne porte que des nombres** — examinés, mis en file, refusés. Ni la valeur d'une

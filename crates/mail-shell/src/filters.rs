@@ -722,6 +722,14 @@ impl Page {
         let (filter, dry_run) = (pending.filter, pending.dry_run);
         match (job.state.as_str(), &job.filter) {
             ("queued" | "running", _) => false,
+            // **Les nombres décident, pas l'état** : une application réelle annulée pendant sa
+            // poussée a déjà mis en file, et les messages ont déjà quitté la liste. Dire « rien »
+            // serait faux ; la phrase du job dit ce qui reste à pousser.
+            (_, Some(applied)) if !dry_run && applied.staged > 0 => {
+                self.pending = None;
+                self.applied(filter, dry_run, applied, job.message.as_deref());
+                true
+            }
             ("done", Some(applied)) => {
                 self.pending = None;
                 self.applied(filter, dry_run, applied, job.message.as_deref());
@@ -1096,6 +1104,21 @@ mod tests {
         assert!(page.follow(&[job(41, "done", Some(numbers()), said)]));
         assert!(page.message.as_deref().unwrap().contains("poussés"));
         assert!(!page.failed && !page.busy);
+    }
+
+    #[test]
+    fn a_real_run_cancelled_after_staging_says_what_was_staged_and_not_nothing() {
+        let mut page = states().remove(3);
+        page.started(7, false, &job(43, "queued", None, ""));
+        let said = "3 message(s) mis en file par le filtre — poussée annulée, elle partira à la \
+                    prochaine synchronisation";
+        assert!(
+            page.follow(&[job(43, "cancelled", Some(numbers()), said)]),
+            "la liste n'est pas relue alors que des messages sont partis"
+        );
+        let message = page.message.as_deref().unwrap();
+        assert!(message.contains("3 message(s) mis en file"), "{message}");
+        assert!(!message.contains("rien"), "{message}");
     }
 
     #[test]

@@ -118,7 +118,7 @@ pub enum Kind {
     /// Applique un filtre à toute la boîte de réception de son compte — depuis le 2026-12-10.
     ///
     /// Un job, et pas une méthode servie en ligne : une condition sur les destinataires lit les
-    /// en-têtes de chaque message, et le banc `measure-filters` a mesuré six à neuf secondes sur
+    /// en-têtes de chaque message, et le banc `measure-filters` y passe plusieurs secondes sur
     /// une boîte de trente mille. Servi sous le verrou de la boîte, c'était autant de secondes
     /// sans une page ni un message pour tous les clients — la règle 3. Mis en file par
     /// `filters.apply` seulement, jamais par `jobs.start`. Le bilan chiffré revient dans
@@ -1037,8 +1037,19 @@ fn apply_filter(
         refused: u64::try_from(applied.refused.len()).unwrap_or(u64::MAX),
         last_refusal: applied.refused.last().map(|it| it.1.clone()),
     };
+    // Annulé : rien n'est poussé. La phrase se compose sur ce qui a été **écrit**, pas sur le
+    // drapeau — une annulation arrivée après la mise en file laisse des messages hors de la liste.
     if progress.is_cancelled() {
-        return Ok(("annulé avant toute mise en file".to_owned(), numbers));
+        let said = if dry_run || numbers.staged == 0 {
+            "annulé avant toute mise en file".to_owned()
+        } else {
+            format!(
+                "{} message(s) mis en file par le filtre — poussée annulée, elle partira à la \
+                 prochaine synchronisation",
+                numbers.staged
+            )
+        };
+        return Ok((said, numbers));
     }
     if dry_run {
         return Ok((
@@ -1057,6 +1068,9 @@ fn apply_filter(
         && let Some(account) = account
     {
         match sync(store, Some(account.0), progress) {
+            Ok(_) if progress.is_cancelled() => {
+                said.push_str(" — poussée annulée, elle partira à la prochaine synchronisation")
+            }
             Ok(_) => said.push_str(", puis poussés chez le serveur"),
             Err(reason) => {
                 tracing::warn!(compte = account.0, "application d'un filtre non poussée");
