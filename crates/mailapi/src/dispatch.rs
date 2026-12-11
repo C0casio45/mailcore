@@ -74,6 +74,12 @@ pub mod method {
     /// les destinataires lit chaque message, ce qui se compte en secondes. Le bilan est dans
     /// `Job::filter` une fois le job fini.
     pub const FILTERS_APPLY: &str = "filters.apply";
+    /// Compte ce qu'un filtre **pas encore écrit** prendrait dans la boîte de réception de son
+    /// compte, sans rien écrire : de quoi décider de l'écrire. Mêmes paramètres que
+    /// [`FILTERS_SAVE`] sans `id`, mêmes refus. **Rend un job** (`kind` `filter`), comme
+    /// [`FILTERS_APPLY`] ; le bilan est dans `Job::filter`. Le brouillon n'apparaît jamais dans
+    /// `jobs.list`.
+    pub const FILTERS_COUNT: &str = "filters.count";
     /// Les octets RFC 5322 d'un message reçu, rendus lisibles.
     ///
     /// Voir [`MESSAGES_SOURCE`] et [`OUTBOX_SOURCE`] pour ce que les deux servent : c'est la
@@ -189,6 +195,7 @@ pub mod method {
         FILTERS_DELETE,
         FILTERS_REORDER,
         FILTERS_APPLY,
+        FILTERS_COUNT,
         MESSAGES_SOURCE,
         SEARCH_QUERY,
         SEMANTIC_STATUS,
@@ -257,6 +264,7 @@ pub mod method {
         FILTERS_DELETE,
         FILTERS_REORDER,
         FILTERS_APPLY,
+        FILTERS_COUNT,
         // La signature se lit et s'écrit sur `accounts`, et l'écriture est un `UPDATE` : le
         // répartiteur ne sert que des lectures. Les deux sont ensemble parce qu'un client qui
         // sait lire une signature doit savoir l'enregistrer, sinon l'éditeur n'a nulle part
@@ -477,6 +485,26 @@ pub struct FilterSaveParams {
 
 const fn yes() -> bool {
     true
+}
+
+/// Paramètres de `filters.count` : un filtre à écrire, sans identifiant.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterCountParams {
+    /// Le compte.
+    pub account: i64,
+    /// Le nom affiché.
+    pub name: String,
+    /// Appliqué au courrier qui arrive.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Toutes les conditions (vrai), ou l'une (faux).
+    #[serde(default = "yes")]
+    pub match_all: bool,
+    /// Les conditions.
+    pub conditions: Vec<crate::dto::FilterCondition>,
+    /// Le dossier cible, du même compte.
+    pub target: i64,
 }
 
 /// Paramètres de `filters.delete`.

@@ -451,8 +451,9 @@ ce n'est pas la fuite que la règle 5 empêche :
   message, quand un filtre en a besoin. Le corps n'est jamais lu par un filtre ;
 - **le journal ne porte que des nombres** — examinés, mis en file, refusés. Ni la valeur d'une
   condition, qui est une adresse ou un nom, ni le dossier cible. Un test
-  (`crates/mailsync/tests/filtres_journal.rs`) capture le journal d'une passe et d'une application
-  à la main, et y cherche l'une et l'autre ;
+  (`crates/mailsync/tests/filtres_journal.rs`) capture le journal d'une passe, d'un comptage et
+  d'une application à la main, et y cherche l'une et l'autre. Le brouillon que compte
+  `filters.count` ne voyage pas non plus dans la liste des jobs ;
 - **aucun outil MCP ne lit ni n'écrit un filtre** : un modèle qui lit le courrier ne peut pas
   poser une règle qui le rangerait à la place de l'utilisateur.
 

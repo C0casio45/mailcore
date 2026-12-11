@@ -284,6 +284,7 @@ impl Api {
             m::FILTERS_DELETE => self.filters_delete(params).await,
             m::FILTERS_REORDER => self.filters_reorder(params).await,
             m::FILTERS_APPLY => self.filters_apply(params).await,
+            m::FILTERS_COUNT => self.filters_count(params).await,
             other => Err(Error::method_not_found(other)),
         }
     }
@@ -1551,6 +1552,36 @@ impl Api {
             )),
         }
     }
+
+    /// `filters.count` : met en file le comptage d'un filtre pas encore écrit, et rend le job.
+    /// Le brouillon est vérifié au démarrage du job, par le store, avec les refus de
+    /// `filters.save`.
+    async fn filters_count(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::FilterCountParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let draft = crate::jobs::Draft(mailcore::store::filters::FilterSpec {
+            account: mailcore::AccountId(params.account),
+            name: params.name,
+            enabled: params.enabled,
+            match_all: params.match_all,
+            conditions: params.conditions.iter().map(Into::into).collect(),
+            target: mailcore::FolderId(params.target),
+        });
+        let id = self.jobs.enqueue_count(draft).map_err(|source| {
+            tracing::warn!(?source, "comptage d'un filtre non mis en file");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "le comptage du filtre n'a pas pu être mis en file",
+            )
+        })?;
+        match self.jobs.get(id) {
+            Some(snapshot) => encode(&job(&snapshot)),
+            None => Err(Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "le comptage du filtre a disparu de la file",
+            )),
+        }
+    }
 }
 
 /// Les filtres d'un compte, ou de tous, avec les refus du serveur relus pour chacun.
@@ -2542,6 +2573,64 @@ mod tests {
             gone["message"].as_str().unwrap().contains("n'existe plus"),
             "{gone}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_draft_filter_is_counted_in_a_job_and_never_written() {
+        let (dir, api, account, _copied) = move_api();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let store = Store::open(&root).unwrap();
+        let writer = store.writer().unwrap();
+        let rangement = writer
+            .upsert_folder(mailcore::AccountId(account), "Rangement", FolderKind::Other)
+            .unwrap();
+        writer.commit().unwrap();
+        let folders = store.folders().unwrap();
+        let trash = folders
+            .iter()
+            .find(|it| it.path == "Corbeille")
+            .unwrap()
+            .id
+            .0;
+        let draft = |target: i64| {
+            json!({
+                "account": account,
+                "name": "Brouillon",
+                "conditions": [{"field": "from", "operator": "is", "value": "A@B.C"}],
+                "target": target,
+            })
+        };
+
+        let started = call(&api, "filters.count", draft(rangement.0)).await;
+        assert_eq!(started["kind"], json!("filter"));
+        let counted = finished(&api, &started["id"]).await;
+        assert_eq!(counted["state"], json!("done"), "{counted}");
+        assert_eq!(counted["filter"]["matched"], json!(1));
+        // **Rien n'est écrit** : ni filtre, ni déplacement.
+        assert_eq!(
+            call(&api, "filters.list", json!({"account": account})).await,
+            json!([])
+        );
+        assert_eq!(call(&api, "moves.list", json!({})).await, json!([]));
+        // Le brouillon ne voyage pas dans la liste des jobs : ses valeurs sont des adresses.
+        let listed = call(&api, "jobs.list", json!({})).await.to_string();
+        assert!(!listed.to_lowercase().contains("a@b.c"), "{listed}");
+        assert!(!listed.contains("Brouillon"), "{listed}");
+
+        // Un brouillon que l'écriture refuserait finit en échec, avec la phrase du store.
+        let refused = call(&api, "filters.count", draft(trash)).await;
+        let refused = finished(&api, &refused["id"]).await;
+        assert_eq!(refused["state"], json!("failed"));
+        assert!(
+            refused["message"].as_str().unwrap().contains("corbeille"),
+            "{refused}"
+        );
+        // Un champ inconnu — un `id`, par exemple — est refusé : un comptage n'écrit pas un
+        // filtre existant.
+        let mut with_id = draft(rangement.0);
+        with_id["id"] = json!(1);
+        let message = refusal(&api, "filters.count", with_id).await;
+        assert!(message.contains("id"), "{message}");
     }
 
     /// Relit un job jusqu'à son état final — dix secondes au plus, sinon le test le dit.

@@ -212,6 +212,40 @@ fn with_conditions((mut filter, raw): (Filter, String)) -> Result<Filter> {
 }
 
 /// Les règles d'une écriture, vérifiées avant de toucher au store. Rend la spécification nettoyée.
+/// La cible d'un filtre : un dossier du même compte, ni la boîte de réception, ni ce que le
+/// fournisseur vide. Lu par l'écriture, dans sa transaction, et par la vérification d'un brouillon.
+fn check_target(connection: &rusqlite::Connection, spec: &FilterSpec) -> Result<()> {
+    let target: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT account_id, kind FROM folders WHERE id = ?1",
+            params![spec.target.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match target {
+        Some((account, _)) if account != spec.account.0 => {
+            Err(refused("le dossier cible n'est pas dans ce compte"))
+        }
+        Some((_, kind)) if kind == FolderKind::Inbox.as_str() => Err(refused(
+            "le dossier cible est la boîte de réception : il n'y aurait rien à déplacer",
+        )),
+        // **Un filtre ne supprime jamais**, et la corbeille comme les indésirables sont
+        // vidés par le fournisseur, à son rythme : y ranger serait supprimer à terme, sur la
+        // foi d'un `From` que n'importe qui peut écrire. Un geste peut, lui, viser la
+        // corbeille — c'est l'utilisateur qui a regardé le message.
+        Some((_, kind)) if kind == FolderKind::Trash.as_str() => Err(refused(
+            "le dossier cible est la corbeille : le fournisseur la vide, et un filtre ne \
+                 supprime jamais",
+        )),
+        Some((_, kind)) if kind == FolderKind::Junk.as_str() => Err(refused(
+            "le dossier cible est celui des indésirables : le fournisseur le vide, et un \
+                 filtre ne supprime jamais",
+        )),
+        Some(_) => Ok(()),
+        None => Err(refused("le dossier cible n'existe pas")),
+    }
+}
+
 fn validated(spec: &FilterSpec) -> Result<FilterSpec> {
     let name = spec.name.trim();
     if name.is_empty() {
@@ -290,6 +324,19 @@ impl Store {
         row.map(with_conditions).transpose()
     }
 
+    /// Vérifie un filtre comme [`Self::save_filter`] le ferait — nom, conditions, cible —, sans
+    /// rien écrire, et le rend tel qu'il serait rangé. C'est ce que compte
+    /// [`crate::filters::count_draft`] : un brouillon refusé à l'écriture n'est pas compté.
+    ///
+    /// # Errors
+    ///
+    /// Les refus de [`Self::save_filter`], et [`Error::Sqlite`].
+    pub fn check_filter(&self, spec: &FilterSpec) -> Result<FilterSpec> {
+        let spec = validated(spec)?;
+        check_target(self.connection(), &spec)?;
+        Ok(spec)
+    }
+
     /// Crée un filtre (`id` à `None`) ou le remplace.
     ///
     /// Un filtre neuf passe après les autres du compte. Remplacer garde la position et le
@@ -312,41 +359,7 @@ impl Store {
             self.connection(),
             TransactionBehavior::Immediate,
         )?;
-        let target: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT account_id, kind FROM folders WHERE id = ?1",
-                params![spec.target.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match target {
-            Some((account, _)) if account != spec.account.0 => {
-                return Err(refused("le dossier cible n'est pas dans ce compte"));
-            }
-            Some((_, kind)) if kind == FolderKind::Inbox.as_str() => {
-                return Err(refused(
-                    "le dossier cible est la boîte de réception : il n'y aurait rien à déplacer",
-                ));
-            }
-            // **Un filtre ne supprime jamais**, et la corbeille comme les indésirables sont
-            // vidés par le fournisseur, à son rythme : y ranger serait supprimer à terme, sur la
-            // foi d'un `From` que n'importe qui peut écrire. Un geste peut, lui, viser la
-            // corbeille — c'est l'utilisateur qui a regardé le message.
-            Some((_, kind)) if kind == FolderKind::Trash.as_str() => {
-                return Err(refused(
-                    "le dossier cible est la corbeille : le fournisseur la vide, et un filtre ne \
-                     supprime jamais",
-                ));
-            }
-            Some((_, kind)) if kind == FolderKind::Junk.as_str() => {
-                return Err(refused(
-                    "le dossier cible est celui des indésirables : le fournisseur le vide, et un \
-                     filtre ne supprime jamais",
-                ));
-            }
-            Some(_) => {}
-            None => return Err(refused("le dossier cible n'existe pas")),
-        }
+        check_target(&tx, &spec)?;
         let id = match id {
             Some(id) => {
                 let account: Option<i64> = tx

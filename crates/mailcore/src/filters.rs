@@ -17,7 +17,9 @@ use std::io::Read;
 use crate::error::{Error, Result};
 use crate::model::{AccountId, MessageId};
 use crate::store::Store;
-use crate::store::filters::{Candidate, Field, Filter, FilterId, FilterOutcome, Operator};
+use crate::store::filters::{
+    Candidate, Field, Filter, FilterId, FilterOutcome, FilterSpec, Operator,
+};
 use crate::store::moves::{Destination, MoveRequest};
 
 /// Les candidats lus d'un coup : assez pour ne pas multiplier les requêtes, assez peu pour qu'une
@@ -207,51 +209,10 @@ pub fn apply_now(
             reason: "le dossier cible n'existe plus : choisissez-en un autre".to_owned(),
         });
     }
-    let inboxes = store.inboxes_to_filter(Some(filter.account))?;
-    let [inbox] = inboxes.as_slice() else {
-        return Err(Error::FilterRefused {
-            reason: "le compte n'a pas une boîte de réception, et une seule".to_owned(),
-        });
-    };
-    let Some(upto) = store.highest_uid(inbox.folder)? else {
+    let Some((inbox, matched)) = matching(store, &filter, progress)? else {
         return Ok(Applied::default());
     };
-    let needs_recipients = filter
-        .conditions
-        .iter()
-        .any(|c| c.field == Field::Recipients);
-    progress.set_total(store.copies_in(inbox.folder)?);
-
-    let mut matched: Vec<MessageId> = Vec::new();
-    let mut cursor = 0;
-    loop {
-        if progress.is_cancelled() {
-            return Ok(Applied::default());
-        }
-        let batch = store.filter_candidates(inbox.folder, cursor, upto, BATCH, false)?;
-        progress.advance(u64::try_from(batch.len()).unwrap_or(u64::MAX));
-        let Some(last) = batch.last() else {
-            break;
-        };
-        cursor = last.uid;
-        for candidate in &batch {
-            let recipients = if needs_recipients {
-                recipients_of(store, candidate)
-            } else {
-                None
-            };
-            if matches(&filter, candidate, recipients.as_deref()) {
-                matched.push(candidate.message);
-            }
-        }
-        if batch.len() < BATCH {
-            break;
-        }
-    }
-    if matched.is_empty() || progress.is_cancelled() {
-        return Ok(Applied::default());
-    }
-    let outcome = stage(store, &filter, inbox.folder, &matched, now, dry_run)?;
+    let outcome = stage(store, &filter, inbox, &matched, now, dry_run)?;
     if !dry_run {
         store.record_filter_outcomes(&[FilterOutcome {
             filter: id,
@@ -270,6 +231,106 @@ pub fn apply_now(
         matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
         ..outcome
     })
+}
+
+/// Compte ce qu'un filtre **pas encore écrit** prendrait dans la boîte de réception de son compte,
+/// comme l'essai à blanc de [`apply_now`] le compterait une fois le filtre écrit. Le brouillon est
+/// d'abord vérifié comme [`Store::save_filter`] le vérifierait : ce qui serait refusé à l'écriture
+/// n'est pas compté.
+///
+/// **Rien n'est écrit, par construction** : la mise en file n'est demandée qu'à blanc, et aucune
+/// ligne `filters` n'existe pour ce brouillon. C'est ce qui permet de dire « combien » avant qu'un
+/// filtre existe — à quelqu'un qui doit décider de l'écrire.
+///
+/// # Errors
+///
+/// [`Error::FilterRefused`] pour un brouillon que l'écriture refuserait, ou un compte sans une
+/// boîte de réception et une seule ; [`Error::Sqlite`].
+pub fn count_draft(
+    store: &Store,
+    spec: &FilterSpec,
+    now: i64,
+    progress: &crate::Progress,
+) -> Result<Applied> {
+    let spec = store.check_filter(spec)?;
+    let draft = Filter {
+        id: FilterId(0),
+        account: spec.account,
+        name: spec.name,
+        position: 0,
+        enabled: spec.enabled,
+        match_all: spec.match_all,
+        conditions: spec.conditions,
+        target: Some(spec.target),
+        created_at: now,
+        updated_at: now,
+        moved: 0,
+        refused: 0,
+        last_refusal: None,
+    };
+    let Some((inbox, matched)) = matching(store, &draft, progress)? else {
+        return Ok(Applied::default());
+    };
+    let outcome = stage(store, &draft, inbox, &matched, now, true)?;
+    Ok(Applied {
+        matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
+        ..outcome
+    })
+}
+
+/// Les messages de la boîte de réception du compte de `filter` qui lui correspondent, examinés ou
+/// non. `None` : la passe a été annulée, la boîte est vide, ou rien ne correspond — il n'y a rien
+/// à mettre en file.
+fn matching(
+    store: &Store,
+    filter: &Filter,
+    progress: &crate::Progress,
+) -> Result<Option<(crate::model::FolderId, Vec<MessageId>)>> {
+    let inboxes = store.inboxes_to_filter(Some(filter.account))?;
+    let [inbox] = inboxes.as_slice() else {
+        return Err(Error::FilterRefused {
+            reason: "le compte n'a pas une boîte de réception, et une seule".to_owned(),
+        });
+    };
+    let Some(upto) = store.highest_uid(inbox.folder)? else {
+        return Ok(None);
+    };
+    let needs_recipients = filter
+        .conditions
+        .iter()
+        .any(|c| c.field == Field::Recipients);
+    progress.set_total(store.copies_in(inbox.folder)?);
+
+    let mut matched: Vec<MessageId> = Vec::new();
+    let mut cursor = 0;
+    loop {
+        if progress.is_cancelled() {
+            return Ok(None);
+        }
+        let batch = store.filter_candidates(inbox.folder, cursor, upto, BATCH, false)?;
+        progress.advance(u64::try_from(batch.len()).unwrap_or(u64::MAX));
+        let Some(last) = batch.last() else {
+            break;
+        };
+        cursor = last.uid;
+        for candidate in &batch {
+            let recipients = if needs_recipients {
+                recipients_of(store, candidate)
+            } else {
+                None
+            };
+            if matches(filter, candidate, recipients.as_deref()) {
+                matched.push(candidate.message);
+            }
+        }
+        if batch.len() < BATCH {
+            break;
+        }
+    }
+    if matched.is_empty() || progress.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some((inbox.folder, matched)))
 }
 
 /// Met en file les déplacements d'un filtre. Un refus de la demande **entière** — la cible n'est

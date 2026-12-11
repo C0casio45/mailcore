@@ -158,6 +158,23 @@ fn a_filter_pass_logs_numbers_and_no_value_folder_or_subject() {
             1_000,
         )
         .unwrap();
+    // Le comptage d'un brouillon, avec les mêmes valeurs, avant l'application.
+    let draft = store.filter(id).unwrap().unwrap();
+    let counted = mailcore::filters::count_draft(
+        &store,
+        &FilterSpec {
+            account,
+            name: draft.name,
+            enabled: true,
+            match_all: true,
+            conditions: draft.conditions,
+            target: folder(&store, "Dossier-Secret"),
+        },
+        1_000,
+        &mailcore::Progress::new(),
+    )
+    .unwrap();
+    assert_eq!(counted.matched, 1);
     let applied =
         mailcore::filters::apply_now(&store, id, false, 1_000, &mailcore::Progress::new()).unwrap();
     assert_eq!(applied.staged, 1);

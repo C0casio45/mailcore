@@ -478,8 +478,10 @@ section précédente : aucune commande IMAP de plus, et rien d'autre que ranger.
   actif du compte en a besoin. Un en-tête malformé ne correspond à rien et n'arrête pas la passe.
 - **Le journal ne porte que des nombres**, vérifié par `crates/mailsync/tests/filtres_journal.rs`.
 
-Exposé par cinq méthodes du démon — `filters.list`, `filters.save`, `filters.reorder`,
-`filters.delete`, `filters.apply` — et par la fenêtre « Filtres » de la coquille. `filters.apply`
+Exposé par six méthodes du démon — `filters.list`, `filters.save`, `filters.reorder`,
+`filters.delete`, `filters.apply`, `filters.count` — et par la fenêtre « Filtres » de la
+coquille. `filters.count` compte ce qu'un filtre pas encore écrit prendrait, sans rien écrire :
+de quoi décider de l'écrire. `filters.apply`
 **met un job en file** (`Kind::FilterApply`) et rend ce job, dont le bilan chiffré arrive dans
 `Job::filter` : lire les destinataires de toute une boîte se compte en secondes, et servi en ligne
 sous le verrou de la boîte, ce temps-là était pris à tous les clients.

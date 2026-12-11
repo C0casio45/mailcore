@@ -12,7 +12,7 @@
 
 use std::net::TcpStream;
 
-use mailcore::filters::{FilterStats, apply_now, update};
+use mailcore::filters::{FilterStats, apply_now, count_draft, update};
 use mailcore::store::filters::{Condition, Field, FilterId, FilterSpec, Operator};
 use mailcore::store::moves::{Destination, MoveRequest, MoveState, MoveTarget};
 use mailcore::{AccountId, FolderId, MessageId, Store};
@@ -249,6 +249,86 @@ fn mail_already_there_is_never_filtered_and_a_new_filter_does_not_reach_back() {
     assert_eq!(stats.staged, 0, "un filtre neuf a rangé l'existant");
     assert_eq!(listed(&store, "INBOX"), ["facture"]);
     assert!(queued(&store).is_empty());
+}
+
+#[test]
+fn mail_that_arrived_while_no_filter_was_active_stays_when_one_is_written_later() {
+    // Une arrivée sans filtre actif est examinée quand même : sinon, le premier filtre écrit des
+    // semaines après la première vue rangerait tout ce qui est arrivé depuis, sans geste.
+    let (_dir, store) = empty_store();
+    arrive(&server(vec![from_boss(1, "facture")], Vec::new()), &store);
+    // Un filtre inactif ne compte pas plus qu'aucun filtre.
+    let inactive = store
+        .save_filter(
+            None,
+            &FilterSpec {
+                account: account(&store),
+                name: "en pause".to_owned(),
+                enabled: false,
+                match_all: true,
+                conditions: vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
+                target: folder(&store, "Lettres"),
+            },
+            1_000,
+        )
+        .unwrap()
+        .id;
+    let quiet = server(
+        vec![
+            from_boss(1, "facture"),
+            from_boss(2, "devis"),
+            from_news(3, "nouvelles"),
+        ],
+        Vec::new(),
+    );
+    let stats = arrive(&quiet, &store);
+    assert_eq!(
+        stats.examined, 2,
+        "les arrivées sans filtre actif ne sont pas examinées"
+    );
+    assert_eq!(stats.staged, 0);
+
+    filter(
+        &store,
+        "patron",
+        vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
+        "Archives",
+    );
+    let mut spec = store.filter(inactive).unwrap().unwrap();
+    spec.enabled = true;
+    store
+        .save_filter(
+            Some(inactive),
+            &FilterSpec {
+                account: spec.account,
+                name: spec.name,
+                enabled: true,
+                match_all: spec.match_all,
+                conditions: spec.conditions,
+                target: spec.target.unwrap(),
+            },
+            1_000,
+        )
+        .unwrap();
+    let stats = update(&store, None, 1_000).unwrap();
+    assert_eq!(
+        stats.staged, 0,
+        "un filtre écrit après coup a rangé ce qui était déjà là"
+    );
+    assert!(queued(&store).is_empty());
+    assert_eq!(listed(&store, "INBOX"), ["devis", "facture", "nouvelles"]);
+
+    // Le contrôle inverse : ce qui arrive **après** l'écriture du filtre est bien rangé.
+    let later = server(
+        vec![
+            from_boss(1, "facture"),
+            from_boss(2, "devis"),
+            from_news(3, "nouvelles"),
+            from_boss(4, "relance"),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(arrive(&later, &store).staged, 1);
 }
 
 #[test]
@@ -749,6 +829,66 @@ fn apply_now_counts_first_then_moves_what_is_already_there() {
     assert_eq!(on_server(&world, "Archives"), ["devis", "facture"]);
     no_mailbox_purge(&world);
     assert_eq!(store.filter(id).unwrap().unwrap().moved, 2);
+}
+
+#[test]
+fn a_draft_is_counted_like_the_same_filter_once_written_and_nothing_is_written() {
+    // Le comptage d'un brouillon dit « combien » avant que le filtre n'existe : il doit dire ce
+    // que l'essai à blanc du filtre écrit dirait, et ne rien écrire.
+    let (_dir, store) = empty_store();
+    arrive(
+        &server(
+            vec![
+                from_boss(1, "facture"),
+                from_boss(2, "devis"),
+                from_news(3, "nouvelles"),
+            ],
+            Vec::new(),
+        ),
+        &store,
+    );
+    let spec = FilterSpec {
+        account: account(&store),
+        name: "patron".to_owned(),
+        enabled: true,
+        match_all: true,
+        conditions: vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
+        target: folder(&store, "Archives"),
+    };
+    let counted = count_draft(&store, &spec, 1_000, &mailcore::Progress::new()).unwrap();
+    assert_eq!((counted.matched, counted.staged), (2, 2));
+    assert!(
+        store.filters(None).unwrap().is_empty(),
+        "un comptage a écrit un filtre"
+    );
+    assert!(queued(&store).is_empty(), "un comptage a mis en file");
+    assert_eq!(listed(&store, "INBOX"), ["devis", "facture", "nouvelles"]);
+
+    let id = store.save_filter(None, &spec, 1_000).unwrap().id;
+    let tried = apply_now(&store, id, true, 1_000, &mailcore::Progress::new()).unwrap();
+    assert_eq!(
+        (tried.matched, tried.staged, tried.refused.len()),
+        (counted.matched, counted.staged, counted.refused.len())
+    );
+
+    // Un brouillon que l'écriture refuserait n'est pas compté : même refus, même phrase.
+    for (target, phrase) in [
+        ("Corbeille", "corbeille"),
+        ("Indésirables", "indésirables"),
+        ("INBOX", "boîte de réception"),
+    ] {
+        let refused = FilterSpec {
+            target: folder(&store, target),
+            ..spec.clone()
+        };
+        let error = count_draft(&store, &refused, 1_000, &mailcore::Progress::new()).unwrap_err();
+        assert!(error.to_string().contains(phrase), "{error}");
+    }
+    let empty = FilterSpec {
+        conditions: Vec::new(),
+        ..spec
+    };
+    assert!(count_draft(&store, &empty, 1_000, &mailcore::Progress::new()).is_err());
 }
 
 #[test]

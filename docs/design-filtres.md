@@ -159,7 +159,12 @@ la valeur de la condition, le nom du dossier et le sujet du message — la forme
   mille messages (`cargo xtask measure-filters`, Windows, premier relevé pris sur une machine qui
   n'était pas au repos : l'ordre de grandeur, pas un chiffre) — autant de secondes sans une page pour
   tous les clients. Le job réel pousse lui-même ce qu'il a mis en file ; annulé, il n'a rien
-  écrit. Validation à l'écriture : la cible
+  écrit. `filters.count` (depuis le 2026-12-11) compte ce qu'un filtre **pas encore écrit**
+  prendrait, pour qui doit décider de l'écrire : mêmes paramètres que `filters.save` sans `id`,
+  mêmes refus, un job lui aussi, et **rien d'écrit par construction** — aucune ligne `filters`,
+  une mise en file demandée seulement à blanc (`mailcore::filters::count_draft`). Le brouillon
+  n'est pas dans le genre du job, donc pas dans `jobs.list` : ses valeurs sont des adresses.
+  Validation à l'écriture : la cible
   est un dossier **du même compte**, ni la boîte de réception, ni la corbeille, ni les
   indésirables — le fournisseur vide ces deux-là, et y ranger serait supprimer à terme sur la foi
   d'un `From` falsifiable ; au moins une condition, au plus
@@ -203,6 +208,8 @@ Chacun avec son contrôle négatif — une version qui fabrique le défaut et fa
 
 Écrits le 2026-12-10 : `crates/mailsync/tests/filtres.rs` (1 à 6, 9, 10, 13 à 15 et l'application
 à la main), `filtres_journal.rs` (12), les tests unitaires de `mailcore::filters` (7, 8), le test
-des cinq méthodes dans `maild::api::jsonrpc` et ceux de l'écran (`mail-shell::filters`).
-Dix-sept sabotages — dont le marquage retiré, qui ne fait **pas** pendre la passe (11) : le repère
+des méthodes dans `maild::api::jsonrpc` et ceux de l'écran (`mail-shell::filters`). Le
+2026-12-11 : une arrivée sans filtre actif est examinée quand même, donc un filtre écrit après
+coup ne la range pas ; le comptage d'un brouillon égale l'essai à blanc du même filtre écrit, et
+n'écrit rien. Dix-sept sabotages — dont le marquage retiré, qui ne fait **pas** pendre la passe (11) : le repère
 de fin est lu à son début et le curseur avance par UID — sont tous tombés sur au moins un test.

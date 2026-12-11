@@ -130,6 +130,29 @@ pub enum Kind {
         /// Compter sans rien écrire.
         dry_run: bool,
     },
+    /// Compte ce qu'un filtre **pas encore écrit** prendrait dans la boîte de réception — depuis
+    /// le 2026-12-10, pour qui doit décider de l'écrire. Ne peut rien écrire : le brouillon n'est
+    /// pas un filtre, et la mise en file n'est demandée qu'à blanc
+    /// (`mailcore::filters::count_draft`).
+    ///
+    /// Le brouillon n'est **pas** dans le genre du job : il voyagerait dans chaque instantané, donc
+    /// dans `jobs.list`, et ses valeurs sont des adresses. Il est rangé à part dans l'entrée
+    /// ([`Draft`]), pris au démarrage, et jamais rendu. Mis en file par `filters.count` seulement.
+    FilterCount,
+}
+
+/// Le brouillon d'un [`Kind::FilterCount`]. Son `Debug` ne dit que sa forme : une valeur de
+/// condition est une adresse, et un `{:?}` finit toujours par atteindre un journal.
+#[derive(Clone)]
+pub struct Draft(pub mailcore::store::filters::FilterSpec);
+
+impl std::fmt::Debug for Draft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Draft")
+            .field("account", &self.0.account.0)
+            .field("conditions", &self.0.conditions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Kind {
@@ -143,7 +166,7 @@ impl Kind {
             Self::Contacts => "contacts",
             Self::Sync { .. } => "sync",
             Self::Follow => "follow",
-            Self::FilterApply { .. } => "filter",
+            Self::FilterApply { .. } | Self::FilterCount => "filter",
         }
     }
 }
@@ -260,6 +283,8 @@ struct Entry {
     snapshot: Snapshot,
     /// La poignée partagée avec le fil de travail. Absente pour un job terminé.
     progress: Option<Arc<Progress>>,
+    /// Le brouillon d'un [`Kind::FilterCount`], pris au démarrage. Jamais dans l'instantané.
+    draft: Option<Draft>,
 }
 
 impl Entry {
@@ -497,6 +522,19 @@ impl Jobs {
     ///
     /// [`StartError`] si le profil demandé n'existe pas ou si le fil de travail est mort.
     pub fn enqueue(&self, kind: Kind) -> Result<u64, StartError> {
+        self.push(kind, None)
+    }
+
+    /// Met en file le comptage d'un filtre pas encore écrit ([`Kind::FilterCount`]).
+    ///
+    /// # Errors
+    ///
+    /// Comme [`Self::enqueue`].
+    pub fn enqueue_count(&self, draft: Draft) -> Result<u64, StartError> {
+        self.push(Kind::FilterCount, Some(draft))
+    }
+
+    fn push(&self, kind: Kind, draft: Option<Draft>) -> Result<u64, StartError> {
         if let Kind::Import { source, .. } = kind {
             if self.sources.is_empty() {
                 return Err(StartError::NoSources);
@@ -520,6 +558,7 @@ impl Jobs {
                 filter: None,
             },
             progress: None,
+            draft,
         };
 
         {
@@ -697,7 +736,7 @@ impl Worker {
         let progress = Arc::new(Progress::new());
 
         // Passage en `running`, sauf si le client a annulé pendant l'attente en file.
-        let kind = {
+        let (kind, draft) = {
             let mut registry = self.lock();
             let Some(entry) = registry.iter_mut().find(|entry| entry.snapshot.id == id) else {
                 return;
@@ -707,12 +746,12 @@ impl Worker {
             }
             entry.snapshot.state = State::Running;
             entry.progress = Some(Arc::clone(&progress));
-            entry.snapshot.kind
+            (entry.snapshot.kind, entry.draft.take())
         };
 
         tracing::info!(id, kind = kind.as_str(), "job démarré");
         let mut filter = None;
-        let outcome = self.execute(kind, &progress, &mut filter);
+        let outcome = self.execute(kind, draft, &progress, &mut filter);
 
         let (state, message) = match outcome {
             Ok(summary) if progress.is_cancelled() => (State::Cancelled, Some(summary)),
@@ -744,6 +783,7 @@ impl Worker {
     fn execute(
         &self,
         kind: Kind,
+        draft: Option<Draft>,
         progress: &Progress,
         filter: &mut Option<mailapi::dto::FilterApplied>,
     ) -> Result<String, String> {
@@ -759,6 +799,14 @@ impl Worker {
             } => {
                 let (said, applied) = apply_filter(&store, id, dry_run, progress)?;
                 *filter = Some(applied);
+                Ok(said)
+            }
+            Kind::FilterCount => {
+                let Some(Draft(spec)) = draft else {
+                    return Err("le brouillon du filtre a disparu de la file".to_owned());
+                };
+                let (said, counted) = count_draft(&store, &spec, progress)?;
+                *filter = Some(counted);
                 Ok(said)
             }
             Kind::Import {
@@ -1007,6 +1055,47 @@ fn prune(registry: &mut Vec<Entry>) {
     });
 }
 
+/// Le corps du job [`Kind::FilterCount`] : combien de messages le brouillon prendrait.
+fn count_draft(
+    store: &Store,
+    spec: &mailcore::store::filters::FilterSpec,
+    progress: &Progress,
+) -> Result<(String, mailapi::dto::FilterApplied), String> {
+    let counted =
+        mailcore::filters::count_draft(store, spec, now(), progress).map_err(filter_refusal)?;
+    let numbers = mailapi::dto::FilterApplied {
+        matched: counted.matched,
+        staged: counted.staged,
+        refused: u64::try_from(counted.refused.len()).unwrap_or(u64::MAX),
+        last_refusal: counted.refused.last().map(|it| it.1.clone()),
+    };
+    if progress.is_cancelled() {
+        return Ok(("comptage annulé".to_owned(), numbers));
+    }
+    Ok((
+        format!(
+            "{} message(s) de la boîte de réception correspondraient, {} partiraient si le \
+             filtre leur était appliqué",
+            numbers.matched, numbers.staged
+        ),
+        numbers,
+    ))
+}
+
+/// Un refus du store est une phrase pour l'utilisateur, rendue telle quelle ; tout autre échec
+/// est journalisé ici et rendu sans détail.
+fn filter_refusal(source: mailcore::Error) -> String {
+    match source {
+        mailcore::Error::FilterRefused { reason } | mailcore::Error::MoveRefused { reason } => {
+            reason
+        }
+        other => {
+            tracing::error!(source = %other, "filtre en échec");
+            "le filtre n'a pas pu être appliqué : voir le journal du démon".to_owned()
+        }
+    }
+}
+
 /// Le corps du job [`Kind::FilterApply`] : le bilan, et la phrase qui le dit.
 ///
 /// Un refus du store — filtre supprimé entre-temps, cible disparue — est une phrase pour
@@ -1020,17 +1109,8 @@ fn apply_filter(
 ) -> Result<(String, mailapi::dto::FilterApplied), String> {
     let filter = mailcore::store::filters::FilterId(id);
     let account = store.filter(filter).ok().flatten().map(|it| it.account);
-    let applied = mailcore::filters::apply_now(store, filter, dry_run, now(), progress).map_err(
-        |source| match source {
-            mailcore::Error::FilterRefused { reason } | mailcore::Error::MoveRefused { reason } => {
-                reason
-            }
-            other => {
-                tracing::error!(source = %other, "application d'un filtre en échec");
-                "le filtre n'a pas pu être appliqué : voir le journal du démon".to_owned()
-            }
-        },
-    )?;
+    let applied = mailcore::filters::apply_now(store, filter, dry_run, now(), progress)
+        .map_err(filter_refusal)?;
     let numbers = mailapi::dto::FilterApplied {
         matched: applied.matched,
         staged: applied.staged,
@@ -1257,6 +1337,25 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn a_draft_shows_its_shape_and_never_its_values_when_debugged() {
+        let draft = Draft(mailcore::store::filters::FilterSpec {
+            account: mailcore::AccountId(3),
+            name: "Nom-Secret".to_owned(),
+            enabled: true,
+            match_all: true,
+            conditions: vec![mailcore::store::filters::Condition {
+                field: mailcore::store::filters::Field::From,
+                operator: mailcore::store::filters::Operator::Is,
+                value: "valeur-secrete@exemple.fr".to_owned(),
+            }],
+            target: mailcore::FolderId(9),
+        });
+        let shown = format!("{draft:?}");
+        assert!(shown.contains("conditions: 1"), "{shown}");
+        assert!(!shown.contains("ecret"), "{shown}");
+    }
+
     /// Attend qu'un job atteigne un état final, ou abandonne.
     fn wait_final(jobs: &Jobs, id: u64) -> Snapshot {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1319,6 +1418,7 @@ mod tests {
                     filter: None,
                 },
                 progress: None,
+                draft: None,
             });
         };
         registry(State::Queued, Kind::Index);
@@ -1614,6 +1714,7 @@ mod tests {
                     filter: None,
                 },
                 progress: None,
+                draft: None,
             })
             .collect();
 
