@@ -158,7 +158,7 @@ pub async fn serve(
             // Fournisseur cryptographique explicite : `rustls` refuse de démarrer si
             // plusieurs sont compilés et qu'aucun n'est désigné, et le message d'erreur
             // arrive alors au moment de la première connexion, pas au démarrage.
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .install_default()
                 .ok();
             let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(

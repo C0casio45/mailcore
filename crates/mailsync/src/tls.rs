@@ -199,7 +199,7 @@ fn handshake(server: &Server, stream: TcpStream) -> Result<Encrypted> {
 fn client_config() -> Result<rustls::ClientConfig> {
     use rustls_platform_verifier::BuilderVerifierExt;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|source| Error::Tls {
@@ -262,5 +262,16 @@ mod tests {
         // Un magasin illisible rendrait toute synchronisation impossible, et le dire ici
         // vaut mieux que de le découvrir au premier compte.
         assert!(client_config().is_ok());
+    }
+
+    #[test]
+    fn echange_de_cles_post_quantique_en_premier() {
+        // Le courrier capté aujourd'hui ne doit pas se déchiffrer demain : l'échange hybride
+        // ML-KEM + X25519 passe avant tout autre, X25519 seul reste en repli pour les
+        // serveurs qui ne le connaissent pas.
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let groupes: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groupes.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        assert!(groupes.contains(&rustls::NamedGroup::X25519));
     }
 }

@@ -135,7 +135,7 @@ rpassword          = "7"
 # Le SASL de `XOAUTH2` est du base64, et un base64 écrit à la main se trompe sur le bourrage
 # une fois sur trois. Aucune capacité réseau : c'est du calcul pur.
 base64             = "0.22"
-rustls             = { version = "0.23", features = ["ring"] }
+rustls             = { version = "0.23", features = ["aws_lc_rs", "prefer-post-quantum"] }
 tauri              = { version = "2.11", features = [] }
 tauri-build        = { version = "2.6", features = [] }
 keyring            = { version = "4.1", default-features = false, features = [
