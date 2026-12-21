@@ -28,6 +28,7 @@ members = [
     "crates/mailvec",
     "crates/mailpdf",
     "crates/mailbound",
+    "crates/mailview",
     "xtask",
 ]
 # Le lecteur de candidats du banc du PDF a son propre verrou : les bibliothèques qui perdent le
@@ -60,6 +61,7 @@ mailcal    = { path = "crates/mailcal" }
 mailvec    = { path = "crates/mailvec" }
 mailpdf    = { path = "crates/mailpdf" }
 mailbound  = { path = "crates/mailbound" }
+mailview   = { path = "crates/mailview" }
 
 # --- coeur : stockage, index, parsing ---
 blake3      = "1.8"
@@ -148,6 +150,21 @@ keyring            = { version = "4.1", default-features = false, features = [
     # build complet, CI comprise. Le variant `dbus` y imposerait `libdbus-1-dev`.
     "zbus-secret-service-keyring-store",
 ] }
+
+# --- rendu fidèle d'un mail, dans l'enfant de `crates/mailview` seulement ---
+# Blitz n'a pas de version publiée récente : une révision publique, épinglée par son empreinte
+# complète. Les fonctions sont choisies une à une — ni SVG, ni accessibilité, ni sélecteur de
+# fichiers, ni WOFF, et `blitz-net`, le seul crate de Blitz qui sache parler au réseau, n'est pas
+# demandé : `xtask/tests/reseau.rs` le vérifie.
+blitz-dom    = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false, features = ["system-fonts"] }
+blitz-html   = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
+blitz-paint  = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
+blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
+anyrender           = "0.15.0"
+anyrender_vello_cpu = "0.19.0"
+# Le décodage des images, jointes ou embarquées, dans le même enfant. Cinq formats, tous écrits en
+# Rust ; pas de TIFF, pas d'AVIF, pas d'EXR.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # Appliqué par `lints.workspace = true` dans chaque crate.
 [workspace.lints.rust]

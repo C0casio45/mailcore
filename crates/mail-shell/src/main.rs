@@ -192,6 +192,8 @@ fn open_backend(
 fn main() -> Result<()> {
     // Avant toute autre chose : c'est le zéro du critère 1.
     let started = std::time::Instant::now();
+    // Lancé en enfant de rendu, cet exécutable sert le parent et s'arrête ici. Voir `mailview`.
+    mailview::dispatch();
     // Lancé en passe de fond des vecteurs, cet exécutable fait la passe et s'arrête ici, avant
     // toute fenêtre. Voir `maild::vectors`.
     let launch = maild::vectors::Launch::dispatch();
