@@ -286,6 +286,11 @@ fn settle_waits(
     if outcomes.iter().any(|it| it.moved > 0) && !stats.accounts.contains(&account) {
         stats.accounts.push(account);
     }
+    if settled.is_empty() && outcomes.is_empty() {
+        // Le cas de chaque synchronisation tant que des lettres attendent d'être lues : rien à
+        // écrire, donc pas de transaction d'écriture — elle prendrait le verrou pour rien.
+        return Ok(());
+    }
     stats.settled += u64::try_from(settled.len()).unwrap_or(u64::MAX);
     store.finish_waits(inbox, &settled, &outcomes)
 }
@@ -354,12 +359,18 @@ pub fn apply_now(
 
 /// Ce qui part tout de suite, et ce qui attend la lecture. Un filtre qui range à l'arrivée prend
 /// tout, lu ou non.
+///
+/// Un filtre « une fois lu » **en pause** ne fait rien attendre : la passe des attentes laisse en
+/// place ce qu'un filtre inactif a pris, et annoncer « N attendent d'être lus » promettrait un
+/// rangement qui n'aura pas lieu. Ce qui est déjà lu part, puisque le geste le demande.
 fn split_by_reading(filter: &Filter, matched: &[Matched]) -> (Vec<MessageId>, Vec<MessageId>) {
     let mut due = Vec::with_capacity(matched.len());
     let mut unread = Vec::new();
     for (message, seen) in matched {
         if filter.after_read && !seen {
-            unread.push(*message);
+            if filter.enabled {
+                unread.push(*message);
+            }
         } else {
             due.push(*message);
         }

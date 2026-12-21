@@ -1349,3 +1349,113 @@ fn applying_an_after_read_filter_moves_what_is_read_and_leaves_the_rest_waiting(
         (1, 0, 1)
     );
 }
+
+#[test]
+fn a_wait_survives_a_renumbered_inbox_and_still_leaves_once_read() {
+    // L'attente est désignée par le message, jamais par l'UID : renuméroté, le dossier donne
+    // d'autres numéros, et le message lu doit quand même partir — et lui seul.
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    arrive(&server(vec![from_news(5, "nouvelles")], Vec::new()), &store);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 1);
+
+    let renumbered = server_at(
+        2_000,
+        vec![
+            read_on_server(Message {
+                uid: 1,
+                ..from_news(5, "nouvelles")
+            }),
+            from_boss(5, "facture"),
+        ],
+        Vec::new(),
+    );
+    let stats = arrive(&renumbered, &store);
+    assert_eq!(
+        stats.staged, 1,
+        "l'attente a été perdue à la renumérotation"
+    );
+    assert_eq!(listed(&store, "INBOX"), ["facture"]);
+    sync(&renumbered, &store);
+    assert_eq!(on_server(&renumbered, "Lettres"), ["nouvelles"]);
+    assert_eq!(on_server(&renumbered, "INBOX"), ["facture"]);
+}
+
+#[test]
+fn a_waiting_message_moved_away_in_another_client_closes_its_wait() {
+    // Rangé dans Thunderbird avant d'être lu : la copie a quitté la boîte de réception, aucun
+    // geste de mailcore n'est en file. L'attente se ferme, et rien n'est demandé.
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    arrive(&server(vec![from_news(1, "nouvelles")], Vec::new()), &store);
+    let elsewhere = server(Vec::new(), vec![read_on_server(from_news(9, "nouvelles"))]);
+    let stats = arrive(&elsewhere, &store);
+    assert_eq!(stats.staged, 0);
+    assert_eq!(
+        stats.settled, 1,
+        "l'attente d'une copie partie est restée ouverte"
+    );
+    assert_eq!(store.waiting_for_read(id).unwrap(), 0);
+    assert!(queued(&store).is_empty());
+    assert_eq!(on_server(&elsewhere, "Archives"), ["nouvelles"]);
+}
+
+#[test]
+fn a_refusal_when_read_closes_the_wait_and_is_not_repeated() {
+    // Lu puis marqué supprimé par un autre client : la mise en file refuse — le message
+    // partirait avec sa marque. Le refus se lit sur le filtre, une fois, et l'attente est close.
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    arrive(&server(vec![from_news(1, "nouvelles")], Vec::new()), &store);
+    let deleted = server(
+        vec![Message {
+            flags: vec!["\\Seen".to_owned(), "\\Deleted".to_owned()],
+            modseq: 500,
+            ..from_news(1, "nouvelles")
+        }],
+        Vec::new(),
+    );
+    let stats = arrive(&deleted, &store);
+    assert_eq!(stats.staged, 0);
+    assert_eq!(stats.refused, 1);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 0);
+    assert_eq!(store.filter(id).unwrap().unwrap().refused, 1);
+    let again = arrive(&deleted, &store);
+    assert_eq!(again.refused, 0, "le refus est répété à chaque passage");
+    assert_eq!(store.filter(id).unwrap().unwrap().refused, 1);
+    no_mailbox_purge(&deleted);
+}
+
+#[test]
+fn applying_a_paused_after_read_filter_promises_no_wait() {
+    let (_dir, store) = empty_store();
+    let world = server(
+        vec![read_on_server(from_news(1, "lue")), from_news(2, "pas lue")],
+        Vec::new(),
+    );
+    arrive(&world, &store);
+    let id = news_after_read(&store);
+    let it = store.filter(id).unwrap().unwrap();
+    store
+        .save_filter(
+            Some(id),
+            &FilterSpec {
+                account: it.account,
+                name: it.name,
+                enabled: false,
+                match_all: true,
+                conditions: it.conditions,
+                target: it.target.unwrap(),
+                after_read: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    let done = apply_now(&store, id, false, 1_000, &mailcore::Progress::new()).unwrap();
+    assert_eq!((done.staged, done.waiting), (1, 0));
+    assert_eq!(store.waiting_for_read(id).unwrap(), 0);
+    assert_eq!(listed(&store, "INBOX"), ["pas lue"]);
+}

@@ -179,6 +179,15 @@ où il est**, et clôt l'attente :
 Le filtre est **relu** à chaque passe, jamais mémorisé avec l'attente : c'est la règle telle
 qu'elle est au moment de ranger qui décide.
 
+**Ce que coûtent les attentes.** Chaque passe les relit toutes : des lettres qu'on ne lit jamais
+s'accumulent. `cargo xtask measure-filters` mesure le pire cas, toute une boîte de trente mille
+messages en attente, non lue. Le premier relevé a donné **25 s par synchronisation** : sans
+statistiques, SQLite parcourait toute la boîte de réception pour chaque attente, par la clé
+`(folder_id, uid)`. Avec `INDEXED BY remote_uids_message`, **39 à 48 ms** (Windows, première
+exécution jetée, machine pas tout à fait au repos — les autres lignes du banc étaient 50 % plus
+lentes que le relevé du 2026-12-10). Une passe où rien n'est tranché n'ouvre aucune transaction
+d'écriture.
+
 **Un client d'avant la version 21** ne connaît pas le réglage : `filters.save` sans `after_read`
 **garde** celui du filtre remplacé, et un filtre neuf range à l'arrivée. Sans ça, la coquille
 d'hier ferait d'un filtre « une fois lu » un filtre qui range le courrier avant qu'on l'ait vu.

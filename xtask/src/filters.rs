@@ -119,6 +119,51 @@ pub fn measure(messages: usize) -> Result<()> {
     }
     rows.push(("passe après une arrivée (deux filtres)".to_owned(), one));
 
+    // **Une fois lu** (version 21) : chaque passe relit toutes les attentes de la boîte. Le pire
+    // cas — toute la boîte de réception attend, non lue — borne ce que coûtent des lettres
+    // d'information qu'on ne lit jamais.
+    let after_read = store
+        .save_filter(
+            None,
+            &FilterSpec {
+                account: world.account,
+                name: "une fois lu".to_owned(),
+                enabled: true,
+                match_all: true,
+                conditions: vec![Condition {
+                    field: Field::From,
+                    operator: Operator::EndsWith,
+                    value: "@exemple.invalid".to_owned(),
+                }],
+                target: world.target,
+                after_read: Some(true),
+            },
+            1,
+        )
+        .context("écriture du filtre « une fois lu »")?
+        .id;
+    let applied =
+        mailcore::filters::apply_now(&store, after_read, false, 1, &mailcore::Progress::new())
+            .context("application du filtre « une fois lu »")?;
+    anyhow::ensure!(
+        applied.staged == 0 && applied.waiting > 0,
+        "rien n'attend la lecture, le banc est faux"
+    );
+    let mut waiting = [Duration::ZERO; 3];
+    for run in &mut waiting {
+        let at = Instant::now();
+        let stats = mailcore::filters::update(&store, None, 1).context("passe des attentes")?;
+        *run = at.elapsed();
+        anyhow::ensure!(
+            stats.staged == 0 && stats.settled == 0,
+            "la passe a tranché une attente non lue"
+        );
+    }
+    rows.push((
+        format!("passe sans arrivée, {} attentes non lues", applied.waiting),
+        waiting,
+    ));
+
     for (name, runs) in &rows {
         println!(
             "{name:<48} {:>10} {:>10} {:>10}",

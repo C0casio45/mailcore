@@ -670,6 +670,12 @@ impl Store {
     /// Une boîte de réception ne garde qu'une copie d'un message ; s'il en avait deux, la plus
     /// ancienne est prise, et elle est tenue pour lue si l'une l'est.
     ///
+    /// **`INDEXED BY remote_uids_message`, et ce n'est pas une coquetterie.** Sans statistiques,
+    /// SQLite prenait la clé primaire de `remote_uids` — `(folder_id, uid)` — et parcourait toute
+    /// la boîte de réception **pour chaque attente** : 25 s par synchronisation sur trente mille
+    /// attentes (`cargo xtask measure-filters`, le 2026-12-21). Un `INDEXED BY` qui ne peut plus
+    /// servir fait échouer la requête au lieu de la ralentir en silence.
+    ///
     /// # Errors
     ///
     /// [`Error::Sqlite`].
@@ -684,8 +690,8 @@ impl Store {
                     w.message_id
                FROM filter_waits w
                JOIN messages m ON m.id = w.message_id
-               LEFT JOIN remote_uids u ON u.folder_id = w.folder_id
-                                      AND u.message_id = w.message_id
+               LEFT JOIN remote_uids u INDEXED BY remote_uids_message
+                      ON u.message_id = w.message_id AND u.folder_id = w.folder_id
               WHERE w.folder_id = ?1
               GROUP BY w.message_id
               ORDER BY w.message_id",

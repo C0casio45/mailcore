@@ -706,12 +706,27 @@ impl Page {
     pub fn saved(&mut self, filter: &dto::Filter) {
         self.busy = false;
         self.failed = false;
-        self.message = Some(format!("Filtre « {} » enregistré.", filter.name));
-        if self
+        let mine = self
             .editing
             .as_ref()
-            .is_some_and(|it| it.id.is_none() || it.id == Some(filter.id))
-        {
+            .is_some_and(|it| it.id.is_none() || it.id == Some(filter.id));
+        // **Un démon d'avant la version 21 ignore « une fois lu »** sans le refuser : le filtre
+        // serait enregistré pour ranger à l'arrivée, donc avant qu'on ait lu. Ce qui compte est
+        // ce que le démon **rend**, comparé à ce qui a été demandé.
+        let ignored =
+            mine && self.editing.as_ref().is_some_and(|it| it.after_read) && !filter.after_read;
+        if ignored {
+            self.failed = true;
+            self.message = Some(format!(
+                "Filtre « {} » enregistré, mais le service ne connaît pas encore « seulement une \
+                 fois lu » : il rangera le courrier dès son arrivée. Mettez-le en pause tant que \
+                 le service n'est pas à jour.",
+                filter.name
+            ));
+            return;
+        }
+        self.message = Some(format!("Filtre « {} » enregistré.", filter.name));
+        if mine {
             self.editing = None;
         }
     }
@@ -972,7 +987,48 @@ mod tests {
                     target: None,
                     ..a_filter()
                 },
+                dto::Filter {
+                    id: 9,
+                    after_read: true,
+                    waiting_for_read: 4,
+                    ..a_filter()
+                },
+                dto::Filter {
+                    id: 10,
+                    after_read: true,
+                    waiting_for_read: 1,
+                    ..a_filter()
+                },
             ]),
+            Page {
+                editing: Some(Form {
+                    after_read: true,
+                    ..Form::of(&a_filter())
+                }),
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                preview: Some(Preview {
+                    filter: 7,
+                    matched: 5,
+                    staged: 2,
+                    refused: 0,
+                    last_refusal: None,
+                    waiting: 3,
+                }),
+                ..listed(vec![a_filter()])
+            },
+            Page {
+                preview: Some(Preview {
+                    filter: 7,
+                    matched: 3,
+                    staged: 0,
+                    refused: 0,
+                    last_refusal: None,
+                    waiting: 3,
+                }),
+                ..listed(vec![a_filter()])
+            },
             Page {
                 editing: Some(Form::new(1)),
                 ..listed(Vec::new())
@@ -1065,7 +1121,7 @@ mod tests {
         draw(&mut page);
         draw(&mut page);
         assert_eq!(page.editing.as_ref().unwrap().name, "en cours");
-        let mut page = states().remove(7);
+        let mut page = states().remove(10);
         draw(&mut page);
         draw(&mut page);
         assert!(page.preview.is_some());
@@ -1193,5 +1249,44 @@ mod tests {
         assert!(page.filters.is_none());
         page.listed(1, vec![a_filter()]);
         assert_eq!(page.filters.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_daemon_that_ignores_after_read_is_said_and_the_form_stays_open() {
+        // Un démon d'avant la version 21 rend le filtre sans le réglage : il rangera à
+        // l'arrivée. La page le dit, et garde le formulaire pour qu'on y revienne.
+        let mut page = Page {
+            editing: Some(Form {
+                after_read: true,
+                ..Form::of(&a_filter())
+            }),
+            busy: true,
+            ..Page::on(Some(1))
+        };
+        page.saved(&a_filter());
+        assert!(page.failed, "un réglage ignoré passe pour un succès");
+        assert!(page.editing.is_some());
+        assert!(
+            page.message
+                .as_deref()
+                .is_some_and(|it| it.contains("une fois lu")),
+            "{:?}",
+            page.message
+        );
+
+        // Contrôle inverse : un démon qui le garde, et la page se referme sans alerte.
+        let mut page = Page {
+            editing: Some(Form {
+                after_read: true,
+                ..Form::of(&a_filter())
+            }),
+            ..Page::on(Some(1))
+        };
+        page.saved(&dto::Filter {
+            after_read: true,
+            ..a_filter()
+        });
+        assert!(!page.failed);
+        assert!(page.editing.is_none());
     }
 }
