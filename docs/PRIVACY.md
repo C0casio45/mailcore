@@ -455,7 +455,13 @@ ce n'est pas la fuite que la règle 5 empêche :
   d'une application à la main, et y cherche l'une et l'autre. Le brouillon que compte
   `filters.count` ne voyage pas non plus dans la liste des jobs ;
 - **aucun outil MCP ne lit ni n'écrit un filtre** : un modèle qui lit le courrier ne peut pas
-  poser une règle qui le rangerait à la place de l'utilisateur.
+  poser une règle qui le rangerait à la place de l'utilisateur ;
+- **« une fois lu » (version 21) ne change ni ce qui part ni à qui.** Un filtre réglé ainsi décide
+  à l'arrivée et ne range qu'une fois la copie marquée `\Seen` — par mailcore, Thunderbird ou le
+  fournisseur. Le drapeau est relu dans le store, qui le tient déjà ; la marque posée dans
+  mailcore part chez le fournisseur **avant** le déplacement, comme pour tout geste, pour que le
+  message n'arrive pas non lu dans son dossier. Ce qu'un filtre retient en attendant
+  (`filter_waits`) ne contient que des numéros.
 
 ## Test de non-régression obligatoire
 

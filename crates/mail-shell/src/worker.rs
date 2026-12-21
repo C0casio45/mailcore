@@ -1816,6 +1816,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
                 "name": form.name,
                 "enabled": form.enabled,
                 "match_all": form.match_all,
+                "after_read": form.after_read,
                 "conditions": form.conditions,
                 "target": form.target,
             }),

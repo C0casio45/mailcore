@@ -160,6 +160,7 @@ fn filter(store: &Store, world: &World, name: &str, condition: Condition) -> Res
                 match_all: true,
                 conditions: vec![condition],
                 target: world.target,
+                after_read: None,
             },
             1,
         )

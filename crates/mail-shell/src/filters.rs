@@ -62,6 +62,8 @@ pub struct Form {
     pub enabled: bool,
     /// Toutes les conditions, ou l'une d'elles.
     pub match_all: bool,
+    /// Ranger seulement une fois le message lu.
+    pub after_read: bool,
     /// Les conditions, telles que tapées.
     pub conditions: Vec<dto::FilterCondition>,
     /// Le dossier cible.
@@ -78,6 +80,7 @@ impl Form {
             name: String::new(),
             enabled: true,
             match_all: true,
+            after_read: false,
             conditions: vec![dto::FilterCondition {
                 field: Field::From,
                 operator: Operator::Is,
@@ -96,6 +99,7 @@ impl Form {
             name: filter.name.clone(),
             enabled: filter.enabled,
             match_all: filter.match_all,
+            after_read: filter.after_read,
             conditions: filter.conditions.clone(),
             target: filter.target,
         }
@@ -115,6 +119,8 @@ pub struct Preview {
     pub refused: u64,
     /// La phrase du dernier refus.
     pub last_refusal: Option<String>,
+    /// Ceux qui attendraient d'être lus — un filtre « une fois lu ».
+    pub waiting: u64,
 }
 
 /// Une application en cours chez le démon : un job, suivi par son numéro.
@@ -361,6 +367,9 @@ impl Page {
                 if !filter.enabled {
                     ui.weak("(inactif)");
                 }
+                if filter.after_read {
+                    ui.weak("(une fois lu)");
+                }
             });
             ui.label(summary(filter, targets));
             let counted = match filter.moved {
@@ -369,6 +378,15 @@ impl Page {
                 n => format!("{n} messages rangés."),
             };
             ui.weak(counted);
+            match filter.waiting_for_read {
+                0 => {}
+                1 => {
+                    ui.weak("1 message attend d'être lu pour partir.");
+                }
+                n => {
+                    ui.weak(format!("{n} messages attendent d'être lus pour partir."));
+                }
+            }
             if filter.target.is_none() {
                 ui.colored_label(
                     crate::theme::warn(ui.ctx()),
@@ -469,7 +487,7 @@ impl Page {
             return;
         };
         let target = target_name(filter.target, targets);
-        if preview.staged == 0 {
+        if preview.staged == 0 && preview.waiting == 0 {
             let said = if preview.matched == 0 {
                 "Aucun message de la boîte de réception ne correspond.".to_owned()
             } else {
@@ -495,6 +513,12 @@ impl Page {
             "{} message(s) de la boîte de réception partiraient vers « {target} ».",
             preview.staged
         );
+        if preview.waiting > 0 {
+            said.push_str(&format!(
+                " {} autre(s), pas encore lu(s), y partiraient une fois lu(s).",
+                preview.waiting
+            ));
+        }
         if preview.refused > 0 {
             said.push_str(&format!(
                 " {} autre(s) correspondent mais ne peuvent pas l'être.",
@@ -543,6 +567,16 @@ impl Page {
                 ui.end_row();
                 ui.label("");
                 ui.checkbox(&mut form.enabled, "Actif");
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(
+                    &mut form.after_read,
+                    "Seulement une fois lu — ici, dans Thunderbird ou chez le fournisseur",
+                )
+                .on_hover_text(
+                    "Le message reste dans la boîte de réception jusqu'à ce qu'il soit lu ; \
+                     il est rangé à la synchronisation qui suit.",
+                );
                 ui.end_row();
                 ui.label("Si");
                 ui.horizontal(|ui| {
@@ -769,13 +803,14 @@ impl Page {
                 staged: applied.staged,
                 refused: applied.refused,
                 last_refusal: applied.last_refusal.clone(),
+                waiting: applied.waiting,
             });
             return;
         }
         self.preview = None;
         // La phrase du job dit si la poussée a eu lieu : elle est composée après la décision,
         // par celui qui l'a prise.
-        self.message = Some(match (applied.staged, said) {
+        self.message = Some(match (applied.staged + applied.waiting, said) {
             (0, _) => "Rien n'a été mis en file : la boîte de réception a changé depuis le \
                        comptage."
                 .to_owned(),
@@ -958,6 +993,7 @@ mod tests {
                     staged: 3,
                     refused: 1,
                     last_refusal: Some("déjà en cours".to_owned()),
+                    waiting: 0,
                 }),
                 ..listed(vec![a_filter()])
             },
@@ -968,6 +1004,7 @@ mod tests {
                     staged: 0,
                     refused: 2,
                     last_refusal: None,
+                    waiting: 0,
                 }),
                 message: Some("un refus".to_owned()),
                 failed: true,
@@ -1072,6 +1109,7 @@ mod tests {
             staged: 3,
             refused: 1,
             last_refusal: None,
+            waiting: 0,
         }
     }
 

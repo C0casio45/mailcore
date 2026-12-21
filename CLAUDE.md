@@ -434,7 +434,13 @@ défaire :
   ligne : lire les destinataires de toute une boîte se compte en secondes, et servi sous le verrou
   de la boîte, ce temps-là était pris à tous les clients. Le bilan revient dans `Job::filter`, et
   une phrase sur ce qui a été fait se décide sur les **nombres**, pas sur l'état du job — une
-  annulation pendant la poussée a déjà mis en file.
+  annulation pendant la poussée a déjà mis en file ;
+- **un filtre peut ne ranger qu'une fois le message lu** — depuis le 2026-12-21 (`SCHEMA_V21`,
+  `filters.after_read`, `filter_waits`). La décision se prend **à l'arrivée** et attend ; elle ne
+  s'agit que dans la synchronisation, jamais à l'ouverture d'un message, et tout cas douteux
+  laisse le message dans la boîte de réception. Un `filters.save` sans le réglage **garde** celui
+  du filtre : un client d'avant ne doit pas faire ranger le courrier avant qu'on l'ait lu. Et
+  toujours **pas de suppression** : l'utilisateur l'a écartée, même après lecture.
 
 Et une leçon de test : **un message « renuméroté » se fabrique avec les mêmes octets.** Le premier
 test de la renumérotation construisait le message avec un `Message-ID` qui portait son UID : le

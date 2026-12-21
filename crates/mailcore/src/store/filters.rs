@@ -24,7 +24,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::{AccountId, BlobHash, FolderId, FolderKind, MessageId};
+use crate::model::{AccountId, BlobHash, FolderId, FolderKind, MessageFlags, MessageId};
 use crate::store::Store;
 
 /// L'identifiant d'un filtre. `AUTOINCREMENT` : un numéro ne désigne qu'un filtre, pour toujours,
@@ -97,6 +97,9 @@ pub struct Filter {
     pub refused: u64,
     /// La phrase du dernier de ces refus.
     pub last_refusal: Option<String>,
+    /// Vrai : le filtre décide à l'arrivée et ne range **qu'une fois le message lu** — ici, dans
+    /// Thunderbird ou chez le fournisseur, le drapeau `\Seen` de la copie de la boîte de réception.
+    pub after_read: bool,
 }
 
 /// Ce qu'un client écrit : un filtre sans identifiant ni compteurs.
@@ -114,6 +117,10 @@ pub struct FilterSpec {
     pub conditions: Vec<Condition>,
     /// Le dossier cible.
     pub target: FolderId,
+    /// Ranger seulement une fois lu. `None` : un filtre neuf range à l'arrivée, un filtre
+    /// remplacé **garde** son réglage — un client qui ne connaît pas ce champ ne doit pas faire
+    /// d'un filtre « une fois lu » un filtre qui range le courrier avant qu'on l'ait vu.
+    pub after_read: Option<bool>,
 }
 
 /// Le plus de conditions qu'un filtre peut porter : au-delà, ce n'est plus une règle qu'on relit.
@@ -156,6 +163,23 @@ pub struct Candidate {
     pub subject: String,
     /// Le blob, pour les destinataires.
     pub blob: BlobHash,
+    /// La copie porte `\Seen` chez le serveur — ou marquée lue ici, en attente de poussée.
+    pub seen: bool,
+}
+
+/// Une décision prise à l'arrivée par un filtre « une fois lu », qui attend la lecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    /// Le message.
+    pub message: MessageId,
+    /// Le filtre qui l'a pris.
+    pub filter: FilterId,
+    /// Sa copie dans la boîte de réception. `None` : elle n'y est plus — rangée à la main, ou
+    /// ailleurs —, et il n'y a plus rien à attendre.
+    pub copy: Option<Candidate>,
+    /// Un déplacement est déjà demandé pour cette copie : un geste, ou cette attente déjà mise en
+    /// file. Dans les deux cas, l'attente est finie.
+    pub promised: bool,
 }
 
 /// Ce qu'une passe retient pour un filtre.
@@ -172,7 +196,7 @@ pub struct FilterOutcome {
 }
 
 const COLUMNS: &str = "id, account_id, name, position, enabled, match_all, conditions, target_id,
-                       created_at, updated_at, moved, refused, last_refusal";
+                       created_at, updated_at, moved, refused, last_refusal, after_read";
 
 fn refused(reason: &str) -> Error {
     Error::FilterRefused {
@@ -197,9 +221,25 @@ fn read_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Filter, String)> {
             moved: row.get::<_, i64>(10)?.try_into().unwrap_or(0),
             refused: row.get::<_, i64>(11)?.try_into().unwrap_or(0),
             last_refusal: row.get(12)?,
+            after_read: row.get(13)?,
         },
         conditions,
     ))
+}
+
+/// Une copie candidate : les sept premières colonnes de [`Store::filter_candidates`] et de
+/// [`Store::filter_waits`], dans le même ordre.
+fn read_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    let blob: Vec<u8> = row.get(5)?;
+    Ok(Candidate {
+        uid: row.get(0)?,
+        message: MessageId(row.get(1)?),
+        from_addr: row.get(2)?,
+        from_name: row.get(3)?,
+        subject: row.get(4)?,
+        blob: crate::store::read::blob_hash(&blob),
+        seen: row.get(6)?,
+    })
 }
 
 /// Les conditions rangées. Une colonne illisible est une ligne corrompue, pas une règle vide :
@@ -286,6 +326,7 @@ fn validated(spec: &FilterSpec) -> Result<FilterSpec> {
         match_all: spec.match_all,
         conditions,
         target: spec.target,
+        after_read: spec.after_read,
     })
 }
 
@@ -379,7 +420,8 @@ impl Store {
                 tx.execute(
                     "UPDATE filters SET name = ?2, enabled = ?3, match_all = ?4, conditions = ?5,
                                         target_id = ?6, updated_at = ?7, refused = 0,
-                                        last_refusal = NULL
+                                        last_refusal = NULL,
+                                        after_read = coalesce(?8, after_read)
                       WHERE id = ?1",
                     params![
                         id.0,
@@ -388,7 +430,8 @@ impl Store {
                         spec.match_all,
                         conditions,
                         spec.target.0,
-                        now
+                        now,
+                        spec.after_read
                     ],
                 )?;
                 id
@@ -396,8 +439,9 @@ impl Store {
             None => {
                 tx.execute(
                     "INSERT INTO filters (account_id, name, position, enabled, match_all,
-                                          conditions, target_id, created_at, updated_at)
-                     SELECT ?1, ?2, coalesce(max(position) + 1, 0), ?3, ?4, ?5, ?6, ?7, ?7
+                                          conditions, target_id, created_at, updated_at,
+                                          after_read)
+                     SELECT ?1, ?2, coalesce(max(position) + 1, 0), ?3, ?4, ?5, ?6, ?7, ?7, ?8
                        FROM filters WHERE account_id = ?1",
                     params![
                         spec.account.0,
@@ -406,7 +450,8 @@ impl Store {
                         spec.match_all,
                         conditions,
                         spec.target.0,
-                        now
+                        now,
+                        spec.after_read.unwrap_or(false)
                     ],
                 )?;
                 FilterId(tx.last_insert_rowid())
@@ -575,7 +620,8 @@ impl Store {
         unexamined: bool,
     ) -> Result<Vec<Candidate>> {
         let mut statement = self.connection().prepare_cached(
-            "SELECT u.uid, m.id, m.from_addr, m.from_name, m.subject, m.blob_hash
+            "SELECT u.uid, m.id, m.from_addr, m.from_name, m.subject, m.blob_hash,
+                    (u.flags & ?6) <> 0
                FROM remote_uids u JOIN messages m ON m.id = u.message_id
               WHERE u.folder_id = ?1 AND u.uid > ?2 AND u.uid <= ?3
                 AND (?5 = 0 OR m.filtered = 0)
@@ -593,27 +639,149 @@ impl Store {
                     after,
                     upto,
                     i64::try_from(limit).unwrap_or(i64::MAX),
-                    unexamined
+                    unexamined,
+                    MessageFlags::SEEN.bits()
                 ],
-                |row| {
-                    let blob: Vec<u8> = row.get(5)?;
-                    Ok(Candidate {
-                        uid: row.get(0)?,
-                        message: MessageId(row.get(1)?),
-                        from_addr: row.get(2)?,
-                        from_name: row.get(3)?,
-                        subject: row.get(4)?,
-                        blob: crate::store::read::blob_hash(&blob),
-                    })
-                },
+                read_candidate,
             )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
+    /// Vrai si une boîte de réception a des décisions qui attendent la lecture. La question la
+    /// moins chère d'abord : la passe de chaque synchronisation la pose, et presque toujours la
+    /// réponse est non.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn has_filter_waits(&self, inbox: FolderId) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM filter_waits WHERE folder_id = ?1)",
+            params![inbox.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Les décisions qui attendent la lecture dans une boîte de réception, avec ce qu'il faut
+    /// pour trancher : la copie — absente si elle a quitté la boîte —, son drapeau `\Seen`, et
+    /// si un déplacement est déjà demandé pour elle.
+    ///
+    /// Une boîte de réception ne garde qu'une copie d'un message ; s'il en avait deux, la plus
+    /// ancienne est prise, et elle est tenue pour lue si l'une l'est.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn filter_waits(&self, inbox: FolderId) -> Result<Vec<Wait>> {
+        let mut statement = self.connection().prepare_cached(
+            "SELECT min(u.uid), m.id, m.from_addr, m.from_name, m.subject, m.blob_hash,
+                    max((u.flags & ?2) <> 0),
+                    w.filter_id,
+                    EXISTS (SELECT 1 FROM moves mv
+                             WHERE mv.folder_id = w.folder_id
+                               AND mv.message_id = w.message_id),
+                    w.message_id
+               FROM filter_waits w
+               JOIN messages m ON m.id = w.message_id
+               LEFT JOIN remote_uids u ON u.folder_id = w.folder_id
+                                      AND u.message_id = w.message_id
+              WHERE w.folder_id = ?1
+              GROUP BY w.message_id
+              ORDER BY w.message_id",
+        )?;
+        let rows = statement
+            .query_map(params![inbox.0, MessageFlags::SEEN.bits()], |row| {
+                let uid: Option<u32> = row.get(0)?;
+                Ok(Wait {
+                    message: MessageId(row.get(9)?),
+                    filter: FilterId(row.get(7)?),
+                    copy: match uid {
+                        Some(_) => Some(read_candidate(row)?),
+                        None => None,
+                    },
+                    promised: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Clôt les attentes tranchées d'une boîte de réception, en une transaction : les lignes sont
+    /// retirées et chaque filtre compte ce qu'il a mis en file.
+    ///
+    /// Appelée **après** la mise en file : une coupure entre les deux laisse l'attente, que la
+    /// passe suivante retire — le message est alors promis à son déplacement.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn finish_waits(
+        &self,
+        inbox: FolderId,
+        settled: &[MessageId],
+        outcomes: &[FilterOutcome],
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            TransactionBehavior::Immediate,
+        )?;
+        {
+            let mut forget = tx.prepare_cached(
+                "DELETE FROM filter_waits WHERE folder_id = ?1 AND message_id = ?2",
+            )?;
+            for message in settled {
+                forget.execute(params![inbox.0, message.0])?;
+            }
+        }
+        record(&tx, outcomes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Range des décisions qui attendent la lecture, hors d'une passe : l'application à la main
+    /// d'un filtre « une fois lu ». Une décision déjà rangée pour la même copie est remplacée — le
+    /// dernier geste gagne.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn wait_for_read(
+        &self,
+        inbox: FolderId,
+        waits: &[(MessageId, FilterId)],
+        now: i64,
+    ) -> Result<()> {
+        if waits.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            TransactionBehavior::Immediate,
+        )?;
+        insert_waits(&tx, inbox, waits, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Les décisions en attente de lecture, par filtre : ce que l'écran affiche.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn waiting_for_read(&self, id: FilterId) -> Result<u64> {
+        let count: i64 = self.connection().query_row(
+            "SELECT count(*) FROM filter_waits WHERE filter_id = ?1",
+            params![id.0],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     /// Clôt la passe d'une boîte de réception, en une transaction : les messages examinés sont
-    /// marqués, le repère avance à `upto` sous `validity`, et chaque filtre compte ce qu'il a mis
-    /// en file et ce qui a été refusé.
+    /// marqués, les décisions des filtres « une fois lu » sont rangées dans `filter_waits`, le
+    /// repère avance à `upto` sous `validity`, et chaque filtre compte ce qu'il a mis en file et
+    /// ce qui a été refusé.
     ///
     /// Appelée **après** la mise en file des déplacements : une coupure entre les deux fait
     /// réexaminer, et une demande répétée remplace la ligne `pending` sans doublon. L'ordre
@@ -622,13 +790,16 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::Sqlite`].
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_filtering(
         &self,
         inbox: FolderId,
         examined: &[MessageId],
+        waits: &[(MessageId, FilterId)],
         upto: u32,
         validity: u32,
         outcomes: &[FilterOutcome],
+        now: i64,
     ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             self.connection(),
@@ -640,6 +811,10 @@ impl Store {
                 mark.execute(params![message.0])?;
             }
         }
+        // Dans la **même** transaction que le marquage : un message marqué examiné sans son
+        // attente ne serait jamais rangé, une attente sans marquage serait reprise et réécrite —
+        // sans dommage, la clé est la copie.
+        insert_waits(&tx, inbox, waits, now)?;
         tx.execute(
             "UPDATE folders SET filter_mark = ?2, filter_validity = ?3 WHERE id = ?1",
             params![inbox.0, upto, validity],
@@ -663,6 +838,24 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn insert_waits(
+    tx: &rusqlite::Connection,
+    inbox: FolderId,
+    waits: &[(MessageId, FilterId)],
+    now: i64,
+) -> Result<()> {
+    let mut wait = tx.prepare_cached(
+        "INSERT INTO filter_waits (folder_id, message_id, filter_id, since)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (folder_id, message_id) DO UPDATE
+            SET filter_id = excluded.filter_id, since = excluded.since",
+    )?;
+    for (message, filter) in waits {
+        wait.execute(params![inbox.0, message.0, filter.0, now])?;
+    }
+    Ok(())
 }
 
 fn record(tx: &rusqlite::Connection, outcomes: &[FilterOutcome]) -> Result<()> {

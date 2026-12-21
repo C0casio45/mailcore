@@ -1147,14 +1147,23 @@ pub struct Filter {
     /// La phrase du dernier de ces refus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_last_refusal: Option<String>,
+    /// Vrai : le filtre ne range un message **qu'une fois lu**. Absent chez un démon d'avant la
+    /// version 21 : faux, ce qu'il faisait.
+    #[serde(default)]
+    pub after_read: bool,
+    /// Les messages que ce filtre a pris et qui attendent d'être lus pour partir.
+    #[serde(default)]
+    pub waiting_for_read: u64,
 }
 
 impl Filter {
-    /// Le filtre du store, et les refus du serveur que `Store::filter_refusals` a relus.
+    /// Le filtre du store, les refus du serveur que `Store::filter_refusals` a relus, et ce qui
+    /// attend la lecture (`Store::waiting_for_read`).
     #[must_use]
     pub fn new(
         it: &mailcore::store::filters::Filter,
         server: &[(mailcore::MessageId, Option<String>)],
+        waiting_for_read: u64,
     ) -> Self {
         Self {
             id: it.id.0,
@@ -1170,6 +1179,8 @@ impl Filter {
             last_refusal: it.last_refusal.clone(),
             server_refused: u64::try_from(server.len()).unwrap_or(u64::MAX),
             server_last_refusal: server.iter().rev().find_map(|(_, reason)| reason.clone()),
+            after_read: it.after_read,
+            waiting_for_read,
         }
     }
 }
@@ -1187,4 +1198,7 @@ pub struct FilterApplied {
     /// La phrase du dernier refus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+    /// Pour un filtre « une fois lu » : ceux qui ne sont pas lus, et qui attendent de l'être.
+    #[serde(default)]
+    pub waiting: u64,
 }

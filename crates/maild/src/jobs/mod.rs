@@ -1068,6 +1068,7 @@ fn count_draft(
         staged: counted.staged,
         refused: u64::try_from(counted.refused.len()).unwrap_or(u64::MAX),
         last_refusal: counted.refused.last().map(|it| it.1.clone()),
+        waiting: counted.waiting,
     };
     if progress.is_cancelled() {
         return Ok(("comptage annulé".to_owned(), numbers));
@@ -1075,11 +1076,23 @@ fn count_draft(
     Ok((
         format!(
             "{} message(s) de la boîte de réception correspondraient, {} partiraient si le \
-             filtre leur était appliqué",
-            numbers.matched, numbers.staged
+             filtre leur était appliqué{}",
+            numbers.matched,
+            numbers.staged,
+            waiting_clause(numbers.waiting, true)
         ),
         numbers,
     ))
+}
+
+/// Ce qu'un filtre « une fois lu » laisse attendre, dit à la suite d'un bilan. Vide quand rien
+/// n'attend : un filtre qui range à l'arrivée n'a pas à en parler.
+fn waiting_clause(waiting: u64, conditional: bool) -> String {
+    match (waiting, conditional) {
+        (0, _) => String::new(),
+        (n, true) => format!(", {n} attendraient d'être lus"),
+        (n, false) => format!(", {n} attendent d'être lus"),
+    }
 }
 
 /// Un refus du store est une phrase pour l'utilisateur, rendue telle quelle ; tout autre échec
@@ -1116,6 +1129,7 @@ fn apply_filter(
         staged: applied.staged,
         refused: u64::try_from(applied.refused.len()).unwrap_or(u64::MAX),
         last_refusal: applied.refused.last().map(|it| it.1.clone()),
+        waiting: applied.waiting,
     };
     // Annulé : rien n'est poussé. La phrase se compose sur ce qui a été **écrit**, pas sur le
     // drapeau — une annulation arrivée après la mise en file laisse des messages hors de la liste.
@@ -1134,13 +1148,19 @@ fn apply_filter(
     if dry_run {
         return Ok((
             format!(
-                "{} message(s) de la boîte de réception correspondent, {} partiraient",
-                numbers.matched, numbers.staged
+                "{} message(s) de la boîte de réception correspondent, {} partiraient{}",
+                numbers.matched,
+                numbers.staged,
+                waiting_clause(numbers.waiting, true)
             ),
             numbers,
         ));
     }
-    let mut said = format!("{} message(s) mis en file par le filtre", numbers.staged);
+    let mut said = format!(
+        "{} message(s) mis en file par le filtre{}",
+        numbers.staged,
+        waiting_clause(numbers.waiting, false)
+    );
     // **Poussé dans le même job**, comme le second passage d'une synchronisation : sans lui, les
     // messages quittaient la liste et attendaient la prochaine arrivée pour partir chez le
     // serveur. Les jobs sont sériels, donc aucune autre synchronisation ne tourne en même temps.
@@ -1350,6 +1370,7 @@ mod tests {
                 value: "valeur-secrete@exemple.fr".to_owned(),
             }],
             target: mailcore::FolderId(9),
+            after_read: None,
         });
         let shown = format!("{draft:?}");
         assert!(shown.contains("conditions: 1"), "{shown}");

@@ -41,6 +41,10 @@ pub struct FilterStats {
     pub staged: u64,
     /// Les messages qu'un filtre voulait déplacer et que la mise en file a refusés.
     pub refused: u64,
+    /// Les arrivées prises par un filtre « une fois lu » et pas encore lues : elles attendent.
+    pub waiting: u64,
+    /// Les attentes closes : rangées à la lecture, ou abandonnées parce que douteuses.
+    pub settled: u64,
     /// Les comptes où quelque chose a été mis en file : leur synchronisation doit repasser pour
     /// pousser.
     pub accounts: Vec<AccountId>,
@@ -55,10 +59,16 @@ pub struct Applied {
     pub staged: u64,
     /// Ceux qui sont refusés, avec la phrase.
     pub refused: Vec<(MessageId, String)>,
+    /// Pour un filtre « une fois lu » : ceux qui ne sont pas encore lus, et qui attendent — ou
+    /// attendraient, à blanc — de l'être pour partir.
+    pub waiting: u64,
 }
 
 /// Les destinataires d'un message, déjà repliés : `(adresse, nom)`.
 type Recipients = Vec<(String, String)>;
+
+/// Un message qui correspond, et s'il est lu.
+type Matched = (MessageId, bool);
 
 /// Examine ce qui est arrivé dans les boîtes de réception d'un compte, ou de tous, et met en file
 /// les déplacements que les filtres demandent.
@@ -90,6 +100,9 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
             stats.started += 1;
             continue;
         }
+        // **Ce qui a été lu depuis la dernière passe**, avant les arrivées : une passe sans
+        // arrivée doit quand même ranger un message qu'on vient de lire.
+        settle_waits(store, inbox.folder, inbox.account, now, &mut stats)?;
         // Une boîte renumérotée : tout redevient candidat, et le drapeau écarte ce qui avait été
         // examiné. Seules les vraies arrivées passent.
         let after = if inbox.mark_validity == Some(validity) {
@@ -116,6 +129,7 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
 
         let mut examined: Vec<MessageId> = Vec::new();
         let mut wanted: BTreeMap<FilterId, Vec<MessageId>> = BTreeMap::new();
+        let mut waits: Vec<(MessageId, FilterId)> = Vec::new();
         let mut cursor = after;
         loop {
             let batch = store.filter_candidates(inbox.folder, cursor, upto, BATCH, true)?;
@@ -137,7 +151,14 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
                     .iter()
                     .find(|it| matches(it, candidate, recipients.as_deref()))
                 {
-                    wanted.entry(filter.id).or_default().push(candidate.message);
+                    // Le premier qui correspond gagne, qu'il range tout de suite ou à la lecture :
+                    // un message non lu pris par un filtre « une fois lu » n'est pas offert au
+                    // suivant.
+                    if filter.after_read && !candidate.seen {
+                        waits.push((candidate.message, filter.id));
+                    } else {
+                        wanted.entry(filter.id).or_default().push(candidate.message);
+                    }
                 }
             }
             if batch.len() < BATCH {
@@ -164,18 +185,109 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
             stats.accounts.push(inbox.account);
         }
         stats.examined += u64::try_from(examined.len()).unwrap_or(u64::MAX);
-        store.finish_filtering(inbox.folder, &examined, upto, validity, &outcomes)?;
+        stats.waiting += u64::try_from(waits.len()).unwrap_or(u64::MAX);
+        store.finish_filtering(
+            inbox.folder,
+            &examined,
+            &waits,
+            upto,
+            validity,
+            &outcomes,
+            now,
+        )?;
     }
-    if stats.examined > 0 || stats.started > 0 {
+    if stats.examined > 0 || stats.started > 0 || stats.settled > 0 {
         tracing::info!(
             examines = stats.examined,
             mis_en_file = stats.staged,
             refus = stats.refused,
+            en_attente_de_lecture = stats.waiting,
+            attentes_closes = stats.settled,
             boites_neuves = stats.started,
             "filtres appliqués"
         );
     }
     Ok(stats)
+}
+
+/// Tranche les décisions « une fois lu » d'une boîte de réception : ce qui a été lu part, ce qui
+/// ne l'est pas attend encore, et **tout ce qui est douteux reste où il est** — la copie a quitté
+/// la boîte, un geste a déjà demandé un déplacement, le filtre a été supprimé, mis en pause,
+/// repassé « à l'arrivée », a perdu sa cible ou ne correspond plus après une modification.
+///
+/// Le filtre est relu à chaque passe, jamais mémorisé avec l'attente : c'est la règle telle
+/// qu'elle est **au moment de ranger** qui décide.
+fn settle_waits(
+    store: &Store,
+    inbox: crate::model::FolderId,
+    account: AccountId,
+    now: i64,
+    stats: &mut FilterStats,
+) -> Result<()> {
+    if !store.has_filter_waits(inbox)? {
+        return Ok(());
+    }
+    let filters: BTreeMap<FilterId, Filter> = store
+        .filters(Some(account))?
+        .into_iter()
+        .map(|it| (it.id, it))
+        .collect();
+    let mut settled: Vec<MessageId> = Vec::new();
+    let mut due: BTreeMap<FilterId, Vec<MessageId>> = BTreeMap::new();
+    for wait in store.filter_waits(inbox)? {
+        let Some(copy) = wait.copy.as_ref() else {
+            settled.push(wait.message);
+            continue;
+        };
+        let filter = filters
+            .get(&wait.filter)
+            .filter(|it| it.enabled && it.after_read && it.target.is_some());
+        let Some(filter) = filter else {
+            settled.push(wait.message);
+            continue;
+        };
+        if wait.promised {
+            settled.push(wait.message);
+            continue;
+        }
+        if !copy.seen {
+            continue;
+        }
+        let needs_recipients = filter
+            .conditions
+            .iter()
+            .any(|c| c.field == Field::Recipients);
+        let recipients = if needs_recipients {
+            recipients_of(store, copy)
+        } else {
+            None
+        };
+        if matches(filter, copy, recipients.as_deref()) {
+            due.entry(filter.id).or_default().push(wait.message);
+        }
+        settled.push(wait.message);
+    }
+
+    let mut outcomes = Vec::with_capacity(due.len());
+    for (id, messages) in &due {
+        let Some(filter) = filters.get(id) else {
+            continue;
+        };
+        let outcome = stage(store, filter, inbox, messages, now, false)?;
+        stats.staged += outcome.staged;
+        stats.refused += u64::try_from(outcome.refused.len()).unwrap_or(u64::MAX);
+        outcomes.push(FilterOutcome {
+            filter: *id,
+            moved: outcome.staged,
+            refused: u64::try_from(outcome.refused.len()).unwrap_or(u64::MAX),
+            last_refusal: outcome.refused.last().map(|it| it.1.clone()),
+        });
+    }
+    if outcomes.iter().any(|it| it.moved > 0) && !stats.accounts.contains(&account) {
+        stats.accounts.push(account);
+    }
+    stats.settled += u64::try_from(settled.len()).unwrap_or(u64::MAX);
+    store.finish_waits(inbox, &settled, &outcomes)
 }
 
 /// Applique un filtre à **toute** la boîte de réception de son compte, examinée ou non — le geste
@@ -212,8 +324,13 @@ pub fn apply_now(
     let Some((inbox, matched)) = matching(store, &filter, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(store, &filter, inbox, &matched, now, dry_run)?;
+    let (now_due, unread) = split_by_reading(&filter, &matched);
+    let outcome = stage(store, &filter, inbox, &now_due, now, dry_run)?;
     if !dry_run {
+        // Un filtre « une fois lu » appliqué à l'existant se comporte comme si tout venait
+        // d'arriver : ce qui est lu part, ce qui ne l'est pas attend sa lecture.
+        let waits: Vec<(MessageId, FilterId)> = unread.iter().map(|it| (*it, id)).collect();
+        store.wait_for_read(inbox, &waits, now)?;
         store.record_filter_outcomes(&[FilterOutcome {
             filter: id,
             moved: outcome.staged,
@@ -224,13 +341,30 @@ pub fn apply_now(
             correspondent = matched.len(),
             mis_en_file = outcome.staged,
             refus = outcome.refused.len(),
+            en_attente_de_lecture = unread.len(),
             "filtre appliqué à la main"
         );
     }
     Ok(Applied {
         matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
+        waiting: u64::try_from(unread.len()).unwrap_or(u64::MAX),
         ..outcome
     })
+}
+
+/// Ce qui part tout de suite, et ce qui attend la lecture. Un filtre qui range à l'arrivée prend
+/// tout, lu ou non.
+fn split_by_reading(filter: &Filter, matched: &[Matched]) -> (Vec<MessageId>, Vec<MessageId>) {
+    let mut due = Vec::with_capacity(matched.len());
+    let mut unread = Vec::new();
+    for (message, seen) in matched {
+        if filter.after_read && !seen {
+            unread.push(*message);
+        } else {
+            due.push(*message);
+        }
+    }
+    (due, unread)
 }
 
 /// Compte ce qu'un filtre **pas encore écrit** prendrait dans la boîte de réception de son compte,
@@ -267,25 +401,28 @@ pub fn count_draft(
         moved: 0,
         refused: 0,
         last_refusal: None,
+        after_read: spec.after_read.unwrap_or(false),
     };
     let Some((inbox, matched)) = matching(store, &draft, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(store, &draft, inbox, &matched, now, true)?;
+    let (now_due, unread) = split_by_reading(&draft, &matched);
+    let outcome = stage(store, &draft, inbox, &now_due, now, true)?;
     Ok(Applied {
         matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
+        waiting: u64::try_from(unread.len()).unwrap_or(u64::MAX),
         ..outcome
     })
 }
 
 /// Les messages de la boîte de réception du compte de `filter` qui lui correspondent, examinés ou
-/// non. `None` : la passe a été annulée, la boîte est vide, ou rien ne correspond — il n'y a rien
-/// à mettre en file.
+/// non, chacun avec son drapeau « lu ». `None` : la passe a été annulée, la boîte est vide, ou
+/// rien ne correspond — il n'y a rien à mettre en file.
 fn matching(
     store: &Store,
     filter: &Filter,
     progress: &crate::Progress,
-) -> Result<Option<(crate::model::FolderId, Vec<MessageId>)>> {
+) -> Result<Option<(crate::model::FolderId, Vec<Matched>)>> {
     let inboxes = store.inboxes_to_filter(Some(filter.account))?;
     let [inbox] = inboxes.as_slice() else {
         return Err(Error::FilterRefused {
@@ -301,7 +438,7 @@ fn matching(
         .any(|c| c.field == Field::Recipients);
     progress.set_total(store.copies_in(inbox.folder)?);
 
-    let mut matched: Vec<MessageId> = Vec::new();
+    let mut matched: Vec<Matched> = Vec::new();
     let mut cursor = 0;
     loop {
         if progress.is_cancelled() {
@@ -320,7 +457,7 @@ fn matching(
                 None
             };
             if matches(filter, candidate, recipients.as_deref()) {
-                matched.push(candidate.message);
+                matched.push((candidate.message, candidate.seen));
             }
         }
         if batch.len() < BATCH {
@@ -347,6 +484,9 @@ fn stage(
     let Some(target) = filter.target else {
         return Ok(Applied::default());
     };
+    if messages.is_empty() {
+        return Ok(Applied::default());
+    }
     let request = MoveRequest {
         account: filter.account,
         from: Some(inbox),
@@ -363,11 +503,13 @@ fn stage(
                 .into_iter()
                 .map(|it| (it.message, it.reason))
                 .collect(),
+            waiting: 0,
         }),
         Err(Error::MoveRefused { reason }) => Ok(Applied {
             matched: 0,
             staged: 0,
             refused: messages.iter().map(|it| (*it, reason.clone())).collect(),
+            waiting: 0,
         }),
         Err(other) => Err(other),
     }
@@ -500,6 +642,7 @@ mod tests {
             from_name: name.map(str::to_owned),
             subject: subject.to_owned(),
             blob: BlobHash::from_bytes([0; 32]),
+            seen: false,
         }
     }
 
@@ -525,6 +668,7 @@ mod tests {
             moved: 0,
             refused: 0,
             last_refusal: None,
+            after_read: false,
         }
     }
 

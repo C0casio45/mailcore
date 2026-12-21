@@ -127,6 +127,7 @@ fn a_filter_pass_logs_numbers_and_no_value_folder_or_subject() {
                     })
                     .collect(),
                 target: folder(&store, "Dossier-Secret"),
+                after_read: None,
             },
             1_000,
         )
@@ -154,6 +155,7 @@ fn a_filter_pass_logs_numbers_and_no_value_folder_or_subject() {
                 match_all: true,
                 conditions: by_hand.conditions,
                 target: folder(&store, "Dossier-Secret"),
+                after_read: None,
             },
             1_000,
         )
@@ -169,6 +171,7 @@ fn a_filter_pass_logs_numbers_and_no_value_folder_or_subject() {
             match_all: true,
             conditions: draft.conditions,
             target: folder(&store, "Dossier-Secret"),
+            after_read: None,
         },
         1_000,
         &mailcore::Progress::new(),

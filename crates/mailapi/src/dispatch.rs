@@ -481,6 +481,10 @@ pub struct FilterSaveParams {
     pub conditions: Vec<crate::dto::FilterCondition>,
     /// Le dossier cible, du même compte.
     pub target: i64,
+    /// Ranger seulement une fois le message lu. Absent : un filtre neuf range à l'arrivée, un
+    /// filtre remplacé garde son réglage — un client d'avant la version 21 ne le connaît pas.
+    #[serde(default)]
+    pub after_read: Option<bool>,
 }
 
 const fn yes() -> bool {
@@ -505,6 +509,10 @@ pub struct FilterCountParams {
     pub conditions: Vec<crate::dto::FilterCondition>,
     /// Le dossier cible, du même compte.
     pub target: i64,
+    /// Comme dans `filters.save`. Le comptage ne dépend pas de ce réglage : « Appliquer » est un
+    /// geste, qui range tout ce qui correspond, lu ou non.
+    #[serde(default)]
+    pub after_read: Option<bool>,
 }
 
 /// Paramètres de `filters.delete`.

@@ -140,6 +140,60 @@ Dans les deux cas **le message reste visible** dans la boîte de réception : `s
 pas une ligne `refused`. Un filtre cassé ne fait jamais disparaître le courrier qui arrive. Un
 dossier cible retiré du store rend le filtre inactif (`target_id` à `NULL`), avec sa raison.
 
+## Une fois lu — version 21, le 2026-12-21
+
+Demandé par l'utilisateur en triant une boîte : ranger automatiquement, **mais seulement une fois
+le message lu**. Un filtre porte donc un réglage (`filters.after_read`) : à l'arrivée, comme
+jusqu'ici, ou une fois lu. Décidé le même jour : **un filtre ne supprime toujours pas** —
+l'utilisateur a écarté la suppression automatique, même après lecture.
+
+**Décider à l'arrivée, agir à la lecture.** La passe d'arrivée est inchangée : elle examine,
+marque `messages.filtered` et avance le repère. Quand le filtre qui gagne est « une fois lu » et
+que la copie n'est pas lue, elle range une **attente** (`filter_waits`) au lieu de demander le
+déplacement, dans la même transaction que le marquage. Laisser le message non examiné pour le
+reprendre plus tard ferait d'un filtre écrit après coup un filtre qui range l'existant — ce que le
+test 1 interdit. Le premier qui correspond gagne toujours : un message non lu pris par un filtre
+« une fois lu » n'est pas offert au suivant.
+
+**« Lu », c'est le `\Seen` de la copie de la boîte de réception** (`remote_uids.flags`) : ouvert
+dans mailcore — la marque y est posée avant d'être poussée —, dans Thunderbird ou chez le
+fournisseur, que la synchronisation relit. La passe des attentes tourne au **début** de chaque
+passe de filtres, avant les arrivées, et sa première question est un `EXISTS` : presque toujours
+non. Elle ne tourne **que** dans la synchronisation, jamais à l'ouverture d'un message : un
+message qui disparaîtrait de la liste pendant qu'on le lit, et que « marquer non lu » ne pourrait
+plus retenir, serait pire qu'un délai. Le délai réel est donc celui de la **synchronisation
+suivante** du compte — une arrivée, une annonce d'`IDLE`, ou l'échéance périodique.
+
+**L'attente est désignée par le message**, jamais par l'UID (une renumérotation donne l'UID à un
+autre), avec trois cascades : boîte, message, filtre. **Tout ce qui est douteux laisse le message
+où il est**, et clôt l'attente :
+
+| Cas | Ce qui se passe |
+|---|---|
+| Lu | rangé, avec le `\Seen` poussé d'abord (`mailsync::moves::push_account`) : il n'arrive pas non lu dans son dossier |
+| Remarqué non lu avant la passe | attend encore |
+| Rangé ailleurs à la main, ou un geste déjà en file | attente close, rien demandé : le geste gagne |
+| Filtre supprimé, mis en pause, repassé « à l'arrivée », sans cible, ou qui ne correspond plus après une modification | attente close, le message reste dans la boîte de réception |
+| Déplacement refusé à la mise en file | attente close, le refus se lit sur le filtre ; pas de refus répété à chaque passage |
+
+Le filtre est **relu** à chaque passe, jamais mémorisé avec l'attente : c'est la règle telle
+qu'elle est au moment de ranger qui décide.
+
+**Un client d'avant la version 21** ne connaît pas le réglage : `filters.save` sans `after_read`
+**garde** celui du filtre remplacé, et un filtre neuf range à l'arrivée. Sans ça, la coquille
+d'hier ferait d'un filtre « une fois lu » un filtre qui range le courrier avant qu'on l'ait vu.
+
+**« Appliquer à la boîte de réception »** traite l'existant comme s'il venait d'arriver : ce qui
+est lu part, ce qui ne l'est pas attend sa lecture. Le comptage le dit (`waiting` dans le bilan),
+l'essai à blanc n'écrit aucune attente, et le brouillon de `filters.count` compte pareil.
+
+Tests (`crates/mailsync/tests/filtres.rs`, « une fois lu ») : une arrivée non lue attend puis part
+une fois lue chez le serveur ; lue dans mailcore, elle part avec `\Seen` poussé d'abord ; lue à
+l'arrivée, elle part tout de suite ; remarquée non lue, elle attend ; rangée à la main, elle n'est
+jamais reprise ; pause, suppression, retour « à l'arrivée » ou condition changée la laissent ; un
+client d'avant garde le réglage ; le premier filtre gagne ; l'application à la main sépare lu et non
+lu. Huit sabotages — dont la poussée de `\Seen` retirée — sont tous tombés sur au moins un test.
+
 ## Le journal
 
 Les valeurs d'un filtre sont des adresses et des noms ; le nom d'un dossier est tapé par

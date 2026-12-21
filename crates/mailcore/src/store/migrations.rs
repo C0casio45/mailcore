@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// La version de schéma que ce binaire sait lire et écrire.
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// Le schéma initial.
 ///
@@ -988,6 +988,32 @@ UPDATE messages SET filtered = 1;
 ALTER TABLE moves ADD COLUMN filter_id INTEGER REFERENCES filters(id) ON DELETE SET NULL;
 ";
 
+/// Version 21 : un filtre qui ne range **qu'une fois le message lu** (`docs/design-filtres.md`,
+/// « Une fois lu »).
+///
+/// - **`filters.after_read`** : à 0, le filtre range à l'arrivée, comme en version 20 ; à 1, il
+///   décide à l'arrivée et n'agit qu'à la lecture. Ajoutée à 0 : les filtres existants ne
+///   changent pas de comportement.
+/// - **`filter_waits`** : la décision prise à l'arrivée, qui attend la lecture. Une ligne par
+///   copie de boîte de réception, **désignée par son message**, jamais par son UID — une
+///   renumérotation donnerait l'UID à un autre message. Les trois cascades disent la même chose :
+///   la boîte, le message ou le filtre disparus, il n'y a plus rien à attendre, et le message
+///   reste où il est.
+///
+/// L'arrivée reste examinée une fois, et marquée (`messages.filtered`) : c'est la **décision** qui
+/// attend, pas l'examen. Sans ça, un filtre écrit après coup rangerait le courrier déjà là.
+const SCHEMA_V21: &str = r"
+ALTER TABLE filters ADD COLUMN after_read INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE filter_waits (
+    folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    filter_id  INTEGER NOT NULL REFERENCES filters(id) ON DELETE CASCADE,
+    since      INTEGER NOT NULL,
+    PRIMARY KEY (folder_id, message_id)
+) WITHOUT ROWID;
+CREATE INDEX filter_waits_by_filter ON filter_waits (filter_id);
+";
+
 /// Applique les migrations manquantes.
 ///
 /// Sans effet si le store est déjà à jour — l'appeler à chaque ouverture est le mode
@@ -1049,7 +1075,7 @@ pub fn apply(conn: &Connection) -> Result<()> {
 const STEPS: [&str; SCHEMA_VERSION as usize] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
     SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
-    SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20,
+    SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21,
 ];
 
 /// Migre **jusqu'au schéma `target` seulement**, par les pas de [`apply`] : pour les tests, qui ont

@@ -1471,6 +1471,7 @@ impl Api {
                     match_all: params.match_all,
                     conditions: params.conditions.iter().map(Into::into).collect(),
                     target: mailcore::FolderId(params.target),
+                    after_read: params.after_read,
                 };
                 let filter = store
                     .save_filter(
@@ -1480,7 +1481,8 @@ impl Api {
                     )
                     .map_err(filter_error)?;
                 let server = store.filter_refusals(filter.id).map_err(filter_error)?;
-                Ok(mailapi::dto::Filter::new(&filter, &server))
+                let waiting = store.waiting_for_read(filter.id).map_err(filter_error)?;
+                Ok(mailapi::dto::Filter::new(&filter, &server, waiting))
             })
             .await?;
         encode(&saved)
@@ -1566,6 +1568,7 @@ impl Api {
             match_all: params.match_all,
             conditions: params.conditions.iter().map(Into::into).collect(),
             target: mailcore::FolderId(params.target),
+            after_read: params.after_read,
         });
         let id = self.jobs.enqueue_count(draft).map_err(|source| {
             tracing::warn!(?source, "comptage d'un filtre non mis en file");
@@ -1594,7 +1597,8 @@ fn listed(
         .iter()
         .map(|it| {
             let server = store.filter_refusals(it.id).map_err(filter_error)?;
-            Ok(mailapi::dto::Filter::new(it, &server))
+            let waiting = store.waiting_for_read(it.id).map_err(filter_error)?;
+            Ok(mailapi::dto::Filter::new(it, &server, waiting))
         })
         .collect()
 }
@@ -2493,7 +2497,37 @@ mod tests {
         assert_eq!(saved["enabled"], json!(true));
         assert_eq!(saved["match_all"], json!(true));
         assert_eq!(saved["server_refused"], json!(0));
+        assert_eq!(
+            saved["after_read"],
+            json!(false),
+            "un filtre neuf range à l'arrivée"
+        );
+        assert_eq!(saved["waiting_for_read"], json!(0));
         let id = saved["id"].clone();
+        assert_eq!(call(&api, "filters.list", json!({})).await, json!([saved]));
+
+        // « Une fois lu », puis une écriture qui ne nomme pas le réglage — un client d'avant la
+        // version 21 : il est gardé, jamais remis à « à l'arrivée ».
+        let mut edit = json!({
+            "id": id,
+            "account": account,
+            "name": "Rangement",
+            "conditions": [{"field": "from", "operator": "is", "value": "A@B.C"}],
+            "target": target,
+            "after_read": true,
+        });
+        assert_eq!(
+            call(&api, "filters.save", edit.clone()).await["after_read"],
+            json!(true)
+        );
+        edit.as_object_mut().unwrap().remove("after_read");
+        assert_eq!(
+            call(&api, "filters.save", edit.clone()).await["after_read"],
+            json!(true)
+        );
+        edit["after_read"] = json!(false);
+        let saved = call(&api, "filters.save", edit).await;
+        assert_eq!(saved["after_read"], json!(false));
         assert_eq!(call(&api, "filters.list", json!({})).await, json!([saved]));
         assert_eq!(
             call(&api, "filters.list", json!({"account": account + 1})).await,

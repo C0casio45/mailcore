@@ -203,6 +203,7 @@ fn filter(store: &Store, name: &str, conditions: Vec<Condition>, target: &str) -
                 match_all: true,
                 conditions,
                 target: folder(store, target),
+                after_read: None,
             },
             1_000,
         )
@@ -268,6 +269,7 @@ fn mail_that_arrived_while_no_filter_was_active_stays_when_one_is_written_later(
                 match_all: true,
                 conditions: vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
                 target: folder(&store, "Lettres"),
+                after_read: None,
             },
             1_000,
         )
@@ -306,6 +308,7 @@ fn mail_that_arrived_while_no_filter_was_active_stays_when_one_is_written_later(
                 match_all: spec.match_all,
                 conditions: spec.conditions,
                 target: spec.target.unwrap(),
+                after_read: None,
             },
             1_000,
         )
@@ -663,6 +666,7 @@ fn the_first_matching_filter_wins_and_a_disabled_one_does_not_count() {
         match_all: true,
         conditions: vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
         target: folder(&store, "Lettres"),
+        after_read: None,
     };
     store.save_filter(Some(off), &spec, 1_000).unwrap();
     filter(
@@ -854,6 +858,7 @@ fn a_draft_is_counted_like_the_same_filter_once_written_and_nothing_is_written()
         match_all: true,
         conditions: vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
         target: folder(&store, "Archives"),
+        after_read: None,
     };
     let counted = count_draft(&store, &spec, 1_000, &mailcore::Progress::new()).unwrap();
     assert_eq!((counted.matched, counted.staged), (2, 2));
@@ -935,6 +940,7 @@ fn a_filter_is_refused_without_conditions_with_an_empty_value_or_a_foreign_targe
         match_all: true,
         conditions: vec![rule(Field::From, Operator::Is, "a@b.fr")],
         target: folder(&store, "Archives"),
+        after_read: None,
     };
     let refused = |spec: FilterSpec| {
         matches!(
@@ -976,4 +982,370 @@ fn a_filter_is_refused_without_conditions_with_an_empty_value_or_a_foreign_targe
     let saved = store.save_filter(None, &good, 1_000).unwrap();
     assert_eq!(saved.conditions[0].value, "a@b.fr");
     assert!(store.filters(None).unwrap().len() == 1);
+}
+
+// --- une fois lu (version 21) --------------------------------------------------------------------
+
+/// Un filtre actif qui ne range qu'une fois le message lu.
+fn filter_after_read(
+    store: &Store,
+    name: &str,
+    conditions: Vec<Condition>,
+    target: &str,
+) -> FilterId {
+    store
+        .save_filter(
+            None,
+            &FilterSpec {
+                account: account(store),
+                name: name.to_owned(),
+                enabled: true,
+                match_all: true,
+                conditions,
+                target: folder(store, target),
+                after_read: Some(true),
+            },
+            1_000,
+        )
+        .unwrap()
+        .id
+}
+
+/// Le même message, lu chez le serveur — dans Thunderbird, ou chez le fournisseur.
+fn read_on_server(message: Message) -> Message {
+    Message {
+        flags: vec!["\\Seen".to_owned()],
+        modseq: message.modseq + 100,
+        ..message
+    }
+}
+
+fn news_after_read(store: &Store) -> FilterId {
+    filter_after_read(
+        store,
+        "lettres",
+        vec![rule(Field::From, Operator::Is, "lettre@ailleurs.fr")],
+        "Lettres",
+    )
+}
+
+#[test]
+fn an_unread_arrival_waits_in_the_inbox_and_leaves_once_read_on_the_server() {
+    let (_dir, store) = empty_store();
+    arrive(&server(vec![from_boss(1, "facture")], Vec::new()), &store);
+    let id = news_after_read(&store);
+
+    let unread = server(
+        vec![from_boss(1, "facture"), from_news(2, "nouvelles")],
+        Vec::new(),
+    );
+    let stats = arrive(&unread, &store);
+    assert_eq!(stats.examined, 1);
+    assert_eq!(stats.staged, 0, "un message non lu a été rangé");
+    assert_eq!(stats.waiting, 1);
+    assert_eq!(listed(&store, "INBOX"), ["facture", "nouvelles"]);
+    assert!(queued(&store).is_empty());
+    assert_eq!(store.waiting_for_read(id).unwrap(), 1);
+
+    // Une passe de plus sans lecture : il attend toujours, rien ne bouge.
+    let again = arrive(&unread, &store);
+    assert_eq!(again.staged, 0);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 1);
+
+    // Lu dans Thunderbird : la synchronisation voit `\Seen`, la passe le range.
+    let read = server(
+        vec![
+            from_boss(1, "facture"),
+            read_on_server(from_news(2, "nouvelles")),
+        ],
+        Vec::new(),
+    );
+    let stats = arrive(&read, &store);
+    assert_eq!(stats.staged, 1, "un message lu n'a pas été rangé");
+    assert_eq!(stats.accounts, [account(&store)]);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 0);
+    sync(&read, &store);
+    assert_eq!(on_server(&read, "Lettres"), ["nouvelles"]);
+    assert_eq!(on_server(&read, "INBOX"), ["facture"]);
+    no_mailbox_purge(&read);
+    assert_eq!(store.filter(id).unwrap().unwrap().moved, 1);
+
+    // Plus rien n'attend, plus rien ne bouge : pas de boucle.
+    assert_eq!(update(&store, None, 1_000).unwrap(), FilterStats::default());
+}
+
+#[test]
+fn a_message_read_here_leaves_with_its_seen_flag_pushed_first() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    news_after_read(&store);
+    let world = server(vec![from_news(1, "nouvelles")], Vec::new());
+    assert_eq!(arrive(&world, &store).waiting, 1);
+
+    // Ouvert dans mailcore : la marque est locale, en attente de poussée.
+    let inbox = folder(&store, "INBOX");
+    store
+        .mark_seen(message(&store, "nouvelles"), inbox, 1_000)
+        .unwrap();
+    let stats = update(&store, None, 1_000).unwrap();
+    assert_eq!(stats.staged, 1);
+    sync(&world, &store);
+    assert_eq!(on_server(&world, "Lettres"), ["nouvelles"]);
+    let moved = &world.mailbox("Lettres").unwrap().messages[0];
+    assert!(
+        moved.flags.iter().any(|it| it == "\\Seen"),
+        "le message est arrivé non lu dans son dossier : {:?}",
+        moved.flags
+    );
+    no_mailbox_purge(&world);
+}
+
+#[test]
+fn a_message_already_read_on_arrival_leaves_at_once() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    news_after_read(&store);
+    let world = server(vec![read_on_server(from_news(1, "nouvelles"))], Vec::new());
+    let stats = arrive(&world, &store);
+    assert_eq!(stats.staged, 1);
+    assert_eq!(stats.waiting, 0);
+    assert!(listed(&store, "INBOX").is_empty());
+}
+
+#[test]
+fn marked_unread_again_before_the_pass_it_keeps_waiting() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    let world = server(vec![from_news(1, "nouvelles")], Vec::new());
+    arrive(&world, &store);
+    let (inbox, it) = (folder(&store, "INBOX"), message(&store, "nouvelles"));
+    store.mark_seen(it, inbox, 1_000).unwrap();
+    store.mark_unseen(it, inbox, 1_000).unwrap();
+    assert_eq!(update(&store, None, 1_000).unwrap().staged, 0);
+    assert_eq!(listed(&store, "INBOX"), ["nouvelles"]);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 1);
+}
+
+#[test]
+fn a_waiting_message_the_user_moved_elsewhere_is_never_filed_on_reading() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    let world = server(vec![from_news(1, "nouvelles")], Vec::new());
+    arrive(&world, &store);
+    let messages = [message(&store, "nouvelles")];
+    store
+        .request_moves(
+            &MoveRequest {
+                account: account(&store),
+                from: Some(folder(&store, "INBOX")),
+                messages: &messages,
+                to: Destination::Folder(folder(&store, "Archives")),
+                filter: None,
+            },
+            1_000,
+            false,
+        )
+        .unwrap();
+    // Le geste est en file, pas encore poussé : l'attente est close sans rien demander.
+    let stats = update(&store, None, 1_000).unwrap();
+    assert_eq!(stats.staged, 0);
+    assert_eq!(stats.settled, 1);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 0);
+    assert_eq!(
+        queued(&store),
+        [(
+            "nouvelles".to_owned(),
+            MoveTarget::Folder(folder(&store, "Archives"))
+        )],
+        "le filtre a remplacé la cible d'un geste"
+    );
+    sync(&world, &store);
+    assert_eq!(on_server(&world, "Archives"), ["nouvelles"]);
+    // Lu ensuite dans les archives : il y reste.
+    let later = server(Vec::new(), vec![read_on_server(from_news(9, "nouvelles"))]);
+    assert_eq!(arrive(&later, &store).staged, 0);
+    assert_eq!(on_server(&later, "Archives"), ["nouvelles"]);
+}
+
+#[test]
+fn a_waiting_message_stays_when_its_filter_is_paused_deleted_or_set_back_to_arrival() {
+    for change in ["pause", "suppression", "arrivée", "autre condition"] {
+        let (_dir, store) = empty_store();
+        arrive(&server(Vec::new(), Vec::new()), &store);
+        let id = news_after_read(&store);
+        arrive(&server(vec![from_news(1, "nouvelles")], Vec::new()), &store);
+        assert_eq!(store.waiting_for_read(id).unwrap(), 1, "{change}");
+        let it = store.filter(id).unwrap().unwrap();
+        let spec = FilterSpec {
+            account: it.account,
+            name: it.name,
+            enabled: it.enabled,
+            match_all: it.match_all,
+            conditions: it.conditions,
+            target: it.target.unwrap(),
+            after_read: None,
+        };
+        match change {
+            "pause" => {
+                store
+                    .save_filter(
+                        Some(id),
+                        &FilterSpec {
+                            enabled: false,
+                            ..spec
+                        },
+                        1_000,
+                    )
+                    .unwrap();
+            }
+            "suppression" => {
+                store.delete_filter(id).unwrap();
+            }
+            "arrivée" => {
+                store
+                    .save_filter(
+                        Some(id),
+                        &FilterSpec {
+                            after_read: Some(false),
+                            ..spec
+                        },
+                        1_000,
+                    )
+                    .unwrap();
+            }
+            _ => {
+                store
+                    .save_filter(
+                        Some(id),
+                        &FilterSpec {
+                            conditions: vec![rule(Field::Subject, Operator::Is, "autre chose")],
+                            ..spec
+                        },
+                        1_000,
+                    )
+                    .unwrap();
+            }
+        }
+        let read = server(vec![read_on_server(from_news(1, "nouvelles"))], Vec::new());
+        let stats = arrive(&read, &store);
+        assert_eq!(
+            stats.staged, 0,
+            "{change} : un message en attente a été rangé"
+        );
+        assert_eq!(listed(&store, "INBOX"), ["nouvelles"], "{change}");
+        assert!(queued(&store).is_empty(), "{change}");
+    }
+}
+
+#[test]
+fn saving_without_the_setting_keeps_it_as_an_older_client_would() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = news_after_read(&store);
+    let it = store.filter(id).unwrap().unwrap();
+    let saved = store
+        .save_filter(
+            Some(id),
+            &FilterSpec {
+                account: it.account,
+                name: "renommé".to_owned(),
+                enabled: true,
+                match_all: true,
+                conditions: it.conditions.clone(),
+                target: it.target.unwrap(),
+                after_read: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(
+        saved.after_read,
+        "un client d'avant a fait ranger à l'arrivée"
+    );
+    // Contrôle inverse : un filtre neuf sans le réglage range à l'arrivée.
+    let fresh = filter(
+        &store,
+        "neuf",
+        vec![rule(Field::From, Operator::Is, "x@exemple.fr")],
+        "Archives",
+    );
+    assert!(!store.filter(fresh).unwrap().unwrap().after_read);
+}
+
+#[test]
+fn an_after_read_filter_that_matches_first_keeps_an_unread_message_from_the_next() {
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    news_after_read(&store);
+    filter(
+        &store,
+        "tout ce qui vient d'ailleurs",
+        vec![rule(Field::From, Operator::EndsWith, "@ailleurs.fr")],
+        "Archives",
+    );
+    let stats = arrive(&server(vec![from_news(1, "nouvelles")], Vec::new()), &store);
+    assert_eq!(
+        stats.staged, 0,
+        "le second filtre a pris un message promis au premier"
+    );
+    assert_eq!(stats.waiting, 1);
+}
+
+#[test]
+fn applying_an_after_read_filter_moves_what_is_read_and_leaves_the_rest_waiting() {
+    let (_dir, store) = empty_store();
+    let world = server(
+        vec![
+            read_on_server(from_news(1, "lue")),
+            from_news(2, "pas lue"),
+            from_boss(3, "facture"),
+        ],
+        Vec::new(),
+    );
+    arrive(&world, &store);
+    let id = news_after_read(&store);
+
+    let preview = apply_now(&store, id, true, 1_000, &mailcore::Progress::new()).unwrap();
+    assert_eq!(
+        (preview.matched, preview.staged, preview.waiting),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        store.waiting_for_read(id).unwrap(),
+        0,
+        "l'essai à blanc a écrit"
+    );
+    assert!(queued(&store).is_empty(), "l'essai à blanc a écrit");
+
+    let done = apply_now(&store, id, false, 1_000, &mailcore::Progress::new()).unwrap();
+    assert_eq!((done.staged, done.waiting), (1, 1));
+    assert_eq!(listed(&store, "INBOX"), ["facture", "pas lue"]);
+    assert_eq!(store.waiting_for_read(id).unwrap(), 1);
+    sync(&world, &store);
+    assert_eq!(on_server(&world, "Lettres"), ["lue"]);
+
+    // Le brouillon du même filtre compte pareil.
+    let it = store.filter(id).unwrap().unwrap();
+    let counted = count_draft(
+        &store,
+        &FilterSpec {
+            account: it.account,
+            name: it.name,
+            enabled: true,
+            match_all: true,
+            conditions: it.conditions,
+            target: it.target.unwrap(),
+            after_read: Some(true),
+        },
+        1_000,
+        &mailcore::Progress::new(),
+    )
+    .unwrap();
+    // « pas lue » attend déjà : il est candidat comme les autres, et attendrait encore.
+    assert_eq!(
+        (counted.matched, counted.staged, counted.waiting),
+        (1, 0, 1)
+    );
 }
