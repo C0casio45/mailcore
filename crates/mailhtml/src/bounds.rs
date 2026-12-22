@@ -756,16 +756,20 @@ mod tests {
                 "templates dans un tableau",
                 Box::new(many("<table><template><tr>")),
             ),
-            // Une seule mise en forme, recopiée avec tous ses attributs dans chaque paragraphe.
+            // Une seule mise en forme, ouverte dans un paragraphe : chacun des suivants la recopie avec
+            // tous ses attributs.
             (
                 "attributs recopiés",
-                Box::new(|n| open_fonts(1, n.min(5_000)) + &"<p>x".repeat(n.min(90_000))),
+                Box::new(|n| {
+                    let font = open_fonts(1, n.min(5_000));
+                    format!("<p>{font}{}", "<p>x".repeat(n.min(90_000)))
+                }),
             ),
             (
                 "valeur recopiée",
                 Box::new(|n| {
                     let title = "x".repeat(n);
-                    format!("<font title={title}>{}", "<p>x".repeat(n.min(90_000)))
+                    format!("<p><font title={title}>{}", "<p>x".repeat(n.min(90_000)))
                 }),
             ),
             ("br", Box::new(many("<br>"))),
