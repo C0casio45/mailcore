@@ -3,8 +3,10 @@
 //! `ammonia` construit l'arbre du message, et plusieurs règles de l'analyse HTML y sont
 //! quadratiques : fermer un `<p>` relit toute la pile des éléments ouverts, un élément mal placé
 //! dans un tableau cherche ce tableau parmi tous ses frères, un attribut est comparé à tous ceux de
-//! sa balise. Un demi-mégaoctet de `<div>` prenait plus de vingt secondes, et l'assainissement a
-//! lieu **sous le verrou de la boîte** : un seul mail figeait toutes les autres lectures.
+//! sa balise, une mise en forme à toutes celles qui sont encore ouvertes. Un demi-mégaoctet de
+//! `<div>` prenait plus de vingt secondes, et l'assainissement avait lieu **sous le verrou de la
+//! boîte** : un seul mail figeait toutes les autres lectures. Il en est sorti depuis, et les bornes
+//! restent : celui qui ouvre le message l'attend toujours.
 //!
 //! ## Le même analyseur, sans l'arbre, et qui s'arrête
 //!
@@ -12,8 +14,9 @@
 //! `<p>` et les `<li>` jamais fermés, qui sont corrects, ou il croit une fermeture que l'analyseur
 //! ignore. On fait donc tourner `html5ever` — celui dont `ammonia` se sert, donc rien de neuf dans
 //! l'arbre des dépendances — sur le document donné par petits morceaux, dans un arbre réduit aux
-//! liens de parenté, et on s'arrête au premier dépassement. Le coût est ainsi borné par les bornes
-//! elles-mêmes.
+//! liens de parenté, et on s'arrête au premier dépassement. Le coût n'est borné que pour ce que les
+//! bornes comptent : une règle coûteuse de l'analyseur doit y avoir sa ligne, et sa forme dans le
+//! test `every_quadratic_shape_is_refused_when_large_and_accepted_when_small`.
 //!
 //! Relevé sur vingt-cinq messages réels très mis en page, le 2026-12-22 : 84 niveaux, 1 343
 //! éléments et 4 510 morceaux de texte au plus. Les bornes laissent six fois la profondeur, et
@@ -24,14 +27,17 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
-use html5ever::tree_builder::{
-    ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
+use html5ever::tokenizer::{
+    Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use html5ever::{Attribute, ExpandedName, QualName, TokenizerResult, local_name, ns};
+use html5ever::tree_builder::{
+    ElementFlags, NodeOrText, QuirksMode, Tracer, TreeBuilder, TreeBuilderOpts, TreeSink,
+};
+use html5ever::{Attribute, ExpandedName, LocalName, QualName, TokenizerResult, local_name, ns};
 
 /// La taille du HTML brut. Le corps rendu est de toute façon coupé à deux mégaoctets.
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
@@ -45,9 +51,20 @@ const MAX_ELEMENTS: usize = 100_000;
 /// Le nombre de morceaux de texte : une entité, ou un `<` isolé, en fait un à elle seule.
 const MAX_TEXTS: usize = 500_000;
 
+/// Ce que l'analyseur recopie : une mise en forme restée ouverte est refaite dans chaque bloc, avec
+/// ses attributs. Une première copie de tout le document y tient toujours.
+const MAX_COPIED: usize = 2 * MAX_SOURCE;
+
 /// Le nombre de comparaisons que coûtent les règles quadratiques : attributs d'une même balise,
-/// frères d'un élément qu'on déplace. Atteint par dix mille attributs sur une seule balise.
+/// frères d'un élément qu'on déplace, mises en forme encore ouvertes. Atteint par dix mille attributs sur une seule balise.
 const MAX_WORK: usize = 50_000_000;
+
+/// Ce que coûte un attribut recopié, en comparaisons.
+const PER_COPY: usize = 16;
+
+/// Le temps laissé au compte lui-même : ce qui rattrape une règle coûteuse que personne n'a comptée.
+/// Un message ordinaire se compte en millisecondes.
+const MAX_TIME: Duration = Duration::from_secs(5);
 
 /// Un morceau donné à l'analyseur : ce qui peut encore être lu une fois une borne dépassée.
 const PIECE: usize = 1024;
@@ -68,7 +85,9 @@ struct Cost {
     depth: usize,
     elements: usize,
     texts: usize,
+    copied: usize,
     work: usize,
+    late: bool,
 }
 
 impl Cost {
@@ -76,11 +95,18 @@ impl Cost {
         self.depth <= MAX_DEPTH
             && self.elements <= MAX_ELEMENTS
             && self.texts <= MAX_TEXTS
+            && self.copied <= MAX_COPIED
             && self.work <= MAX_WORK
+            && !self.late
     }
 }
 
 fn measure(html: &str) -> Cost {
+    measure_for(html, MAX_TIME)
+}
+
+fn measure_for(html: &str, time: Duration) -> Cost {
+    let start = Instant::now();
     let sink = Skeleton::default();
     // Le même contexte qu'`ammonia` : un fragment dans un `<div>`.
     let context = sink.create_element(
@@ -99,23 +125,35 @@ fn measure(html: &str) -> Cost {
     let input = BufferQueue::default();
     let mut attributes = Attributes::default();
 
-    for piece in Pieces(html) {
+    let feed = |text: &str| {
         tokenizer.sink.spoke.set(false);
-        input.push_back(StrTendril::from_slice(piece));
+        input.push_back(StrTendril::from_slice(text));
         while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+        tokenizer.sink.spoke.get()
+    };
+
+    for piece in Pieces(html) {
+        // Le `<` d'abord, seul : il fait rendre ce que l'analyseur retenait du texte d'avant, et une
+        // balise se lit alors depuis son début.
+        let (opening, rest) = piece.split_at(usize::from(piece.starts_with('<')));
+        if !opening.is_empty() && feed(opening) {
+            attributes = Attributes::default();
+        }
+        let spoke = feed(rest);
 
         // Une balise ne parle qu'à sa fin. Tant que rien n'est sorti, on est dedans, et ses
         // attributs se comptent ici.
         attributes.read(piece);
         let mut cost = tokenizer.sink.builder.sink.cost.get();
         let pending = attributes.count * attributes.count / 2;
-        if tokenizer.sink.spoke.get() {
+        if spoke {
             cost.work = cost.work.saturating_add(pending);
             tokenizer.sink.builder.sink.cost.set(cost);
             attributes = Attributes::default();
         } else {
             cost.work = cost.work.saturating_add(pending);
         }
+        cost.late = start.elapsed() >= time;
         if !cost.within() {
             return cost;
         }
@@ -158,7 +196,10 @@ struct Attributes {
 
 #[derive(Default, Clone, Copy)]
 enum InTag {
+    /// Un commentaire, du texte, la suite d'une balise finie : rien à compter.
     #[default]
+    Elsewhere,
+    /// Après un `<`.
     Start,
     /// Le nom de la balise.
     Name,
@@ -168,18 +209,24 @@ enum InTag {
     BeforeValue,
     Bare,
     Quoted(u8),
-    /// Un commentaire, ou du texte : rien à compter.
-    Elsewhere,
 }
 
 impl Attributes {
     fn read(&mut self, piece: &str) {
+        // Une fermeture vide, `</>`, ne fait rien dire à l'analyseur : une balise peut la suivre.
+        if matches!(self.state, InTag::Elsewhere) && piece.starts_with('<') {
+            self.state = InTag::Start;
+            self.count = 0;
+        }
         for &byte in piece.as_bytes() {
             let blank = byte.is_ascii_whitespace();
             self.state = match (self.state, byte) {
                 (InTag::Start, b'<' | b'/') => InTag::Start,
                 (InTag::Start, _) if byte.is_ascii_alphabetic() => InTag::Name,
                 (InTag::Start | InTag::Elsewhere, _) => InTag::Elsewhere,
+                (InTag::Quoted(quote), _) if byte == quote => InTag::BeforeAttribute,
+                (InTag::Quoted(quote), _) => InTag::Quoted(quote),
+                (_, b'>') => InTag::Elsewhere,
                 (InTag::Name | InTag::Attribute | InTag::AfterAttribute, b'/') => {
                     InTag::BeforeAttribute
                 }
@@ -188,7 +235,6 @@ impl Attributes {
                 (InTag::Attribute, _) if blank => InTag::AfterAttribute,
                 (InTag::BeforeValue, b'"' | b'\'') => InTag::Quoted(byte),
                 (InTag::BeforeValue, _) if !blank => InTag::Bare,
-                (InTag::Quoted(quote), _) if byte == quote => InTag::BeforeAttribute,
                 (InTag::BeforeAttribute, b'/') => InTag::BeforeAttribute,
                 (InTag::BeforeAttribute | InTag::AfterAttribute, _) if !blank => {
                     self.count += 1;
@@ -219,6 +265,9 @@ impl TokenSink for Watched {
             cost.texts += 1;
             self.builder.sink.cost.set(cost);
         }
+        if !matches!(token, Token::ParseError(_)) {
+            self.count_open_ones(&token);
+        }
         self.builder.process_token(token, line)
     }
 
@@ -230,6 +279,67 @@ impl TokenSink for Watched {
         self.builder
             .adjusted_current_node_present_but_not_in_html_namespace()
     }
+}
+
+impl Watched {
+    /// Ce que coûte ce qui est resté ouvert.
+    ///
+    /// Tout ce que l'analyseur reçoit peut lui faire relire la pile. Une mise en forme, en plus, est
+    /// comparée à son ouverture à toutes celles qui sont ouvertes, et les attributs des deux sont
+    /// recopiés puis triés quand le nom est le même ; à sa fermeture, la dernière de ce nom est
+    /// recopiée, **même quand l'analyseur ignore ensuite la fermeture**.
+    ///
+    /// La liste est lue chez l'analyseur : un compte tenu à part croirait une fermeture qu'il
+    /// ignore. La pile des éléments ouverts passe avec elle, donc le compte est au plus doublé.
+    fn count_open_ones(&self, token: &Token) {
+        let open = OpenOnes {
+            formatting: match token {
+                Token::TagToken(tag) if is_formatting(&tag.name) => Some(tag),
+                _ => None,
+            },
+            work: Cell::new(0),
+            largest: Cell::new(0),
+        };
+        self.builder.trace_handles(&open);
+        let copied = open.largest.get().saturating_mul(PER_COPY);
+        self.builder
+            .sink
+            .work(open.work.get().saturating_add(copied));
+    }
+}
+
+struct OpenOnes<'a> {
+    formatting: Option<&'a Tag>,
+    work: Cell<usize>,
+    /// Le plus grand nombre d'attributs d'une mise en forme de ce nom.
+    largest: Cell<usize>,
+}
+
+impl Tracer for OpenOnes<'_> {
+    type Handle = Rc<Node>;
+
+    fn trace_handle(&self, node: &Rc<Node>) {
+        let mut work = 1;
+        if let Some(tag) = self.formatting
+            && node.name.local == tag.name
+        {
+            let attributes = node.attributes.get();
+            self.largest.set(self.largest.get().max(attributes));
+            if tag.kind == TagKind::StartTag {
+                work += PER_COPY / 2 * (tag.attrs.len() + attributes);
+            }
+        }
+        self.work.set(self.work.get().saturating_add(work));
+    }
+}
+
+/// Les balises dont l'analyseur retient la mise en forme.
+fn is_formatting(name: &LocalName) -> bool {
+    const NAMES: &[&str] = &[
+        "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt",
+        "u",
+    ];
+    NAMES.contains(&&**name)
 }
 
 /// Un élément réduit à son nom et à sa place.
@@ -345,6 +455,12 @@ impl TreeSink for Skeleton {
     ) -> Rc<Node> {
         let mut cost = self.cost.get();
         cost.elements += 1;
+        cost.work = cost
+            .work
+            .saturating_add(attributes.len().saturating_mul(PER_COPY));
+        cost.copied = attributes
+            .iter()
+            .fold(cost.copied, |sum, it| sum.saturating_add(it.value.len()));
         self.cost.set(cost);
         let node = Node::new(name, attributes.len());
         if flags.template {
@@ -356,6 +472,10 @@ impl TreeSink for Skeleton {
     }
 
     fn create_comment(&self, _text: StrTendril) -> Rc<Node> {
+        // Un nœud comme un autre, dans l'arbre de l'assainisseur.
+        let mut cost = self.cost.get();
+        cost.elements += 1;
+        self.cost.set(cost);
         Node::anonymous()
     }
 
@@ -567,6 +687,19 @@ mod tests {
                 "attributs d'une fermeture",
                 Box::new(numbered("</p ", |i| format!("a{i}/"), ">x")),
             ),
+            // Rien n'est rendu pour `</>`, et l'esperluette n'est rendue qu'une fois la balise ouverte.
+            (
+                "attributs après une fermeture vide",
+                Box::new(numbered("</><p ", |i| format!("a{i} "), ">x")),
+            ),
+            (
+                "attributs après une entité",
+                Box::new(numbered("&am<p ", |i| format!("a{i} "), ">x")),
+            ),
+            (
+                "attributs après un commentaire",
+                Box::new(numbered("<!-- <y ' --><p ", |i| format!("a{i} "), ">x")),
+            ),
             (
                 "attributs de html",
                 Box::new(numbered("", |i| format!("<html a{i}>"), "")),
@@ -581,6 +714,64 @@ mod tests {
                 "mises en forme",
                 Box::new(numbered("<p>", |i| format!("<font size={i}>x<p>"), "")),
             ),
+            // Chaque ouverture est comparée à toutes les mises en forme encore ouvertes.
+            (
+                "mises en forme ouvertes",
+                Box::new(|n| open_fonts(n.min(480), 100) + &"<font></font>".repeat(n)),
+            ),
+            (
+                "mises en forme ouvertes, sans attribut",
+                Box::new(|n| open_fonts(n.min(480), 1) + &"<font a></font>".repeat(n)),
+            ),
+            // Dans un tableau, la fermeture est ignorée, après une copie de la mise en forme.
+            (
+                "fermetures ignorées",
+                Box::new(|n| open_fonts(1, n.min(5_000)) + "<table>" + &"</font>".repeat(n)),
+            ),
+            // La même, une cellule plus bas, et par un lien, qui ferme le précédent en s'ouvrant.
+            (
+                "liens ignorés",
+                Box::new(|n| {
+                    let link = open_fonts(1, n.min(5_000)).replace("font", "a");
+                    link + "<table>" + &"</a>".repeat(n)
+                }),
+            ),
+            // Une fermeture inconnue relit toute la pile, un texte aussi.
+            (
+                "fermetures inconnues",
+                Box::new(|n| "<span>".repeat(n.min(480)) + &"</x>".repeat(n)),
+            ),
+            (
+                "textes sous une pile",
+                Box::new(|n| "<span>".repeat(n.min(480)) + &"&lt;".repeat(n)),
+            ),
+            ("commentaires", Box::new(many("<!---->"))),
+            ("commentaires vides", Box::new(many("<!>"))),
+            // Du texte mal placé, posé avant le tableau, un morceau à la fois.
+            (
+                "textes mal placés",
+                Box::new(|n| format!("<table>{}", "x<tr>".repeat(n))),
+            ),
+            (
+                "templates dans un tableau",
+                Box::new(many("<table><template><tr>")),
+            ),
+            // Une seule mise en forme, ouverte dans un paragraphe : chacun des suivants la recopie avec
+            // tous ses attributs.
+            (
+                "attributs recopiés",
+                Box::new(|n| {
+                    let font = open_fonts(1, n.min(5_000));
+                    format!("<p>{font}{}", "<p>x".repeat(n.min(90_000)))
+                }),
+            ),
+            (
+                "valeur recopiée",
+                Box::new(|n| {
+                    let title = "x".repeat(n);
+                    format!("<p><font title={title}>{}", "<p>x".repeat(n.min(90_000)))
+                }),
+            ),
             ("br", Box::new(many("<br>"))),
             ("entités", Box::new(many("&eacute;&amp;"))),
             ("chevrons", Box::new(many("<<<"))),
@@ -589,7 +780,9 @@ mod tests {
             assert!(within(&shape(20)), "{name}, ordinaire");
             let large = shape(300_000);
             let start = std::time::Instant::now();
-            assert!(!within(&large), "{name}, {:?}", measure(&large));
+            // Par son compte, pas par le temps : une machine lente ne doit pas cacher un oubli.
+            let cost = measure_for(&large, Duration::MAX);
+            assert!(!cost.within(), "{name}, {cost:?}");
             // Large, pour une machine chargée et une compilation sans optimisation.
             assert!(
                 start.elapsed().as_secs() < 10,
@@ -597,6 +790,65 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    /// Les mots d'un texte se comptaient comme des attributs.
+    #[test]
+    fn dense_text_is_not_mistaken_for_attributes() {
+        for before in ["<pre>", "<p>", "<style>", "<b>x</b>"] {
+            let html = format!("{before}{}", "a b c d ".repeat(125_000));
+            assert!(
+                measure(&html).work < 10_000,
+                "{before} {:?}",
+                measure(&html)
+            );
+        }
+    }
+
+    /// Le temps compte aussi : c'est ce qui reste quand une forme échappe à tous les comptes.
+    #[test]
+    fn a_count_that_takes_too_long_is_a_refusal() {
+        let html = "<p>x</p>".repeat(10);
+        assert!(measure(&html).within());
+        assert!(!measure_for(&html, Duration::ZERO).within());
+    }
+
+    /// Des mises en forme ouvertes, dont aucun attribut n'a le nom d'un autre.
+    fn open_fonts(depth: usize, attributes: usize) -> String {
+        (0..depth)
+            .map(|i| {
+                let all: String = (0..attributes).map(|j| format!(" a{i}x{j}")).collect();
+                format!("<font{all}>")
+            })
+            .collect()
+    }
+
+    /// Du courrier d'entreprise lourd mais ordinaire garde sa mise en page, loin des bornes.
+    #[test]
+    fn heavy_ordinary_mail_keeps_its_layout() {
+        let cell = |i: usize| {
+            format!(
+                "<td align=left valign=top width=200 bgcolor=\"#ffffff\" \
+                 style=\"padding:4px;font-family:Arial,sans-serif;font-size:13px;color:#333\">\
+                 <font face=Arial size=2 color=\"#333333\"><b>Ligne {i}</b> \
+                 <a href=\"https://exemple.fr/{i}\" style=\"color:#06c\"><u>voir</u></a></font></td>"
+            )
+        };
+        let rows: String = (0..300).map(|i| format!("<tr>{}</tr>", cell(i))).collect();
+        let layers = 12;
+        let html = format!(
+            "{}<table width=600>{rows}</table>{}",
+            "<table width=100%><tr><td style=\"padding:0\"><font face=Arial>".repeat(layers),
+            "</font></td></tr></table>".repeat(layers)
+        );
+        let cost = measure(&html);
+        assert!(cost.work < MAX_WORK / 20, "{cost:?}");
+        let out = clean(&html, Policy::default()).html;
+        assert_eq!(out.matches("<a href").count(), 300);
+        assert!(!out.contains("trop complexe"));
+        // Dix mille mises en forme refermées : aucune ne reste ouverte, aucune ne se compare.
+        let closed = "<font face=Arial size=2 color=red>x</font>".repeat(10_000);
+        assert!(within(&closed), "{:?}", measure(&closed));
     }
 
     /// Une grande image embarquée n'a qu'un attribut, quoi que porte sa valeur.
