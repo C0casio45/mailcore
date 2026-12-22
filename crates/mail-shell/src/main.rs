@@ -202,7 +202,7 @@ fn open_backend(
         "{MARK} coquille etape=store ms={:.1}",
         started.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(worker::Backend::Embedded(service))
+    Ok(worker::Backend::Embedded(service.into()))
 }
 
 fn main() -> Result<()> {
@@ -341,10 +341,15 @@ fn main() -> Result<()> {
     // Les pièces en cours d'écriture : ce qu'il en reste s'efface une fois la fenêtre fermée.
     let drafts = std::sync::Arc::new(pieces::Drafts::default());
     let writing = std::sync::Arc::clone(&drafts);
+    let served = std::sync::Arc::new(std::sync::OnceLock::new());
+    let serving = std::sync::Arc::clone(&served);
     let opening = std::thread::Builder::new()
         .name("ouverture".to_owned())
         .spawn(move || -> Result<worker::Worker> {
             let backend = open_backend(&cli, started, launch, capturing)?;
+            if let worker::Backend::Embedded(service) = &backend {
+                let _ = serving.set(std::sync::Arc::clone(service));
+            }
             let worker = worker::Worker::start(backend, writing);
             // **L'ordre compte.** Le fil est sériel, et `server.hello` calcule les statistiques
             // du store — un compte de blobs et de références sur 102 894 lignes. Le demander en
@@ -435,6 +440,14 @@ fn main() -> Result<()> {
     );
     // Avant toute erreur : la fenêtre n'est plus là, et le processus va finir.
     drafts.abandon();
+    // Un envoi coupé pendant son transfert devient douteux : le processus attend qu'il finisse,
+    // sans fenêtre. Un banc et une capture n'envoient rien, et leur sortie se chronomètre.
+    if bench == Bench::None
+        && !capturing
+        && let Some(service) = served.get()
+    {
+        service.stop();
+    }
     ran.map_err(|error| {
         // Un pilote OpenGL absent finit ici, avant toute fenêtre : la fenêtre d'erreur passerait
         // par le même `glow` et échouerait pareil. Le journal est le seul témoin.
