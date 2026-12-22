@@ -160,6 +160,7 @@ fn open_backend(
     cli: &Cli,
     started: std::time::Instant,
     launch: maild::vectors::Launch,
+    capturing: bool,
 ) -> Result<worker::Backend> {
     if let Some(host) = &cli.daemon {
         // Le jeton vient du trousseau, jamais de la ligne de commande ni de l'environnement.
@@ -178,7 +179,13 @@ fn open_backend(
     }
 
     let store = store_root(cli.store.clone())?;
-    let profiles = maild::config::discover_profiles();
+    // Une capture ne regarde pas les profils Thunderbird : ni leur contenu, ni leur chemin à
+    // l'image.
+    let profiles = if capturing {
+        Vec::new()
+    } else {
+        maild::config::discover_profiles()
+    };
     tracing::info!(profils = profiles.len(), "mode embarqué");
 
     let service = maild::Service::open(&store, profiles, launch)?;
@@ -201,7 +208,10 @@ fn main() -> Result<()> {
     // lancement — un banc en lance des dizaines.
     let parsed = Cli::try_parse();
     let bench = Bench::from_env();
+    // Lu avant le journal : une capture n'en ouvre pas plus qu'un banc.
+    let capture = app::capture::Plan::from_env()?;
     let to_file = bench == Bench::None
+        && capture.is_none()
         && match &parsed {
             Ok(cli) => !cli.purge_cache,
             // Un refus va au journal, l'aide non.
@@ -247,6 +257,22 @@ fn main() -> Result<()> {
         }
         refused.exit()
     });
+
+    // Une capture ne vise que la boîte qu'on lui nomme : jamais celle de l'utilisateur par défaut,
+    // jamais un démon.
+    if capture.is_some() {
+        anyhow::ensure!(
+            cli.store
+                .as_ref()
+                .is_some_and(|it| !it.as_str().trim().is_empty()),
+            "une capture demande `--store` ou `MAILCORE_STORE`"
+        );
+        anyhow::ensure!(
+            cli.daemon.is_none() && !cli.purge_cache,
+            "une capture est locale"
+        );
+        app::capture::watchdog().context("délai maximal de la capture")?;
+    }
 
     // La purge se fait avant tout le reste : elle n'ouvre ni store, ni fenêtre, ni connexion.
     // Rien à monter pour effacer un fichier.
@@ -297,10 +323,14 @@ fn main() -> Result<()> {
     //
     // Le fil d'API démarre dans le même fil, sitôt le store ouvert : les premières demandes sont
     // donc en vol pendant que le contexte graphique se crée, comme avant.
+    let capturing = capture.is_some();
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capture = capture.map(|plan| app::capture::Capture::new(plan, written.clone()));
+
     let opening = std::thread::Builder::new()
         .name("ouverture".to_owned())
         .spawn(move || -> Result<worker::Worker> {
-            let backend = open_backend(&cli, started, launch)?;
+            let backend = open_backend(&cli, started, launch, capturing)?;
             let worker = worker::Worker::start(backend);
             // **L'ordre compte.** Le fil est sériel, et `server.hello` calcule les statistiques
             // du store — un compte de blobs et de références sur 102 894 lignes. Le demander en
@@ -364,7 +394,7 @@ fn main() -> Result<()> {
                 // attendrait pour toujours. La fenêtre existe déjà à ce moment, vide : c'est le
                 // prix de l'ouverture en parallèle, et il ne se paie que sur un échec.
                 Ok(Err(error)) => {
-                    if bench == Bench::None {
+                    if bench == Bench::None && !capturing {
                         failure::show(&error);
                     }
                     // `{:#}` garde la chaîne des causes : eframe n'affiche que le message de
@@ -382,7 +412,8 @@ fn main() -> Result<()> {
                 cache_host,
                 seed,
                 local,
-                journal,
+                journal: journal.filter(|_| !capturing),
+                capture,
             })))
         }),
     )
@@ -391,7 +422,12 @@ fn main() -> Result<()> {
         // par le même `glow` et échouerait pareil. Le journal est le seul témoin.
         tracing::error!(%error, "la fenêtre ne s'ouvre pas");
         anyhow::anyhow!("eframe : {error}")
-    })
+    })?;
+    anyhow::ensure!(
+        !capturing || written.load(std::sync::atomic::Ordering::SeqCst),
+        "la capture n'a pas été écrite"
+    );
+    Ok(())
 }
 
 /// La position demandée par `MAILCORE_UI_POSITION`, au format `x,y`.
