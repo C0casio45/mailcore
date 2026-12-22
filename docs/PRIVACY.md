@@ -113,6 +113,11 @@ ensemble que si l'assainisseur prend une politique et qu'on le rappelle. Rien n'
 persisté, parce qu'il n'y a rien à persister — et le nombre d'images bloquées est un
 sous-produit du rendu, donc il ne peut pas mentir sur ce qui a été retiré.
 
+**Le nom de la propriété ne suffit pas — 2026-12-22.** `border: url(…)` porte un nom permis, et
+ressortait intact ; un moteur conforme jette la déclaration, mais la garantie dépendait alors de lui.
+Toute déclaration dont la valeur contient une fonction qui désigne une ressource (`url(`, `src(`,
+`image-set(`…) ou un échappement CSS part entière.
+
 **Un document démesuré est rendu en texte — 2026-12-22.** L'assainissement a lieu sous le verrou de
 la boîte, et l'analyse HTML a des règles quadratiques : un demi-mégaoctet de `<div>` figeait toutes
 les lectures plus de vingt secondes. Le coût se mesure donc avant, avec l'analyseur d'`ammonia`

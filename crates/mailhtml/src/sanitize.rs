@@ -40,7 +40,7 @@
 //! Ce qui reste : l'attribut `style`, que `ammonia` sait analyser pour de vrai, filtré par
 //! **liste blanche de propriétés**. Aucune propriété porteuse d'`url()` n'y figure —
 //! `background`, `background-image`, `list-style-image`, `content`, `cursor`, `filter` sont
-//! absentes — donc aucune URL ne peut entrer par le CSS, sans avoir à inspecter les valeurs.
+//! absentes. Et une valeur qui porterait quand même `url(` est retirée avec sa déclaration.
 //! Couleurs, polices, espacements, bordures et alignements de tableau survivent, ce qui
 //! couvre l'essentiel de la mise en forme d'un mail.
 //!
@@ -178,7 +178,69 @@ fn filter_attribute<'v>(
         return None;
     }
 
+    if attribute == "style" {
+        return Some(without_css_requests(value));
+    }
+
     Some(Cow::Borrowed(value))
+}
+
+/// Retire d'un attribut `style` les déclarations qui portent de quoi demander une ressource, ou un
+/// échappement CSS, qui l'écrirait autrement.
+///
+/// La liste blanche des propriétés ne suffit pas : elle juge le nom, et `border: url(…)` a un nom
+/// permis. Un moteur conforme jetterait la déclaration ; la garantie ne doit pas dépendre de lui.
+///
+/// Ce qui est gardé ne contient **aucune** de ces suites de caractères, où qu'on place les
+/// frontières : c'est ce qui rend la propriété vraie même si ce découpage et celui du moteur
+/// divergent. Le découpage ne décide que de ce qu'on perd à côté.
+fn without_css_requests(style: &str) -> Cow<'_, str> {
+    let harmless = |css: &str| {
+        let css = css.to_ascii_lowercase();
+        !css.contains('\\') && !CSS_REQUESTS.iter().any(|it| css.contains(it))
+    };
+    if harmless(style) {
+        return Cow::Borrowed(style);
+    }
+    let kept: Vec<&str> = declarations(style)
+        .into_iter()
+        .filter(|it| harmless(it))
+        .collect();
+    Cow::Owned(kept.join(";"))
+}
+
+/// Les fonctions CSS qui désignent une ressource. Les formes préfixées contiennent ces noms.
+const CSS_REQUESTS: &[&str] = &[
+    "url(",
+    "src(",
+    "image(",
+    "image-set(",
+    "cross-fade(",
+    "element(",
+    "paint(",
+];
+
+/// Découpe un attribut `style` à ses `;`, hors des guillemets et des parenthèses : une image en
+/// `data:` porte un `;`, et couper là emporterait la déclaration suivante avec elle.
+fn declarations(style: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let (mut start, mut depth, mut quote) = (0, 0usize, None);
+    for (at, byte) in style.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'(') => depth += 1,
+            (None, b')') => depth = depth.saturating_sub(1),
+            (None, b';') if depth == 0 => {
+                found.push(&style[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&style[start..]);
+    found
 }
 
 /// Le schéma d'une URL, en minuscules, sans son `:`.
@@ -415,8 +477,8 @@ fn url_schemes() -> &'static HashSet<&'static str> {
 ///
 /// **Aucune ne peut porter une `url()`.** `background`, `background-image`,
 /// `list-style-image`, `border-image`, `content`, `cursor`, `filter`, `src` et `mask` sont
-/// absentes, ce qui écarte les URL du CSS par le seul nom de la propriété — sans avoir à en
-/// inspecter les valeurs, donc sans possibilité de se faire contourner par un encodage.
+/// absentes. Le nom ne suffit pas pour autant : `border: url(…)` porte un nom permis, et c'est
+/// [`without_css_requests`] qui juge les valeurs.
 ///
 /// `position`, `top`, `left`, `right`, `bottom`, `z-index` et `transform` sont absentes
 /// aussi : elles permettent de superposer du contenu pour faire lire autre chose que ce qui
@@ -778,6 +840,56 @@ mod tests {
         assert!(!is_image_data_url("data:image/svg+xml,<svg/>"));
         assert!(!is_image_data_url("data:text/html,<b>x</b>"));
         assert!(!is_image_data_url("data:,rien"));
+    }
+
+    /// Le nom permis ne suffit pas : la valeur est jugée aussi, et la déclaration part entière.
+    #[test]
+    fn a_url_under_an_allowed_property_goes_with_its_declaration_only() {
+        for value in [
+            "border:1px solid url(http://pisteur.fr/a)",
+            "color:URL('http://pisteur.fr/a')",
+            "font:12px url( \"http://pisteur.fr/a;b\" )",
+            "list-style-type:url(data:image/png;base64,AA//)",
+            "width:-webkit-image-set('http://pisteur.fr/a' 1x)",
+            "width:src(\"http://pisteur.fr/a\")",
+            r"color:\75rl(http://pisteur.fr/a)",
+            r"font-family:'\\pisteur.fr\part'",
+        ] {
+            for html in [
+                format!(
+                    "<p style=\"{}\">x</p>",
+                    format!("margin:1px;{value};padding:2px").replace('"', "&quot;")
+                ),
+                format!("<p style=\"{}\">x</p>", value.replace('"', "&quot;")),
+            ] {
+                let out = blocked(&html);
+                let lower = out.to_lowercase();
+                assert!(
+                    !["pisteur", "url(", "base64", "\\"]
+                        .iter()
+                        .any(|it| lower.contains(it)),
+                    "{value} → {out}"
+                );
+                assert_eq!(
+                    html.contains("margin"),
+                    out.contains("margin:1px;padding:2px"),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    /// Le contrôle inverse : ce qui ressemble sans en être passe tel quel.
+    #[test]
+    fn a_style_without_a_request_is_left_alone() {
+        let style = "color:rgb(1, 2, 3);font-family:'Url; Sans', serif;width:calc(100% - 2px)";
+        assert!(matches!(without_css_requests(style), Cow::Borrowed(it) if it == style));
+        assert_eq!(declarations("a:'x;y';b:f(;);c"), ["a:'x;y'", "b:f(;)", "c"]);
+        // Un guillemet jamais refermé avale la suite : perdue, jamais laissée passer.
+        assert_eq!(
+            without_css_requests("color:red;font-family:';width:url(x)"),
+            "color:red"
+        );
     }
 
     #[test]
