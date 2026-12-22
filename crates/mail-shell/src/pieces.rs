@@ -265,6 +265,9 @@ pub fn save(dir: &Path, name: Option<&str>, bytes: &[u8]) -> std::io::Result<Sav
 /// protégée. C'est un flux NTFS à côté du contenu, qui s'écrit par son chemin.
 ///
 /// `ZoneId=3` et rien d'autre : ni expéditeur, ni message — le fichier peut être transmis.
+///
+/// **Windows peut retenir cette écriture** : quelques millisecondes d'ordinaire, vingt et une
+/// secondes relevées sur une machine saturée d'écritures. Jamais sur le fil de l'interface, donc.
 #[cfg(windows)]
 fn mark_from_internet(path: &Path) -> bool {
     let mut stream = path.as_os_str().to_owned();

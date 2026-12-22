@@ -30,6 +30,8 @@ use crate::pieces::{
 };
 
 /// Combien de demandes sont servies en même temps.
+///
+/// Un enregistrement peut en tenir une longtemps : voir `pieces::mark_from_internet`.
 const LANES: usize = 2;
 
 /// Combien d'images embarquées d'un même message voyagent en même temps, en distant.

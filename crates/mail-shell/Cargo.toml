@@ -86,5 +86,10 @@ serde.workspace              = true
 [lints]
 workspace = true
 
+[[test]]
+name    = "rendu"
+harness = false
+
 [dev-dependencies]
+base64.workspace   = true
 tempfile.workspace = true

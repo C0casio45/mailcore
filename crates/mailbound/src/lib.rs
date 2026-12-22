@@ -72,8 +72,10 @@ mod linux {
     use rustix::process::{Pid, Resource, Rlimit, prlimit};
 
     /// `RLIMIT_DATA` et non `RLIMIT_AS` : depuis Linux 4.7, il compte le tas et les projections
-    /// privées en écriture — ce qu'alloue un décompresseur —, sans compter les piles et les arènes
-    /// réservées jamais touchées, qui feraient échouer un enfant sain sous `RLIMIT_AS`.
+    /// privées en écriture — ce qu'alloue un décompresseur —, sans compter les arènes réservées
+    /// jamais touchées, qui feraient échouer un enfant sain sous `RLIMIT_AS`. **La pile d'un fil
+    /// compte, et en entier dès sa création**, touchée ou non : un enfant qui en demande une grande
+    /// l'ajoute à sa borne. Seule celle du fil principal n'est pas comptée.
     pub(super) fn bound(child: &std::process::Child, bytes: usize) -> std::io::Result<()> {
         let pid = i32::try_from(child.id())
             .ok()

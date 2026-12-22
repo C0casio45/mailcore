@@ -2433,7 +2433,10 @@ mod tests {
         }
     }
 
-    /// Ne borne qu'un blocage : sur une machine qui compile ailleurs, vingt secondes ne suffisaient pas.
+    /// Ne borne qu'un blocage. Vingt secondes ne suffisaient pas : sous une forte charge de fichiers,
+    /// Windows retient l'écriture de la marque du Web (`pieces::save`) — vingt et une secondes
+    /// relevées, quand la lecture de la pièce en prenait moins d'une centième. Le démon et le
+    /// transport n'y sont pour rien.
     const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// Le même scénario sur une origine : lire, enregistrer deux fois, demander l'absent.

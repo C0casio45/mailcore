@@ -40,6 +40,12 @@ pub mod capture;
 #[path = "reading.rs"]
 mod reading;
 
+/// La lecture de bout en bout. Joué par `tests/rendu.rs`, qui sait être l'enfant de rendu.
+#[cfg(test)]
+#[path = "end_to_end.rs"]
+#[allow(dead_code)]
+pub mod end_to_end;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
