@@ -164,6 +164,11 @@ requête de recherche que l'utilisateur a tapée — jamais un octet venu d'un m
 propriété tenue par relecture, pas une impossibilité de construction : elle est donc écrite ici
 pour être relue, et non affirmée comme un fait de structure.
 
+*Précision du 2026-12-22.* Les images embarquées ajoutent une influence, pas un octet : les `cid:`
+d'un corps choisissent **quels rangs** de ses propres pièces sont demandés, à l'ouverture. Seuls
+partent l'identifiant du message et ces rangs, vers le démon de l'utilisateur ; l'identifiant écrit
+par l'expéditeur reste dans la coquille.
+
 D'où l'échappatoire, et elle est bornée : **« Ouvrir dans le navigateur »** écrit le HTML
 **déjà assaini** dans un fichier temporaire, avec `mailhtml::MESSAGE_CSP` en `<meta>` dans son
 en-tête — un fichier local n'a pas d'en-tête HTTP pour la porter — puis le confie au navigateur
