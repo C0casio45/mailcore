@@ -962,3 +962,34 @@ fn a_long_reply_fits_in_one_request() {
     let saved: serde_json::Value = serde_json::from_str(&saved.body).expect("réponse");
     assert!(saved["result"]["id"].is_i64(), "{}", saved["error"]);
 }
+
+/// Un corps qui fait relire du JSON dans du JSON, cent fois, ne tue pas le démon.
+#[test]
+fn json_nested_through_raw_values_does_not_kill_the_daemon() {
+    let (_dir, address, token, mut daemon) = daemon();
+    let mut nested = String::from("1");
+    for _ in 0..200 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        if nested.len() > 1_000_000 {
+            break;
+        }
+    }
+    let body = rpc("server.hello", &nested);
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST /api HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let _ = stream.read_to_end(&mut Vec::new());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(daemon.0.try_wait().unwrap(), None, "le démon est mort");
+
+    let after = post(address, "/api", Some(&token), &rpc("server.hello", "{}"));
+    assert_eq!(after.status, 200);
+}
