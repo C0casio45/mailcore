@@ -108,11 +108,9 @@ pub fn scan(html: &str) -> Report {
     report.trackers = seen.into_iter().collect();
     // Un ordre stable : un compteur qui change d'ordre à chaque appel rendrait tout test
     // instable et ferait clignoter un bandeau.
-    report.trackers.sort_by(|a, b| {
-        a.host
-            .cmp(&b.host)
-            .then_with(|| format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)))
-    });
+    report
+        .trackers
+        .sort_by_cached_key(|it| (it.host.clone(), format!("{:?}", it.kind)));
     report
 }
 
@@ -226,9 +224,10 @@ fn is_known_tracker(host: &str) -> bool {
         "adjust.com",
     ];
 
-    KNOWN
-        .iter()
-        .any(|known| host == *known || host.ends_with(&format!(".{known}")))
+    KNOWN.iter().any(|known| {
+        host.strip_suffix(known)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    })
 }
 
 /// Vrai si l'URL porte ce qui ressemble à un identifiant corrélé au destinataire.
