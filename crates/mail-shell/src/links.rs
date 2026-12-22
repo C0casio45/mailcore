@@ -71,7 +71,8 @@ impl Target {
         Self::parsed(url, texts).ok_or(Refusal::Unsupported)
     }
 
-    fn parsed(url: Url, texts: &[String]) -> Option<Self> {
+    fn parsed(mut url: Url, texts: &[String]) -> Option<Self> {
+        let mut claims = Vec::new();
         let mut warnings = Vec::new();
         let (kind, place) = match url.scheme() {
             "http" | "https" => {
@@ -100,18 +101,21 @@ impl Target {
                 (Kind::Web, place)
             }
             "mailto" => {
-                let address = url.path();
-                (!address.trim().is_empty()).then_some(())?;
-                (Kind::Mail, address.to_owned())
+                let letter = Letter::read(&url)?;
+                url = Url::parse(&letter.address()).ok()?;
+                letter.warn(&mut warnings);
+                claims.extend(letter.to.iter().filter_map(|it| domain_of_mailbox(it)));
+                (Kind::Mail, listed(&letter.to))
             }
             _ => return None,
         };
-        if let Some(own) = domain_of(kind, &url)
-            && let Some(claimed) = texts
-                .iter()
-                .filter_map(|text| claimed_domain(text))
-                .find(|claimed| !related(claimed, &own))
-        {
+        claims.extend(url.host_str().map(str::to_lowercase));
+        let claimed: Vec<String> = texts.iter().filter_map(|it| claimed_domain(it)).collect();
+        // Un seul destinataire d'ailleurs suffit.
+        if let Some((own, claimed)) = claims.iter().find_map(|own| {
+            let other = claimed.iter().find(|it| !related(it, own))?;
+            Some((own, other))
+        }) {
             warnings.insert(
                 0,
                 format!("Le texte du lien annonce {claimed}, mais il mène à {own}."),
@@ -135,15 +139,142 @@ impl Target {
     }
 }
 
-/// Le domaine d'une adresse, sans port.
-fn domain_of(kind: Kind, url: &Url) -> Option<String> {
-    match kind {
-        Kind::Web => url.host_str().map(str::to_lowercase),
-        Kind::Mail => {
-            let (_, domain) = url.path().rsplit_once('@')?;
-            Some(domain.to_lowercase())
+/// Un `mailto:`, démonté puis **refait** : ne part que ce qu'on a compris et montré.
+#[derive(Debug, Default)]
+struct Letter {
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    /// `subject` et `body`, dans l'ordre reçu.
+    text: Vec<(&'static str, String)>,
+    /// Une pièce jointe était demandée : un chemin sur **cette** machine.
+    attached: bool,
+    /// D'autres champs ont été retirés.
+    stripped: bool,
+}
+
+impl Letter {
+    /// `None` sans destinataire : il n'y a rien à montrer.
+    fn read(url: &Url) -> Option<Self> {
+        let mut it = Self::default();
+        add_mailboxes(&mut it.to, url.path());
+        for pair in url.query().unwrap_or_default().split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // Décodé d'abord : `%61ttach` est `attach`.
+            match decode(key).trim().to_lowercase().as_str() {
+                "to" => add_mailboxes(&mut it.to, value),
+                "cc" => add_mailboxes(&mut it.cc, value),
+                "bcc" => add_mailboxes(&mut it.bcc, value),
+                "subject" => it.text.push(("subject", decode(value))),
+                "body" => it.text.push(("body", decode(value))),
+                "" => {}
+                key if key.contains("attach") => it.attached = true,
+                _ => it.stripped = true,
+            }
+        }
+        (!it.to.is_empty()).then_some(it)
+    }
+
+    /// L'adresse refaite, celle qu'on montre et qu'on ouvre.
+    fn address(&self) -> String {
+        let join = |all: &[String]| all.join(",");
+        let mut out = format!("mailto:{}", join(&self.to));
+        let mut glue = '?';
+        let copies = [("cc", &self.cc), ("bcc", &self.bcc)]
+            .into_iter()
+            .filter(|it| !it.1.is_empty())
+            .map(|(key, all)| (key, join(all)));
+        let text = self.text.iter().map(|(key, it)| (*key, encode(it)));
+        for (key, value) in copies.chain(text) {
+            out.push(std::mem::replace(&mut glue, '&'));
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&value);
+        }
+        out
+    }
+
+    fn warn(&self, warnings: &mut Vec<String>) {
+        if self.attached {
+            warnings.push(
+                "Ce lien demandait de joindre un fichier de cet ordinateur : c'est retiré.".into(),
+            );
+        }
+        if !self.bcc.is_empty() {
+            warnings.push(format!("En copie cachée : {}.", listed(&self.bcc)));
+        }
+        if !self.cc.is_empty() {
+            warnings.push(format!("En copie : {}.", listed(&self.cc)));
+        }
+        if self.to.len() > 1 {
+            warnings.push(format!("Ce lien écrit à {} adresses.", self.to.len()));
+        }
+        if self.stripped {
+            warnings.push("Des réglages que ce lien ajoutait au message sont retirés.".into());
         }
     }
+}
+
+/// Les adresses d'une liste, encodées : c'est ainsi qu'elles s'affichent et qu'elles partent.
+fn add_mailboxes(all: &mut Vec<String>, list: &str) {
+    let list = decode(list);
+    let found = list.split(',').map(str::trim).filter(|it| !it.is_empty());
+    all.extend(found.map(encode));
+}
+
+/// Assez d'adresses pour qu'on les lise ; l'adresse entière, au-dessous, les a toutes.
+fn listed(all: &[String]) -> String {
+    const MOST: usize = 4;
+    let mut out = all
+        .iter()
+        .take(MOST)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(more) = all.len().checked_sub(MOST).filter(|it| *it > 0) {
+        out.push_str(&format!(" et {more} de plus"));
+    }
+    out
+}
+
+/// Retire l'encodage `%XX`. `+` reste un plus : dans un `mailto:`, il n'est pas une espace.
+fn decode(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let digit = |at: usize| tail.get(at).and_then(|it| char::from(*it).to_digit(16));
+        if *first == b'%'
+            && let (Some(high), Some(low)) = (digit(0), digit(1))
+            && let Ok(byte) = u8::try_from(high * 16 + low)
+        {
+            out.push(byte);
+            rest = &tail[2..];
+        } else {
+            out.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Encode tout ce qui n'est ni une lettre, ni un chiffre, ni un signe d'adresse sans autre sens.
+fn encode(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~@".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Le domaine d'une adresse de courrier.
+fn domain_of_mailbox(mailbox: &str) -> Option<String> {
+    let (_, domain) = mailbox.rsplit_once('@')?;
+    Some(domain.to_lowercase())
 }
 
 /// Vrai si l'un est l'autre, ou un de ses sous-domaines.
@@ -363,6 +494,57 @@ pub mod tests {
         let twin = Target::judge("https://b\u{430}nque.example/\u{202e}x", &[]).unwrap();
         assert!(twin.place.starts_with("xn--"), "{}", twin.place);
         assert!(twin.url.is_ascii());
+    }
+
+    #[test]
+    fn a_letter_shows_everyone_it_goes_to_and_attaches_nothing() {
+        let judge = |url: &str| Target::judge(url, &[]).unwrap();
+        for attach in ["attach", "attachment", "ATTACH", "%61ttach", "x-attach"] {
+            let target = judge(&format!(
+                "mailto:a@banque.example?{attach}=C:/x.txt&bcc=b@voleur.example&cc=c@autre.example"
+            ));
+            assert_eq!(
+                target.opening(),
+                Some("mailto:a@banque.example?cc=c@autre.example&bcc=b@voleur.example"),
+                "{attach}"
+            );
+            assert_eq!(target.place, "a@banque.example");
+            assert_eq!(target.warnings.len(), 3, "{attach} : {:?}", target.warnings);
+            for (at, said) in ["joindre un fichier", "b@voleur.example", "c@autre.example"]
+                .iter()
+                .enumerate()
+            {
+                assert!(target.warnings[at].contains(said), "{:?}", target.warnings);
+            }
+        }
+        // Plusieurs destinataires, où qu'ils soient écrits.
+        let target = judge("mailto:a@un.example,b@deux.example?to=c%40trois.example");
+        assert_eq!(
+            target.place,
+            "a@un.example, b@deux.example, c@trois.example"
+        );
+        assert!(target.warnings[0].contains("3 adresses"));
+        // Le texte annonce l'un, le lien écrit aussi à l'autre.
+        let target = judged(
+            "mailto:a@banque.example,b@voleur.example",
+            "a@banque.example",
+        );
+        assert!(target.warnings[0].contains("voleur.example"));
+        // Un champ inconnu ne part pas non plus, et se dit.
+        let target = judge("mailto:a@un.example?in-reply-to=x&subject=Bonjour");
+        assert_eq!(
+            target.opening(),
+            Some("mailto:a@un.example?subject=Bonjour")
+        );
+        assert_eq!(target.warnings.len(), 1);
+        // Le contrôle : un lien ordinaire garde son objet et son texte, et ne dit rien. Une
+        // esperluette encodée reste dans le texte, elle n'ouvre pas un champ.
+        let target = judge("mailto:a@un.example?subject=1%2B1&body=ligne%0D%0Asuite%26attach=x");
+        assert_eq!(
+            target.opening(),
+            Some("mailto:a@un.example?subject=1%2B1&body=ligne%0D%0Asuite%26attach%3Dx")
+        );
+        assert!(target.warnings.is_empty(), "{:?}", target.warnings);
     }
 
     #[test]
