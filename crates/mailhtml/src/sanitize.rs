@@ -81,9 +81,16 @@ pub struct Cleaned {
 ///
 /// Ne rend jamais d'erreur : un HTML illisible, tronqué ou hostile produit une sortie plus
 /// pauvre, jamais un échec. Un message qu'on n'arrive pas à assainir se lit en texte, il ne
-/// fait pas tomber le lecteur.
+/// fait pas tomber le lecteur. Un document au-delà des bornes de [`crate::bounds`] est donc rendu
+/// en texte, avec une phrase qui le dit, et repasse ici comme les autres.
 #[must_use]
 pub fn clean(html: &str, policy: Policy) -> Cleaned {
+    let html = if crate::bounds::within(html) {
+        Cow::Borrowed(html)
+    } else {
+        Cow::Owned(crate::bounds::as_text(html))
+    };
+
     // `ammonia` ne rend pas le nombre d'attributs retirés : on le compte dans le filtre.
     let blocked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&blocked);
@@ -96,7 +103,7 @@ pub fn clean(html: &str, policy: Policy) -> Cleaned {
     });
 
     Cleaned {
-        html: builder.clean(html).to_string(),
+        html: builder.clean(&html).to_string(),
         blocked_images: blocked.load(std::sync::atomic::Ordering::Relaxed),
     }
 }

@@ -69,6 +69,8 @@ rusqlite    = { version = "0.40", features = ["bundled"] }
 tantivy     = "0.26"
 mail-parser = "0.11"
 ammonia     = "4.1"
+# L'analyseur d'`ammonia`, à la version qu'`ammonia` emploie : voir `mailhtml::bounds`.
+html5ever   = "0.39"
 
 # --- démon : MCP, async, sérialisation ---
 rmcp       = { version = "3.1", features = [
