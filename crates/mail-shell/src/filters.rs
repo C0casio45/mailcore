@@ -35,6 +35,11 @@ const OPERATORS: [(Operator, &str); 3] = [
     (Operator::EndsWith, "finit par"),
 ];
 
+/// Dit avant d'écrire un filtre, et dans l'aide : deux programmes qui rangent le même courrier se
+/// gênent.
+const THUNDERBIRD: &str = "Si Thunderbird a déjà ce filtre, supprimez-le là-bas : sinon les deux \
+                           rangeront le même courrier.";
+
 fn field_label(field: Field) -> &'static str {
     FIELDS
         .iter()
@@ -204,19 +209,13 @@ impl Page {
     ) -> Outcome {
         let mut outcome = Outcome::Idle;
 
-        ui.label(
-            "Un filtre range le courrier qui arrive dans la boîte de réception : quand ses \
-             conditions correspondent, le message est déplacé chez le serveur vers le dossier \
-             choisi. C'est le démon qui l'applique — s'il tourne sur un serveur, le courrier se \
-             range ordinateur éteint. Le courrier déjà là ne bouge que par « Appliquer à la \
-             boîte de réception ». Un filtre ne fait que déplacer : jamais supprimer.",
-        );
-        ui.add_space(4.0);
-        ui.weak(
-            "Les filtres de Thunderbird continuent de tourner de leur côté : un filtre recréé \
-             ici rangerait le même courrier depuis les deux.",
-        );
-        ui.add_space(8.0);
+        if self.editing.is_none() {
+            ui.label(
+                "Un filtre range tout seul le courrier qui arrive. Il déplace, il ne supprime \
+                 jamais.",
+            );
+            ui.add_space(8.0);
+        }
 
         self.account_choice(ui, accounts, &mut outcome);
 
@@ -240,8 +239,8 @@ impl Page {
                 };
                 if pending.state == "queued" {
                     ui.label(format!(
-                        "{what} en attente : une autre tâche du démon tourne (une \
-                         synchronisation, le plus souvent). Il partira derrière."
+                        "{what} en attente : une autre tâche tourne, le plus souvent une \
+                         synchronisation. Il partira derrière."
                     ));
                 } else if pending.total > 0 {
                     ui.label(format!(
@@ -280,7 +279,8 @@ impl Page {
         accounts: &[dto::Account],
         outcome: &mut Outcome,
     ) {
-        if accounts.is_empty() {
+        // Un seul compte, et c'est celui qu'on montre : rien à choisir.
+        if accounts.is_empty() || (accounts.len() == 1 && self.account == Some(accounts[0].id)) {
             return;
         }
         let shown = self
@@ -329,131 +329,185 @@ impl Page {
             return;
         };
         if filters.is_empty() {
-            ui.weak("Aucun filtre sur ce compte.");
-        } else {
-            ui.weak(
-                "Dans l'ordre où ils sont essayés : le premier dont les conditions \
-                 correspondent range le message, les suivants ne le voient pas.",
-            );
+            ui.weak("Aucun filtre pour l'instant.");
+        } else if filters.len() > 1 {
+            ui.weak("Essayés dans cet ordre : le premier qui correspond range le message.");
         }
         let ids: Vec<i64> = filters.iter().map(|it| it.id).collect();
-        let last = filters.len().saturating_sub(1);
         for (rank, filter) in filters.iter().enumerate() {
             ui.separator();
-            ui.horizontal(|ui| {
-                let up = ui
-                    .add_enabled(rank > 0 && !self.busy, egui::Button::new("↑").small())
-                    .on_hover_text("Essayer ce filtre avant le précédent");
-                let down = ui
-                    .add_enabled(rank < last && !self.busy, egui::Button::new("↓").small())
-                    .on_hover_text("Essayer ce filtre après le suivant");
-                if up.clicked() || down.clicked() {
-                    let mut order = ids.clone();
-                    let other = if up.clicked() { rank - 1 } else { rank + 1 };
-                    order.swap(rank, other);
-                    self.busy = true;
-                    *outcome = Outcome::Reorder {
-                        account,
-                        ids: order,
-                    };
-                }
-                ui.label(egui::RichText::new(&filter.name).strong());
-                if !filter.enabled {
-                    ui.weak("(inactif)");
-                }
+            ui.push_id(filter.id, |ui| {
+                self.one(ui, filter, (rank, &ids), account, targets, outcome);
             });
-            ui.label(summary(filter, targets));
-            let counted = match filter.moved {
-                0 => "Rien rangé pour l'instant.".to_owned(),
-                1 => "1 message rangé.".to_owned(),
-                n => format!("{n} messages rangés."),
-            };
-            ui.weak(counted);
-            if filter.target.is_none() {
-                ui.colored_label(
-                    crate::theme::warn(ui.ctx()),
-                    "Son dossier cible n'existe plus : le filtre ne range rien tant qu'un \
-                     autre dossier n'est pas choisi.",
-                );
-            }
-            let refused = filter.refused + filter.server_refused;
-            if refused > 0 {
-                let reason = filter
-                    .server_last_refusal
-                    .as_deref()
-                    .or(filter.last_refusal.as_deref())
-                    .unwrap_or("sans phrase");
-                ui.colored_label(
-                    crate::theme::warn(ui.ctx()),
-                    format!(
-                        "{refused} déplacement(s) refusé(s) — les messages sont restés dans la \
-                         boîte de réception. Dernier refus : {reason}"
-                    ),
-                );
-            }
-
-            if self
-                .preview
-                .as_ref()
-                .is_some_and(|it| it.filter == filter.id)
-            {
-                self.preview_panel(ui, filter, targets, outcome);
-            } else if self.deleting == Some(filter.id) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        "Supprimer ce filtre ? Ce qu'il a déjà demandé de déplacer le sera quand \
-                         même.",
-                    );
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Supprimer"))
-                        .clicked()
-                    {
-                        self.busy = true;
-                        self.deleting = None;
-                        *outcome = Outcome::Delete(filter.id);
-                    }
-                    if ui.button("Garder").clicked() {
-                        self.deleting = None;
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("Modifier…").clicked() {
-                        self.editing = Some(Form::of(filter));
-                        self.message = None;
-                    }
-                    let usable = filter.enabled && filter.target.is_some();
-                    if ui
-                        .add_enabled(
-                            usable && !self.busy,
-                            egui::Button::new("Appliquer à la boîte de réception…"),
-                        )
-                        .on_hover_text(
-                            "Dit d'abord combien de messages déjà là il rangerait ; rien ne \
-                             bouge avant le second clic.",
-                        )
-                        .on_disabled_hover_text(
-                            "Un filtre inactif, ou sans dossier cible, ne range rien.",
-                        )
-                        .clicked()
-                    {
-                        self.busy = true;
-                        self.message = None;
-                        *outcome = Outcome::Try(filter.id);
-                    }
-                    if ui.button("Supprimer…").clicked() {
-                        self.deleting = Some(filter.id);
-                    }
-                });
-            }
         }
         ui.separator();
         if ui
-            .add_enabled(!self.busy, egui::Button::new("＋ Nouveau filtre"))
+            .add_enabled(
+                !self.busy,
+                crate::settings::main_button(ui, "＋ Nouveau filtre"),
+            )
             .clicked()
         {
             self.editing = Some(Form::new(account));
             self.message = None;
+        }
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("Comment ça marche ?")
+            .id_salt("filtres-aide")
+            .show(ui, |ui| {
+                ui.label(
+                    "Les messages sont déplacés chez votre fournisseur, donc sur tous vos \
+                     appareils. Si mailcore tourne sur un serveur, le courrier se range même \
+                     ordinateur éteint.",
+                );
+                ui.label(
+                    "Le courrier déjà là ne bouge pas, sauf par « Plus », « Appliquer à la boîte \
+                     de réception ».",
+                );
+                ui.label(THUNDERBIRD);
+            });
+    }
+
+    /// Un filtre : ce qu'il fait, ce qui ne va pas, et ses boutons.
+    fn one(
+        &mut self,
+        ui: &mut egui::Ui,
+        filter: &dto::Filter,
+        (rank, ids): (usize, &[i64]),
+        account: i64,
+        targets: &[&dto::Folder],
+        outcome: &mut Outcome,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(&filter.name).strong());
+            if !filter.enabled {
+                ui.colored_label(crate::theme::warn(ui.ctx()), "désactivé");
+            }
+            ui.weak(match filter.moved {
+                0 => "rien rangé pour l'instant".to_owned(),
+                1 => "1 message rangé".to_owned(),
+                n => format!("{n} messages rangés"),
+            });
+        });
+        ui.label(summary(filter, targets));
+        if filter.target.is_none() {
+            ui.colored_label(
+                crate::theme::warn(ui.ctx()),
+                "Son dossier n'existe plus : il ne range rien tant que vous n'en choisissez pas \
+                 un autre.",
+            );
+        }
+        let refused = filter.refused + filter.server_refused;
+        if refused > 0 {
+            let reason = filter
+                .server_last_refusal
+                .as_deref()
+                .or(filter.last_refusal.as_deref())
+                .unwrap_or("sans phrase");
+            ui.colored_label(
+                crate::theme::warn(ui.ctx()),
+                format!(
+                    "{refused} déplacement(s) refusé(s) — les messages sont restés dans la boîte \
+                     de réception. Dernier refus : {reason}"
+                ),
+            );
+        }
+
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|it| it.filter == filter.id)
+        {
+            self.preview_panel(ui, filter, targets, outcome);
+            return;
+        }
+        if self.deleting == Some(filter.id) {
+            ui.label(
+                "Supprimer ce filtre ? Ce qu'il a déjà demandé de déplacer le sera quand même.",
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Supprimer"))
+                    .clicked()
+                {
+                    self.busy = true;
+                    self.deleting = None;
+                    *outcome = Outcome::Delete(filter.id);
+                }
+                if ui.button("Garder").clicked() {
+                    self.deleting = None;
+                }
+            });
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Modifier…").clicked() {
+                self.editing = Some(Form::of(filter));
+                self.message = None;
+            }
+            ui.menu_button("Plus", |ui| {
+                ui.set_min_width(180.0);
+                self.rare(ui, filter, (rank, ids), account, outcome);
+            });
+        });
+    }
+
+    /// Les gestes rares d'un filtre, dans son menu « Plus ». Une question qu'ils posent se
+    /// dessine dans la page : le menu, lui, se ferme au clic.
+    fn rare(
+        &mut self,
+        ui: &mut egui::Ui,
+        filter: &dto::Filter,
+        (rank, ids): (usize, &[i64]),
+        account: i64,
+        outcome: &mut Outcome,
+    ) {
+        let usable = filter.enabled && filter.target.is_some();
+        if ui
+            .add_enabled(
+                usable && !self.busy,
+                egui::Button::new("Appliquer à la boîte de réception…"),
+            )
+            .on_hover_text(
+                "Pour le courrier déjà là. Dit d'abord combien de messages il rangerait ; rien ne \
+                 bouge avant le second clic.",
+            )
+            .on_disabled_hover_text(if usable {
+                "Une demande est déjà en cours."
+            } else {
+                "Un filtre désactivé, ou sans dossier, ne range rien."
+            })
+            .clicked()
+        {
+            self.busy = true;
+            self.message = None;
+            *outcome = Outcome::Try(filter.id);
+            ui.close();
+        }
+        if ids.len() > 1 {
+            let last = ids.len() - 1;
+            let up = ui
+                .add_enabled(rank > 0 && !self.busy, egui::Button::new("Monter"))
+                .on_hover_text("Essayer ce filtre avant le précédent");
+            let down = ui
+                .add_enabled(rank < last && !self.busy, egui::Button::new("Descendre"))
+                .on_hover_text("Essayer ce filtre après le suivant");
+            if up.clicked() || down.clicked() {
+                let mut order = ids.to_vec();
+                let other = if up.clicked() { rank - 1 } else { rank + 1 };
+                order.swap(rank, other);
+                self.busy = true;
+                *outcome = Outcome::Reorder {
+                    account,
+                    ids: order,
+                };
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Supprimer…").clicked() {
+            self.deleting = Some(filter.id);
+            ui.close();
         }
     }
 
@@ -532,29 +586,26 @@ impl Page {
             .strong(),
         );
         ui.add_space(4.0);
-        egui::Grid::new("filtre-formulaire")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Nom");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"),
-                );
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut form.enabled, "Actif");
-                ui.end_row();
-                ui.label("Si");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut form.match_all, true, "toutes les conditions");
-                    ui.radio_value(&mut form.match_all, false, "l'une des conditions");
-                });
-                ui.end_row();
-            });
-        ui.add_space(4.0);
+        if form.id.is_none() {
+            ui.weak(THUNDERBIRD);
+            ui.add_space(4.0);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Nom");
+            ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"));
+        });
+        ui.add_space(8.0);
 
-        let mut removed = None;
         let single = form.conditions.len() == 1;
+        ui.horizontal(|ui| {
+            ui.label("Quand un message arrive et que");
+            // Avec une seule condition, « toutes » et « l'une » disent la même chose.
+            if !single {
+                ui.radio_value(&mut form.match_all, true, "toutes ces conditions");
+                ui.radio_value(&mut form.match_all, false, "l'une de ces conditions");
+            }
+        });
+        let mut removed = None;
         for (rank, condition) in form.conditions.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt(("filtre-champ", rank))
@@ -579,10 +630,11 @@ impl Page {
                             _ => "adresse, domaine ou nom",
                         }),
                 );
-                if ui
-                    .add_enabled(!single, egui::Button::new("✕").small())
-                    .on_hover_text("Retirer cette condition")
-                    .clicked()
+                if !single
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text("Retirer cette condition")
+                        .clicked()
                 {
                     removed = Some(rank);
                 }
@@ -591,7 +643,7 @@ impl Page {
         if let Some(rank) = removed {
             form.conditions.remove(rank);
         }
-        if ui.button("＋ Condition").clicked() {
+        if ui.button("＋ Autre condition").clicked() {
             form.conditions.push(dto::FilterCondition {
                 field: Field::From,
                 operator: Operator::Is,
@@ -613,7 +665,7 @@ impl Page {
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            ui.label("Déplacer vers");
+            ui.label("le ranger dans");
             egui::ComboBox::from_id_salt("filtre-cible")
                 .selected_text(match form.target {
                     Some(_) => target_name(form.target, targets),
@@ -633,12 +685,14 @@ impl Page {
             );
         }
         ui.add_space(8.0);
+        ui.checkbox(&mut form.enabled, "Filtre actif");
+        ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     form.target.is_some() && !busy,
-                    egui::Button::new("Enregistrer"),
+                    crate::settings::main_button(ui, "Enregistrer"),
                 )
                 .on_disabled_hover_text("Choisissez le dossier où ranger.")
                 .clicked()
@@ -647,6 +701,9 @@ impl Page {
             }
             if ui.button("Annuler").clicked() {
                 close = true;
+            }
+            if form.target.is_none() {
+                ui.weak("Choisissez le dossier où ranger.");
             }
         });
         if matches!(outcome, Outcome::Save(_)) {
@@ -1155,5 +1212,150 @@ mod tests {
         assert!(page.filters.is_none());
         page.listed(1, vec![a_filter()]);
         assert_eq!(page.filters.as_ref().map(Vec::len), Some(1));
+    }
+
+    use crate::settle::tests::{Screen, click_through, settled};
+
+    /// Joue ces clics et rend ce que la page a demandé en chemin.
+    fn after(page: &mut Page, path: &[&str]) -> (Outcome, String) {
+        after_with(page, path, &[account()])
+    }
+
+    fn after_with(page: &mut Page, path: &[&str], accounts: &[dto::Account]) -> (Outcome, String) {
+        let mut screen = Screen::new();
+        let mut asked = Outcome::Idle;
+        let mut draw = |ui: &mut egui::Ui| match page.show(ui, accounts, &folders()) {
+            Outcome::Idle => {}
+            other => asked = other,
+        };
+        click_through(&mut screen, path, &mut draw);
+        let said = settled(&mut screen, &mut draw)
+            .into_iter()
+            .map(|it| it.0 + "\n")
+            .collect();
+        (asked, said)
+    }
+
+    /// Une page qui montre ces filtres.
+    fn listing(filters: Vec<dto::Filter>) -> Page {
+        Page {
+            account: Some(1),
+            filters: Some(filters),
+            ..Page::default()
+        }
+    }
+
+    fn two() -> Page {
+        listing(vec![
+            a_filter(),
+            dto::Filter {
+                id: 8,
+                name: "autres".to_owned(),
+                ..a_filter()
+            },
+        ])
+    }
+
+    #[test]
+    fn every_hidden_gesture_of_a_filter_is_reachable() {
+        let (asked, said) = after(&mut two(), &["Plus"]);
+        assert_eq!(asked, Outcome::Idle, "ouvrir un menu a agi");
+        for label in ["Monter", "Descendre", "Supprimer…"] {
+            assert!(said.contains(label), "{label} manque : {said}");
+        }
+
+        let (asked, _) = after(&mut two(), &["Plus", "Appliquer à la boîte de réception…"]);
+        assert_eq!(asked, Outcome::Try(7));
+        let (asked, _) = after(&mut two(), &["Plus", "Descendre"]);
+        let ids = vec![8, 7];
+        assert_eq!(asked, Outcome::Reorder { account: 1, ids });
+        // Le premier ne monte pas.
+        assert_eq!(after(&mut two(), &["Plus", "Monter"]).0, Outcome::Idle);
+
+        // La question survit à la fermeture du menu, et seul le second clic supprime.
+        let mut page = two();
+        let (asked, said) = after(&mut page, &["Plus", "Supprimer…"]);
+        assert_eq!(asked, Outcome::Idle, "supprimé sans confirmation");
+        assert!(said.contains("Supprimer ce filtre ?"), "{said}");
+        assert_eq!(after(&mut page, &["Supprimer"]).0, Outcome::Delete(7));
+
+        let mut page = two();
+        after(&mut page, &["Modifier…"]);
+        assert_eq!(page.editing.as_ref().and_then(|it| it.id), Some(7));
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_filter_stays_in_sight() {
+        let (_, said) = after(
+            &mut listing(vec![dto::Filter {
+                enabled: false,
+                target: None,
+                ..a_filter()
+            }]),
+            &[],
+        );
+        for expected in [
+            "désactivé",
+            "Son dossier n'existe plus",
+            "dossier introuvable",
+        ] {
+            assert!(said.contains(expected), "{expected} manque : {said}");
+        }
+        // Et un filtre qui ne range rien ne s'applique pas.
+        let mut idle = listing(vec![dto::Filter {
+            enabled: false,
+            ..a_filter()
+        }]);
+        let path = ["Plus", "Appliquer à la boîte de réception…"];
+        assert_eq!(after(&mut idle, &path).0, Outcome::Idle);
+    }
+
+    #[test]
+    fn the_form_shows_the_least_and_grows_with_its_conditions() {
+        let mut page = listing(Vec::new());
+        let (asked, said) = after(&mut page, &["＋ Nouveau filtre"]);
+        assert_eq!(asked, Outcome::Idle);
+        assert!(!said.contains("l'une de ces conditions"), "{said}");
+        for expected in ["Thunderbird", "Filtre actif", "Choisissez le dossier"] {
+            assert!(said.contains(expected), "{expected} manque : {said}");
+        }
+        after(
+            &mut page,
+            &[
+                "＋ Autre condition",
+                "l'une de ces conditions",
+                "Filtre actif",
+            ],
+        );
+        let form = page.editing.clone().unwrap();
+        assert_eq!(form.conditions.len(), 2);
+        assert!(!form.match_all && !form.enabled);
+        // Sans dossier, rien ne s'enregistre ; avec, si.
+        assert_eq!(after(&mut page, &["Enregistrer"]).0, Outcome::Idle);
+        page.editing.as_mut().unwrap().target = Some(2);
+        let (asked, _) = after(&mut page, &["✕", "Enregistrer"]);
+        let Outcome::Save(saved) = asked else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(saved.conditions.len(), 1);
+        assert!(!saved.match_all, "retirer une condition a changé la règle");
+    }
+
+    #[test]
+    fn the_account_choice_appears_with_a_second_account_and_the_help_unfolds() {
+        let mut second = account();
+        second.id = 2;
+        second.address = Some("paul@exemple.fr".to_owned());
+        let mut page = listing(Vec::new());
+        assert!(!after(&mut page, &[]).1.contains("Compte"));
+        let both = [account(), second];
+        let path = ["marie@exemple.fr", "paul@exemple.fr"];
+        assert_eq!(after_with(&mut page, &path, &both).0, Outcome::Load(2));
+
+        let mut page = listing(Vec::new());
+        assert!(!after(&mut page, &[]).1.contains("Thunderbird"));
+        let (asked, said) = after(&mut page, &["Comment ça marche ?"]);
+        assert_eq!(asked, Outcome::Idle);
+        assert!(said.contains("Thunderbird"), "{said}");
     }
 }

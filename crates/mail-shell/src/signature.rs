@@ -77,6 +77,8 @@ pub struct Editor {
     selection: Option<(usize, usize)>,
     /// La cible du prochain lien, telle que tapée.
     target: String,
+    /// La ligne des liens est dépliée.
+    linking: bool,
 }
 
 impl Editor {
@@ -91,6 +93,7 @@ impl Editor {
             document,
             selection: None,
             target: String::new(),
+            linking: false,
         }
     }
 
@@ -233,14 +236,20 @@ impl Editor {
             // est un curseur, et `Document::apply` ne style rien sur un intervalle vide — un
             // bouton actif qui ne fait rien serait pire qu'un bouton grisé.
             if ui
-                .add_enabled(selected, egui::Button::new("Gras"))
+                .add_enabled(
+                    selected,
+                    egui::Button::new(egui::RichText::new("Gras").strong()),
+                )
                 .on_hover_text("Gras sur la sélection")
                 .clicked()
             {
                 self.toggle(Toggle::Bold);
             }
             if ui
-                .add_enabled(selected, egui::Button::new("Italique"))
+                .add_enabled(
+                    selected,
+                    egui::Button::new(egui::RichText::new("Italique").italics()),
+                )
                 .on_hover_text("Italique sur la sélection")
                 .clicked()
             {
@@ -249,52 +258,24 @@ impl Editor {
             // La puce porte sur des **lignes**, donc elle marche aussi sans sélection : la
             // ligne du curseur suffit.
             if ui
-                .button("Puce")
+                .button("Liste")
                 .on_hover_text("Met les lignes touchées en liste, ou les remet en paragraphe")
                 .clicked()
             {
                 self.toggle_bullets();
             }
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.target)
-                    .desired_width(190.0)
-                    .hint_text("https://exemple.fr"),
-            );
-            // Un lien demande une sélection à porter, et une cible **qui peut sortir**.
-            //
-            // **C'est ici que se joue l'honnêteté de l'éditeur.** La sortie HTML écarte une
-            // cible refusée en silence : `exemple.fr` sans schéma, un `javascript:` collé depuis
-            // une page. Sans ce contrôle, le bouton l'accepterait, l'aperçu la soulignerait, et
-            // le message partirait sans le lien — l'utilisateur ne l'apprendrait jamais. Le
-            // prédicat est celui de `mailhtml`, le même que celui de la sortie : deux règles
-            // séparées finiraient par ne plus dire la même chose.
-            let target = self.target.trim().to_owned();
-            let acceptable = mailhtml::rich::link_may_leave(&target);
+            // Les liens sont rares : leur ligne se déplie. Une adresse déjà tapée ne se cache pas.
             if ui
-                .add_enabled(selected && acceptable, egui::Button::new("Lien"))
-                .on_hover_text("Fait de la sélection un lien vers cette adresse")
+                .selectable_label(self.linking, "Lien…")
+                .on_hover_text("Ajouter ou retirer un lien")
                 .clicked()
             {
-                self.set_link(Some(target.clone()));
-                self.target.clear();
-            }
-            if !target.is_empty() && !acceptable {
-                // Dire **pourquoi**, et pas seulement griser : un bouton inerte sans explication
-                // se lit comme une panne.
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Adresse refusée : il faut https://, http://, mailto: ou tel:",
-                );
-            }
-            if ui
-                .add_enabled(selected, egui::Button::new("Sans lien"))
-                .on_hover_text("Retire le lien de la sélection")
-                .clicked()
-            {
-                self.set_link(None);
+                self.linking = !self.linking || !self.target.is_empty();
             }
         });
+        if self.linking {
+            self.link_row(ui);
+        }
 
         ui.separator();
         // Le champ, et le layouter qui fait tout le travail visible.
@@ -326,7 +307,10 @@ impl Editor {
         ui.separator();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!self.saving, egui::Button::new("Enregistrer"))
+                .add_enabled(
+                    !self.saving,
+                    crate::settings::main_button(ui, "Enregistrer"),
+                )
                 .clicked()
             {
                 outcome = Outcome::Save;
@@ -341,13 +325,61 @@ impl Editor {
             // riche laisse croire qu'il garde tout ce qu'on colle ; celui-ci garde le gras,
             // l'italique, les liens et les puces, et jette polices, tailles et couleurs. C'est
             // écrit ici plutôt que dans une documentation que personne n'ouvre.
-            ui.weak(
-                "Gras, italique, liens et puces. Ni police, ni couleur, ni image : \
-                 rien qui fasse partir une requête chez le destinataire.",
+            ui.weak("Ni police, ni couleur, ni image.").on_hover_text(
+                "Seuls le gras, l'italique, les liens et les listes sont gardés : rien qui fasse \
+                 partir une requête chez le destinataire.",
             );
         });
 
         outcome
+    }
+
+    /// La ligne des liens : une adresse, puis le texte qui la porte.
+    ///
+    /// L'adresse d'abord : le champ de la signature oublie sa sélection quand on clique ailleurs.
+    fn link_row(&mut self, ui: &mut egui::Ui) {
+        ui.weak("Tapez l'adresse, sélectionnez le texte dans la signature, puis cliquez.");
+        ui.horizontal_wrapped(|ui| {
+            let selected = self.selected();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.target)
+                    .desired_width(190.0)
+                    .hint_text("https://exemple.fr"),
+            );
+            // Un lien demande une sélection à porter, et une cible **qui peut sortir**.
+            //
+            // **C'est ici que se joue l'honnêteté de l'éditeur.** La sortie HTML écarte une
+            // cible refusée en silence : `exemple.fr` sans schéma, un `javascript:` collé depuis
+            // une page. Sans ce contrôle, le bouton l'accepterait, l'aperçu la soulignerait, et
+            // le message partirait sans le lien — l'utilisateur ne l'apprendrait jamais. Le
+            // prédicat est celui de `mailhtml`, le même que celui de la sortie : deux règles
+            // séparées finiraient par ne plus dire la même chose.
+            let target = self.target.trim().to_owned();
+            let acceptable = mailhtml::rich::link_may_leave(&target);
+            if ui
+                .add_enabled(selected && acceptable, egui::Button::new("Mettre le lien"))
+                .on_hover_text("Fait de la sélection un lien vers cette adresse")
+                .clicked()
+            {
+                self.set_link(Some(target.clone()));
+                self.target.clear();
+            }
+            if !target.is_empty() && !acceptable {
+                // Dire **pourquoi**, et pas seulement griser : un bouton inerte sans explication
+                // se lit comme une panne.
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Adresse refusée : il faut https://, http://, mailto: ou tel:",
+                );
+            }
+            if ui
+                .add_enabled(selected, egui::Button::new("Retirer le lien"))
+                .on_hover_text("Retire le lien de la sélection")
+                .clicked()
+            {
+                self.set_link(None);
+            }
+        });
     }
 
     /// Vrai si la sélection porte sur au moins un caractère.
@@ -828,5 +860,39 @@ mod tests {
         // Le texte tapé après un mot en gras hérite de son style, ce qui est le comportement
         // attendu quand on complète un mot — et `Document::insert` en porte le test.
         assert_eq!(it.document().to_html(), "<p><b>Marie Dupont</b></p>");
+    }
+
+    #[test]
+    fn a_link_is_reachable_and_a_selection_survives_the_button_that_uses_it() {
+        use crate::settle::tests::{Screen, click, click_through, key, place, settled};
+        let mut it = Editor::new(1, Some(Document::plain("ici")));
+        let mut screen = Screen::new();
+        let mut asked = 0;
+        let said = settled(&mut screen, |ui| {
+            asked += usize::from(it.show(ui) != super::Outcome::Idle);
+        });
+        assert_eq!(asked, 0, "l'éditeur a agi sans clic");
+        assert!(!said.iter().any(|it| it.0 == "Mettre le lien"));
+
+        let mut draw = |ui: &mut egui::Ui| {
+            it.show(ui);
+        };
+        click_through(&mut screen, &["Lien…", "https://exemple.fr"], &mut draw);
+        let typed = vec![egui::Event::Text("https://mailcore.invalid".to_owned())];
+        screen.frame(0.1, typed, &mut draw);
+
+        let at = place(&settled(&mut screen, &mut draw), "ici");
+        screen.frame(0.1, click(at), &mut draw);
+        let mut all = key(egui::Key::A, true);
+        if let egui::Event::Key { modifiers, .. } = &mut all {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+        screen.frame(0.1, vec![all], &mut draw);
+        click_through(&mut screen, &["Mettre le lien"], &mut draw);
+
+        assert_eq!(
+            it.document().style_at(0).link.as_deref(),
+            Some("https://mailcore.invalid")
+        );
     }
 }

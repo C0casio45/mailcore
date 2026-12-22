@@ -112,6 +112,30 @@ pub mod tests {
         }
     }
 
+    /// Laisse l'écran se poser — un menu s'ouvre sur deux images, une section se déplie en un
+    /// dixième de seconde —, puis rend ce qu'il montre. Deux éléments au même identifiant se
+    /// voleraient leurs clics : egui l'écrit à l'écran, et c'est un échec.
+    pub fn settled(
+        screen: &mut Screen,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<(String, egui::Pos2)> {
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = screen.frame(0.3, Vec::new(), &mut draw);
+        }
+        let clash = texts.iter().find(|it| it.0.contains(" use of "));
+        assert!(clash.is_none(), "identifiant en double : {clash:?}");
+        texts
+    }
+
+    /// Clique, un par un, sur ces libellés tels que l'écran les montre.
+    pub fn click_through(screen: &mut Screen, path: &[&str], mut draw: impl FnMut(&mut egui::Ui)) {
+        for label in path {
+            let at = place(&settled(screen, &mut draw), label);
+            screen.frame(0.016, click(at), &mut draw);
+        }
+    }
+
     /// Les textes d'une image, et où.
     pub fn texts_of(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
         let mut texts = Vec::new();

@@ -1659,8 +1659,9 @@ impl Shell {
                         if let Some(editor) = &mut self.editor {
                             editor.saving = false;
                         }
-                        self.closing
-                            .failed(format!("La signature n'a pas pu être enregistrée — {message}"));
+                        self.closing.failed(format!(
+                            "La signature n'a pas pu être enregistrée — {message}"
+                        ));
                         self.say(
                             theme::Tone::Failed,
                             format!("Signature non enregistrée — {message}"),
@@ -3283,99 +3284,133 @@ impl Shell {
         // Relevé dans la grille et consommé après : la liste doit flotter **au-dessus** du
         // formulaire, donc elle se dessine hors de la cellule qui l'a produite.
         let mut focused: Option<egui::Response> = None;
+        // Les copies ne se montrent qu'au clic, ou dès qu'elles portent quelqu'un. Une fois là,
+        // elles restent : vider le champ ne doit pas le retirer sous le curseur. Retenu par
+        // fenêtre, et dans la mémoire d'egui : le brouillon part au service, pas ceci.
+        let remembered = egui::Id::new(("compose-copies", draft.window));
+        let mut copies = !draft.cc.is_empty()
+            || !draft.bcc.is_empty()
+            || ui.data(|data| data.get_temp(remembered)).unwrap_or(false);
 
         egui::Grid::new("compose-entetes")
             .num_columns(2)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
-                ui.label("De");
-                // **La liste montre tous les comptes, pas seulement ceux qui peuvent envoyer.**
-                //
-                // Elle ne montrait que les seconds, et disparaissait quand il n'y en avait
-                // qu'un : sur un profil où un seul compte a un serveur de soumission, il n'y
-                // avait donc *rien* à cliquer et rien qui explique pourquoi. « On ne peut pas
-                // choisir l'adresse d'envoi ? » était la question, et la réponse était dans un
-                // fichier de configuration.
-                //
-                // Les comptes sans serveur d'envoi apparaissent maintenant, **grisés**, avec au
-                // survol la commande qui les rend utilisables. Un choix absent qu'on explique
-                // vaut mieux qu'un choix absent.
-                let current = self
-                    .accounts
-                    .iter()
-                    .find(|it| it.id == draft.account)
-                    .map_or("—", |it| it.address.as_deref().unwrap_or(&it.name));
-                if self.accounts.len() <= 1 {
-                    ui.label(current);
-                } else {
-                    egui::ComboBox::from_id_salt("compose-de")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            for account in &self.accounts {
-                                let label = account.address.as_deref().unwrap_or(&account.name);
-                                if account.can_send && account.enabled {
-                                    ui.selectable_value(&mut draft.account, account.id, label);
-                                } else {
-                                    // Grisé, et jamais sélectionnable : le choisir mettrait en
-                                    // file un message que personne ne peut remettre, et le
-                                    // démon le refuserait de toute façon. Un compte en pause
-                                    // — « Oublier… » — passait : il garde son serveur d'envoi.
-                                    let why = if account.enabled {
-                                        format!(
-                                            "Pas de serveur d'envoi. Pour en poser un :\n\
-                                             mail account submission --account {}",
-                                            account.id
-                                        )
+                // Un seul compte, et c'est lui : rien à choisir, donc rien à montrer.
+                let alone = matches!(&self.accounts[..], [it] if it.id == draft.account);
+                if !alone {
+                    ui.label("De");
+                    // **La liste montre tous les comptes, pas seulement ceux qui peuvent envoyer.**
+                    //
+                    // Elle ne montrait que les seconds, et disparaissait quand il n'y en avait
+                    // qu'un : sur un profil où un seul compte a un serveur de soumission, il n'y
+                    // avait donc *rien* à cliquer et rien qui explique pourquoi. « On ne peut pas
+                    // choisir l'adresse d'envoi ? » était la question, et la réponse était dans un
+                    // fichier de configuration.
+                    //
+                    // Les comptes sans serveur d'envoi apparaissent maintenant, **grisés**, avec au
+                    // survol le geste qui les rend utilisables. Un choix absent qu'on explique
+                    // vaut mieux qu'un choix absent.
+                    let current = self
+                        .accounts
+                        .iter()
+                        .find(|it| it.id == draft.account)
+                        .map_or("—", |it| it.address.as_deref().unwrap_or(&it.name));
+                    if self.accounts.len() <= 1 {
+                        ui.label(current);
+                    } else {
+                        egui::ComboBox::from_id_salt("compose-de")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for account in &self.accounts {
+                                    let label = account.address.as_deref().unwrap_or(&account.name);
+                                    if account.can_send && account.enabled {
+                                        ui.selectable_value(&mut draft.account, account.id, label);
                                     } else {
-                                        "Compte en pause : redéclarez-le dans Paramètres pour \
+                                        // Grisé, et jamais sélectionnable : le choisir mettrait en
+                                        // file un message que personne ne peut remettre, et le
+                                        // démon le refuserait de toute façon. Un compte en pause
+                                        // — « Oublier… » — passait : il garde son serveur d'envoi.
+                                        let why = if account.enabled {
+                                            "Pas de serveur d'envoi : Paramètres → « Serveur \
+                                         d'envoi… »."
+                                                .to_owned()
+                                        } else {
+                                            "Compte en pause : redéclarez-le dans Paramètres pour \
                                          envoyer avec lui."
-                                            .to_owned()
-                                    };
-                                    ui.add_enabled(false, egui::Button::selectable(false, label))
+                                                .to_owned()
+                                        };
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::selectable(false, label),
+                                        )
                                         .on_disabled_hover_text(why);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    }
+                    ui.end_row();
                 }
-                ui.end_row();
 
                 ui.label("À");
-                let to = ui.add(
-                    egui::TextEdit::singleline(&mut draft.to)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("jean@exemple.fr, marie@exemple.fr"),
-                );
+                // Une hauteur donnée : sans elle, la ligne prendrait toute celle de la fenêtre.
+                let line = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                let to = ui
+                    .allocate_ui_with_layout(
+                        line,
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if !copies
+                                && ui
+                                    .small_button("Copie")
+                                    .on_hover_text("Mettre quelqu'un en copie, visible ou cachée")
+                                    .clicked()
+                            {
+                                copies = true;
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.to)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("jean@exemple.fr, marie@exemple.fr"),
+                            )
+                        },
+                    )
+                    .inner;
                 if to.has_focus() {
                     pending.active = Some((Field::To, draft.to.clone()));
                     focused = Some(to);
                 }
                 ui.end_row();
 
-                ui.label("Copie");
-                let cc =
-                    ui.add(egui::TextEdit::singleline(&mut draft.cc).desired_width(f32::INFINITY));
-                if cc.has_focus() {
-                    pending.active = Some((Field::Cc, draft.cc.clone()));
-                    focused = Some(cc);
-                }
-                ui.end_row();
+                if copies {
+                    ui.label("Copie");
+                    let cc = ui.add(
+                        egui::TextEdit::singleline(&mut draft.cc).desired_width(f32::INFINITY),
+                    );
+                    if cc.has_focus() {
+                        pending.active = Some((Field::Cc, draft.cc.clone()));
+                        focused = Some(cc);
+                    }
+                    ui.end_row();
 
-                ui.label("Copie cachée");
-                let bcc = ui.add(
-                    egui::TextEdit::singleline(&mut draft.bcc)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("invisible pour les autres destinataires"),
-                );
-                if bcc.has_focus() {
-                    pending.active = Some((Field::Bcc, draft.bcc.clone()));
-                    focused = Some(bcc);
+                    ui.label("Copie cachée");
+                    let bcc = ui.add(
+                        egui::TextEdit::singleline(&mut draft.bcc)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("invisible pour les autres destinataires"),
+                    );
+                    if bcc.has_focus() {
+                        pending.active = Some((Field::Bcc, draft.bcc.clone()));
+                        focused = Some(bcc);
+                    }
+                    ui.end_row();
                 }
-                ui.end_row();
 
                 ui.label("Sujet");
                 ui.add(egui::TextEdit::singleline(&mut draft.subject).desired_width(f32::INFINITY));
                 ui.end_row();
             });
+        ui.data_mut(|data| data.insert_temp(remembered, copies));
 
         if let Some(notice) = &draft.notice {
             ui.colored_label(theme::warn(ui.ctx()), notice);
@@ -3475,19 +3510,17 @@ impl Shell {
         //
         // Ce qui suit est réservé : un séparateur et la ligne du bouton. Sans cette
         // soustraction, le corps prendrait tout et pousserait le bouton hors de la fenêtre.
-        // Ce que la signature occupe est réservé **avec** le pied : sa ligne de titre est
-        // toujours là — il faut bien un bouton pour en ajouter une — et son aperçu seulement
-        // quand il y en a une. Sans cette réserve, la signature repousse « Envoyer » hors de la
-        // fenêtre, c'est-à-dire exactement le défaut que `COMPOSE_FOOTER` a été écrit pour
-        // corriger.
+        // Ce que la signature occupe est réservé **avec** le pied : sa case quand le compte en a
+        // une, et son aperçu quand elle est jointe. Sans cette réserve, la signature repousse
+        // « Envoyer » hors de la fenêtre, c'est-à-dire exactement le défaut que `COMPOSE_FOOTER`
+        // a été écrit pour corriger.
         let known = self.signatures.get(&draft.account);
         let signature = known.and_then(Option::as_ref);
         let reserved = COMPOSE_FOOTER
-            + SIGNATURE_LINE
-            + if signature.is_some() && draft.sign {
-                SIGNATURE_PREVIEW
-            } else {
-                0.0
+            + match known {
+                Some(Some(_)) if draft.sign => SIGNATURE_LINE + SIGNATURE_PREVIEW,
+                Some(Some(_)) | None => SIGNATURE_LINE,
+                Some(None) => 0.0,
             };
         let body_height = (ui.available_height() - reserved).max(COMPOSE_MIN_BODY);
         egui::ScrollArea::vertical()
@@ -3500,7 +3533,7 @@ impl Shell {
                         // `TextEdit` laisserait du vide sous le curseur et le clic dans ce
                         // vide ne placerait pas le curseur.
                         .desired_rows(rows_for(body_height))
-                        .hint_text("Le message."),
+                        .hint_text("Votre message. Un fichier déposé ici est joint."),
                 );
             });
 
@@ -3508,34 +3541,19 @@ impl Shell {
         // qu'on ajoute au message n'est invisible à l'utilisateur ». Elle n'est pas collée dans
         // le champ du corps — un champ de texte brut perdrait ses styles — donc elle s'affiche
         // ici, telle qu'elle partira, avec ses puces et ses liens.
-        ui.separator();
-        ui.horizontal(|ui| {
-            match signature {
-                // **La case, et c'est elle qui rend l'ajout refusable.** La montrer ne suffit
-                // pas s'il n'y a aucun moyen de dire non pour ce message-ci : « visible » et
-                // « imposé » ne valent pas mieux qu'invisible.
-                Some(_) => {
-                    ui.checkbox(&mut draft.sign, "Signature :");
-                }
-                None if known.is_none() => {
-                    ui.checkbox(
-                        &mut draft.sign,
-                        "Signature pas encore lue : jointe si ce compte en a une.",
-                    );
-                }
-                None => {
-                    ui.weak("Signature : aucune pour ce compte.");
-                }
-            }
-            let label = if signature.is_some() {
-                "Modifier"
-            } else {
-                "Ajouter"
-            };
-            if known.is_some() && ui.small_button(label).clicked() {
-                pending.edit_signature = true;
-            }
-        });
+        //
+        // **La case est ce qui rend l'ajout refusable.** La montrer ne suffit pas s'il n'y a aucun
+        // moyen de dire non pour ce message-ci. L'écrire ou la changer est rare : c'est dans
+        // « Plus ». Un compte dont on **sait** qu'il n'en a pas n'a rien à montrer ; tant qu'on ne sait
+        // pas, le service en joindra peut-être une, et l'écran le dit.
+        if signature.is_some() {
+            ui.checkbox(&mut draft.sign, "Signature");
+        } else if known.is_none() {
+            ui.checkbox(
+                &mut draft.sign,
+                "Signature pas encore lue : jointe si ce compte en a une.",
+            );
+        }
         if let Some(signature) = signature.filter(|_| draft.sign) {
             // Elle est bornée en hauteur : une signature de deux cents lignes ne doit pas
             // pousser le bouton « Envoyer » hors de la fenêtre.
@@ -3555,16 +3573,38 @@ impl Shell {
                 && awaited == 0
                 && draft.missing.is_empty();
             if ui
-                .add_enabled(ready, primary(ui, "Envoyer", SEND_KEY))
-                .on_hover_text("Met le message dans la file d'envoi")
+                .add_enabled(ready, primary(ui, "Envoyer", ""))
+                .on_hover_text(format!(
+                    "Le message partira {} — {SEND_KEY}",
+                    self.sent_while()
+                ))
                 .clicked()
                 || (ready && shortcut)
             {
                 pending.send = true;
             }
+            ui.menu_button("Plus", |ui| {
+                ui.set_min_width(180.0);
+                let label = match known {
+                    Some(None) => "Ajouter une signature…",
+                    Some(Some(_)) => "Modifier la signature…",
+                    None => "Signature…",
+                };
+                if ui
+                    .add_enabled(known.is_some(), egui::Button::new(label))
+                    .on_disabled_hover_text(
+                        "La signature de ce compte n'a pas encore pu être lue : en écrire une \
+                         remplacerait la vraie.",
+                    )
+                    .clicked()
+                {
+                    pending.edit_signature = true;
+                    ui.close();
+                }
+            });
             if self.flight.is_sending() {
                 ui.spinner();
-                ui.weak("Mise en file…");
+                ui.weak("Préparation de l'envoi…");
             } else if awaited > 0 {
                 ui.spinner();
                 ui.weak(format!(
@@ -3574,13 +3614,6 @@ impl Shell {
                 ui.weak("Une pièce manque : la déposer de nouveau, ou continuer sans.");
             } else if !draft.is_sendable() {
                 ui.weak("Au moins un destinataire.");
-            } else {
-                // Dire ce qui va se passer, parce que ce n'est pas ce qu'un client mail
-                // fait d'habitude : le message part du démon, pas de cette fenêtre.
-                ui.weak(format!(
-                    "Le message est mis en file ; il partira {}.",
-                    self.sent_while()
-                ));
             }
         });
     }
@@ -7565,7 +7598,7 @@ const COMPOSE_MIN_BODY: f32 = 96.0;
 /// les dérouler toutes pousserait le corps du message hors de l'écran.
 const ATTENDEES_SHOWN: usize = 12;
 
-/// La ligne « Signature : … [Modifier] », toujours présente.
+/// La case « Signature », quand le compte en a une.
 const SIGNATURE_LINE: f32 = 24.0;
 
 /// Ce que l'aperçu de la signature occupe au plus, quand il y en a une.
@@ -7763,5 +7796,194 @@ mod compose_size_tests {
         // agrandir la fenêtre n'agrandissait pas le corps.
         assert!(rows_for(600.0) > rows_for(300.0));
         assert!(rows_for(300.0) > rows_for(150.0));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod compose_form_tests {
+    use super::*;
+    use crate::settle::tests::{Screen, click_through, place, settled};
+
+    /// Dessine le formulaire, joue ces clics, et rend ce qu'il montre ensuite. Les trois gestes
+    /// relevés : envoyer, retirer une pièce, ouvrir la signature.
+    fn after(
+        shell: &Shell,
+        screen: &mut Screen,
+        draft: &mut Compose,
+        path: &[&str],
+    ) -> ((bool, bool, bool), Vec<(String, egui::Pos2)>) {
+        let mut asked = (false, false, false);
+        let mut draw = |ui: &mut egui::Ui| {
+            let mut pending = Pending::default();
+            shell.compose_form(ui, draft, &mut pending);
+            asked.0 |= pending.send;
+            asked.1 |= pending.detach.is_some();
+            asked.2 |= pending.edit_signature;
+        };
+        click_through(screen, path, &mut draw);
+        let texts = settled(screen, &mut draw);
+        (asked, texts)
+    }
+
+    fn a_draft() -> Compose {
+        Compose {
+            account: 1,
+            to: "b@exemple.fr".to_owned(),
+            text: "corps".to_owned(),
+            sign: true,
+            window: 7,
+            ..Compose::default()
+        }
+    }
+
+    fn has(texts: &[(String, egui::Pos2)], label: &str) -> bool {
+        texts.iter().any(|it| it.0 == label)
+    }
+
+    #[test]
+    fn a_new_message_shows_the_least_and_asks_for_nothing() {
+        let mut shell = super::tests::reading();
+        shell.signatures.insert(1, None);
+        let (asked, texts) = after(&shell, &mut Screen::new(), &mut a_draft(), &[]);
+        assert_eq!(asked, (false, false, false));
+        for hidden in ["De", "Copie cachée", SEND_KEY, "Signature"] {
+            assert!(!has(&texts, hidden), "« {hidden} » : {texts:?}");
+        }
+        // La ligne « À » ne prend que sa hauteur, et « Envoyer » reste dans la fenêtre.
+        let gap = place(&texts, "Sujet").y - place(&texts, "À").y;
+        assert!((10.0..40.0).contains(&gap), "{gap}");
+        assert!(place(&texts, "Envoyer").y < 700.0);
+        // Le champ garde la largeur : le bouton est au bout de la ligne.
+        assert!(place(&texts, "Copie").x > 800.0, "{texts:?}");
+    }
+
+    #[test]
+    fn copies_open_on_a_click_and_never_hide_who_they_name() {
+        let shell = super::tests::reading();
+        let mut screen = Screen::new();
+        let mut draft = a_draft();
+        let (_, texts) = after(&shell, &mut screen, &mut draft, &["Copie"]);
+        assert!(has(&texts, "Copie cachée"), "{texts:?}");
+
+        // Déjà remplies — « répondre à tous », un brouillon —, elles sont là d'office, et restent
+        // quand on les vide.
+        for (cc, bcc) in [("c@exemple.fr", ""), ("", "d@exemple.fr")] {
+            let mut screen = Screen::new();
+            let mut draft = Compose {
+                cc: cc.to_owned(),
+                bcc: bcc.to_owned(),
+                ..a_draft()
+            };
+            let (_, texts) = after(&shell, &mut screen, &mut draft, &[]);
+            assert!(has(&texts, "Copie cachée"));
+            assert!(has(&texts, if cc.is_empty() { bcc } else { cc }));
+            draft.cc.clear();
+            draft.bcc.clear();
+            let (_, texts) = after(&shell, &mut screen, &mut draft, &[]);
+            assert!(has(&texts, "Copie cachée"), "retirée sous le curseur");
+            // Une autre fenêtre repart repliée.
+            draft.window = 8;
+            let (_, texts) = after(&shell, &mut screen, &mut draft, &[]);
+            assert!(!has(&texts, "Copie cachée"));
+        }
+    }
+
+    #[test]
+    fn the_sender_shows_when_there_is_a_choice() {
+        let mut shell = super::tests::reading();
+        let mut second = shell.accounts[0].clone();
+        second.id = 2;
+        second.address = Some("autre@exemple.fr".to_owned());
+        shell.accounts.push(second);
+        let mut draft = a_draft();
+        let path = ["moi@exemple.fr", "autre@exemple.fr"];
+        after(&shell, &mut Screen::new(), &mut draft, &path);
+        assert_eq!(draft.account, 2);
+    }
+
+    #[test]
+    fn the_signature_is_shown_refusable_and_editable() {
+        let mut shell = super::tests::reading();
+        shell.signatures.insert(1, None);
+        let mut draft = a_draft();
+        let path = ["Plus", "Ajouter une signature…"];
+        assert!(after(&shell, &mut Screen::new(), &mut draft, &path).0.2);
+
+        let signature = mailhtml::rich::Document::plain("Cordialement");
+        shell.signatures.insert(1, Some(signature));
+        let mut screen = Screen::new();
+        let (_, texts) = after(&shell, &mut screen, &mut draft, &[]);
+        assert!(has(&texts, "Cordialement"), "ajoutée sans être montrée");
+        assert!(place(&texts, "Envoyer").y < 700.0);
+        let path = ["Plus", "Modifier la signature…"];
+        assert!(after(&shell, &mut Screen::new(), &mut draft, &path).0.2);
+        let (_, texts) = after(&shell, &mut screen, &mut draft, &["Signature"]);
+        assert!(!draft.sign);
+        assert!(!has(&texts, "Cordialement"));
+    }
+
+    #[test]
+    fn send_answers_the_click_and_the_keys_and_says_why_not() {
+        let shell = super::tests::reading();
+        let mut draft = a_draft();
+        assert!(
+            after(&shell, &mut Screen::new(), &mut draft, &["Envoyer"])
+                .0
+                .0
+        );
+
+        let keys = |draft: &mut Compose| {
+            let mut sent = false;
+            let enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            };
+            // Le modificateur a son évènement à lui, comme le système l'envoie.
+            let events = vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                enter,
+            ];
+            Screen::new().frame(0.1, events, |ui| {
+                let mut pending = Pending::default();
+                shell.compose_form(ui, draft, &mut pending);
+                sent |= pending.send;
+            });
+            sent
+        };
+        assert!(keys(&mut draft));
+
+        draft.to.clear();
+        assert!(!keys(&mut draft));
+        let (asked, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Envoyer"]);
+        assert!(!asked.0, "parti sans destinataire");
+        assert!(has(&texts, "Au moins un destinataire."));
+    }
+
+    /// Le service joindra peut-être une signature que l'écran n'a pas lue : il le dit, on peut
+    /// refuser, et rien ne propose d'en écrire une par-dessus.
+    #[test]
+    fn a_signature_not_read_yet_is_said_and_never_overwritten() {
+        let shell = super::tests::reading();
+        let mut draft = a_draft();
+        let unknown = "Signature pas encore lue : jointe si ce compte en a une.";
+        let (_, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Plus"]);
+        assert!(has(&texts, unknown), "{texts:?}");
+        assert!(!has(&texts, "Ajouter une signature…"), "{texts:?}");
+        let (asked, _) = after(
+            &shell,
+            &mut Screen::new(),
+            &mut draft,
+            &["Plus", "Signature…"],
+        );
+        assert!(
+            !asked.2,
+            "un éditeur vide s'ouvre sur une signature inconnue"
+        );
+        after(&shell, &mut Screen::new(), &mut draft, &[unknown]);
+        assert!(!draft.sign);
     }
 }

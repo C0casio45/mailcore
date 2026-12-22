@@ -256,8 +256,22 @@ pub fn suggested_submission(imap_host: &str) -> Option<String> {
     Some(format!("smtp.{rest}"))
 }
 
+/// Le début du refus du service distant, `worker::Link::REMOTE_REFUSAL` : la page le dit déjà en
+/// tête, avec des mots plus simples.
+const REMOTE_REFUSAL: &str = "les comptes se déclarent sur la machine du démon";
+
+/// Le bouton du geste principal d'un écran : plein, dans l'accent. Un seul par écran.
+pub fn main_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let on_accent = crate::theme::on_accent(ui.visuals().dark_mode);
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent))
+        .fill(crate::theme::accent(ui.ctx()))
+}
+
 impl Page {
     /// Dessine la page et rend ce qu'elle demande.
+    ///
+    /// Un formulaire ouvert prend toute la page : une seule chose à faire à la fois. L'attente du
+    /// navigateur, elle, laisse la liste : elle peut durer cinq minutes.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Outcome {
         let mut outcome = Outcome::Idle;
 
@@ -265,14 +279,17 @@ impl Page {
             // Un refus qui dit pourquoi, comme celui de `Link::stage`.
             ui.colored_label(
                 crate::theme::warn(ui.ctx()),
-                "Ce service est distant. Les comptes se déclarent sur la machine du démon : \
-                 c'est son trousseau qui porte le secret, et un secret ne traverse pas le \
-                 réseau pour aller s'y ranger.",
+                "Les comptes se règlent sur l'ordinateur qui relève le courrier : c'est lui qui \
+                 garde les mots de passe, et ils ne voyagent pas sur le réseau.",
             );
             ui.add_space(8.0);
         }
 
-        if let Some(message) = &self.message {
+        if let Some(message) = self
+            .message
+            .as_deref()
+            .filter(|_| !self.says_it_is_remote())
+        {
             let color = if self.failed {
                 crate::theme::error(ui.ctx())
             } else {
@@ -282,141 +299,176 @@ impl Page {
             ui.add_space(8.0);
         }
 
-        self.list(ui, &mut outcome);
-        ui.separator();
-        self.declaration(ui, &mut outcome);
-        self.submission(ui, &mut outcome);
-        self.consent(ui, &mut outcome);
-        ui.separator();
-        self.journal(ui);
+        self.waiting(ui);
+        let writing =
+            self.declaring.is_some() || self.submitting.is_some() || self.consenting.is_some();
+        if writing {
+            self.declaration(ui, &mut outcome);
+            self.submission(ui, &mut outcome);
+            self.consent(ui, &mut outcome);
+        } else {
+            self.list(ui, &mut outcome);
+            ui.add_space(12.0);
+            self.journal(ui);
+        }
         outcome
     }
 
-    /// Où est le journal, et ce qu'il contient.
+    /// Vrai si le dernier refus répète ce que la tête de page dit déjà.
+    fn says_it_is_remote(&self) -> bool {
+        self.remote
+            && self
+                .message
+                .as_deref()
+                .is_some_and(|it| it.starts_with(REMOTE_REFUSAL))
+    }
+
+    /// Où est le journal, et ce qu'il contient. Replié : on y vient quand quelque chose ne va pas.
     ///
     /// Copier le chemin se fait ici et pas dans un `Outcome` : c'est le presse-papiers, pas une
     /// demande au service, et une page que personne n'a cliquée ne copie rien.
     fn journal(&self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Journal").strong());
-        let Some(path) = &self.journal else {
-            ui.label(
-                "Ce lancement n'a pas pu ouvrir de journal sur disque : son répertoire ne se \
-                 crée pas, ou le fichier ne s'ouvre pas.",
-            );
-            return;
-        };
-        // Ce que le journal contient, sans promettre plus que ce qui est tenu : une réponse de
-        // serveur citée telle quelle peut nommer un identifiant ou un dossier.
-        ui.label(
-            "Le journal est dans le dossier ci-dessous, un fichier par lancement ; le plus \
-             récent est celui de ce lancement. Il est fait pour être joint à un rapport : il ne \
-             recopie pas le contenu des messages, et le répertoire personnel y est remplacé par \
-             « ~ ». Il nomme en revanche les serveurs de courrier et cite leurs réponses telles \
-             quelles — un refus peut y nommer un identifiant ou un dossier. Relisez-le avant de \
-             le joindre.",
-        );
-        // Les phrases d'échec du service disent « voir le journal du démon » : il faut savoir
-        // lequel c'est.
-        ui.label(if self.remote {
-            "Le journal du démon, lui, est sur la machine du démon."
-        } else {
-            "Le démon tourne dans cette fenêtre : quand un message dit « voir le journal du \
-             démon », c'est celui-ci."
-        });
-        ui.horizontal(|ui| {
-            ui.monospace(path.as_str());
-            if ui.button("Copier le chemin").clicked() {
-                ui.ctx().copy_text(path.to_string());
-            }
-        });
+        egui::CollapsingHeader::new("En cas de problème")
+            .id_salt("mailcore-journal")
+            .show(ui, |ui| {
+                if self.says_it_is_remote()
+                    && let Some(message) = &self.message
+                {
+                    // La phrase du service, entière : elle nomme les commandes.
+                    ui.weak(message);
+                    ui.add_space(4.0);
+                }
+                let Some(path) = &self.journal else {
+                    ui.label(
+                        "Ce lancement n'a pas pu ouvrir de journal sur disque : son répertoire ne \
+                         se crée pas, ou le fichier ne s'ouvre pas.",
+                    );
+                    return;
+                };
+                ui.label(
+                    "mailcore note ce qu'il fait dans un journal, un fichier par lancement. Le \
+                     plus récent est à joindre à un rapport de panne.",
+                );
+                // Les phrases d'échec du service disent « voir le journal du démon » : il faut
+                // savoir lequel c'est.
+                ui.label(if self.remote {
+                    "Le journal du démon, lui, est sur la machine du démon."
+                } else {
+                    "C'est aussi lui que les messages appellent « le journal du démon »."
+                });
+                // Ce que le journal contient, sans promettre plus que ce qui est tenu : une
+                // réponse de serveur citée telle quelle peut nommer un identifiant ou un dossier.
+                ui.label(
+                    "Relisez-le avant de le joindre : le contenu des messages n'y est pas, mais \
+                     il nomme vos serveurs de courrier et cite leurs réponses, où peut figurer un \
+                     identifiant ou un dossier.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(path.as_str());
+                    if ui.button("Copier le chemin").clicked() {
+                        ui.ctx().copy_text(path.to_string());
+                    }
+                });
+            });
     }
 
-    /// Le formulaire de consentement OAuth2, et l'attente du navigateur.
-    fn consent(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
-        if let Some(url) = &self.consent_url {
-            ui.separator();
-            ui.strong("Consentement en cours");
-            ui.label(
-                "Votre navigateur devrait s'être ouvert. Autorisez l'accès, puis revenez ici : \
-                 la fenêtre se met à jour toute seule.",
-            );
-            ui.add_space(4.0);
-            ui.weak("Si rien ne s'est ouvert, collez cette adresse :");
-            // Sélectionnable et copiable, comme la source d'un message : un lien qu'on ne peut
-            // pas copier ne sert à rien dans le cas précis où on en a besoin.
-            let mut shown = url.clone();
-            ui.add(
-                egui::TextEdit::multiline(&mut shown)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3),
-            );
-            ui.add_space(4.0);
-            ui.weak("L'attente expire au bout de cinq minutes.");
+    /// L'attente du navigateur, pendant une autorisation.
+    fn waiting(&self, ui: &mut egui::Ui) {
+        let Some(url) = &self.consent_url else {
             return;
-        }
+        };
+        ui.strong("Autorisation en cours");
+        ui.label(
+            "Votre navigateur devrait s'être ouvert. Autorisez l'accès, puis revenez ici : la \
+             fenêtre se met à jour toute seule. L'attente expire au bout de cinq minutes.",
+        );
+        ui.add_space(4.0);
+        ui.weak("Si rien ne s'est ouvert, collez cette adresse dans votre navigateur :");
+        // Sélectionnable et copiable, comme la source d'un message : un lien qu'on ne peut
+        // pas copier ne sert à rien dans le cas précis où on en a besoin.
+        let mut shown = url.clone();
+        ui.add(
+            egui::TextEdit::multiline(&mut shown)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3),
+        );
+        ui.add_space(12.0);
+    }
 
+    /// Le formulaire de consentement OAuth2.
+    fn consent(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
         let Some(form) = &mut self.consenting else {
             return;
         };
 
-        ui.separator();
-        ui.strong(format!("Consentement OAuth2 — {}", form.username));
+        ui.strong(format!("Autoriser l'accès à {}", form.username));
         ui.label(
-            "Le fournisseur ne délivre de jeton qu'à une application déclarée, et cette \
-             application est la vôtre.",
+            "Le fournisseur n'ouvre la boîte qu'à une application que vous avez déclarée chez \
+             lui. Il vous a donné ces deux valeurs :",
         );
-        ui.add_space(4.0);
-        // Les étapes, ici plutôt que dans un lien : quelqu'un qui en est là n'a pas envie de
-        // chercher. C'est le texte de `mail account add`, qui a déjà servi.
-        ui.weak(
-            "Google : console.cloud.google.com → créer un projet → activer l'API Gmail → \
-             écran de consentement externe, votre adresse en « utilisateur de test » → \
-             Identifiants → ID client OAuth → « Application de bureau ».",
-        );
-
         ui.add_space(6.0);
         egui::Grid::new("mailcore-consent-form")
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Identifiant client");
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.client_id)
-                            .desired_width(f32::INFINITY),
-                    );
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.client_id).desired_width(f32::INFINITY),
+                )
+                .on_hover_text(
                     // Dit, parce que l'inverse se suppose : un champ à côté d'un champ masqué a
                     // l'air d'un secret qu'on aurait oublié de masquer.
-                    ui.weak("Ce n'est pas un secret : il apparaît dans l'URL de consentement.");
-                });
+                    "Ce n'est pas un secret : il apparaît dans l'adresse que le navigateur ouvre.",
+                );
                 ui.end_row();
 
                 ui.label("Secret client");
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.client_secret)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.weak("Vide si le fournisseur n'en impose pas — Microsoft, par exemple.");
-                });
-                ui.end_row();
-
-                ui.label("Port de redirection");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut form.redirect_port);
-                    ui.weak("vide dans le cas normal");
-                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.client_secret)
+                        .password(true)
+                        .hint_text("vide si le fournisseur n'en donne pas (Microsoft)")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.end_row();
             });
+        // Les étapes, ici plutôt que dans un lien : quelqu'un qui en est là n'a pas envie de
+        // chercher. C'est le texte de `mail account add`, qui a déjà servi.
+        egui::CollapsingHeader::new("Où les trouver chez Google ?")
+            .id_salt("mailcore-consent-aide")
+            .show(ui, |ui| {
+                ui.label(
+                    "console.cloud.google.com → créer un projet → activer l'API Gmail → écran de \
+                     consentement externe, votre adresse en « utilisateur de test » → Identifiants \
+                     → ID client OAuth → « Application de bureau ».",
+                );
+                ui.label(
+                    "Tant que cet écran est en mode « test », l'autorisation expire au bout de \
+                     sept jours.",
+                );
+            });
+        advanced(
+            ui,
+            "mailcore-consent-avance",
+            "Réglages avancés",
+            !form.redirect_port.trim().is_empty(),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Port de redirection");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.redirect_port)
+                            .hint_text("vide dans le cas normal"),
+                    );
+                });
+            },
+        );
 
         ui.add_space(6.0);
         let mut cancel = false;
         ui.horizontal(|ui| {
             let ready = !form.client_id.trim().is_empty();
             if ui
-                .add_enabled(ready, egui::Button::new("Ouvrir le navigateur"))
+                .add_enabled(ready, main_button(ui, "Ouvrir le navigateur"))
                 .on_disabled_hover_text("L'identifiant client, au minimum.")
                 .clicked()
             {
@@ -431,204 +483,254 @@ impl Page {
 
     /// La liste des comptes et ce qu'on peut en faire.
     fn list(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
-        if self.accounts.is_empty() {
-            ui.label("Aucun compte déclaré.");
+        // À distance la liste est toujours vide : dire « aucun compte » serait faux.
+        if self.accounts.is_empty() && !self.remote {
+            ui.label("Aucun compte pour l'instant.");
+            ui.add_space(6.0);
         }
 
         let rows = self.accounts.clone();
         for account in &rows {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("#{} {}", account.id, account.name));
-                if !account.enabled {
-                    ui.colored_label(crate::theme::warn(ui.ctx()), "en pause");
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
-                ui.weak(format!(
-                    "{} · {} · {} · {}",
-                    account.server, account.username, account.security, account.auth
-                ));
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
-                // **La présence du secret, jamais sa valeur.** Et elle est dite dans les deux
-                // sens : un compte sans secret ne synchronisera pas, et le silence là-dessus
-                // ferait chercher la panne du mauvais côté.
-                if account.secret {
-                    ui.weak("secret dans le trousseau");
+            ui.push_id(account.id, |ui| self.account(ui, account, outcome));
+            ui.separator();
+        }
+
+        if !self.remote && ui.button("＋ Ajouter un compte…").clicked() {
+            self.declaring = Some(AccountForm::new());
+        }
+    }
+
+    /// Un compte : son nom, ce qui l'empêche de marcher, et ses boutons.
+    fn account(&mut self, ui: &mut egui::Ui, account: &AccountDetail, outcome: &mut Outcome) {
+        ui.strong(&account.name);
+        if account.auth.is_empty() {
+            // Ni serveur ni mot de passe à lui donner : le service refuserait chaque geste.
+            ui.weak("Courrier importé : ce compte ne reçoit rien de nouveau et n'envoie pas.");
+            return;
+        }
+
+        // **Seulement ce qui ne va pas.** Un compte qui marche n'a rien à dire ; ses serveurs sont
+        // dans « Plus ».
+        let warn = crate::theme::warn(ui.ctx());
+        if !account.enabled {
+            ui.colored_label(warn, "En pause : son courrier n'est plus relevé.");
+        }
+        let oauth = account.auth == "oauth2";
+        // **La présence du secret, jamais sa valeur.** Un compte sans secret ne synchronisera
+        // pas, et le silence là-dessus ferait chercher la panne du mauvais côté.
+        if !account.secret {
+            ui.colored_label(
+                warn,
+                if oauth {
+                    "L'accès n'est pas autorisé : le courrier ne peut pas être relevé."
                 } else {
-                    ui.colored_label(crate::theme::warn(ui.ctx()), "aucun secret enregistré");
-                }
-                // **Le geste que la phrase appelle, à portée de clic.** Un compte OAuth2 sans
-                // jeton — ou dont le jeton a été révoqué — n'a qu'une issue, et la nommer sans
-                // l'offrir renverrait au terminal que cette page remplace. Offert aussi quand
-                // un jeton existe : un jeton périmé est présent et inutilisable, et c'est le
-                // cas le plus fréquent après une semaine.
-                if !self.remote
-                    && account.auth == "oauth2"
+                    "Mot de passe manquant : le courrier ne peut pas être relevé."
+                },
+            );
+        }
+        if account.submission.is_none() {
+            // Pas une erreur : un compte qui ne peut pas envoyer est un état valide, et c'est
+            // exactement ce que `can_send` dit à la fenêtre de rédaction.
+            ui.weak("Reçoit seulement : pas de serveur d'envoi.");
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let writable = !self.remote;
+            // La moisson est offerte même à distance : c'est une tâche de fond du démon, qui lit
+            // son propre trousseau. La même exception que `mail sync --daemon`.
+            if ui
+                .add_enabled(
+                    account.secret && account.enabled,
+                    egui::Button::new("Synchroniser"),
+                )
+                .on_disabled_hover_text(if account.secret {
+                    "Ce compte est en pause : le reconnecter le réactive."
+                } else {
+                    "Rien pour ouvrir la boîte : la connexion échouerait."
+                })
+                .on_hover_text(
+                    "Relève le courrier maintenant. La progression s'affiche dans « Activité ».",
+                )
+                .clicked()
+            {
+                *outcome = Outcome::Sync(account.id);
+            }
+
+            // **Le geste que l'alerte appelle est à portée de clic** ; les autres sont dans
+            // « Plus ».
+            if writable {
+                if oauth && !account.secret {
+                    if ui.button("Autoriser l'accès…").clicked() {
+                        self.consenting = Some(consent_of(account));
+                    }
+                } else if (!account.enabled || !account.secret)
                     && ui
-                        .small_button(if account.secret {
-                            "Refaire le consentement…"
-                        } else {
-                            "Obtenir un jeton…"
-                        })
-                        .on_hover_text(
-                            "Ouvre le navigateur chez le fournisseur. Un jeton de \
-                             rafraîchissement d'un écran de consentement en mode « test » \
-                             expire au bout de sept jours.",
-                        )
+                        .button("Reconnecter…")
+                        .on_hover_text("Redéclare ce compte, ce qui le réactive.")
                         .clicked()
                 {
-                    self.consenting = Some(ConsentForm {
-                        host: server_host(&account.server).to_owned(),
-                        username: account.username.clone(),
-                        ..ConsentForm::default()
-                    });
+                    self.declaring = Some(form_of(account));
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
-                match &account.submission {
-                    Some(server) => ui.weak(format!("envoi par {server}")),
-                    // Pas une erreur : un compte qui ne peut pas envoyer est un état valide, et
-                    // c'est exactement ce que `can_send` dit à la fenêtre de rédaction.
-                    None => ui.weak("aucun serveur d'envoi — ce compte ne peut pas envoyer"),
-                };
-            });
+                if account.submission.is_none() && ui.button("Serveur d'envoi…").clicked() {
+                    self.submitting = Some(submission_of(account.id));
+                }
+            }
 
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
-                let writable = !self.remote;
-                // La moisson est offerte même à distance : c'est une tâche de fond du démon,
-                // qui lit son propre trousseau. La même exception que `mail sync --daemon`.
-                let syncable = account.secret && account.enabled;
+            ui.menu_button("Plus", |ui| {
+                ui.set_min_width(180.0);
+                if writable {
+                    self.rare(ui, account);
+                    ui.separator();
+                }
+                details(ui, account);
+            });
+        });
+
+        // Hors du menu, qui se ferme au clic : la question doit rester à l'écran.
+        if self.forgetting == Some(account.id) {
+            ui.add_space(4.0);
+            ui.colored_label(
+                warn,
+                "Oublier le mot de passe ou l'autorisation de ce compte, et ne plus relever son \
+                 courrier ? Le courrier déjà téléchargé reste.",
+            );
+            ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(syncable, egui::Button::new("Synchroniser"))
-                    .on_disabled_hover_text(if account.secret {
-                        "Ce compte est en pause : le redéclarer le réactive."
-                    } else {
-                        "Aucun secret enregistré : la connexion échouerait."
-                    })
+                    .button("Oui, oublier")
                     .on_hover_text(
-                        "Découvre les dossiers et moissonne. La progression s'affiche dans \
-                         « Activité ».",
+                        "Revenir en arrière demandera le mot de passe, ou une nouvelle \
+                         autorisation.",
                     )
                     .clicked()
                 {
-                    *outcome = Outcome::Sync(account.id);
+                    *outcome = Outcome::Forget(account.id);
+                    self.forgetting = None;
                 }
-                if ui
-                    .add_enabled(writable, egui::Button::new("Serveur d'envoi…"))
-                    .clicked()
-                {
-                    self.submitting = Some(SubmissionForm {
-                        account: account.id,
-                        host: String::new(),
-                        port: String::new(),
-                        security: "starttls".to_owned(),
-                    });
-                }
-                if self.forgetting == Some(account.id) {
-                    ui.colored_label(crate::theme::warn(ui.ctx()), "Oublier le secret ?");
-                    if ui
-                        .button("Oui, oublier")
-                        .on_hover_text(
-                            "Efface le secret du trousseau et met la synchronisation en pause. \
-                             Le courrier déjà téléchargé reste. Refaire ce compte demandera un \
-                             mot de passe ou un consentement complet.",
-                        )
-                        .clicked()
-                    {
-                        *outcome = Outcome::Forget(account.id);
-                        self.forgetting = None;
-                    }
-                    if ui.button("Annuler").clicked() {
-                        self.forgetting = None;
-                    }
-                } else if ui
-                    .add_enabled(writable, egui::Button::new("Oublier…"))
-                    .clicked()
-                {
-                    self.forgetting = Some(account.id);
+                if ui.button("Annuler").clicked() {
+                    self.forgetting = None;
                 }
             });
-            ui.add_space(6.0);
+        }
+    }
+
+    /// Les gestes rares d'un compte, dans son menu « Plus ».
+    fn rare(&mut self, ui: &mut egui::Ui, account: &AccountDetail) {
+        if account.submission.is_some() && ui.button("Serveur d'envoi…").clicked() {
+            self.submitting = Some(submission_of(account.id));
+            ui.close();
+        }
+        // Offert même quand un jeton existe : un jeton périmé est présent et inutilisable. Le
+        // service nomme ce bouton dans ses refus — `maild::outbox` — : le libellé ne change pas.
+        if account.auth == "oauth2"
+            && account.secret
+            && ui
+                .button("Refaire le consentement…")
+                .on_hover_text(
+                    "Redemande l'accès au fournisseur, dans le navigateur, quand l'autorisation a \
+                     expiré.",
+                )
+                .clicked()
+        {
+            self.consenting = Some(consent_of(account));
+            ui.close();
+        }
+        if ui
+            .button("Oublier…")
+            .on_hover_text("Efface le mot de passe ou l'autorisation, et met le compte en pause.")
+            .clicked()
+        {
+            self.forgetting = Some(account.id);
+            ui.close();
         }
     }
 
     /// Le formulaire de déclaration.
     fn declaration(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
         let Some(form) = &mut self.declaring else {
-            if ui
-                .add_enabled(!self.remote, egui::Button::new("Déclarer un compte…"))
-                .clicked()
-            {
-                self.declaring = Some(AccountForm::new());
-            }
             return;
         };
 
-        ui.strong("Déclarer un compte");
+        ui.strong("Ajouter ou reconnecter un compte");
+        ui.add_space(6.0);
         egui::Grid::new("mailcore-account-form")
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Serveur IMAP");
-                ui.text_edit_singleline(&mut form.host);
+                ui.label("Adresse e-mail");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"),
+                )
+                .on_hover_text("Ou l'identifiant que votre fournisseur vous a donné.");
                 ui.end_row();
 
-                ui.label("Port");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut form.port);
-                    ui.weak("vide = 993 en tls, 143 en starttls");
-                });
+                ui.label("Mot de passe");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.secret)
+                        .password(true)
+                        .hint_text("vide s'il est déjà enregistré"),
+                );
                 ui.end_row();
 
-                ui.label("Identifiant");
-                ui.text_edit_singleline(&mut form.username);
-                ui.end_row();
-
-                ui.label("Chiffrement");
-                ui.horizontal(|ui| {
-                    // Pas de mode en clair dans la liste : un IMAP non chiffré transporte le
-                    // mot de passe sur le réseau, et il n'existe pas de configuration où on
-                    // l'accepterait. L'absence est la garantie.
-                    ui.selectable_value(&mut form.security, "tls".to_owned(), "tls");
-                    ui.selectable_value(&mut form.security, "starttls".to_owned(), "starttls");
-                });
-                ui.end_row();
-
-                ui.label("Mécanisme");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut form.auth, "password".to_owned(), "mot de passe");
-                    ui.selectable_value(&mut form.auth, "oauth2".to_owned(), "oauth2");
-                });
-                ui.end_row();
-
-                ui.label("Secret");
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.secret)
-                            .password(true)
-                            .hint_text("laisser vide si le trousseau en a déjà un"),
-                    );
-                    ui.weak(
-                        "Il va directement au trousseau du système. Il n'est écrit dans aucun \
-                         fichier du profil, et il ne traverse aucune API.",
-                    );
-                });
+                ui.label("Serveur de réception");
+                ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"));
                 ui.end_row();
             });
+        ui.weak("Le mot de passe va dans le coffre du système, jamais dans un fichier.");
+
+        let oauth = form.auth == "oauth2";
+        // Ce que les réglages repliés valent se lit dans leur titre : rien n'est décidé en
+        // cachette.
+        let title = format!(
+            "Réglages avancés ({}, port {}, {})",
+            security_label(&form.security),
+            port_label(&form.port, &reading_port(&form.security)),
+            if oauth {
+                "par le navigateur"
+            } else {
+                "mot de passe"
+            },
+        );
+        let unusual = oauth || form.security != "tls" || !form.port.trim().is_empty();
+        advanced(ui, "mailcore-account-avance", &title, unusual, |ui| {
+            egui::Grid::new("mailcore-account-avance-grille")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Chiffrement");
+                    // Pas de mode en clair dans la liste : un IMAP non chiffré transporte le mot
+                    // de passe sur le réseau, et il n'existe pas de configuration où on
+                    // l'accepterait. L'absence est la garantie.
+                    security_choice(ui, &mut form.security);
+                    ui.end_row();
+
+                    ui.label("Port");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.port)
+                            .hint_text(reading_port(&form.security)),
+                    );
+                    ui.end_row();
+
+                    ui.label("Connexion");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut form.auth, "password".to_owned(), "mot de passe");
+                        ui.selectable_value(
+                            &mut form.auth,
+                            "oauth2".to_owned(),
+                            "par le navigateur (OAuth2)",
+                        );
+                    });
+                    ui.end_row();
+                });
+        });
 
         if form.auth == "oauth2" {
             ui.add_space(4.0);
             // Dit **avant** le clic, et pas en refus après : la page ne sait pas encore si le
             // trousseau a le jeton, mais elle sait qu'elle ne saura pas en obtenir un.
             ui.weak(
-                "oauth2 : ce formulaire réadopte un jeton déjà dans le trousseau. Obtenir un \
-                 jeton neuf demande un consentement dans le navigateur, qui n'est pas encore \
-                 dans cette page — `mail account add --auth oauth2 --client-id …` le fait.",
+                "Par le navigateur : ce formulaire reprend une autorisation déjà enregistrée sur \
+                 cet ordinateur. La toute première s'obtient par `mail account add --auth oauth2 \
+                 --client-id …`.",
             );
         }
 
@@ -640,13 +742,16 @@ impl Page {
         ui.horizontal(|ui| {
             let ready = !form.host.trim().is_empty() && !form.username.trim().is_empty();
             if ui
-                .add_enabled(ready, egui::Button::new("Enregistrer"))
-                .on_disabled_hover_text("Un serveur et un identifiant, au minimum.")
+                .add_enabled(ready, main_button(ui, "Enregistrer"))
+                .on_disabled_hover_text("Une adresse et un serveur, au minimum.")
                 .clicked()
             {
                 *outcome = Outcome::Declare(Box::new(form.clone()));
             }
             cancel = ui.button("Annuler").clicked();
+            if !ready {
+                ui.weak("Une adresse et un serveur, au minimum.");
+            }
         });
         if cancel {
             self.declaring = None;
@@ -660,14 +765,17 @@ impl Page {
         };
         let known = self.accounts.iter().find(|it| it.id == form.account);
 
-        ui.separator();
-        ui.strong(format!("Serveur d'envoi du compte #{}", form.account));
+        ui.strong(known.map_or_else(
+            || format!("Serveur d'envoi du compte #{}", form.account),
+            |it| format!("Serveur d'envoi de {}", it.name),
+        ));
+        ui.add_space(6.0);
 
         if let Some(account) = known
             && let Some(suggestion) = suggested_submission(server_host(&account.server))
         {
             ui.horizontal_wrapped(|ui| {
-                ui.weak("Hôte plausible pour ce fournisseur :");
+                ui.weak("Probablement :");
                 // **Un bouton, pas un préremplissage.** La valeur n'est écrite que si
                 // l'utilisateur la choisit : deviner le serveur d'envoi enverrait le message au
                 // mauvais endroit le jour où la déduction est fausse.
@@ -682,36 +790,31 @@ impl Page {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Serveur");
-                ui.text_edit_singleline(&mut form.host);
+                ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("smtp.exemple.fr"));
+                ui.end_row();
+
+                // **Jamais replié** : le mode de chiffrement n'est pas déduit, il se choisit. Le
+                // deviner le rétrograderait sans le dire.
+                ui.label("Chiffrement");
+                security_choice(ui, &mut form.security);
                 ui.end_row();
 
                 ui.label("Port");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut form.port);
-                    ui.weak("vide = 465 en tls, 587 en starttls — jamais 25");
-                });
-                ui.end_row();
-
-                ui.label("Chiffrement");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut form.security, "tls".to_owned(), "tls");
-                    ui.selectable_value(&mut form.security, "starttls".to_owned(), "starttls");
-                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.port)
+                        .hint_text(sending_port(&form.security)),
+                )
+                .on_hover_text("Vide : 465 en TLS, 587 en STARTTLS. Jamais 25.");
                 ui.end_row();
             });
-
-        ui.add_space(4.0);
-        ui.weak(
-            "Le secret est celui de la lecture, déjà dans le trousseau : rien à retaper. Le mode \
-             de chiffrement, lui, n'est pas déduit — le deviner le rétrograderait sans le dire.",
-        );
+        ui.weak("Votre fournisseur donne ces valeurs. Le mot de passe est celui de la réception.");
 
         ui.add_space(6.0);
         let mut cancel = false;
         ui.horizontal(|ui| {
             let ready = !form.host.trim().is_empty();
             if ui
-                .add_enabled(ready, egui::Button::new("Enregistrer"))
+                .add_enabled(ready, main_button(ui, "Enregistrer"))
                 .on_disabled_hover_text("Un serveur, au minimum.")
                 .clicked()
             {
@@ -725,12 +828,121 @@ impl Page {
     }
 }
 
+/// Une section repliée de réglages rares. **Elle s'ouvre d'office quand l'un d'eux n'est pas à sa
+/// valeur ordinaire** : un réglage inhabituel ne se cache pas.
+fn advanced(
+    ui: &mut egui::Ui,
+    salt: &str,
+    title: &str,
+    unusual: bool,
+    draw: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(salt)
+        .open(unusual.then_some(true))
+        .show(ui, draw);
+}
+
+/// Ce qu'un compte a de technique, au bas de son menu « Plus ».
+fn details(ui: &mut egui::Ui, account: &AccountDetail) {
+    ui.weak(format!("Compte n° {}", account.id));
+    ui.weak(format!(
+        "Réception : {} · {}",
+        account.server,
+        security_label(&account.security)
+    ));
+    ui.weak(format!("Identifiant : {}", account.username));
+    ui.weak(match (account.auth.as_str(), account.secret) {
+        ("oauth2", true) => "Autorisation OAuth2 dans le coffre du système",
+        ("oauth2", false) => "Aucune autorisation OAuth2 enregistrée",
+        (_, true) => "Mot de passe dans le coffre du système",
+        (_, false) => "Aucun mot de passe enregistré",
+    });
+    ui.weak(match &account.submission {
+        Some(server) => format!("Envoi : {server}"),
+        None => "Envoi : aucun serveur".to_owned(),
+    });
+}
+
+/// Le formulaire de consentement d'un compte connu.
+fn consent_of(account: &AccountDetail) -> ConsentForm {
+    ConsentForm {
+        host: server_host(&account.server).to_owned(),
+        username: account.username.clone(),
+        ..ConsentForm::default()
+    }
+}
+
+/// Le formulaire d'envoi d'un compte, vide : rien n'y est deviné.
+fn submission_of(account: i64) -> SubmissionForm {
+    SubmissionForm {
+        account,
+        host: String::new(),
+        port: String::new(),
+        security: "starttls".to_owned(),
+    }
+}
+
+/// Le formulaire d'un compte déjà déclaré, rempli de ce qu'on sait — sauf le secret, qui ne se
+/// relit pas. Le port ordinaire reste vide.
+fn form_of(account: &AccountDetail) -> AccountForm {
+    let port = account.server.split_once(':').map_or("", |(_, port)| port);
+    AccountForm {
+        host: server_host(&account.server).to_owned(),
+        port: if port == reading_port(&account.security) {
+            String::new()
+        } else {
+            port.to_owned()
+        },
+        username: account.username.clone(),
+        security: account.security.clone(),
+        auth: account.auth.clone(),
+        secret: String::new(),
+    }
+}
+
+fn security_choice(ui: &mut egui::Ui, security: &mut String) {
+    ui.horizontal(|ui| {
+        for value in ["tls", "starttls"] {
+            ui.selectable_value(security, value.to_owned(), security_label(value));
+        }
+    });
+}
+
+/// Le nom que les fournisseurs écrivent dans leurs pages d'aide.
+fn security_label(security: &str) -> &str {
+    match security {
+        "tls" => "TLS",
+        "starttls" => "STARTTLS",
+        other => other,
+    }
+}
+
+/// Le port de réception d'un mode — `Security::default_port`, pour l'affichage seulement.
+fn reading_port(security: &str) -> String {
+    mailcore::Security::parse(security)
+        .map_or_else(|_| String::new(), |it| it.default_port().to_string())
+}
+
+/// Le port d'envoi d'un mode — `Security::submission_port`, pour l'affichage seulement.
+fn sending_port(security: &str) -> String {
+    mailcore::Security::parse(security)
+        .map_or_else(|_| String::new(), |it| it.submission_port().to_string())
+}
+
+/// Le port tapé, ou celui qui servira.
+fn port_label<'a>(typed: &'a str, default: &'a str) -> &'a str {
+    let typed = typed.trim();
+    if typed.is_empty() { default } else { typed }
+}
+
 /// L'hôte seul, dans un `hôte:port`.
 fn server_host(server: &str) -> &str {
     server.split_once(':').map_or(server, |(host, _)| host)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -976,5 +1188,268 @@ mod tests {
             Some("imap.gmail.com")
         );
         assert!(page.consenting.is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // Ce qui est caché reste atteignable.
+    // ------------------------------------------------------------------
+
+    use crate::settle::tests::{Screen, click_through, settled};
+
+    /// Joue ces clics et rend ce que la page a demandé en chemin.
+    fn after(page: &mut Page, path: &[&str]) -> (Outcome, String) {
+        let mut screen = Screen::new();
+        let mut asked = Outcome::Idle;
+        let mut draw = |ui: &mut egui::Ui| match page.show(ui) {
+            Outcome::Idle => {}
+            other => asked = other,
+        };
+        click_through(&mut screen, path, &mut draw);
+        let said = settled(&mut screen, &mut draw)
+            .into_iter()
+            .map(|it| it.0 + "\n")
+            .collect();
+        (asked, said)
+    }
+
+    fn with(account: AccountDetail) -> Page {
+        Page {
+            accounts: vec![account],
+            ..Page::default()
+        }
+    }
+
+    #[test]
+    fn a_working_account_shows_its_name_and_no_jargon() {
+        let (asked, said) = after(&mut with(an_account()), &[]);
+        assert!(matches!(asked, Outcome::Idle));
+        for shown in ["marie@exemple.fr", "Synchroniser", "Plus"] {
+            assert!(said.contains(shown), "{shown} manque : {said}");
+        }
+        for hidden in ["imap.gmail.com", "OAuth2", "oauth2", "tls", "Oublier", "#1"] {
+            assert!(!said.contains(hidden), "{hidden} : {said}");
+        }
+    }
+
+    #[test]
+    fn every_hidden_gesture_of_an_account_is_reachable() {
+        let mut page = with(an_account());
+        let (asked, said) = after(&mut page, &["Plus"]);
+        assert!(matches!(asked, Outcome::Idle), "ouvrir un menu a agi");
+        for detail in [
+            "imap.gmail.com:993",
+            "TLS",
+            "Identifiant : marie@exemple.fr",
+            "Autorisation OAuth2",
+            "smtp.gmail.com:587",
+            "Compte n° 1",
+        ] {
+            assert!(said.contains(detail), "{detail} manque : {said}");
+        }
+
+        let mut page = with(an_account());
+        after(&mut page, &["Plus", "Serveur d'envoi…"]);
+        assert_eq!(page.submitting.as_ref().map(|it| it.account), Some(1));
+
+        let mut page = with(an_account());
+        after(&mut page, &["Plus", "Refaire le consentement…"]);
+        let form = page.consenting.as_ref().map(|it| it.host.as_str());
+        assert_eq!(form, Some("imap.gmail.com"));
+
+        // La question survit à la fermeture du menu, et seul le second clic oublie.
+        let mut page = with(an_account());
+        let (asked, said) = after(&mut page, &["Plus", "Oublier…"]);
+        assert!(matches!(asked, Outcome::Idle), "oublié sans confirmation");
+        assert!(said.contains("Oui, oublier"), "{said}");
+        let (asked, _) = after(&mut page, &["Oui, oublier"]);
+        assert!(matches!(asked, Outcome::Forget(1)), "{asked:?}");
+
+        let (asked, _) = after(&mut with(an_account()), &["Synchroniser"]);
+        assert!(matches!(asked, Outcome::Sync(1)), "{asked:?}");
+
+        let mut page = with(an_account());
+        after(&mut page, &["＋ Ajouter un compte…"]);
+        assert!(page.declaring.is_some());
+    }
+
+    #[test]
+    fn a_broken_account_says_why_and_shows_the_gesture_that_repairs_it() {
+        // Sans autorisation ni serveur d'envoi.
+        let broken = AccountDetail {
+            secret: false,
+            submission: None,
+            ..an_account()
+        };
+        let mut page = with(broken.clone());
+        let (_, said) = after(&mut page, &[]);
+        assert!(said.contains("L'accès n'est pas autorisé"), "{said}");
+        assert!(said.contains("pas de serveur d'envoi"), "{said}");
+        // Grisé : cliquer ne lance rien.
+        assert!(matches!(
+            after(&mut page, &["Synchroniser"]).0,
+            Outcome::Idle
+        ));
+        after(&mut page, &["Autoriser l'accès…"]);
+        assert!(page.consenting.is_some());
+        let mut page = with(broken);
+        after(&mut page, &["Serveur d'envoi…"]);
+        assert!(page.submitting.is_some());
+
+        // En pause, sans mot de passe : le formulaire s'ouvre sur ce qu'on sait déjà.
+        let mut page = with(AccountDetail {
+            auth: "password".to_owned(),
+            security: "starttls".to_owned(),
+            server: "mail.exemple.fr:1143".to_owned(),
+            secret: false,
+            enabled: false,
+            ..an_account()
+        });
+        let (_, said) = after(&mut page, &[]);
+        assert!(said.contains("En pause"), "{said}");
+        assert!(said.contains("Mot de passe manquant"), "{said}");
+        let (asked, said) = after(&mut page, &["Reconnecter…"]);
+        assert!(matches!(asked, Outcome::Idle));
+        let form = page.declaring.as_ref().map(|it| {
+            (
+                it.host.as_str(),
+                it.port.as_str(),
+                it.username.as_str(),
+                it.security.as_str(),
+                it.auth.as_str(),
+                it.secret.as_str(),
+            )
+        });
+        assert_eq!(
+            form,
+            Some((
+                "mail.exemple.fr",
+                "1143",
+                "marie@exemple.fr",
+                "starttls",
+                "password",
+                ""
+            ))
+        );
+        // Un réglage inhabituel ne reste pas replié.
+        assert!(said.contains("Chiffrement"), "{said}");
+    }
+
+    #[test]
+    fn an_imported_account_offers_nothing_the_service_would_refuse() {
+        let (_, said) = after(
+            &mut with(AccountDetail {
+                name: "Local Folders".to_owned(),
+                server: "aucun serveur (compte importé)".to_owned(),
+                username: String::new(),
+                security: String::new(),
+                auth: String::new(),
+                secret: false,
+                submission: None,
+                ..an_account()
+            }),
+            &[],
+        );
+        assert!(said.contains("Courrier importé"), "{said}");
+        assert!(!said.contains("Synchroniser") && !said.contains("Plus"));
+    }
+
+    #[test]
+    fn the_advanced_settings_are_named_when_closed_and_reachable() {
+        let title = "Réglages avancés (TLS, port 993, mot de passe)";
+        let mut page = Page {
+            declaring: Some(AccountForm::new()),
+            ..Page::default()
+        };
+        let (_, said) = after(&mut page, &[]);
+        assert!(said.contains(title), "{said}");
+        assert!(!said.contains("Chiffrement"), "{said}");
+        after(&mut page, &[title, "STARTTLS"]);
+        let (_, said) = after(&mut page, &["par le navigateur (OAuth2)"]);
+        let form = page.declaring.as_ref().unwrap();
+        assert_eq!(
+            (form.security.as_str(), form.auth.as_str()),
+            ("starttls", "oauth2")
+        );
+        // L'avertissement d'OAuth2, hors de la section.
+        assert!(said.contains("mail account add --auth oauth2"), "{said}");
+
+        // Le chiffrement de l'envoi, lui, n'est jamais replié.
+        let mut page = Page {
+            accounts: vec![an_account()],
+            submitting: Some(submission_of(1)),
+            ..Page::default()
+        };
+        let (_, said) = after(&mut page, &["smtp.gmail.com", "TLS"]);
+        assert!(said.contains("Chiffrement"), "{said}");
+        let form = page.submitting.as_ref().unwrap();
+        assert_eq!(
+            (form.host.as_str(), form.security.as_str()),
+            ("smtp.gmail.com", "tls")
+        );
+
+        let mut page = Page {
+            consenting: Some(ConsentForm::default()),
+            ..Page::default()
+        };
+        let (_, said) = after(
+            &mut page,
+            &["Où les trouver chez Google ?", "Réglages avancés"],
+        );
+        assert!(said.contains("console.cloud.google.com"), "{said}");
+        assert!(said.contains("Port de redirection"), "{said}");
+    }
+
+    #[test]
+    fn the_journal_is_one_click_away_with_its_warning() {
+        let mut page = Page {
+            journal: Some("~/journal".into()),
+            ..Page::default()
+        };
+        assert!(!after(&mut page, &[]).1.contains("~/journal"));
+        let (asked, said) = after(&mut page, &["En cas de problème"]);
+        assert!(matches!(asked, Outcome::Idle));
+        for expected in ["~/journal", "Copier le chemin", "Relisez-le"] {
+            assert!(said.contains(expected), "{expected} manque : {said}");
+        }
+    }
+
+    #[test]
+    fn a_remote_page_says_its_refusal_once_and_keeps_every_other_one() {
+        let refusal = format!("{REMOTE_REFUSAL} : `mail account …` là-bas");
+        let mut page = Page {
+            remote: true,
+            message: Some(refusal.clone()),
+            failed: true,
+            ..Page::default()
+        };
+        let (_, said) = after(&mut page, &[]);
+        assert!(said.contains("Les comptes se règlent sur"), "{said}");
+        assert!(!said.contains(&refusal), "{said}");
+        assert!(!said.contains("Aucun compte"), "{said}");
+        // La phrase entière du service reste dans la section.
+        assert!(
+            after(&mut page, &["En cas de problème"])
+                .1
+                .contains(&refusal)
+        );
+        page.message = Some("comptes illisibles".to_owned());
+        assert!(after(&mut page, &[]).1.contains("comptes illisibles"));
+    }
+
+    #[test]
+    fn two_accounts_do_not_share_their_menus() {
+        let second = AccountDetail {
+            id: 2,
+            name: "paul@exemple.fr".to_owned(),
+            auth: "password".to_owned(),
+            ..an_account()
+        };
+        let mut page = Page {
+            accounts: vec![an_account(), second],
+            ..Page::default()
+        };
+        // `settled` échoue sur un identifiant en double. Le premier « Plus » est celui du premier.
+        let (_, said) = after(&mut page, &["Plus"]);
+        assert!(said.contains("Compte n° 1") && !said.contains("Compte n° 2"));
     }
 }

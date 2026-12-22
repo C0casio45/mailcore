@@ -561,6 +561,7 @@ fn a_signature_that_could_not_be_read_is_not_said_absent() {
     assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
     it.say(failed("signature", false));
     let text = says(&mut it);
+    assert!(text.contains("pas encore lue"), "{text}");
     assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
     it.take();
     // Elle est redemandée au retour du service, et l'absence se dit quand on la sait.
@@ -572,7 +573,7 @@ fn a_signature_that_could_not_be_read_is_not_said_absent() {
         account: 1,
         found: None,
     });
-    assert!(says(&mut it).contains("aucune"));
+    assert!(!says(&mut it).contains("pas encore lue"));
 }
 
 #[test]
