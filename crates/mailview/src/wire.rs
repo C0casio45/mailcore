@@ -105,9 +105,6 @@ pub(crate) fn read_header<T: DeserializeOwned>(input: &mut impl Read) -> io::Res
         }
     }
     let len = usize::try_from(u32::from_le_bytes(len)).map_err(|_| invalid("en-tête trop long"))?;
-    if len > HEADER_CAP {
-        return Err(invalid("en-tête trop long"));
-    }
     let json = read_bytes(input, len, HEADER_CAP)?;
     serde_json::from_slice(&json).map(Some).map_err(Into::into)
 }
@@ -291,5 +288,164 @@ pub(crate) fn read_picture(
         }
         Answer::Refused { seq, failure } if seq == expected_seq => Err(failure),
         _ => Err(Failure::Protocol),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const SEQ: u64 = 7;
+
+    /// Une réponse de rendu, à fausser champ par champ.
+    fn rendered(
+        width: u32,
+        height: u32,
+        links: Vec<(String, Vec<Rect>)>,
+        pixels: usize,
+    ) -> Result<Rendered, Failure> {
+        let mut out = Vec::new();
+        let answer = Answer::Rendered {
+            seq: SEQ,
+            width,
+            height,
+            links,
+            images_missing: 0,
+            images_remote: 0,
+            truncated: false,
+        };
+        write_header(&mut out, &answer).unwrap();
+        out.resize(out.len() + pixels, 0xff);
+        read_rendered(&mut out.as_slice(), SEQ, 10, 1.0)
+    }
+
+    fn link(url: &str, x: u32, y: u32, width: u32, height: u32) -> Vec<(String, Vec<Rect>)> {
+        vec![(
+            url.to_owned(),
+            vec![Rect {
+                x,
+                y,
+                width,
+                height,
+            }],
+        )]
+    }
+
+    #[test]
+    fn an_honest_answer_is_read_in_bands() {
+        let links = link("https://x.invalid/", 0, 0, 10, 5);
+        let page = rendered(10, 5_000, links, 10 * 5_000 * 4).unwrap();
+        let bands: Vec<_> = page.bands.iter().map(|b| (b.y, b.height)).collect();
+        assert_eq!(bands, [(0, 2_048), (2_048, 2_048), (4_096, 904)]);
+        assert_eq!(page.links.len(), 1);
+    }
+
+    #[test]
+    fn a_lying_size_is_refused_without_waiting_for_pixels() {
+        // Aucun pixel ne suit : un `Died` dirait qu'on a cru la taille et tenté de lire.
+        for (width, height) in [
+            (0, 1),
+            (10, 0),
+            (9, 10),
+            (MAX_WIDTH + 1, 1),
+            (u32::MAX, u32::MAX),
+            (4_000, 20_000),
+        ] {
+            assert_eq!(
+                rendered(width, height, Vec::new(), 0).err(),
+                Some(Failure::Protocol),
+                "{width}x{height}"
+            );
+        }
+        // Le contrôle : une taille permise dont les pixels manquent est un enfant mort.
+        assert_eq!(rendered(10, 10, Vec::new(), 399).err(), Some(Failure::Died));
+        assert!(rendered(10, 10, Vec::new(), 400).is_ok());
+    }
+
+    #[test]
+    fn a_lying_link_is_refused() {
+        for bad in [
+            link("javascript:alert(1)", 0, 0, 1, 1),
+            link("file:///C:/x", 0, 0, 1, 1),
+            link("https://x.invalid/\nHost: y", 0, 0, 1, 1),
+            link(&format!("https://{}", "a".repeat(URL_CAP)), 0, 0, 1, 1),
+            link("https://x.invalid/", 5, 0, 6, 1),
+            link("https://x.invalid/", u32::MAX, 0, 2, 1),
+            link("https://x.invalid/", 0, 0, 0, 1),
+            vec![link("https://x.invalid/", 0, 0, 1, 1).remove(0); LINKS_CAP + 1],
+            vec![link(&format!("https://{}", "a".repeat(8_000)), 0, 0, 1, 1).remove(0); 200],
+        ] {
+            assert_eq!(rendered(10, 10, bad, 400).err(), Some(Failure::Protocol));
+        }
+        assert!(rendered(10, 10, link("mailto:a@x.invalid", 0, 0, 10, 10), 400).is_ok());
+    }
+
+    #[test]
+    fn a_header_is_capped_before_it_is_read() {
+        let mut huge = u32::MAX.to_le_bytes().to_vec();
+        huge.extend_from_slice(b"{}");
+        let read = |mut bytes: &[u8]| read_rendered(&mut bytes, SEQ, 10, 1.0).err();
+        assert_eq!(read(&huge), Some(Failure::Protocol));
+        assert_eq!(read(b""), Some(Failure::Died));
+        assert_eq!(read(b"\x01\0"), Some(Failure::Died));
+        assert_eq!(read(b"\x04\0\0\0nope"), Some(Failure::Protocol));
+        assert_eq!(read(b"\x09\0\0\0{}"), Some(Failure::Died));
+    }
+
+    /// La mémoire suit ce qui arrive : une longueur permise suivie de rien n'est pas réservée.
+    #[test]
+    fn an_announced_length_reserves_nothing() {
+        struct Counting(usize);
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 = self.0.max(buf.len());
+                Ok(0)
+            }
+        }
+        let mut input = Counting(0);
+        assert!(read_bytes(&mut input, BYTES_CAP, BYTES_CAP).is_err());
+        assert!(input.0 <= 1024 * 1024, "{} octets offerts", input.0);
+        assert!(read_bytes(&mut &b"abc"[..], 4, 3).is_err());
+        assert_eq!(read_bytes(&mut &b"abcd"[..], 3, 3).unwrap(), b"abc");
+    }
+
+    /// La réponse d'avant ne passe pas pour celle d'après.
+    #[test]
+    fn an_answer_to_another_question_is_refused() {
+        for seq in [SEQ - 1, SEQ, SEQ + 1] {
+            let mut out = Vec::new();
+            let failure = Failure::TooComplex;
+            write_header(&mut out, &Answer::Refused { seq, failure }).unwrap();
+            let expected = if seq == SEQ {
+                Failure::TooComplex
+            } else {
+                Failure::Protocol
+            };
+            let mut input = out.as_slice();
+            assert_eq!(read_picture(&mut input, SEQ, 9).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_picture_larger_than_asked_is_refused() {
+        let read = |width, height, pixels: usize| {
+            let mut out = Vec::new();
+            let answer = Answer::Picture {
+                seq: SEQ,
+                width,
+                height,
+                original_width: 1,
+                original_height: 1,
+                format: ImageFormat::Png,
+            };
+            write_header(&mut out, &answer).unwrap();
+            out.resize(out.len() + pixels, 0);
+            read_picture(&mut out.as_slice(), SEQ, 9).err()
+        };
+        assert_eq!(read(9, 9, 324), None);
+        assert_eq!(read(10, 9, 360), Some(Failure::Protocol));
+        assert_eq!(read(0, 9, 0), Some(Failure::Protocol));
+        assert_eq!(read(9, 9, 323), Some(Failure::Died));
     }
 }

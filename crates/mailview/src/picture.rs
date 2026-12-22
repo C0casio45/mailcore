@@ -121,3 +121,149 @@ pub(crate) fn show(bytes: &[u8], max_side: u32) -> Result<Shown, Failure> {
         rgba: fitted.into_rgba8().into_raw(),
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const ALL: [image::ImageFormat; 5] = [
+        image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
+        image::ImageFormat::Gif,
+        image::ImageFormat::WebP,
+        image::ImageFormat::Bmp,
+    ];
+
+    /// Un dégradé, pour qu'un fichier abîmé en son milieu le soit vraiment.
+    fn sample(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let shade = |it: u32| u8::try_from(it % 251).unwrap();
+            image::Rgb([shade(x * 3), shade(y * 5), shade(x * y)])
+        });
+        image.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    /// La somme de contrôle d'un bloc PNG : sans elle, l'en-tête menteur serait refusé pour sa
+    /// forme, pas pour sa taille.
+    fn crc(bytes: &[u8]) -> [u8; 4] {
+        let mut crc = u32::MAX;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        (!crc).to_be_bytes()
+    }
+
+    /// Un PNG valide dont l'en-tête annonce d'autres dimensions.
+    fn lying_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = sample(8, 8, image::ImageFormat::Png);
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let sum = crc(&png[12..29]);
+        png[29..33].copy_from_slice(&sum);
+        png
+    }
+
+    #[test]
+    fn every_format_is_read_by_its_bytes() {
+        for format in ALL {
+            let shown = show(&sample(90, 30, format), 1000).unwrap();
+            assert_eq!(shown.size, (90, 30), "{format:?}, jamais agrandie");
+            assert_eq!(shown.rgba.len(), 90 * 30 * 4);
+            let shown = show(&sample(90, 30, format), 45).unwrap();
+            assert_eq!((shown.size, shown.original), ((45, 15), (90, 30)));
+        }
+        // Des formats que la bibliothèque sait nommer, et qu'on ne lit pas.
+        for other in [&b"II*\0aaaa"[..], b"<svg/>", b"%PDF-1.7", b"MZ", b""] {
+            assert_eq!(show(other, 10).err(), Some(Failure::Format));
+        }
+    }
+
+    #[test]
+    fn dimensions_are_refused_before_a_pixel_is_allocated() {
+        let started = std::time::Instant::now();
+        for (width, height) in [
+            (60_000, 60_000),
+            (30_000, 30_000),
+            (u32::MAX >> 1, 1),
+            (1, 40_000),
+        ] {
+            assert_eq!(
+                show(&lying_png(width, height), 100).err(),
+                Some(Failure::TooLarge),
+                "{width}x{height}"
+            );
+        }
+        assert!(started.elapsed().as_millis() < 500);
+        // Le contrôle : le même en-tête réécrit à ses vraies dimensions se lit, donc le refus
+        // vient bien de la taille et pas d'une somme fausse.
+        assert!(show(&lying_png(8, 8), 100).is_ok());
+        // Et une taille permise mais fausse est une image abîmée, pas trop grande.
+        assert_eq!(
+            show(&lying_png(900, 900), 100).err(),
+            Some(Failure::Corrupt)
+        );
+    }
+
+    #[test]
+    fn a_huge_bmp_or_gif_header_is_refused_too() {
+        let mut bmp = sample(8, 8, image::ImageFormat::Bmp);
+        bmp[18..22].copy_from_slice(&60_000_u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&60_000_u32.to_le_bytes());
+        assert_eq!(show(&bmp, 100).err(), Some(Failure::TooLarge));
+
+        let mut gif = sample(8, 8, image::ImageFormat::Gif);
+        gif[6..10].copy_from_slice(&[0xff; 4]);
+        assert_eq!(show(&gif, 100).err(), Some(Failure::TooLarge));
+    }
+
+    /// Tronqué partout, abîmé partout : un verdict à chaque fois, jamais une panique.
+    #[test]
+    fn damaged_files_never_panic() {
+        for format in ALL {
+            let good = sample(64, 48, format);
+            for len in (0..good.len()).step_by((good.len() / 60).max(1)) {
+                let _ = show(&good[..len], 64);
+            }
+            for at in (0..good.len()).step_by((good.len() / 200).max(1)) {
+                for value in [0x00, 0xff, good[at] ^ 0x55] {
+                    let mut bad = good.clone();
+                    bad[at] = value;
+                    let _ = show(&bad, 64);
+                }
+            }
+            assert!(
+                show(&good[..good.len() / 3], 64).is_err() || format == image::ImageFormat::Jpeg
+            );
+        }
+    }
+
+    /// Insère un EXIF d'orientation dans un JPEG.
+    fn oriented(orientation: u8) -> Vec<u8> {
+        let jpeg = sample(60, 20, image::ImageFormat::Jpeg);
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn a_photo_is_shown_upright() {
+        assert_eq!(show(&oriented(1), 100).unwrap().size, (60, 20));
+        let turned = show(&oriented(6), 100).unwrap();
+        assert_eq!((turned.size, turned.original), ((20, 60), (20, 60)));
+    }
+}

@@ -17,8 +17,8 @@ use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use base64::Engine as _;
 use blitz_dom::{
-    BULLET_FONT, BaseDocument, DocumentConfig, FontContext, NodeId, Point, QualName,
-    UserAgentStylesheet, local_name, ns,
+    Attribute, BULLET_FONT, BaseDocument, DocumentConfig, ElementData, FontContext, NodeId, Point,
+    QualName, UserAgentStylesheet, local_name, ns,
 };
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
@@ -148,6 +148,12 @@ impl Engine {
         // Les images sont servies pendant l'analyse ; ceci les range dans l'arbre.
         doc.handle_messages();
         let images_missing = set_aside_missing_images(&mut doc);
+        settle_background_colors(&mut doc);
+        color_fonts(&mut doc);
+        mend_tables(&mut doc);
+        separate_borders(&mut doc);
+        free_spanned_columns(&mut doc);
+        settle_boxes(&mut doc);
         relax_cell_heights(&mut doc, self.cells);
         doc.resolve(0.0);
 
@@ -211,22 +217,34 @@ impl Page {
         while y < self.height {
             let tall = (self.height - y).min(band);
             // Un peintre par bande, et le document défilé jusqu'à elle : le moteur ne peint que
-            // ce qui tombe dans la fenêtre.
+            // ce qui tombe dans la fenêtre. Le défilement s'arrête sur un pixel CSS **entier**,
+            // quelques lignes plus haut s'il le faut : sinon l'arrondi des positions ne serait pas
+            // le même d'une bande à l'autre, et un caractère à cheval se couperait.
+            let extra = whole_scroll(y, scale);
             self.doc.set_viewport_scroll(Point {
                 x: 0.0,
-                y: f64::from(y) / scale,
+                y: f64::from(y - extra) / scale,
             });
-            let mut renderer = VelloCpuImageRenderer::new(width, tall);
+            let mut renderer = VelloCpuImageRenderer::new(width, tall + extra);
             let doc = &mut self.doc;
             renderer.render_to_vec(
-                |scene| blitz_paint::paint_scene(scene, doc, scale, width, tall, 0, 0),
+                |scene| blitz_paint::paint_scene(scene, doc, scale, width, tall + extra, 0, 0),
                 &mut buffer,
             );
-            emit(tall, &buffer)?;
+            let skipped = extra as usize * width as usize * 4;
+            emit(tall, buffer.get(skipped..).unwrap_or_default())?;
             y += tall;
         }
         Ok(())
     }
+}
+
+/// De combien de lignes remonter depuis `y` pour tomber sur un pixel CSS entier. Zéro si aucune des
+/// soixante-quatre lignes du dessus n'y tombe : l'échelle n'est alors pas une de celles d'un écran.
+fn whole_scroll(y: u32, scale: f64) -> u32 {
+    (0..=y.min(64))
+        .find(|extra| (f64::from(y - extra) / scale).fract() == 0.0)
+        .unwrap_or(0)
 }
 
 /// Remplace chaque `src="cid:X"` par une image `data:` factice qui porte le numéro de la partie.
@@ -426,38 +444,147 @@ fn attribute(name: blitz_dom::LocalName) -> QualName {
     QualName::new(None, ns!(), name)
 }
 
-/// Retire le `src` des images qui n'ont pas donné de pixels, et les compte : elles prennent toutes
-/// le même emplacement neutre.
+/// Donne à chaque image qui n'a pas de pixels un emplacement neutre, avec son texte de remplacement
+/// quand il y a la place de le lire, et les compte.
+///
+/// Le texte compte : beaucoup d'infolettres écrivent leurs boutons et leurs titres dans des images,
+/// et les images distantes ne se chargent pas.
 fn set_aside_missing_images(doc: &mut BaseDocument) -> u32 {
-    let missing: Vec<NodeId> = elements(doc, |name| name == "img")
+    let missing: Vec<(NodeId, Option<Caption>)> = elements(doc, |name| name == "img")
         .into_iter()
-        .filter(|&id| {
-            doc.get_node(id)
-                .and_then(|node| node.element_data())
-                .is_some_and(|element| element.raster_image_data().is_none())
+        .filter_map(|id| {
+            let element = doc.get_node(id)?.element_data()?;
+            element
+                .raster_image_data()
+                .is_none()
+                .then(|| (id, Caption::of(element)))
         })
         .collect();
     let mut mutator = doc.mutate();
-    for &id in &missing {
-        mutator.clear_attribute(id, attribute(local_name!("src")));
+    for (id, caption) in &missing {
+        mutator.clear_attribute(*id, attribute(local_name!("src")));
+        if let Some(caption) = caption {
+            let style = Attribute {
+                name: attribute(local_name!("style")),
+                value: caption.style.as_str().into(),
+            };
+            let boxed = mutator.create_element(
+                QualName::new(None, ns!(html), local_name!("span")),
+                vec![style],
+            );
+            let text = mutator.create_text_node(&caption.text);
+            mutator.append_children(boxed, &[text]);
+            for (name, value) in &caption.size {
+                mutator.set_style_property(boxed, name, value);
+            }
+            for (name, value) in CAPTION_STYLE {
+                mutator.set_style_property(boxed, name, value);
+            }
+            if !caption.placed {
+                mutator.set_style_property(boxed, "display", "inline-block");
+            }
+            mutator.replace_node_with(*id, &[boxed]);
+        }
     }
     drop(mutator);
     u32::try_from(missing.len()).unwrap_or(u32::MAX)
 }
 
-/// La hauteur en pixels qu'un attribut `style` ou `height` donne à une cellule.
-fn declared_height(style: Option<&str>, attribute: Option<&str>) -> Option<f32> {
-    let from_style = style.and_then(|style| {
-        style
-            .split(';')
-            .filter_map(|declaration| declaration.split_once(':'))
-            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("height"))
-            .map(|(_, value)| value.trim().to_ascii_lowercase())
-            .next_back()
-    });
-    let pixels = match from_style {
+/// Le texte de remplacement le plus long montré.
+const CAPTION_CAP: usize = 200;
+
+/// L'habillage d'un texte de remplacement. Sombre sur gris clair, quelle que soit la couleur
+/// héritée : un texte blanc hérité d'un bouton serait illisible.
+const CAPTION_STYLE: &[(&str, &str)] = &[
+    ("background-color", "#eceef1"),
+    ("color", "#5f6368"),
+    ("font-family", "sans-serif"),
+    ("font-size", "12px"),
+    ("font-weight", "normal"),
+    ("line-height", "16px"),
+    ("text-decoration", "none"),
+    ("box-sizing", "border-box"),
+    ("padding", "2px 4px"),
+    ("overflow", "hidden"),
+    ("max-width", "100%"),
+];
+
+/// Le texte de remplacement d'une image, et la place qu'elle demandait.
+struct Caption {
+    text: String,
+    /// Le style de l'image, repris pour ses marges, sa largeur et sa façon de se placer.
+    style: String,
+    size: Vec<(&'static str, String)>,
+    /// Le style dit déjà comment se placer — `block`, `none`.
+    placed: bool,
+}
+
+impl Caption {
+    fn of(element: &ElementData) -> Option<Self> {
+        let text: String = element
+            .attr(local_name!("alt"))?
+            .trim()
+            .chars()
+            .take(CAPTION_CAP)
+            .collect();
+        let style = element.attr(local_name!("style")).unwrap_or_default();
+        let pixels = |name, raw: Option<&str>| declared_pixels(style, name, raw);
+        let (width, height) = (
+            element.attr(local_name!("width")),
+            element.attr(local_name!("height")),
+        );
+        // Une icône : le texte n'y tiendrait pas.
+        let cramped = pixels("width", width).is_some_and(|it| it < 48.0)
+            || pixels("height", height).is_some_and(|it| it < 16.0);
+        if text.is_empty() || cramped {
+            return None;
+        }
+        let mut size = Vec::new();
+        for (name, raw) in [("width", width), ("height", height)] {
+            if declaration(style, name).is_none()
+                && let Some(raw) = raw.map(str::trim)
+            {
+                let number = raw.trim_end_matches("px").trim_end_matches('%');
+                if number
+                    .parse::<f32>()
+                    .is_ok_and(|it| it.is_finite() && it > 0.0)
+                {
+                    let unit = if raw.ends_with('%') { "%" } else { "px" };
+                    size.push((name, format!("{number}{unit}")));
+                }
+            }
+        }
+        Some(Self {
+            text,
+            placed: declaration(style, "display")
+                .is_some_and(|it| it != "inline" && !it.contains("image")),
+            style: style.to_owned(),
+            size,
+        })
+    }
+}
+
+/// La dernière valeur d'une propriété dans un attribut `style`, en minuscules et sans son
+/// `!important`.
+fn declaration(style: &str, wanted: &str) -> Option<String> {
+    style
+        .split(';')
+        .filter_map(|it| it.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case(wanted))
+        .map(|(_, value)| {
+            let value = value.trim().to_ascii_lowercase();
+            value
+                .strip_suffix("!important")
+                .map_or(value.as_str(), str::trim_end)
+                .to_owned()
+        })
+        .next_back()
+}
+
+/// Une longueur en pixels, donnée par le style ou, à défaut, par l'attribut de même rôle.
+fn declared_pixels(style: &str, name: &str, attribute: Option<&str>) -> Option<f32> {
+    let pixels = match declaration(style, name) {
         Some(value) => {
-            let value = value.trim_end_matches("!important").trim_end();
             if let Some(number) = value.strip_suffix("px") {
                 number.trim().parse().ok()
             } else if let Some(number) = value.strip_suffix("pt") {
@@ -471,6 +598,389 @@ fn declared_height(style: Option<&str>, attribute: Option<&str>) -> Option<f32> 
     pixels.filter(|it: &f32| it.is_finite() && *it >= 0.0)
 }
 
+/// Réécrit les `bgcolor` que le moteur lit mal : `#fff`, qu'il prend pour `#0f0f0f` — du texte noir
+/// sur du noir —, un nom de couleur ou un hexadécimal sans dièse, qu'il ignore, et une valeur à
+/// caractères multi-octets, sur laquelle il panique.
+fn settle_background_colors(doc: &mut BaseDocument) {
+    let found: Vec<(NodeId, Background)> = elements(doc, |_| true)
+        .into_iter()
+        .filter_map(|id| {
+            let element = doc.get_node(id)?.element_data()?;
+            let value = element.attr(local_name!("bgcolor"))?;
+            let sound = value.len() == 7
+                && value.starts_with('#')
+                && value[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if sound {
+                return None;
+            }
+            let style = element.attr(local_name!("style")).unwrap_or_default();
+            let settled = legacy_color(value);
+            let overruled = declaration(style, "background-color").is_some();
+            Some((
+                id,
+                if overruled {
+                    Background::Nothing
+                } else {
+                    settled
+                },
+            ))
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, settled) in found {
+        mutator.clear_attribute(id, attribute(local_name!("bgcolor")));
+        if let Background::Color(color) = settled {
+            mutator.set_style_property(id, "background-color", &color);
+        }
+    }
+}
+
+/// Ce qu'un `bgcolor` devient.
+#[derive(Debug, PartialEq, Eq)]
+enum Background {
+    /// Une couleur CSS.
+    Color(String),
+    /// Rien à peindre.
+    Nothing,
+}
+
+/// Les « règles d'analyse d'une valeur de couleur héritée » du HTML, moins les cas où elles
+/// inventent une couleur à partir d'un mot quelconque.
+fn legacy_color(value: &str) -> Background {
+    let value = value.trim();
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    let hexadecimal = digits.bytes().all(|b| b.is_ascii_hexdigit());
+    match digits.len() {
+        3 | 6 if hexadecimal => Background::Color(format!("#{digits}")),
+        3..=24 if value.bytes().all(|b| b.is_ascii_alphabetic()) => {
+            Background::Color(value.to_ascii_lowercase())
+        }
+        _ => Background::Nothing,
+    }
+}
+
+/// Le `color` d'un `<font>`, que le moteur ignore : beaucoup de signatures et de réponses citées
+/// s'en servent.
+fn color_fonts(doc: &mut BaseDocument) {
+    let found: Vec<(NodeId, String)> = elements(doc, |name| name == "font")
+        .into_iter()
+        .filter_map(|id| {
+            let element = doc.get_node(id)?.element_data()?;
+            let style = element.attr(local_name!("style")).unwrap_or_default();
+            match legacy_color(element.attr(local_name!("color"))?) {
+                Background::Color(color) if declaration(style, "color").is_none() => {
+                    Some((id, color))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, color) in found {
+        mutator.set_style_property(id, "color", &color);
+    }
+}
+
+/// Sépare les bordures d'un tableau `border-collapse: collapse` dont les cellules n'ont pas toutes
+/// la même.
+///
+/// Le moteur y trace partout la bordure de la **première** cellule : le trait qui souligne une
+/// ligne, ou qui borde une citation, disparaît. Séparées et sans espacement, chacune garde la
+/// sienne ; le prix est un trait double entre deux cellules qui en ont chacune un.
+fn separate_borders(doc: &mut BaseDocument) {
+    let collapsed: Vec<NodeId> = elements(doc, |name| name == "table")
+        .into_iter()
+        .filter(|&id| {
+            doc.get_node(id)
+                .and_then(|node| node.attr(local_name!("style")))
+                .and_then(|style| declaration(style, "border-collapse"))
+                .is_some_and(|it| it == "collapse")
+                && !same_borders(doc, id)
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for id in collapsed {
+        mutator.set_style_property(id, "border-collapse", "separate");
+        mutator.set_style_property(id, "border-spacing", "0");
+    }
+}
+
+/// Les cellules d'un tableau, sans entrer dans ceux qu'il contient.
+fn cells_of(doc: &BaseDocument, table: NodeId) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let mut stack: Vec<NodeId> = doc
+        .get_node(table)
+        .map(|node| node.children.iter().copied().collect())
+        .unwrap_or_default();
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        match node.element_data().map(|element| &*element.name.local) {
+            Some("td" | "th") => found.push(id),
+            Some("table") | None => {}
+            Some(_) => stack.extend(node.children.iter()),
+        }
+    }
+    found
+}
+
+/// Retire la largeur des cellules qui couvrent plusieurs colonnes, quand d'autres disent celle des
+/// colonnes : le moteur la donne tout entière à la première, et pousse les autres hors de l'image.
+fn free_spanned_columns(doc: &mut BaseDocument) {
+    let mut freed = Vec::new();
+    for table in elements(doc, |name| name == "table") {
+        let (mut spanning, mut informed) = (Vec::new(), false);
+        for id in cells_of(doc, table) {
+            let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
+                continue;
+            };
+            let style = element.attr(local_name!("style")).unwrap_or_default();
+            let sized = element.attr(local_name!("width")).is_some()
+                || declaration(style, "width").is_some();
+            let spans = element
+                .attr(local_name!("colspan"))
+                .and_then(|it| it.trim().parse::<u32>().ok())
+                .is_some_and(|it| it > 1);
+            if sized && spans {
+                spanning.push(id);
+            } else if sized {
+                informed = true;
+            }
+        }
+        if informed {
+            freed.extend(spanning);
+        }
+    }
+    let mut mutator = doc.mutate();
+    for id in freed {
+        mutator.clear_attribute(id, attribute(local_name!("width")));
+        mutator.set_style_property(id, "width", "auto");
+    }
+}
+
+/// Deux écritures que le moteur rend mal : le trait d'un seul côté avec des coins arrondis, qu'il
+/// ne peint pas, et le tableau dont la largeur est un `calc()` d'infolettre, plus étroit que son
+/// contenu, qui déborde alors sur son voisin.
+fn settle_boxes(doc: &mut BaseDocument) {
+    let mut changes: Vec<(NodeId, &str, &str)> = Vec::new();
+    for id in elements(doc, |_| true) {
+        let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
+            continue;
+        };
+        let Some(style) = element.attr(local_name!("style")) else {
+            continue;
+        };
+        let declared = |name| declaration(style, name).is_some();
+        let one_sided = ["border-top", "border-right", "border-bottom", "border-left"]
+            .into_iter()
+            .any(declared)
+            && !["border", "border-width", "border-style"]
+                .into_iter()
+                .any(declared);
+        if one_sided && declared("border-radius") {
+            changes.push((id, "border-radius", "0"));
+        }
+        if &*element.name.local == "table"
+            && declaration(style, "width").is_some_and(|it| it.contains("calc("))
+        {
+            changes.push((id, "width", "auto"));
+            changes.push((id, "min-width", "0"));
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, name, value) in changes {
+        mutator.set_style_property(id, name, value);
+    }
+}
+
+/// Vrai si toutes les cellules de ce tableau, sans entrer dans ceux qu'il contient, portent la même
+/// bordure sur leurs quatre côtés, ou aucune.
+fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
+    let mut first: Option<String> = None;
+    for id in cells_of(doc, table) {
+        let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
+            continue;
+        };
+        let borders: String = element
+            .attr(local_name!("style"))
+            .unwrap_or_default()
+            .split(';')
+            .map(|it| it.trim().to_ascii_lowercase())
+            .filter(|it| it.starts_with("border") && !it.starts_with("border-radius"))
+            .filter(|it| !it.starts_with("border-collapse") && !it.starts_with("border-spacing"))
+            .collect::<Vec<_>>()
+            .join(";");
+        // Toute autre écriture que le raccourci peut distinguer les côtés.
+        let by_side = borders
+            .split(';')
+            .any(|it| !it.is_empty() && !it.starts_with("border:"));
+        if by_side || first.as_ref().is_some_and(|it| *it != borders) {
+            return false;
+        }
+        first = Some(borders);
+    }
+    true
+}
+
+/// La place d'un élément dans un tableau, telle que son style ou sa balise la donne. L'assainisseur
+/// ayant retiré les feuilles de style, les deux suffisent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Table,
+    Group,
+    Row,
+    Cell,
+    /// Une légende, une colonne : chez elle dans un tableau.
+    Other,
+    Hidden,
+    /// Tout le reste.
+    Flow,
+}
+
+fn role(element: &ElementData) -> Role {
+    let style = element.attr(local_name!("style")).unwrap_or_default();
+    match declaration(style, "display").as_deref() {
+        Some("none") => Role::Hidden,
+        Some("table" | "inline-table") => Role::Table,
+        Some("table-row-group" | "table-header-group" | "table-footer-group") => Role::Group,
+        Some("table-row") => Role::Row,
+        Some("table-cell") => Role::Cell,
+        Some("table-caption" | "table-column" | "table-column-group") => Role::Other,
+        Some("block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid") => Role::Flow,
+        _ => match &*element.name.local {
+            "table" => Role::Table,
+            "tbody" | "thead" | "tfoot" => Role::Group,
+            "tr" => Role::Row,
+            "td" | "th" => Role::Cell,
+            "caption" | "col" | "colgroup" => Role::Other,
+            _ => Role::Flow,
+        },
+    }
+}
+
+/// Construit les boîtes anonymes que CSS 2.1 §17.2.1 demande et que le moteur ne fait pas.
+///
+/// Sans elles, ce qui n'est pas une cellule dans une ligne **disparaît** : un `<td
+/// style="display:block">`, courant dans les gabarits qui se replient sur un téléphone, emportait
+/// son texte. Une suite de tels éléments est mise dans une cellule, comme un navigateur le fait ;
+/// une ligne ou un groupe de lignes sorti de son rôle y est remis.
+fn mend_tables(doc: &mut BaseDocument) {
+    let mut displays: Vec<(NodeId, &str)> = Vec::new();
+    let mut paddings: Vec<(NodeId, &str, String)> = Vec::new();
+    let mut runs: Vec<Vec<NodeId>> = Vec::new();
+    for id in elements(doc, |_| true) {
+        let Some((node, element)) = doc
+            .get_node(id)
+            .and_then(|node| Some((node, node.element_data()?)))
+        else {
+            continue;
+        };
+        let mut own = role(element);
+        if own == Role::Flow {
+            match &*element.name.local {
+                "tr" => {
+                    displays.push((id, "table-row"));
+                    own = Role::Row;
+                }
+                "tbody" | "thead" | "tfoot" => displays.push((id, "table-row-group")),
+                _ => {}
+            }
+        }
+        // Dans un tableau ou un groupe, une ligne et un groupe sont remis dans leur rôle
+        // ci-dessus : seuls les autres éléments y sont égarés.
+        let expected: &[&str] = match own {
+            Role::Row => &[],
+            Role::Table | Role::Group => &["tr", "tbody", "thead", "tfoot"],
+            _ => continue,
+        };
+        let mut run = Vec::new();
+        for &child in &node.children {
+            let Some(child_node) = doc.get_node(child) else {
+                continue;
+            };
+            let stray = match child_node.element_data() {
+                Some(it) => role(it) == Role::Flow && !expected.contains(&&*it.name.local),
+                // Des blancs entre deux égarés ne coupent pas la suite, et n'en font pas une.
+                None => match child_node.text_data() {
+                    Some(text) if text.content.trim_ascii().is_empty() => continue,
+                    text => text.is_some(),
+                },
+            };
+            if stray {
+                if let Some(it) = child_node.element_data()
+                    && matches!(&*it.name.local, "td" | "th")
+                {
+                    let style = it.attr(local_name!("style")).unwrap_or_default();
+                    // Le moteur ne peint pas la marge intérieure verticale d'une boîte en ligne :
+                    // un bouton écrit ainsi perdrait son fond.
+                    if declaration(style, "display").as_deref() == Some("inline") {
+                        displays.push((child, "inline-block"));
+                    }
+                    // La cellule anonyme s'interpose entre elle et le tableau, dont elle ne
+                    // recevrait plus le `cellpadding`.
+                    if let Some(padding) = cell_padding(doc, id)
+                        && declaration(style, "padding").is_none()
+                    {
+                        for side in SIDES {
+                            if declaration(style, side).is_none() {
+                                paddings.push((child, side, format!("{padding}px")));
+                            }
+                        }
+                    }
+                }
+                run.push(child);
+            } else if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        if !run.is_empty() {
+            runs.push(run);
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, display) in displays {
+        mutator.set_style_property(id, "display", display);
+    }
+    for (id, side, padding) in &paddings {
+        mutator.set_style_property(*id, side, padding);
+    }
+    for run in runs {
+        let Some(&first) = run.first() else {
+            continue;
+        };
+        // Un `span` et non un `td` : la cellule anonyme n'a ni marge intérieure ni `cellpadding`.
+        let cell = mutator.create_element(
+            QualName::new(None, ns!(html), local_name!("span")),
+            Vec::new(),
+        );
+        mutator.set_style_property(cell, "display", "table-cell");
+        mutator.insert_nodes_before(first, &[cell]);
+        mutator.append_children(cell, &run);
+    }
+}
+
+const SIDES: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+
+/// Le `cellpadding` du tableau dont `row` est une ligne.
+fn cell_padding(doc: &BaseDocument, row: NodeId) -> Option<u16> {
+    let mut at = row;
+    // Une ligne, son groupe, le tableau.
+    for _ in 0..3 {
+        let node = doc.get_node(at)?;
+        if let Some(value) = node.attr(local_name!("cellpadding")) {
+            return value.trim().trim_end_matches("px").parse().ok();
+        }
+        at = node.parent?;
+    }
+    None
+}
+
 /// Fait de la hauteur d'une cellule ce que CSS en fait : un minimum. Une cellule **vide** n'a pas
 /// le défaut — exact et minimum s'y valent — et sert d'espaceur : on n'y touche pas.
 fn relax_cell_heights(doc: &mut BaseDocument, cells: Cells) {
@@ -482,8 +992,9 @@ fn relax_cell_heights(doc: &mut BaseDocument, cells: Cells) {
         .filter_map(|id| {
             let node = doc.get_node(id)?;
             let element = node.element_data()?;
-            let height = declared_height(
-                element.attr(local_name!("style")),
+            let height = declared_pixels(
+                element.attr(local_name!("style")).unwrap_or_default(),
+                "height",
                 element.attr(local_name!("height")),
             )?;
             let empty = node.children.iter().all(|&child| {
@@ -599,4 +1110,392 @@ fn rects_of(doc: &BaseDocument, id: NodeId, scale: f64, width: u32, height: u32)
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn page(html: &str) -> Page {
+        Engine::default()
+            .lay_out(html, Vec::new(), 400, 1.0)
+            .unwrap()
+    }
+
+    fn painted(page: &mut Page, band: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        page.paint(band, |_, rgba| {
+            out.extend_from_slice(rgba);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// La première et la dernière ligne qui portent cette couleur.
+    fn rows(page: &mut Page, color: [u8; 3]) -> Option<(usize, usize)> {
+        let width = page.width as usize * 4;
+        let rgba = painted(page, 2048);
+        let mut found = rgba
+            .chunks_exact(width)
+            .enumerate()
+            .filter(|(_, row)| row.chunks_exact(4).any(|it| it[..3] == color))
+            .map(|(y, _)| y);
+        let first = found.next()?;
+        Some((first, found.next_back().unwrap_or(first)))
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    /// Peindre par bandes, c'est peindre. Exact aux échelles dont le pixel CSS tombe juste ; à 1,5,
+    /// une position à mi-pixel peut s'arrondir autrement d'une bande à l'autre, et un caractère à
+    /// cheval sur la couture bouger d'un pixel : toléré, borné, et rien de plus.
+    #[test]
+    fn bands_are_the_page_cut_in_slices() {
+        let html = format!(
+            "<table border=1 cellpadding=3>{}</table>",
+            "<tr><td bgcolor=#ffcc00 style='border-radius:7px'>Ligne <b>grasse</b> et un <a \
+             href='https://x.invalid/'>lien</a></td></tr>"
+                .repeat(40)
+        );
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let engine = Engine::default();
+            let mut page = engine.lay_out(&html, Vec::new(), 400, scale).unwrap();
+            let whole = painted(&mut page, 60_000);
+            assert!(page.height > 500);
+            for band in [64, 97, 500] {
+                let sliced = painted(&mut page, band);
+                let wide = page.width as usize;
+                let wrong: Vec<_> = whole
+                    .chunks_exact(4)
+                    .zip(sliced.chunks_exact(4))
+                    .enumerate()
+                    .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                    .map(|(at, (a, b))| (at % wide, at / wide, a, b))
+                    .collect();
+                let tolerated = if scale.to_bits() == 1.5_f32.to_bits() {
+                    whole.len() / 4 / 1_000
+                } else {
+                    0
+                };
+                assert!(
+                    wrong.len() <= tolerated,
+                    "échelle {scale}, bandes de {band} : {} pixels, dont {:?}",
+                    wrong.len(),
+                    &wrong[..wrong.len().min(8)]
+                );
+            }
+        }
+    }
+
+    const SPACER_CELL: &str = "<table cellspacing=0 cellpadding=0><tr><td height=1 \
+        bgcolor=#ff0000><div style='height:90px;width:50px'></div></td></tr>\
+        <tr><td bgcolor=#0000ff><div style='height:10px;width:50px'></div></td></tr></table>";
+
+    /// La hauteur d'une cellule est un minimum. Le contrôle : sans l'accommodement, le moteur
+    /// écrase la première ligne à un pixel.
+    #[test]
+    fn a_cell_grows_with_its_content() {
+        let mut fixed = page(SPACER_CELL);
+        let (top, bottom) = rows(&mut fixed, RED).unwrap();
+        assert_eq!(bottom - top + 1, 90);
+        assert_eq!(rows(&mut fixed, BLUE).unwrap().0, bottom + 1);
+
+        let mut broken = Engine::new(Cells::Keep)
+            .lay_out(SPACER_CELL, Vec::new(), 400, 1.0)
+            .unwrap();
+        let (top, bottom) = rows(&mut broken, RED).unwrap();
+        assert!(bottom - top < 5, "le moteur a changé : retirer Cells ?");
+    }
+
+    /// Une hauteur plus grande que le contenu reste tenue, et une cellule vide garde la sienne.
+    #[test]
+    fn a_tall_cell_and_a_spacer_keep_their_height() {
+        for cell in [
+            "<td width=30 height=70 bgcolor=#ff0000>x</td>",
+            "<td width=30 style='height:70px' bgcolor=#ff0000> </td>",
+            "<td width=30 style='height:52.5pt' height=3 bgcolor=#ff0000>x</td>",
+        ] {
+            let mut page = page(&format!(
+                "<table cellspacing=0 cellpadding=0><tr>{cell}</table>"
+            ));
+            let (top, bottom) = rows(&mut page, RED).unwrap();
+            assert_eq!(bottom - top + 1, 70, "{cell}");
+        }
+    }
+
+    /// Ce qui n'est pas une cellule dans une ligne se voit quand même. Mesuré sans police : par la
+    /// couleur de fond d'un bloc.
+    #[test]
+    fn a_cell_with_another_display_is_not_lost() {
+        let block = "<div style='width:30px;height:20px;background-color:#ff0000'></div>";
+        for (html, height) in [
+            (
+                format!("<table><tr><td style='display:block'>{block}</table>"),
+                20,
+            ),
+            (
+                format!("<table><tr><td style='display:inline-block'>{block}</table>"),
+                20,
+            ),
+            (
+                format!("<table><tr style='display:block'><td>{block}</table>"),
+                20,
+            ),
+            (
+                format!("<table><tbody style='display:block'><tr><td>{block}</table>"),
+                20,
+            ),
+            (format!("<div style='display:table'>{block}</div>"), 20),
+            // Deux blocs de suite s'empilent dans la même cellule.
+            (
+                format!(
+                    "<table cellspacing=0 cellpadding=0><tr><td style='display:block'>{block}</td> \
+                     <td style='display:block'>{block}</td></table>"
+                ),
+                40,
+            ),
+        ] {
+            let mut page = page(&html);
+            let (top, bottom) = rows(&mut page, RED).unwrap_or_else(|| panic!("perdu : {html}"));
+            assert_eq!(bottom - top + 1, height, "{html}");
+        }
+        let hidden = format!("<table><tr><td style='display:none'>{block}</table>");
+        assert!(rows(&mut page(&hidden), RED).is_none());
+    }
+
+    #[test]
+    fn each_cell_of_a_collapsed_table_keeps_its_border() {
+        let row = |style: &str| {
+            format!("<tr><td style='{style}'><div style='width:60px;height:20px'></div></td></tr>")
+        };
+        let html = format!(
+            "<table style='border-collapse:collapse'>{}{}</table>",
+            row("padding:0"),
+            row("border-top:3px solid #ff0000")
+        );
+        let (top, bottom) = rows(&mut page(&html), RED).unwrap();
+        assert_eq!(bottom - top + 1, 3);
+        // Une cellule seule, dont seul le côté gauche est tracé : pas de trait à droite.
+        let one = row("border-style:none none none solid;border-width:3px;border-color:#ff0000");
+        let mut quoted = page(&format!(
+            "<table style='border-collapse:collapse'>{one}</table>"
+        ));
+        let line: Vec<u8> = painted(&mut quoted, 2048)
+            .chunks_exact(400 * 4)
+            .nth(20)
+            .unwrap()
+            .to_vec();
+        assert_eq!(line.chunks_exact(4).filter(|it| it[..3] == RED).count(), 3);
+        // Une grille uniforme reste réunie : un trait simple, pas un double.
+        let grid = row("border:1px solid #ff0000").repeat(2);
+        let html = format!("<table style='border-collapse:collapse'>{grid}</table>");
+        assert!(same_borders_of(&html));
+        assert!(rows(&mut page(&html), RED).is_some());
+    }
+
+    fn same_borders_of(html: &str) -> bool {
+        let page = page(html);
+        let table = elements(&page.doc, |name| name == "table")[0];
+        same_borders(&page.doc, table)
+    }
+
+    #[test]
+    fn a_spanning_cell_does_not_widen_the_first_column() {
+        let html = "<table cellspacing=0 cellpadding=0><tr><td colspan=2 width=300>\
+            <div style='height:5px'></div></td></tr><tr><td width=20></td>\
+            <td width=280 bgcolor=#ff0000><div style='height:5px'></div></td></tr></table>";
+        let mut page = page(html);
+        let first_red = painted(&mut page, 2048)
+            .chunks_exact(4)
+            .position(|it| it[..3] == RED)
+            .unwrap();
+        assert_eq!(first_red % page.width as usize, 8 + 20);
+        assert_eq!(page.width, 400, "rien ne déborde");
+    }
+
+    #[test]
+    fn a_rounded_box_keeps_its_only_border() {
+        let html = "<div style='border-left:4px solid #ff0000;border-radius:6px;height:20px'>";
+        assert!(rows(&mut page(html), RED).is_some());
+    }
+
+    #[test]
+    fn a_calculated_width_does_not_cut_a_floating_table() {
+        let width = "min-width:calc(47%);width:calc(160000px - 40000%)";
+        let table = |color: &str| {
+            format!(
+                "<table align=left cellspacing=0 cellpadding=0 style='{width}'><tr><td>\
+                 <div style='width:190px;height:10px;background-color:{color}'></div></table>"
+            )
+        };
+        let html = format!("{}{}", table("#ff0000"), table("#0000ff"));
+        let rgba = painted(&mut page(&html), 2048);
+        for color in [RED, BLUE] {
+            let seen = rgba.chunks_exact(4).filter(|it| it[..3] == color).count();
+            assert_eq!(seen, 190 * 10, "l'un recouvre l'autre");
+        }
+    }
+
+    #[test]
+    fn a_font_has_its_color() {
+        let html = "<font color='#ff0000' size=7>MMM</font>";
+        if rows(&mut page("<p style='font-size:40px'>MMM"), [0, 0, 0]).is_none() {
+            eprintln!("aucune police : test sauté");
+            return;
+        }
+        assert!(rows(&mut page(html), RED).is_some());
+    }
+
+    #[test]
+    fn every_way_of_writing_a_background_color_is_read() {
+        for color in ["#f00", "#FF0000", "red", "RED", "ff0000", " #ff0000 "] {
+            let html = format!("<table bgcolor='{color}' width=30 height=30><tr><td></table>");
+            assert!(rows(&mut page(&html), RED).is_some(), "{color}");
+        }
+        // Le moteur découpe la valeur par octets : une lettre accentuée le ferait paniquer.
+        for color in ["#é0", "#ééé", "#", "", "é", "#12345678901234567890"] {
+            let html = format!("<table bgcolor='{color}' width=30 height=30><tr><td></table>");
+            assert!(rows(&mut page(&html), RED).is_none(), "{color}");
+        }
+    }
+
+    const TRAPS: &str = r#"<link rel="stylesheet" href="http://x.invalid/c.css">
+        <style>@import url(http://x.invalid/i.css); p { background: url(http://x.invalid/b.png) }</style>
+        <img src="http://x.invalid/p.png"><img src="file:///C:/x.png">
+        <iframe src="http://x.invalid/f"></iframe><p>texte</p>"#;
+
+    /// La deuxième barrière tient seule : sans l'assainisseur, le moteur **demande**, et le
+    /// fournisseur refuse. C'est aussi ce qui prouve que le zéro d'à côté compte quelque chose.
+    #[test]
+    fn the_provider_refuses_what_the_sanitiser_would_have_removed() {
+        let engine = Engine::default();
+        let raw = engine
+            .lay_out_unsanitised(TRAPS, Vec::new(), 400, 1.0, 0)
+            .unwrap();
+        assert!(raw.refused >= 4, "{} demandes", raw.refused);
+
+        let clean = page(TRAPS);
+        assert_eq!(clean.refused, 0, "assaini, le moteur ne demande rien");
+        assert_eq!(clean.images_remote, 1);
+    }
+
+    /// Un plafond par image, et un pour toutes : le moteur les garde décodées ensemble.
+    #[test]
+    fn inline_images_are_capped_one_by_one_and_together() {
+        let png = |width, height| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::GrayImage::new(width, height)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let refused = |sizes: &[(u32, u32)]| {
+            let parts: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(at, &(width, height))| (format!("n{at}"), png(width, height)))
+                .collect();
+            let html: String = (0..parts.len())
+                .map(|at| format!(r#"<img src="cid:n{at}" width="10" height="10">"#))
+                .collect();
+            let page = Engine::default().lay_out(&html, parts, 400, 1.0).unwrap();
+            assert_eq!(page.images_missing, page.refused);
+            page.refused
+        };
+        // 56 millions : au-delà du plafond d'une image, en deçà du total.
+        assert_eq!(refused(&[(8_000, 7_000)]), 1);
+        // 36 millions chacune : chacune passe, la seconde dépasse le total.
+        assert_eq!(refused(&[(6_000, 6_000), (6_000, 6_000)]), 1);
+        assert_eq!(refused(&[(6_000, 6_000)]), 0);
+    }
+
+    #[test]
+    fn links_are_found_around_images_blocks_and_tables() {
+        for (html, width, height) in [
+            (
+                "<a href='https://x.invalid/'><img alt='' width=80 height=30 style='display:block'></a>",
+                80,
+                30,
+            ),
+            (
+                "<a href='https://x.invalid/' style='display:inline-block;width:80px;height:30px'></a>",
+                80,
+                30,
+            ),
+            (
+                "<a href='https://x.invalid/'><table cellspacing=0 cellpadding=0><tr><td width=80 height=30></td></tr></table></a>",
+                80,
+                30,
+            ),
+        ] {
+            let page = page(html);
+            assert_eq!(page.links.len(), 1, "{html}");
+            assert!(
+                page.links[0]
+                    .1
+                    .iter()
+                    .any(|it| it.width >= width && it.height >= height),
+                "{html} : {:?}",
+                page.links[0].1
+            );
+        }
+        for href in [
+            "javascript:x",
+            "data:text/html,x",
+            "tel:1",
+            "#a",
+            "",
+            "file:///x",
+        ] {
+            let html = format!("<a href='{href}' style='display:block;height:9px'>x</a>");
+            assert!(page(&html).links.is_empty(), "{href}");
+        }
+    }
+
+    #[test]
+    fn parts_are_named_only_where_an_image_asks_for_them() {
+        let parts = vec![("<a@b>".to_owned(), Vec::new())];
+        let named = |html| stand_in_for_parts(html, &parts);
+        assert_eq!(
+            named(r#"é<img src="cid:a@b" alt=x>"#),
+            r#"é<img src="data:image/x-mailview-part;0," alt=x>"#
+        );
+        assert_eq!(
+            named("<img src=CID:a%40b><img src = 'cid:é'>"),
+            "<img src=data:image/x-mailview-part;0,><img src = 'data:image/x-mailview-part;absent,'>"
+        );
+        for untouched in ["cid:a@b", "<a href='cid:a@b'>", "xcid:", "src cid:"] {
+            assert_eq!(named(untouched), untouched);
+        }
+        // Un message qui écrit lui-même le type inventé n'atteint qu'une partie qui n'existe pas.
+        assert_eq!(page("<img src='data:image/x-mailview-part;7,'>").refused, 1);
+    }
+
+    #[test]
+    fn a_missing_image_leaves_its_text() {
+        // Pas de police sur cette machine : rien à lire, donc rien à vérifier.
+        if rows(&mut page("<p style='font-size:40px'>MMM"), [0, 0, 0]).is_none() {
+            eprintln!("aucune police : test sauté");
+            return;
+        }
+        let with = page("<img alt='Voir toutes les offres' width=200>");
+        let without = page("<img alt='' width=200>");
+        assert!(with.height > without.height);
+        assert_eq!((with.images_missing, without.images_missing), (1, 1));
+        // Cachée, elle le reste.
+        let hidden = page("<img alt='Voir toutes les offres' style='display:none'>");
+        assert!(hidden.height <= without.height);
+    }
+
+    #[test]
+    fn depth_is_refused_before_the_engine_descends() {
+        let deep = |n: usize| {
+            Engine::default().lay_out_unsanitised(&"<div>".repeat(n), Vec::new(), 400, 1.0, 0)
+        };
+        assert_eq!(deep(50_000).err(), Some(Failure::TooComplex));
+        assert!(deep(100).is_ok());
+    }
 }
