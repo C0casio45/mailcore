@@ -42,7 +42,8 @@
 //! `background`, `background-image`, `list-style-image`, `content`, `cursor`, `filter` sont
 //! absentes — donc aucune URL ne peut entrer par le CSS, sans avoir à inspecter les valeurs.
 //! Couleurs, polices, espacements, bordures et alignements de tableau survivent, ce qui
-//! couvre l'essentiel de la mise en forme d'un mail.
+//! couvre l'essentiel de la mise en forme d'un mail. Une seule valeur est lue avant ce filtre :
+//! un `background` qui n'est qu'une couleur devient un `background-color` (`background.rs`).
 //!
 //! Le coût est réel sur les mails très mis en page. Un véritable assainisseur CSS est
 //! l'amélioration de phase 2 ; d'ici là, la version conservatrice est la bonne pour une
@@ -185,6 +186,12 @@ fn filter_attribute<'v>(
     // Hors image, `data:` est refusé : c'est un document arbitraire déguisé en lien.
     if scheme.as_deref() == Some("data") {
         return None;
+    }
+
+    // Une réécriture, pas une permission : `ammonia` applique la liste blanche des propriétés
+    // après ce filtre, sur ce que nous rendons.
+    if attribute == "style" {
+        return Some(crate::background::as_colour(value));
     }
 
     Some(Cow::Borrowed(value))
