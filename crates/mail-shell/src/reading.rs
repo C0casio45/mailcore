@@ -206,7 +206,7 @@ impl Shell {
             ui.add_space(4.0);
         }
         let cut = message.html.as_ref().is_some_and(|it| it.truncated);
-        if self.page.is_truncated() || (cut && self.page.is_shown()) {
+        if cut || self.page.is_truncated() {
             ui.colored_label(
                 theme::warn(ui.ctx()),
                 "Message tronqué : sa fin n'est pas affichée.",
@@ -493,6 +493,23 @@ mod tests {
         assert!(shell.parts.is_empty() && !shell.page.is_shown());
     }
 
+    /// La fin perdue se dit aussi en vue texte.
+    #[test]
+    fn a_cut_message_says_so_in_both_views() {
+        let mut shell = super::super::tests::reading();
+        for mode in [Mode::Text, Mode::Layout] {
+            shell.page.mode = mode;
+            for cut in [true, false] {
+                let mut message = arrived(1, "<h1>un</h1>", "un.txt").message;
+                message.html.as_mut().unwrap().truncated = cut;
+                let texts = crate::settle::tests::Screen::new()
+                    .frame(0.1, Vec::new(), |ui| shell.body_notes(ui, &message));
+                let said = texts.iter().any(|it| it.0.starts_with("Message tronqué"));
+                assert_eq!(said, cut, "{mode:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_bench_never_asks_for_a_page_and_the_child_waits_for_the_first_rows() {
         let mut shell = super::super::tests::reading();
@@ -706,6 +723,25 @@ mod tests {
                 "Lien vers image.example",
             ]
         );
+    }
+
+    /// Ce que la mise en page cache figure dans les blocs : il ne doit pas répondre à la place de ce
+    /// qu'on lit.
+    #[test]
+    fn a_hidden_text_does_not_silence_the_warning() {
+        let judged = |hidden: &str, shown: &str| {
+            let html = format!(
+                "<a href=\"https://autre.example\"><span style=\"display:none\">{hidden} </span>\
+                 {shown}</a>"
+            );
+            let html = mailhtml::clean(&html, mailhtml::Policy::default()).html;
+            let texts = texts_of("https://autre.example", &mailhtml::blocks::blocks(&html));
+            format!("{:?}", Target::judge("https://autre.example", &texts))
+        };
+        let warned = judged("https://autre.example", "https://banque.example");
+        assert!(warned.contains("annonce banque.example"), "{warned}");
+        let quiet = judged("https://autre.example", "https://www.autre.example/a");
+        assert!(!quiet.contains("annonce"), "{quiet}");
     }
 
     #[test]
