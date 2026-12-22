@@ -18,13 +18,15 @@ use crate::worker::Compose;
 
 /// Le PNG à écrire. Sa présence active le mode.
 const OUT_ENV: &str = "MAILCORE_UI_CAPTURE";
-/// L'écran : `list`, `message:N`, `search:texte`, `settings`, `filters`, `compose`, `drafts`,
+/// L'écran : `list`, `message:N`, `message:N/geste` — voir [`Act`] —, `search:texte`, `settings`, `filters`, `compose`, `drafts`,
 /// `outbox`, `activity`.
 const SCREEN_ENV: &str = "MAILCORE_UI_CAPTURE_SCREEN";
 /// `light` ou `dark`.
 const THEME_ENV: &str = "MAILCORE_UI_CAPTURE_THEME";
-/// `largeurxhauteur`, en pixels : la capture est prise à un pixel par point.
+/// `largeurxhauteur`, en points.
 const SIZE_ENV: &str = "MAILCORE_UI_CAPTURE_SIZE";
+/// Pixels par point : 1 par défaut, 1.5 pour un écran dense.
+const SCALE_ENV: &str = "MAILCORE_UI_CAPTURE_SCALE";
 
 /// Au-delà, le processus sort en erreur, quoi qu'il fasse.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -41,8 +43,8 @@ static REACHED: AtomicU8 = AtomicU8::new(0);
 pub enum Screen {
     /// La liste, sans message ouvert.
     List,
-    /// Le N-ième message de la liste, à partir de 1.
-    Message(usize),
+    /// Le N-ième message de la liste, à partir de 1, et le geste à y faire.
+    Message(usize, Option<Act>),
     /// Les résultats d'une recherche.
     Search(String),
     /// La fenêtre des paramètres.
@@ -59,11 +61,43 @@ pub enum Screen {
     Activity,
 }
 
+/// Un geste dans un message ouvert. **Aucun n'écrit ni n'ouvre rien** : la capture montre la
+/// question, elle n'y répond pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// `text` : le corps en texte.
+    Text,
+    /// `preview:P` : l'aperçu de la pièce de rang P, à partir de 0.
+    Preview(usize),
+    /// `danger:P` : la confirmation d'une pièce dangereuse.
+    Danger(usize),
+    /// `link` : la confirmation du premier lien.
+    Link,
+}
+
+impl Act {
+    fn parse(raw: &str) -> Option<Self> {
+        let rank = |prefix| raw.strip_prefix(prefix)?.parse().ok();
+        match raw {
+            "text" => Some(Self::Text),
+            "link" => Some(Self::Link),
+            _ => rank("preview:")
+                .map(Self::Preview)
+                .or_else(|| rank("danger:").map(Self::Danger)),
+        }
+    }
+}
+
 impl Screen {
     /// Lit la valeur de [`SCREEN_ENV`].
     fn parse(raw: &str) -> Option<Self> {
         if let Some(rank) = raw.strip_prefix("message:") {
-            return rank.parse().ok().filter(|&n| n > 0).map(Self::Message);
+            let (rank, act) = match rank.split_once('/') {
+                Some((rank, act)) => (rank, Some(Act::parse(act)?)),
+                None => (rank, None),
+            };
+            let rank = rank.parse().ok().filter(|&n| n > 0)?;
+            return Some(Self::Message(rank, act));
         }
         if let Some(query) = raw.strip_prefix("search:") {
             return (!query.trim().is_empty()).then(|| Self::Search(query.to_owned()));
@@ -88,6 +122,7 @@ pub struct Plan {
     screen: Screen,
     theme: egui::Theme,
     size: egui::Vec2,
+    scale: f32,
 }
 
 /// `1280x800`.
@@ -114,6 +149,7 @@ impl Plan {
         let screen = read(SCREEN_ENV, "list");
         let theme = read(THEME_ENV, "light");
         let size = read(SIZE_ENV, "1280x800");
+        let scale = read(SCALE_ENV, "1");
         Ok(Some(Self {
             out: out.into(),
             screen: Screen::parse(&screen)
@@ -125,6 +161,11 @@ impl Plan {
             },
             size: parse_size(&size)
                 .ok_or_else(|| anyhow::anyhow!("{SIZE_ENV} : taille illisible « {size} »"))?,
+            scale: scale
+                .parse()
+                .ok()
+                .filter(|it| (0.5..=4.0).contains(it))
+                .ok_or_else(|| anyhow::anyhow!("{SCALE_ENV} : échelle illisible « {scale} »"))?,
         }))
     }
 }
@@ -241,11 +282,11 @@ impl Shell {
                 // une fenêtre immédiate du système.
                 ctx.set_embed_viewports(true);
                 ctx.set_theme(capture.plan.theme);
-                ctx.set_pixels_per_point(1.0);
+                ctx.set_pixels_per_point(capture.plan.scale);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Step::Prepare(1)
             }
-            // La taille se donne en points : l'échelle doit déjà valoir 1.
+            // La taille se donne en points : l'échelle doit déjà être la bonne.
             Step::Prepare(1) => Step::Prepare(2),
             Step::Prepare(_) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(capture.plan.size));
@@ -253,7 +294,15 @@ impl Shell {
                 Step::Load
             }
             Step::Load => self.capture_load(ctx, &capture),
-            Step::Wait if self.capture_ready() => Step::Settle(Instant::now()),
+            Step::Wait if self.capture_ready() => match &mut capture.plan.screen {
+                Screen::Message(_, act) if act.is_some() => {
+                    if let Some(act) = act.take() {
+                        self.act(act);
+                    }
+                    Step::Wait
+                }
+                _ => Step::Settle(Instant::now()),
+            },
             Step::Settle(since) if since.elapsed() >= SETTLE => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 Step::Shot
@@ -298,7 +347,7 @@ impl Shell {
         }
         match &capture.plan.screen {
             Screen::List => {}
-            Screen::Message(rank) => match self.rows.get(rank - 1) {
+            Screen::Message(rank, _) => match self.rows.get(rank - 1) {
                 Some(row) => {
                     let id = row.id;
                     self.open_message(id, false);
@@ -340,23 +389,41 @@ impl Shell {
         !self.opening
             && !self.searching
             && self.semantic_retry.is_none()
+            && self.reading_settled()
             && (self.selected.is_none() || self.message.is_some() || self.open_error.is_some())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Screen, parse_size};
+    use super::{Act, Screen, parse_size};
 
     #[test]
     fn the_screens_are_read() {
         assert_eq!(Screen::parse("list"), Some(Screen::List));
-        assert_eq!(Screen::parse("message:3"), Some(Screen::Message(3)));
+        assert_eq!(Screen::parse("message:3"), Some(Screen::Message(3, None)));
+        for (raw, act) in [
+            ("message:3/text", Act::Text),
+            ("message:3/preview:0", Act::Preview(0)),
+            ("message:3/danger:2", Act::Danger(2)),
+            ("message:3/link", Act::Link),
+        ] {
+            assert_eq!(Screen::parse(raw), Some(Screen::Message(3, Some(act))));
+        }
         assert_eq!(
             Screen::parse("search:facture"),
             Some(Screen::Search("facture".to_owned()))
         );
-        for raw in ["", "message:0", "message:x", "search: ", "autre"] {
+        for raw in [
+            "",
+            "message:0",
+            "message:x",
+            "message:1/",
+            "message:1/x",
+            "message:1/preview:",
+            "search: ",
+            "autre",
+        ] {
             assert_eq!(Screen::parse(raw), None, "pour {raw:?}");
         }
     }

@@ -77,6 +77,10 @@ png = "0.18.1"
 # trois fois pour trois systèmes.
 clap.workspace = true
 
+# Lire l'hôte d'un lien comme le navigateur le lira : `https://banque.example@autre.example/` va
+# chez `autre.example`. Déjà au graphe, par le moteur de rendu. Il n'ouvre et ne résout rien.
+url = "2.5"
+
 serde.workspace              = true
 
 [lints]

@@ -1,0 +1,517 @@
+//! Le lecteur, côté branchements : la mise en page, les pièces et les liens du message ouvert.
+//!
+//! Enfant de `app`, comme `capture`, pour lire l'état de la coquille sans l'exposer. Chaque partie
+//! vit dans son module — `crate::page`, `crate::links` — et rien ici ne décide à sa place.
+
+use mailapi::dto;
+use mailhtml::blocks::Block;
+
+use super::Shell;
+use crate::fetching::{Order, Outcome};
+use crate::links::{Answer, Asking, Target};
+use crate::page::Mode;
+use crate::parts::{Ask, PREVIEW_KEY, SAVE_KEY};
+use crate::studio::{Done, Embedded, PictureJob};
+use crate::worker::{Opened, Request};
+use crate::{Bench, theme};
+
+/// Bascule entre la mise en page et le texte.
+pub(super) const LAYOUT_KEY: egui::Key = egui::Key::M;
+
+impl Shell {
+    /// Relève les pièces lues et ce que le fil de rendu a rendu. À chaque image, après `absorb`.
+    pub(super) fn absorb_reading(&mut self, ctx: &egui::Context) {
+        for fetched in self.worker.fetched() {
+            match fetched.part {
+                Some(part) => self.parts.arrived(fetched.id, part, fetched.outcome),
+                // Les images du corps, d'un coup — ou l'échec de leur lecture : la mise en page
+                // se fait alors sans elles.
+                None if self
+                    .message
+                    .as_ref()
+                    .is_some_and(|it| it.row.id == fetched.id) =>
+                {
+                    self.inline_of = None;
+                    let (images, missing) = match fetched.outcome {
+                        Outcome::Inline { images, missing } => (images, missing > 0),
+                        _ => (Vec::new(), true),
+                    };
+                    self.inline_missing = missing;
+                    let embedded = images.into_iter().map(|it| Embedded {
+                        cid: it.cid,
+                        bytes: it.bytes,
+                    });
+                    self.page.embed(embedded.collect());
+                }
+                None => {}
+            }
+        }
+        for done in self.studio.done() {
+            match done {
+                Done::Page { ticket, laid } => self.page.arrived(ticket, laid),
+                Done::Picture { key, decoded } => self.parts.decoded(ctx, key, decoded),
+            }
+        }
+        // Un banc n'aperçoit rien : il mesurerait des lectures que personne n'a demandées.
+        if self.bench == Bench::None {
+            self.parts.pump(ctx);
+        }
+        self.serve_parts(ctx);
+        // L'enfant se lance d'avance, mais **après** les premières lignes : il ne prend rien au
+        // démarrage. Jamais dans un banc, qui mesurerait alors deux processus.
+        if !self.studio_warmed && self.rows_announced && self.bench == Bench::None {
+            self.studio_warmed = true;
+            self.studio.warm_up(ctx);
+        }
+    }
+
+    /// Fait ce que le panneau des pièces a demandé.
+    fn serve_parts(&mut self, ctx: &egui::Context) {
+        for ask in self.parts.take_asks() {
+            match ask {
+                Ask::Fetch(order) => self.worker.ask(Request::FetchPart(order)),
+                Ask::Cancel { id, part } => self.worker.ask(Request::CancelPart {
+                    id,
+                    part: Some(part),
+                }),
+                Ask::Decode {
+                    key,
+                    bytes,
+                    max_side,
+                } => self.studio.decode(
+                    ctx,
+                    PictureJob {
+                        key,
+                        bytes,
+                        max_side,
+                    },
+                ),
+                Ask::Say(tone, text) => self.say(tone, text),
+            }
+        }
+    }
+
+    /// Un message vient d'arriver : rien du précédent ne reste, et ses images se demandent.
+    pub(super) fn reading_opened(&mut self, opened: &Opened) {
+        let id = opened.message.row.id;
+        self.reading_closed();
+        let embedded: Vec<usize> = opened.inline.iter().map(|it| it.part).collect();
+        self.parts.reset(id, &opened.message.attachments, &embedded);
+        if !opened.inline.is_empty() && self.bench == Bench::None {
+            self.page.reset(true);
+            self.inline_of = Some(id);
+            self.worker.ask(Request::FetchPart(Order::Inline {
+                id,
+                wanted: opened.inline.clone(),
+            }));
+        }
+    }
+
+    /// Plus de message ouvert.
+    pub(super) fn reading_closed(&mut self) {
+        if let Some(id) = self.inline_of.take() {
+            self.worker.ask(Request::CancelPart { id, part: None });
+        }
+        self.inline_missing = false;
+        self.studio.forget();
+        self.page.reset(false);
+        self.parts.reset(0, &[], &[]);
+        self.following = None;
+    }
+
+    /// Un banc mesure le texte, qui est ce que l'utilisateur attend. Et un message qu'on quitte n'a
+    /// plus besoin d'être mis en page.
+    fn wants_page(&self, id: i64) -> bool {
+        self.bench == Bench::None && self.selected == Some(id)
+    }
+
+    /// Demande la mise en page du message ouvert si ce volet en veut une nouvelle.
+    pub(super) fn ask_for_page(&mut self, ui: &egui::Ui, message: &dto::Message) {
+        if !self.wants_page(message.row.id) {
+            return;
+        }
+        let Some(html) = &message.html else { return };
+        let available = ui.available_width() - ui.spacing().scroll.allocated_width();
+        if let Some(job) = self.page.request(ui.ctx(), &html.html, available) {
+            self.studio.lay_out(ui.ctx(), job);
+        }
+    }
+
+    /// Fait le geste demandé par le mode capture.
+    pub(super) fn act(&mut self, act: super::capture::Act) {
+        use super::capture::Act;
+        match act {
+            Act::Text => self.page.mode = Mode::Text,
+            Act::Preview(part) => self.parts.open(part),
+            Act::Danger(part) => {
+                self.parts.ask_first(part);
+            }
+            Act::Link => {
+                let body = std::mem::take(&mut self.body);
+                let mut runs = body.iter().flat_map(|it| &it.runs);
+                if let Some(url) = runs.find_map(|it| it.style.link.as_deref()) {
+                    self.follow(url, &body);
+                }
+                self.body = body;
+            }
+        }
+    }
+
+    /// Vrai si le lecteur n'attend plus rien : le mode capture prend alors son image.
+    pub(super) fn reading_settled(&self) -> bool {
+        let laid_out = self.page.mode == Mode::Text
+            || !self.message.as_deref().is_some_and(has_layout)
+            || self.page.settled();
+        laid_out && self.inline_of.is_none() && self.parts.settled()
+    }
+
+    /// La bascule, quand le message a du HTML.
+    pub(super) fn layout_switch(&mut self, ui: &mut egui::Ui, message: &dto::Message) {
+        if has_layout(message) {
+            crate::page::switch(ui, &mut self.page.mode, LAYOUT_KEY.name());
+        }
+    }
+
+    /// Ce qui précède le corps : la mise en page impossible, ou coupée.
+    pub(super) fn body_notes(&self, ui: &mut egui::Ui, message: &dto::Message) {
+        if let Some(failure) = self.page.trouble() {
+            crate::page::trouble(ui, failure);
+        }
+        if self.inline_missing && self.page.is_shown() {
+            ui.weak("Des images jointes à ce message n'ont pas pu être lues.");
+            ui.add_space(4.0);
+        }
+        let cut = message.html.as_ref().is_some_and(|it| it.truncated);
+        if self.page.is_truncated() || (cut && self.page.is_shown()) {
+            ui.colored_label(
+                theme::warn(ui.ctx()),
+                "Message tronqué : sa fin n'est pas affichée.",
+            );
+            ui.add_space(4.0);
+        }
+    }
+
+    /// Un lien a été cliqué : demander, jamais ouvrir.
+    pub(super) fn follow(&mut self, url: &str, body: &[Block]) {
+        match Target::judge(url, &texts_of(url, body)) {
+            Some(target) => self.following = Some(Asking::new(target)),
+            None => self.say(theme::Tone::Attention, "Ce lien ne s'ouvre pas."),
+        }
+    }
+
+    /// La confirmation d'un lien, quand il y en a une.
+    pub(super) fn link_window(&mut self, ctx: &egui::Context) {
+        let Some(asking) = &mut self.following else {
+            return;
+        };
+        match asking.show(ctx) {
+            Answer::Waiting => {}
+            Answer::Cancel => self.following = None,
+            Answer::Open(url) => {
+                self.following = None;
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+    }
+
+    /// Les touches du lecteur. Rend vrai si elles ont servi, et que la liste doit les ignorer.
+    pub(super) fn reading_keys(&mut self, ctx: &egui::Context) -> bool {
+        if self.following.is_some() {
+            return true;
+        }
+        if self.view != super::View::Messages {
+            return false;
+        }
+        let pressed = |key| ctx.input(|input| !input.modifiers.any() && input.key_pressed(key));
+        if self.parts.is_previewing() {
+            // L'aperçu tient le volet : les flèches passent de pièce en pièce, et la liste ne
+            // bouge pas dessous.
+            if pressed(egui::Key::Escape) {
+                self.parts.close();
+            } else if pressed(SAVE_KEY) {
+                self.parts.save_previewed();
+            } else if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft) {
+                self.parts.step(pressed(egui::Key::ArrowRight));
+            }
+            return true;
+        }
+        // Pendant qu'un autre message s'ouvre, celui qu'on voit encore ne reçoit aucun geste.
+        if !self.acts_on_shown() {
+            return false;
+        }
+        if pressed(PREVIEW_KEY) {
+            self.parts.open_first();
+        }
+        if pressed(LAYOUT_KEY) && self.message.as_deref().is_some_and(has_layout) {
+            self.page.mode = match self.page.mode {
+                Mode::Layout => Mode::Text,
+                Mode::Text => Mode::Layout,
+            };
+        }
+        false
+    }
+}
+
+/// Vrai si le message a une mise en page à montrer.
+fn has_layout(message: &dto::Message) -> bool {
+    message
+        .html
+        .as_ref()
+        .is_some_and(|it| !it.html.trim().is_empty())
+}
+
+/// Ce que le message affiche à la place de cette adresse, une entrée par lien.
+///
+/// La mise en page ne rend que des rectangles ; les textes viennent des blocs, qui sont le même
+/// corps. Un lien qui n'y est pas — une image — n'a pas de texte, donc rien à comparer.
+fn texts_of(url: &str, body: &[Block]) -> Vec<String> {
+    let canonical = |raw: &str| url::Url::parse(raw.trim()).map(String::from).ok();
+    let Some(wanted) = canonical(url) else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    for block in body {
+        let mut text = String::new();
+        for run in &block.runs {
+            let here = run
+                .style
+                .link
+                .as_deref()
+                .is_some_and(|it| canonical(it).as_ref() == Some(&wanted));
+            if here {
+                text.push_str(&run.text);
+            } else if !text.is_empty() {
+                texts.push(std::mem::take(&mut text));
+            }
+        }
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// Le lien d'un bloc de texte sous la souris, et s'il est cliqué.
+///
+/// `response` est celle du `Label` déjà dessiné, `width` la largeur qu'il avait : la même mise en
+/// page se redemande à egui, qui la garde en cache. Seul le bloc survolé la redemande.
+pub(super) fn text_link(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    block: &Block,
+    mut job: egui::text::LayoutJob,
+    width: f32,
+) -> Option<String> {
+    if block.runs.iter().all(|run| run.style.link.is_none()) {
+        return None;
+    }
+    let pointer = response.hover_pos()?;
+    job.wrap.max_width = width;
+    let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    let character = character_at(&galley, pointer - response.rect.min)?;
+    let url = link_of(block, character)?;
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    crate::links::hover(response.clone(), url);
+    response.clicked().then(|| url.to_owned())
+}
+
+/// Le rang du caractère dessiné à ce point ; `None` à côté du texte.
+fn character_at(galley: &egui::Galley, at: egui::Vec2) -> Option<usize> {
+    let mut before = 0;
+    for row in &galley.rows {
+        let inside = at.to_pos2() - row.pos.to_vec2();
+        if at.y >= row.pos.y && at.y < row.pos.y + row.row.size.y {
+            return row
+                .row
+                .glyphs
+                .iter()
+                .position(|it| inside.x >= it.pos.x && inside.x < it.pos.x + it.advance_width)
+                .map(|rank| before + rank);
+        }
+        before += row.row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    None
+}
+
+/// L'adresse du fragment qui porte ce caractère.
+fn link_of(block: &Block, character: usize) -> Option<&str> {
+    let mut left = character;
+    for run in &block.runs {
+        let length = run.text.chars().count();
+        if left < length {
+            return run.style.link.as_deref();
+        }
+        left -= length;
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn block(html: &str) -> Block {
+        mailhtml::blocks::blocks(html).swap_remove(0)
+    }
+
+    /// Un message arrivé du service, avec ce corps et cette pièce.
+    fn arrived(id: i64, html: &str, attachment: &str) -> Opened {
+        let mut message = super::super::tests::opened("a@exemple.fr", None, &[], "corps");
+        message.row.id = id;
+        message.html = Some(dto::Html {
+            html: html.to_owned(),
+            truncated: false,
+            csp: String::new(),
+            sandbox: String::new(),
+            blocked_images: 0,
+            remote_resources: 0,
+            trackers: Vec::new(),
+        });
+        message.attachments = vec![dto::Attachment {
+            name: Some(attachment.to_owned()),
+            mime: "text/plain".to_owned(),
+            size: 10,
+            content_id: None,
+        }];
+        Opened {
+            body: mailhtml::blocks::blocks(html),
+            message,
+            inline: Vec::new(),
+            served_ms: 0.0,
+        }
+    }
+
+    fn show(shell: &mut Shell, opened: Opened) {
+        shell.selected = Some(opened.message.row.id);
+        shell.reading_opened(&opened);
+        shell.body = opened.body;
+        shell.message = Some(Box::new(opened.message));
+    }
+
+    #[test]
+    fn another_message_leaves_nothing_of_the_previous_one() {
+        let mut shell = super::super::tests::reading();
+        let link = "<p><a href=\"https://a.example/\">ici</a></p>";
+        show(&mut shell, arrived(1, link, "un.txt"));
+        shell.act(super::super::capture::Act::Link);
+        shell.act(super::super::capture::Act::Preview(0));
+        shell.page.mode = Mode::Text;
+        assert!(shell.following.is_some() && shell.parts.is_previewing());
+        show(&mut shell, arrived(2, "<p>deux</p>", "deux.txt"));
+        assert!(shell.following.is_none() && !shell.parts.is_previewing());
+        assert_eq!(shell.page.mode, Mode::Layout);
+        shell.open_folder(5);
+        assert!(shell.parts.is_empty() && !shell.page.is_shown());
+    }
+
+    #[test]
+    fn a_bench_never_asks_for_a_page_and_the_child_waits_for_the_first_rows() {
+        let mut shell = super::super::tests::reading();
+        show(&mut shell, arrived(1, "<p>un</p>", "un.txt"));
+        assert!(shell.wants_page(1));
+        assert!(!shell.wants_page(2), "un message qu'on ne regarde pas");
+        shell.bench = Bench::Open;
+        assert!(!shell.wants_page(1));
+        let mut shell = super::super::tests::reading();
+        egui::__run_test_ui(|ui| shell.absorb_reading(ui.ctx()));
+        assert!(
+            !shell.studio_warmed,
+            "l'enfant part avant les premières lignes"
+        );
+    }
+
+    #[test]
+    fn the_keys_of_the_reader() {
+        use super::super::tests::press;
+        use egui::Key;
+        let mut shell = super::super::tests::reading();
+        show(&mut shell, arrived(1, "<p>un</p>", "un.txt"));
+        press(&mut shell, Key::M);
+        assert_eq!(shell.page.mode, Mode::Text);
+        press(&mut shell, Key::M);
+        assert_eq!(shell.page.mode, Mode::Layout);
+        press(&mut shell, Key::V);
+        assert!(shell.parts.is_previewing());
+        // Dans l'aperçu, la liste et le message ne reçoivent rien.
+        press(&mut shell, Key::R);
+        press(&mut shell, Key::M);
+        assert!(shell.compose.is_none() && shell.page.mode == Mode::Layout);
+        press(&mut shell, Key::Escape);
+        assert!(!shell.parts.is_previewing());
+        // Un autre message s'ouvre : celui-ci ne reçoit plus rien.
+        shell.selected = Some(2);
+        press(&mut shell, Key::V);
+        press(&mut shell, Key::M);
+        assert!(!shell.parts.is_previewing() && shell.page.mode == Mode::Layout);
+    }
+
+    #[test]
+    fn a_character_leads_to_its_own_link() {
+        let block = block(
+            "<p>Voir <a href=\"https://a.example/\">é<b>tage</b></a> ou \
+             <a href=\"https://b.example/\">bas</a>.</p>",
+        );
+        let text: String = block.runs.iter().map(|it| it.text.as_str()).collect();
+        assert_eq!(text, "Voir étage ou bas.");
+        let links: Vec<Option<&str>> = (0..19).map(|at| link_of(&block, at)).collect();
+        // L'espace d'avant un lien est rangée avec lui par `mailhtml::blocks` : rien n'en dépend.
+        assert_eq!(links[3], None);
+        assert_eq!(links[5], Some("https://a.example/"));
+        assert_eq!(links[9], Some("https://a.example/"));
+        assert_eq!(links[11], None);
+        assert_eq!(links[14], Some("https://b.example/"));
+        assert_eq!(links[17], None);
+        assert_eq!(links[18], None);
+    }
+
+    #[test]
+    fn a_point_finds_the_character_drawn_there_on_every_line() {
+        // Des polices réelles : sans elles aucun caractère n'a de largeur.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = "un deux trois quatre cinq six sept";
+            let galley = ui.painter().layout(
+                text.to_owned(),
+                egui::FontId::proportional(14.0),
+                egui::Color32::BLACK,
+                90.0,
+            );
+            assert!(galley.rows.len() > 1, "le contrôle : le texte est replié");
+            let mut seen = String::new();
+            let mut before = 0;
+            for row in &galley.rows {
+                for (rank, glyph) in row.row.glyphs.iter().enumerate() {
+                    let middle = row.pos.to_vec2()
+                        + egui::vec2(glyph.pos.x + glyph.advance_width / 2.0, 3.0);
+                    assert_eq!(character_at(&galley, middle), Some(before + rank));
+                    seen.push(glyph.chr);
+                }
+                before += row.row.glyphs.len();
+            }
+            assert_eq!(seen, text);
+            assert_eq!(character_at(&galley, egui::vec2(-2.0, 3.0)), None);
+            assert_eq!(character_at(&galley, egui::vec2(5.0, 900.0)), None);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn every_text_of_an_address_is_read_and_no_other() {
+        let body = mailhtml::blocks::blocks(
+            "<p><a href=\"https://autre.example\">banque<b>.example</b></a> puis \
+             <a href=\"https://ailleurs.example/\">www.autre.example</a></p>\
+             <p><a href=\"https://autre.example/\">Ici</a></p>",
+        );
+        assert_eq!(
+            texts_of("https://autre.example/", &body),
+            ["banque.example", "Ici"]
+        );
+        assert!(texts_of("https://absent.example/", &body).is_empty());
+        let target = Target::judge(
+            "https://autre.example/",
+            &texts_of("https://autre.example/", &body),
+        );
+        assert!(format!("{target:?}").contains("annonce banque.example"));
+    }
+}

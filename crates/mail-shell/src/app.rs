@@ -36,6 +36,13 @@ use mailapi::human;
 #[path = "capture.rs"]
 pub mod capture;
 
+/// Le lecteur : mise en page, pièces et liens. Enfant de ce module pour la même raison.
+#[path = "reading.rs"]
+mod reading;
+
+/// En dessous, les actions du lecteur prennent deux lignes.
+const ACTIONS_WIDTH: f32 = 620.0;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -199,6 +206,20 @@ pub struct Shell {
     images_shown: bool,
     /// Le fil du message ouvert, quand il en a un. Vide sinon.
     thread: Vec<dto::Row>,
+    /// La mise en page du message ouvert. Voir [`crate::page`].
+    page: crate::page::Page,
+    /// Le fil qui la calcule, dans un enfant. Voir [`crate::studio`].
+    studio: crate::studio::Studio<crate::parts::Picture>,
+    /// Ses pièces jointes. Voir [`crate::parts`].
+    parts: crate::parts::Parts,
+    /// Le message dont les images embarquées ont été demandées, pour y renoncer en le quittant.
+    inline_of: Option<i64>,
+    /// Certaines n'ont pas pu être lues.
+    inline_missing: bool,
+    /// L'enfant a été lancé d'avance.
+    studio_warmed: bool,
+    /// Un lien cliqué, qui attend une confirmation. Voir [`crate::links`].
+    following: Option<crate::links::Asking>,
 
     query: String,
     /// Les résultats de recherche, ou `None` quand on regarde un dossier.
@@ -537,6 +558,13 @@ impl Shell {
             open_error: None,
             images_shown: false,
             thread: Vec::new(),
+            page: crate::page::Page::default(),
+            studio: crate::studio::Studio::new(),
+            parts: crate::parts::Parts::default(),
+            inline_of: None,
+            inline_missing: false,
+            studio_warmed: false,
+            following: None,
             query: String::new(),
             results: None,
             semantic: None,
@@ -618,6 +646,7 @@ impl Shell {
         self.exhausted = false;
         self.selected = None;
         self.message = None;
+        self.reading_closed();
         self.body.clear();
         self.thread.clear();
         self.open_error = None;
@@ -859,6 +888,7 @@ impl Shell {
                             if self.bench == Bench::Open {
                                 self.bench_state.open_served.push(opened.served_ms);
                             }
+                            self.reading_opened(&opened);
                             // Le corps arrive **déjà découpé** : l'analyse a eu lieu sur le fil
                             // d'API, hors du chemin du dessin. Voir `worker::Opened`.
                             self.body = opened.body;
@@ -877,6 +907,7 @@ impl Shell {
                         }
                         None => {
                             self.message = None;
+                            self.reading_closed();
                             self.body.clear();
                             self.thread.clear();
                             self.open_error =
@@ -1462,6 +1493,7 @@ impl eframe::App for Shell {
         let work = frame.info().cpu_usage.map(|it| f64::from(it) * 1000.0);
 
         self.absorb();
+        self.absorb_reading(&ctx);
         self.poll_jobs(&ctx);
         self.retry_semantic(&ctx);
 
@@ -1477,6 +1509,8 @@ impl eframe::App for Shell {
             self.settings_window(&ctx);
             self.filters_window(&ctx);
             self.keyboard(&ctx);
+            // Après le clavier : la confirmation vient de prendre la touche qui la ferme.
+            self.link_window(&ctx);
         }
 
         // **Deux jalons, et il faut les deux.** La première image est le moment où la fenêtre
@@ -3570,6 +3604,11 @@ impl Shell {
             return;
         }
 
+        if self.parts.is_previewing() {
+            self.parts.preview(ui);
+            return;
+        }
+
         // **Emprunté, pas cloné.** La première version faisait `self.message.clone()` à chaque
         // image pour contourner l'emprunt : jusqu'à deux mégaoctets de corps HTML recopiés
         // soixante fois par seconde. Le `take` sort la valeur de `self` le temps du dessin et la
@@ -3582,13 +3621,25 @@ impl Shell {
         let mut to_open = None;
         let mut more = false;
         let mut reply: Option<Answer> = None;
+        let mut followed = None;
 
         if let Some(message) = &message {
+            self.ask_for_page(ui, message);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     header(ui, message);
                     ui.add_space(8.0);
+                    // Comment on regarde le message : au bout de la ligne, ou sur la suivante quand
+                    // le volet est trop étroit pour les deux groupes.
+                    let narrow = ui.available_width() < ACTIONS_WIDTH;
+                    let view_actions =
+                        |shell: &mut Self, ui: &mut egui::Ui, reply: &mut Option<Answer>| {
+                            if source_button(ui).clicked() {
+                                *reply = Some(Answer::Source);
+                            }
+                            shell.layout_switch(ui, message);
+                        };
                     // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
                     // barre du haut : elles portent sur **ce** message, et une action
                     // contextuelle placée loin de son objet se cherche.
@@ -3660,12 +3711,21 @@ impl Shell {
                                 reply = Some(Answer::ToggleRead);
                             }
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if source_button(ui).clicked() {
-                                reply = Some(Answer::Source);
-                            }
-                        });
+                        if !narrow {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| view_actions(self, ui, &mut reply),
+                            );
+                        }
                     });
+                    if narrow {
+                        ui.horizontal(|ui| {
+                            if frozen {
+                                ui.disable();
+                            }
+                            view_actions(self, ui, &mut reply);
+                        });
+                    }
                     ui.separator();
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
@@ -3675,51 +3735,63 @@ impl Shell {
                         appointment(ui, invitation);
                         ui.separator();
                     }
+                    if !self.parts.is_empty() {
+                        self.parts.panel(ui);
+                        ui.add_space(8.0);
+                    }
                     if image_banner(ui, message, self.images_shown) {
                         ui.add_space(8.0);
                     }
                     // **La colonne de lecture.** Bornée pour le corps seul : le volet, lui,
                     // garde la largeur qu'on lui a donnée.
-                    ui.scope(|ui| {
-                        ui.set_max_width(ui.available_width().min(READ_MEASURE));
-                        if body.is_empty() {
-                            // Pas de partie HTML : le texte tel que le service l'a extrait.
-                            ui.label(egui::RichText::new(&message.body).size(BODY_TEXT));
-                        } else {
-                            // **Le corps est borné, contrairement à la liste qui est virtualisée.**
-                            // Un bloc n'a pas de hauteur fixe, donc `show_rows` ne s'applique pas :
-                            // il faudrait mettre en page chaque bloc pour connaître sa taille, ce
-                            // qui est exactement le travail qu'on veut éviter. `mailhtml::blocks`
-                            // plafonne à 20 000 blocs ; les construire tous à chaque image
-                            // coûterait des dizaines de millisecondes sur un mail pathologique.
-                            //
-                            // Le plafond est donc ici, et il est **visible** : le lecteur sait
-                            // qu'il manque quelque chose et peut en demander plus.
-                            let shown = self.body_shown.min(body.len());
-                            render_blocks(ui, &body[..shown]);
-                            if shown < body.len() {
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.weak(format!(
-                                        "{} blocs affichés sur {} —",
-                                        shown,
-                                        body.len()
-                                    ));
-                                    if ui.button("afficher la suite").clicked() {
-                                        more = true;
-                                    }
-                                });
+                    self.body_notes(ui, message);
+                    if self.page.is_shown() {
+                        followed = self.page.show(ui);
+                    } else {
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width().min(READ_MEASURE));
+                            if body.is_empty() {
+                                // Pas de partie HTML : le texte tel que le service l'a extrait.
+                                ui.label(egui::RichText::new(&message.body).size(BODY_TEXT));
+                            } else {
+                                // **Le corps est borné, contrairement à la liste qui est virtualisée.**
+                                // Un bloc n'a pas de hauteur fixe, donc `show_rows` ne s'applique pas :
+                                // il faudrait mettre en page chaque bloc pour connaître sa taille, ce
+                                // qui est exactement le travail qu'on veut éviter. `mailhtml::blocks`
+                                // plafonne à 20 000 blocs ; les construire tous à chaque image
+                                // coûterait des dizaines de millisecondes sur un mail pathologique.
+                                //
+                                // Le plafond est donc ici, et il est **visible** : le lecteur sait
+                                // qu'il manque quelque chose et peut en demander plus.
+                                let shown = self.body_shown.min(body.len());
+                                followed = render_blocks(ui, &body[..shown]);
+                                if shown < body.len() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.weak(format!(
+                                            "{} blocs affichés sur {} —",
+                                            shown,
+                                            body.len()
+                                        ));
+                                        if ui.button("afficher la suite").clicked() {
+                                            more = true;
+                                        }
+                                    });
+                                }
                             }
-                        }
-                        if message.body_truncated {
-                            ui.add_space(6.0);
-                            ui.weak("[corps tronqué par le service]");
-                        }
-                    });
+                            if message.body_truncated {
+                                ui.add_space(6.0);
+                                ui.weak("[corps tronqué par le service]");
+                            }
+                        });
+                    }
                     to_open = self.thread_pane(ui, message.row.id);
                 });
         }
 
+        if let Some(url) = followed {
+            self.follow(&url, &body);
+        }
         self.message = message;
         self.body = body;
         if more {
@@ -3802,7 +3874,7 @@ impl Shell {
     fn keyboard(&mut self, ctx: &egui::Context) {
         // Rien quand une saisie a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection.
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.reading_keys(ctx) {
             return;
         }
 
@@ -4730,25 +4802,6 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
         ui.add_space(4.0);
         recipients(ui, message);
     }
-    if !message.attachments.is_empty() {
-        ui.add_space(4.0);
-        // Décrites, jamais ouvertes en phase 1. La taille en unités lisibles, comme dans la
-        // fenêtre de rédaction : « 1843 o » d'un côté et « 1,8 Kio » de l'autre se lisaient
-        // comme deux choses.
-        ui.horizontal_wrapped(|ui| {
-            for attachment in &message.attachments {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "📎 {}  {}",
-                        attachment.name.as_deref().unwrap_or("sans nom"),
-                        human::bytes(attachment.size)
-                    ))
-                    .weak(),
-                )
-                .on_hover_text(&attachment.mime);
-            }
-        });
-    }
 }
 
 /// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
@@ -4926,8 +4979,9 @@ fn monospace(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
+fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
     let mut previous = None;
+    let mut followed = None;
     for block in body {
         if let Some(previous) = previous {
             ui.add_space(block_gap(previous, &block.kind));
@@ -4958,12 +5012,12 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
                     2 => 15.0,
                     _ => BODY_TEXT,
                 };
-                paragraph(ui, block, Some(size), true, 0.0);
+                followed = paragraph(ui, block, Some(size), true, 0.0).or(followed);
             }
             Kind::Quote(depth) => {
                 #[allow(clippy::cast_precision_loss)]
                 let indent = f32::from(*depth) * 10.0;
-                paragraph(ui, block, None, false, indent);
+                followed = paragraph(ui, block, None, false, indent).or(followed);
             }
             Kind::Item { depth, ordered } => {
                 let indent = f32::from(*depth) * 12.0;
@@ -4973,13 +5027,15 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
                     ui.add_space(indent);
                     ui.weak(if *ordered { "—" } else { "•" });
                     let job = block_job(ui.style(), block, None, false);
-                    ui.add(egui::Label::new(job).wrap());
+                    followed = block_label(ui, block, job).or(followed.take());
                 });
             }
-            Kind::Pre => paragraph(ui, block, None, false, 0.0),
-            Kind::Paragraph => paragraph(ui, block, None, false, 0.0),
+            Kind::Pre | Kind::Paragraph => {
+                followed = paragraph(ui, block, None, false, 0.0).or(followed);
+            }
         }
     }
+    followed
 }
 
 /// Ce qui sépare deux blocs qui se suivent. Les lignes d'un `<pre>` sont un bloc chacune et se
@@ -4995,8 +5051,14 @@ fn block_gap(previous: &Kind, next: &Kind) -> f32 {
     }
 }
 
-/// Un bloc de texte, avec son indentation.
-fn paragraph(ui: &mut egui::Ui, block: &Block, size: Option<f32>, strong: bool, indent: f32) {
+/// Un bloc de texte, avec son indentation. Rend le lien cliqué.
+fn paragraph(
+    ui: &mut egui::Ui,
+    block: &Block,
+    size: Option<f32>,
+    strong: bool,
+    indent: f32,
+) -> Option<String> {
     let job = block_job(ui.style(), block, size, strong);
     if indent > 0.0 {
         ui.horizontal_top(|ui| {
@@ -5004,11 +5066,19 @@ fn paragraph(ui: &mut egui::Ui, block: &Block, size: Option<f32>, strong: bool, 
             // La barre de citation : un filet, pas une couleur de fond — la hiérarchie passe
             // par l'espacement.
             ui.weak("│");
-            ui.add(egui::Label::new(job).wrap());
-        });
+            block_label(ui, block, job)
+        })
+        .inner
     } else {
-        ui.add(egui::Label::new(job).wrap());
+        block_label(ui, block, job)
     }
+}
+
+/// Le texte d'un bloc, sélectionnable, et le lien qu'on y a cliqué.
+fn block_label(ui: &mut egui::Ui, block: &Block, job: egui::text::LayoutJob) -> Option<String> {
+    let width = ui.available_width();
+    let response = ui.add(egui::Label::new(job.clone()).wrap());
+    reading::text_link(ui, &response, block, job, width)
 }
 
 /// Les fragments d'un bloc en **un seul texte** : un `Label` par fragment laissait un trou de
@@ -5042,16 +5112,8 @@ fn block_job(
 
 /// Applique le style d'un fragment.
 ///
-/// Un lien est **souligné et coloré, et rien de plus** : il n'est pas cliquable ici. C'est
-/// délibéré — un clic ouvrirait une URL écrite par l'expéditeur, ce qui est exactement la
-/// classe d'action qui doit rester explicite.
-///
-/// C'est aussi, reconnaissons-le, un manque : un lien qu'on ne peut pas suivre du tout est une
-/// fonctionnalité absente, pas une protection. Ce qu'il faut est un clic qui **montre l'URL et
-/// demande confirmation** avant d'ouvrir. Il a existé une échappatoire « ouvrir dans le
-/// navigateur » qui donnait accès aux liens en écrivant le corps assaini dans `%TEMP%` ; elle a
-/// été retirée le 2026-09-08, parce qu'elle laissait sur le disque, en clair et pour toujours,
-/// le corps du dernier message lu.
+/// Un lien est souligné et coloré. Le suivre passe par [`crate::links`] : la cible se voit au
+/// survol, et un clic **demande** avant d'ouvrir une adresse écrite par l'expéditeur.
 fn styled(
     run: &mailhtml::blocks::Run,
     size: f32,
@@ -5693,7 +5755,7 @@ mod tests {
     use super::*;
 
     /// Un message ouvert, tel que le service le rend.
-    fn opened(from: &str, name: Option<&str>, to: &[&str], body: &str) -> dto::Message {
+    pub(super) fn opened(from: &str, name: Option<&str>, to: &[&str], body: &str) -> dto::Message {
         dto::Message {
             row: dto::Row {
                 id: 1,
@@ -5795,7 +5857,7 @@ mod tests {
         let html = "<p>un <b>gras</b></p><ul><li>puce</li></ul><blockquote>cité</blockquote>\
                     <pre>a\nb</pre><hr><h1>titre</h1><img src=\"cid:x\">";
         let blocks = mailhtml::blocks::blocks(html);
-        egui::__run_test_ui(|ui| render_blocks(ui, &blocks));
+        egui::__run_test_ui(|ui| assert!(render_blocks(ui, &blocks).is_none()));
     }
 
     #[test]
@@ -5831,7 +5893,7 @@ mod tests {
     }
 
     /// Une coquille sans fil ni fenêtre, un compte qui peut envoyer, et le message 1 à l'écran.
-    fn reading() -> Shell {
+    pub(super) fn reading() -> Shell {
         let mut shell = Shell::new(Setup {
             worker: Worker::idle(),
             started: Instant::now(),
@@ -5840,6 +5902,7 @@ mod tests {
             seed: None,
             local: None,
             journal: None,
+            capture: None,
         });
         shell.accounts = vec![dto::Account {
             id: 1,
@@ -5859,7 +5922,7 @@ mod tests {
     }
 
     /// Frappe une touche et laisse le clavier de la coquille la lire.
-    fn press(shell: &mut Shell, key: egui::Key) {
+    pub(super) fn press(shell: &mut Shell, key: egui::Key) {
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
         let input = egui::RawInput {

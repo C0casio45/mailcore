@@ -179,17 +179,9 @@ pub enum Request {
     ///
     /// **Servie à part**, dans les deux modes : ni les ouvertures ni les recherches ne l'attendent.
     /// La réponse arrive par [`Worker::fetched`], jamais par [`Worker::drain`].
-    #[allow(
-        dead_code,
-        reason = "construite par `app.rs` une fois les pièces branchées"
-    )]
     FetchPart(Order),
     /// Renoncer à une pièce en route, ou — `None` — à tout ce qu'un message quitté attendait
     /// encore, sauf ses enregistrements.
-    #[allow(
-        dead_code,
-        reason = "construite par `app.rs` une fois les pièces branchées"
-    )]
     CancelPart { id: i64, part: Option<usize> },
     /// Les brouillons connus.
     Drafts,
@@ -554,7 +546,6 @@ pub struct Opened {
     pub body: Vec<mailhtml::blocks::Block>,
     /// Les pièces que le corps montre en image, à demander par `Order::Inline`. Vide le plus
     /// souvent, et toujours avec un démon plus ancien.
-    #[allow(dead_code, reason = "lue par `app.rs` une fois les images branchées")]
     pub inline: Vec<crate::pieces::InlineWanted>,
     /// Ce que le service a coûté, mesuré **sur ce fil** : appel, transport, décodage,
     /// découpage du corps.
@@ -599,9 +590,11 @@ impl Worker {
     pub(crate) fn idle() -> Self {
         let (requests, _) = channel();
         let (_, replies) = channel();
+        let (_, fetched) = channel();
         Self {
             requests,
             replies,
+            fetched,
             context: Arc::default(),
             remote: false,
         }
@@ -688,10 +681,6 @@ impl Worker {
 
     /// Récupère les pièces jointes arrivées depuis la dernière image. À appeler à côté de
     /// [`Worker::drain`] ; sans attendre non plus.
-    #[allow(
-        dead_code,
-        reason = "appelée par l'interface une fois les pièces branchées dans `app.rs`"
-    )]
     pub fn fetched(&self) -> Vec<Fetched> {
         self.fetched.try_iter().collect()
     }
@@ -2709,12 +2698,12 @@ mod tests {
             let Outcome::Inline { images, missing } = it.outcome else {
                 panic!("{it:?}");
             };
-            let found: Vec<(usize, &str, Option<&u8>)> = images
+            let found: Vec<(&str, Option<&u8>)> = images
                 .iter()
-                .map(|it| (it.part, &*it.cid, it.bytes.0.last()))
+                .map(|it| (&*it.cid, it.bytes.0.last()))
                 .collect();
             // Le programme déguisé en image n'est pas remis au rendu.
-            assert_eq!(found, [(3, "deux", Some(&b'3')), (1, "un", Some(&b'2'))]);
+            assert_eq!(found, [("deux", Some(&b'3')), ("un", Some(&b'2'))]);
             assert_eq!(missing, 1);
         }
         service.stop();

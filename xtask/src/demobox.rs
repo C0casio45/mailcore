@@ -211,6 +211,24 @@ fn receipt() -> String {
     )
 }
 
+/// Un tableau plus large que tout volet : il doit défiler, sans emporter le lecteur.
+fn wide() -> String {
+    let cells = |row: usize| -> String {
+        (1..=14)
+            .map(|column| {
+                format!("<td width=\"100\" bgcolor=\"#e8eef7\">Mesure {row}.{column}</td>")
+            })
+            .collect()
+    };
+    let rows: String = (1..=12)
+        .map(|row| format!("<tr>{}</tr>", cells(row)))
+        .collect();
+    format!(
+        "<html><body style=\"font-family:Arial\"><h2>Semaine 50</h2>\
+         <table width=\"1400\" cellpadding=\"6\" cellspacing=\"2\">{rows}</table></body></html>"
+    )
+}
+
 /// Les messages, **du plus récent au plus ancien** : le rang dans la liste est le rang ici.
 fn mails() -> Result<Vec<Mail>> {
     let png = picture(640, 360, [60, 130, 200], ImageFormat::Png)?;
@@ -442,6 +460,26 @@ fn mails() -> Result<Vec<Mail>> {
                 })
                 .collect::<String>(),
         ),
+        Mail::new(
+            "liens",
+            "Service Clients <alerte@banque-securite.invalid>",
+            "Vérifiez votre compte",
+            "Votre compte est suspendu.",
+        )
+        .html(
+            "<html><body style=\"font-family:Arial\"><p>Votre compte est suspendu. Connectez-vous \
+             sur <a href=\"https://www.banque.invalid@verification.ailleurs.invalid/connexion?\
+             suite=compte&amp;jeton=0123456789abcdef0123456789abcdef\">www.banque.invalid</a> \
+             avant ce soir.</p><p>Une question ? <a href=\"mailto:aide@banque.invalid\">Écrivez-\
+             nous</a>.</p></body></html>",
+        ),
+        Mail::new(
+            "large",
+            "Tableau de bord <rapport@mesures.invalid>",
+            "Rapport hebdomadaire",
+            "Un tableau de 1400 pixels.",
+        )
+        .html(wide()),
     ]);
     Ok(mails)
 }

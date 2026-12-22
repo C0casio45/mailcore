@@ -1,0 +1,1713 @@
+//! Les pièces jointes du message ouvert : le panneau, les vignettes, l'aperçu, l'enregistrement.
+//!
+//! ## Rien n'est fait ici, tout est demandé
+//!
+//! Le panneau dessine un état et range ce qu'il veut dans [`Parts::take_asks`] : lire une pièce,
+//! décoder une image, dire une phrase. Un panneau que personne ne touche ne demande que des
+//! vignettes, et celles-là sont bornées en taille, en nombre, et lues une à la fois.
+//!
+//! ## Une pièce n'est jugée que sur ses octets
+//!
+//! Le nom suffit pour se méfier, jamais pour rassurer. « Enregistrer » lit donc d'abord la pièce ;
+//! un programme déguisé en photo s'arrête à la confirmation comme les autres.
+//!
+//! ## Une lecture, trois raisons
+//!
+//! `crate::fetching` ignore une demande identique à une demande en cours : la vignette, l'aperçu et
+//! l'enregistrement d'une même pièce partagent **une** réponse. Chaque pièce retient donc ce
+//! qu'on attend d'elle, et [`Parts::arrived`] sert tout le monde.
+
+use std::time::{Duration, Instant};
+
+use mailapi::{dto, human};
+
+use crate::fetching::{Order, Outcome, PartBytes, Piece, Reason};
+use crate::pieces::{self, Class, Danger, Kind, TextPreview};
+use crate::studio::Decoded;
+use crate::theme::{self, Tone};
+
+/// La vignette, en points.
+const THUMB: egui::Vec2 = egui::vec2(96.0, 72.0);
+/// Le côté décodé d'une vignette : le double, pour un écran dense.
+const THUMB_PIXELS: u32 = 192;
+/// Au-delà, une image n'est pas lue sans qu'on la demande.
+const THUMB_BYTES: u64 = 8 * 1024 * 1024;
+/// Combien de vignettes par message.
+const THUMBS: usize = 12;
+/// Ce qu'on attend avant de lire des vignettes : parcourir la liste ne télécharge rien.
+const THUMB_DELAY: Duration = Duration::from_millis(250);
+/// Une ligne de pièce.
+const ROW: f32 = 24.0;
+/// Au-delà de ce nombre, la liste défile sur elle-même.
+const ROWS_SHOWN: usize = 6;
+
+pub const PREVIEW_KEY: egui::Key = egui::Key::V;
+pub const SAVE_KEY: egui::Key = egui::Key::S;
+
+/// Où va une image décodée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Thumb,
+    /// L'aperçu, à la taille du volet.
+    Fit,
+    /// L'aperçu à 100 %.
+    Full,
+}
+
+/// L'image d'une pièce, et pourquoi on l'a demandée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    pub id: i64,
+    pub part: usize,
+    pub usage: Use,
+}
+
+/// Ce que le panneau demande.
+#[derive(Debug)]
+pub enum Ask {
+    Fetch(Order),
+    Cancel {
+        id: i64,
+        part: usize,
+    },
+    Decode {
+        key: Picture,
+        bytes: PartBytes,
+        max_side: u32,
+    },
+    Say(Tone, String),
+}
+
+/// Ce que le nom et le type déclaré laissent croire. Sert à ranger les boutons, jamais à décider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guess {
+    Image,
+    Text,
+    Pdf,
+    /// Un format connu, sans aperçu.
+    Closed,
+    Unknown,
+}
+
+fn guess(name: &str, mime: &str) -> Guess {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, it)| it.to_lowercase())
+        .unwrap_or_default();
+    let mime = mime.to_lowercase();
+    match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "jfif" | "gif" | "webp" | "bmp" => return Guess::Image,
+        "txt" | "csv" | "tsv" | "md" | "log" | "json" | "xml" | "ics" | "vcf" | "eml" | "yml"
+        | "yaml" | "ini" | "html" | "htm" | "svg" => return Guess::Text,
+        "pdf" => return Guess::Pdf,
+        "zip" | "7z" | "rar" | "gz" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt"
+        | "ods" | "odp" | "rtf" | "mp3" | "mp4" | "mov" | "avi" | "wav" | "heic" | "tif"
+        | "tiff" | "p7s" | "p7m" => return Guess::Closed,
+        _ => {}
+    }
+    match mime.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" => Guess::Image,
+        "application/json" | "application/xml" | "message/rfc822" => Guess::Text,
+        "application/pdf" => Guess::Pdf,
+        it if it.starts_with("text/") => Guess::Text,
+        it if it.starts_with("audio/") || it.starts_with("video/") => Guess::Closed,
+        _ => Guess::Unknown,
+    }
+}
+
+/// Une vignette.
+enum Thumb {
+    /// Pas une image, ou trop lourde pour être lue d'office.
+    None,
+    Queued,
+    Reading,
+    Decoding,
+    Ready(egui::TextureHandle),
+    Broken,
+}
+
+/// Une pièce.
+struct Item {
+    /// Le nom reçu. **Jamais affiché** : voir [`pieces::safe_file_name`].
+    raw: Option<String>,
+    name: String,
+    size: u64,
+    guess: Guess,
+    /// Le danger que le nom seul annonce.
+    feared: Option<Danger>,
+    /// Le verdict sur les octets, une fois lus.
+    class: Option<Class>,
+    /// Montrée dans le corps du message.
+    embedded: bool,
+    thumb: Thumb,
+    /// Une lecture est en route.
+    reading: bool,
+    /// À enregistrer dès qu'elle est lue.
+    to_save: bool,
+    saving: bool,
+    /// La confirmation est à l'écran.
+    asking: bool,
+    /// Les octets lus pour un enregistrement qui attend sa confirmation.
+    held: Option<PartBytes>,
+}
+
+impl Item {
+    fn new(attachment: &dto::Attachment, embedded: bool) -> Self {
+        let name = pieces::safe_file_name(attachment.name.as_deref());
+        let guess = guess(&name, &attachment.mime);
+        let feared = pieces::classify(attachment.name.as_deref(), &[]).danger;
+        let light = (1..=THUMB_BYTES).contains(&attachment.size);
+        let thumb = if guess == Guess::Image && feared.is_none() && light && !embedded {
+            Thumb::Queued
+        } else {
+            Thumb::None
+        };
+        Self {
+            raw: attachment.name.clone(),
+            name,
+            size: attachment.size,
+            guess,
+            feared,
+            class: None,
+            embedded,
+            thumb,
+            reading: false,
+            to_save: false,
+            saving: false,
+            asking: false,
+            held: None,
+        }
+    }
+
+    fn danger(&self) -> Option<Danger> {
+        self.class.and_then(|it| it.danger).or(self.feared)
+    }
+
+    /// Pourquoi cette pièce ne s'aperçoit pas ; `None` si on peut essayer.
+    fn closed(&self) -> Option<String> {
+        if let Some(danger) = self.danger()
+            // La source d'une page web se lit sans risque : rien ne l'interprète.
+            && danger != Danger::WebPage
+        {
+            return Some(format!("{}.", danger.reason()));
+        }
+        if self.size > mailapi::MAX_ATTACHMENT {
+            return Some(format!(
+                "Trop volumineuse pour l'aperçu ({}).",
+                human::bytes(self.size)
+            ));
+        }
+        let readable = match self.class {
+            Some(class) => matches!(class.kind, Kind::Image(_) | Kind::Text { .. }),
+            None => !matches!(self.guess, Guess::Pdf | Guess::Closed),
+        };
+        (!readable).then(|| "Pas d'aperçu pour ce type : enregistrer la pièce.".to_owned())
+    }
+
+    /// Le type, en un mot : celui des octets s'ils sont lus, sinon celui que le nom laisse croire.
+    fn label(&self) -> &'static str {
+        match (self.class.map(|it| it.kind), self.guess) {
+            (Some(Kind::Image(_)), _) | (None, Guess::Image) => "Image",
+            (Some(Kind::Text { markup: true }), _) => "Source",
+            (Some(Kind::Text { markup: false }), _) | (None, Guess::Text) => "Texte",
+            (Some(Kind::Pdf), _) | (None, Guess::Pdf) => "PDF",
+            _ => "Fichier",
+        }
+    }
+}
+
+/// Une image de l'aperçu.
+enum Shown {
+    Idle,
+    Asked,
+    Ready(egui::TextureHandle),
+}
+
+/// Ce que l'aperçu montre.
+enum Content {
+    Reading,
+    Text(TextPreview),
+    Image {
+        fit: Shown,
+        full: Shown,
+        original: Option<[u32; 2]>,
+    },
+    Trouble(String),
+}
+
+/// L'aperçu plein volet.
+struct Preview {
+    part: usize,
+    content: Content,
+    /// Les octets : pour décoder à une autre taille, et enregistrer sans les redemander.
+    bytes: Option<PartBytes>,
+    actual_size: bool,
+}
+
+/// Une pièce à enregistrer dont on a quitté le message : le geste vaut encore.
+struct Orphan {
+    id: i64,
+    part: usize,
+    raw: Option<String>,
+}
+
+/// Les pièces du message ouvert.
+#[derive(Default)]
+pub struct Parts {
+    id: i64,
+    items: Vec<Item>,
+    preview: Option<Preview>,
+    /// Le démon ne sait pas rendre d'octets. Vaut pour toute la session : c'est lui qui est
+    /// ancien, pas la pièce.
+    outdated: bool,
+    orphans: Vec<Orphan>,
+    /// À partir de quand lire des vignettes.
+    thumbs_from: Option<Instant>,
+    show_embedded: bool,
+    asks: Vec<Ask>,
+}
+
+const OUTDATED: &str =
+    "Le serveur est trop ancien pour rendre les pièces jointes : le mettre à jour.";
+
+impl Parts {
+    /// Un autre message, ou plus aucun. `embedded` : les rangs des pièces montrées dans le corps.
+    pub fn reset(&mut self, id: i64, attachments: &[dto::Attachment], embedded: &[usize]) {
+        for (part, item) in self.items.iter_mut().enumerate() {
+            if !item.reading {
+                continue;
+            }
+            if item.to_save {
+                self.orphans.push(Orphan {
+                    id: self.id,
+                    part,
+                    raw: item.raw.take(),
+                });
+            } else {
+                self.asks.push(Ask::Cancel { id: self.id, part });
+            }
+        }
+        self.id = id;
+        self.items = attachments
+            .iter()
+            .enumerate()
+            .map(|(part, it)| Item::new(it, embedded.contains(&part)))
+            .collect();
+        let mut left = THUMBS;
+        for item in &mut self.items {
+            if matches!(item.thumb, Thumb::Queued) {
+                if left == 0 || self.outdated {
+                    item.thumb = Thumb::None;
+                } else {
+                    left -= 1;
+                }
+            }
+        }
+        self.preview = None;
+        self.show_embedded = false;
+        self.thumbs_from = Some(Instant::now() + THUMB_DELAY);
+    }
+
+    /// Ce que le panneau demande depuis la dernière fois.
+    pub fn take_asks(&mut self) -> Vec<Ask> {
+        std::mem::take(&mut self.asks)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Vrai si l'aperçu remplace le message.
+    pub fn is_previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Vrai si plus rien n'est attendu.
+    pub fn settled(&self) -> bool {
+        let preview = match &self.preview {
+            None => true,
+            Some(preview) => match &preview.content {
+                Content::Reading => false,
+                Content::Image { fit, .. } => matches!(fit, Shown::Ready(_)),
+                Content::Text(_) | Content::Trouble(_) => true,
+            },
+        };
+        preview
+            && self.items.iter().all(|it| {
+                !it.reading && !matches!(it.thumb, Thumb::Queued | Thumb::Reading | Thumb::Decoding)
+            })
+    }
+
+    /// Lit la vignette suivante, s'il est temps et qu'aucune n'est en route.
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        let busy = |it: &Item| matches!(it.thumb, Thumb::Reading | Thumb::Decoding);
+        if self.items.iter().any(busy) {
+            return;
+        }
+        let Some(part) = self
+            .items
+            .iter()
+            .position(|it| matches!(it.thumb, Thumb::Queued))
+        else {
+            return;
+        };
+        let rest = self.thumbs_from.map_or(Duration::ZERO, |from| {
+            from.saturating_duration_since(Instant::now())
+        });
+        if rest.is_zero() {
+            self.items[part].thumb = Thumb::Reading;
+            self.read(part);
+        } else {
+            ctx.request_repaint_after(rest);
+        }
+    }
+
+    /// Demande les octets d'une pièce, si personne ne l'a déjà fait.
+    fn read(&mut self, part: usize) {
+        let Some(item) = self.items.get_mut(part) else {
+            return;
+        };
+        if !item.reading {
+            item.reading = true;
+            self.asks.push(Ask::Fetch(Order::Preview {
+                id: self.id,
+                part,
+                name: item.raw.clone(),
+            }));
+        }
+    }
+
+    /// Ouvre l'aperçu d'une pièce.
+    pub fn open(&mut self, part: usize) {
+        if self.outdated || self.items.get(part).is_none_or(|it| it.closed().is_some()) {
+            return;
+        }
+        self.close();
+        self.preview = Some(Preview {
+            part,
+            content: Content::Reading,
+            bytes: None,
+            actual_size: false,
+        });
+        self.read(part);
+    }
+
+    /// Ferme l'aperçu. Une lecture que plus rien n'attend est arrêtée.
+    pub fn close(&mut self) {
+        let Some(preview) = self.preview.take() else {
+            return;
+        };
+        if let Some(item) = self.items.get_mut(preview.part)
+            && item.reading
+            && !item.to_save
+            && !matches!(item.thumb, Thumb::Reading)
+        {
+            item.reading = false;
+            self.asks.push(Ask::Cancel {
+                id: self.id,
+                part: preview.part,
+            });
+        }
+    }
+
+    /// La première pièce qui s'aperçoit.
+    pub fn open_first(&mut self) {
+        if let Some(part) = self.items.iter().position(|it| it.closed().is_none()) {
+            self.open(part);
+        }
+    }
+
+    /// L'aperçu suivant ou précédent, dans l'ordre du message, sans faire le tour.
+    pub fn step(&mut self, forward: bool) {
+        let Some(at) = self.preview.as_ref().map(|it| it.part) else {
+            return;
+        };
+        let next = if forward {
+            (at + 1..self.items.len()).find(|&it| self.items[it].closed().is_none())
+        } else {
+            (0..at).rev().find(|&it| self.items[it].closed().is_none())
+        };
+        if let Some(next) = next {
+            self.open(next);
+        }
+    }
+
+    /// Enregistrer la pièce en aperçu.
+    pub fn save_previewed(&mut self) {
+        if let Some(part) = self.preview.as_ref().map(|it| it.part) {
+            self.save(part);
+        }
+    }
+
+    /// Demande un enregistrement. Une pièce dangereuse **demande d'abord** ; une pièce qu'on n'a
+    /// pas lue se lit d'abord, pour savoir si elle l'est.
+    pub fn save(&mut self, part: usize) {
+        if self.outdated {
+            return;
+        }
+        let Some(item) = self.items.get_mut(part) else {
+            return;
+        };
+        if item.saving || item.to_save {
+            return;
+        }
+        if item.class.is_none() && item.feared.is_none() {
+            item.to_save = true;
+            self.read(part);
+        } else if !self.ask_first(part) {
+            self.write(part);
+        }
+    }
+
+    /// Pose la question si la pièce est dangereuse. Rend faux si elle ne l'est pas.
+    pub fn ask_first(&mut self, part: usize) -> bool {
+        let Some(item) = self.items.get_mut(part) else {
+            return false;
+        };
+        item.asking = item.danger().is_some();
+        item.asking
+    }
+
+    /// Toutes les pièces du panneau. Les dangereuses attendent chacune sa confirmation.
+    fn save_all(&mut self) {
+        for part in 0..self.items.len() {
+            if !self.items[part].embedded {
+                self.save(part);
+            }
+        }
+    }
+
+    /// L'enregistrement lui-même. **Rien n'appelle ceci sans avoir passé [`Self::save`] ou la
+    /// confirmation.**
+    fn write(&mut self, part: usize) {
+        let previewed = self
+            .preview
+            .as_ref()
+            .filter(|it| it.part == part)
+            .and_then(|it| it.bytes.clone());
+        let Some(item) = self.items.get_mut(part) else {
+            return;
+        };
+        item.asking = false;
+        item.saving = true;
+        self.asks.push(Ask::Fetch(Order::Save {
+            id: self.id,
+            part,
+            name: item.raw.clone(),
+            known: item.held.take().or(previewed),
+        }));
+    }
+
+    /// Une réponse de `crate::fetching`.
+    pub fn arrived(&mut self, id: i64, part: usize, outcome: Outcome) {
+        // Un enregistrement se dit toujours, même si on regarde autre chose : le fichier est là.
+        if let Outcome::Saved(saved) = &outcome {
+            let mut text = format!("Enregistrée : {}", saved.path.display());
+            if cfg!(windows) && !saved.marked {
+                text.push_str(" — ce disque ne garde pas la marque « vient d'Internet »");
+            }
+            self.asks.push(Ask::Say(Tone::Done, text));
+        }
+        if let Some(at) = self
+            .orphans
+            .iter()
+            .position(|it| (it.id, it.part) == (id, part))
+        {
+            let cancelled = matches!(
+                outcome,
+                Outcome::Failed {
+                    reason: Reason::Cancelled,
+                    ..
+                }
+            );
+            if !cancelled {
+                let orphan = self.orphans.swap_remove(at);
+                self.finish_orphan(orphan, outcome);
+            }
+            return;
+        }
+        // Un message quitté : rien de lui ne s'affiche.
+        if id != self.id || part >= self.items.len() {
+            return;
+        }
+        match outcome {
+            Outcome::Read(piece) => self.was_read(part, *piece),
+            Outcome::Saved(_) => self.items[part].saving = false,
+            Outcome::Failed {
+                reason,
+                saving,
+                message,
+            } => self.failed(part, reason, saving, message),
+            Outcome::Inline { .. } => {}
+        }
+    }
+
+    fn finish_orphan(&mut self, orphan: Orphan, outcome: Outcome) {
+        let name = pieces::safe_file_name(orphan.raw.as_deref());
+        match outcome {
+            Outcome::Read(piece) => match piece.class.danger {
+                None => self.asks.push(Ask::Fetch(Order::Save {
+                    id: orphan.id,
+                    part: orphan.part,
+                    name: orphan.raw,
+                    known: Some(piece.bytes),
+                })),
+                Some(danger) => self.asks.push(Ask::Say(
+                    Tone::Attention,
+                    format!(
+                        "« {name} » n'a pas été enregistrée. {}. Rouvrir le message pour confirmer.",
+                        danger.reason()
+                    ),
+                )),
+            },
+            Outcome::Failed { message, .. } => self
+                .asks
+                .push(Ask::Say(Tone::Failed, format!("« {name} » : {message}"))),
+            Outcome::Saved(_) | Outcome::Inline { .. } => {}
+        }
+    }
+
+    fn was_read(&mut self, part: usize, piece: Piece) {
+        let Piece { bytes, class, text } = piece;
+        let id = self.id;
+        let item = &mut self.items[part];
+        item.reading = false;
+        item.class = Some(class);
+        if matches!(item.thumb, Thumb::Reading) {
+            if matches!(class.kind, Kind::Image(_)) {
+                item.thumb = Thumb::Decoding;
+                self.asks.push(Ask::Decode {
+                    key: Picture {
+                        id,
+                        part,
+                        usage: Use::Thumb,
+                    },
+                    bytes: bytes.clone(),
+                    max_side: THUMB_PIXELS,
+                });
+            } else {
+                // Une « photo » qui n'en est pas une : la ligne de la pièce dit ce qu'elle est.
+                item.thumb = Thumb::None;
+            }
+        }
+        if std::mem::take(&mut item.to_save) {
+            item.held = Some(bytes.clone());
+            if item.danger().is_some() {
+                item.asking = true;
+            } else {
+                self.write(part);
+            }
+        }
+        if let Some(preview) = &mut self.preview
+            && preview.part == part
+            && matches!(preview.content, Content::Reading)
+        {
+            let closed = self.items[part].closed();
+            preview.content = match (closed, class.kind, text) {
+                (Some(why), ..) => Content::Trouble(why),
+                (None, Kind::Text { .. }, Some(text)) => Content::Text(text),
+                (None, Kind::Image(_), _) => Content::Image {
+                    fit: Shown::Idle,
+                    full: Shown::Idle,
+                    original: None,
+                },
+                _ => Content::Trouble("Aperçu impossible.".to_owned()),
+            };
+            preview.bytes = Some(bytes);
+        }
+    }
+
+    fn failed(&mut self, part: usize, reason: Reason, saving: bool, message: String) {
+        // Un renoncement vient de nous, et une nouvelle demande peut déjà être en route.
+        if reason == Reason::Cancelled {
+            return;
+        }
+        if reason == Reason::Outdated {
+            self.outdated = true;
+            for item in &mut self.items {
+                if !matches!(item.thumb, Thumb::Ready(_)) {
+                    item.thumb = Thumb::None;
+                }
+                item.asking = false;
+            }
+        }
+        let item = &mut self.items[part];
+        if saving {
+            item.saving = false;
+            self.asks.push(Ask::Say(Tone::Failed, message));
+            return;
+        }
+        item.reading = false;
+        if matches!(item.thumb, Thumb::Reading) {
+            item.thumb = Thumb::Broken;
+        }
+        if std::mem::take(&mut item.to_save) {
+            self.asks.push(Ask::Say(
+                Tone::Failed,
+                format!("« {} » n'a pas été enregistrée : {message}", item.name),
+            ));
+        }
+        if let Some(preview) = &mut self.preview
+            && preview.part == part
+        {
+            preview.content = Content::Trouble(format!("Aperçu impossible : {message}."));
+        }
+    }
+
+    /// Une image décodée, ou son refus.
+    pub fn decoded(
+        &mut self,
+        ctx: &egui::Context,
+        key: Picture,
+        decoded: Result<Decoded, mailview::Failure>,
+    ) {
+        if key.id != self.id {
+            return;
+        }
+        let Some(item) = self.items.get_mut(key.part) else {
+            return;
+        };
+        let texture = |it: &Decoded| {
+            ctx.load_texture("piece", it.image.clone(), egui::TextureOptions::LINEAR)
+        };
+        if key.usage == Use::Thumb {
+            item.thumb = decoded.map_or(Thumb::Broken, |it| Thumb::Ready(texture(&it)));
+            return;
+        }
+        let Some(preview) = self.preview.as_mut().filter(|it| it.part == key.part) else {
+            return;
+        };
+        match decoded {
+            Ok(decoded) => {
+                if let Content::Image {
+                    fit,
+                    full,
+                    original,
+                } = &mut preview.content
+                {
+                    *original = Some(decoded.original);
+                    let slot = if key.usage == Use::Fit { fit } else { full };
+                    *slot = Shown::Ready(texture(&decoded));
+                }
+            }
+            Err(failure) => preview.content = Content::Trouble(failure.to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Le dessin
+// ---------------------------------------------------------------------------------------------
+
+/// Un geste dans le panneau.
+enum Gesture {
+    Open(usize),
+    Save(usize),
+    Confirm(usize),
+    Refuse(usize),
+    SaveAll,
+    ToggleEmbedded,
+}
+
+impl Parts {
+    /// Le panneau, entre l'en-tête et le corps.
+    pub fn panel(&mut self, ui: &mut egui::Ui) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut gesture = None;
+        egui::Frame::new()
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.title(ui, &mut gesture);
+                if self.outdated {
+                    ui.colored_label(theme::warn(ui.ctx()), OUTDATED);
+                }
+                self.strip(ui, &mut gesture);
+                self.rows(ui, &mut gesture);
+            });
+        match gesture {
+            Some(Gesture::Open(part)) => self.open(part),
+            Some(Gesture::Save(part)) => self.save(part),
+            Some(Gesture::Confirm(part)) => self.write(part),
+            Some(Gesture::Refuse(part)) => self.refuse(part),
+            Some(Gesture::SaveAll) => self.save_all(),
+            Some(Gesture::ToggleEmbedded) => self.show_embedded = !self.show_embedded,
+            None => {}
+        }
+    }
+
+    fn refuse(&mut self, part: usize) {
+        if let Some(item) = self.items.get_mut(part) {
+            item.asking = false;
+            item.held = None;
+        }
+    }
+
+    fn title(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
+        let listed: Vec<&Item> = self.items.iter().filter(|it| !it.embedded).collect();
+        if listed.is_empty() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let total = listed.iter().map(|it| it.size).sum();
+            let title = format!(
+                "Pièces jointes ({}) · {}",
+                listed.len(),
+                human::bytes(total)
+            );
+            ui.label(egui::RichText::new(title).weak().strong().size(11.0));
+            if listed.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.outdated,
+                            egui::Button::new("Tout enregistrer").small(),
+                        )
+                        .on_hover_text("Dans le dossier Téléchargements")
+                        .on_disabled_hover_text(OUTDATED)
+                        .clicked()
+                    {
+                        *gesture = Some(Gesture::SaveAll);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Les vignettes, sur une ligne qui défile de côté.
+    fn strip(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
+        let shown = |it: &&(usize, &Item)| !matches!(it.1.thumb, Thumb::None);
+        let tiles: Vec<(usize, &Item)> = self.items.iter().enumerate().collect();
+        if !tiles.iter().any(|it| shown(&it)) {
+            return;
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("vignettes")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (part, item) in tiles.iter().filter(shown) {
+                        if thumbnail(ui, item).clicked() {
+                            *gesture = Some(Gesture::Open(*part));
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    fn rows(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
+        let embedded = self.items.iter().filter(|it| it.embedded).count();
+        let mut list = |ui: &mut egui::Ui, embedded: bool| {
+            for (part, item) in self.items.iter().enumerate() {
+                if item.embedded == embedded {
+                    self.row(ui, part, item, gesture);
+                }
+            }
+        };
+        if self.items.len() - embedded > ROWS_SHOWN {
+            #[allow(clippy::cast_precision_loss)]
+            egui::ScrollArea::vertical()
+                .id_salt("pieces")
+                .max_height(ROW * ROWS_SHOWN as f32 + ROW / 2.0)
+                .show(ui, |ui| list(ui, false));
+        } else {
+            list(ui, false);
+        }
+        if embedded > 0 {
+            let label = format!(
+                "{} {embedded} image{} du message",
+                if self.show_embedded { "−" } else { "+" },
+                if embedded > 1 { "s" } else { "" }
+            );
+            let toggled = ui
+                .add(egui::Button::new(egui::RichText::new(label).weak().size(12.0)).frame(false))
+                .clicked();
+            if self.show_embedded {
+                egui::ScrollArea::vertical()
+                    .id_salt("incorporees")
+                    .max_height(ROW * 4.0)
+                    .show(ui, |ui| list(ui, true));
+            }
+            if toggled {
+                *gesture = Some(Gesture::ToggleEmbedded);
+            }
+        }
+    }
+
+    fn row(&self, ui: &mut egui::Ui, part: usize, item: &Item, gesture: &mut Option<Gesture>) {
+        ui.horizontal(|ui| {
+            ui.set_height(ROW);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.save_button(ui, item, "Enregistrer").clicked() {
+                    *gesture = Some(Gesture::Save(part));
+                }
+                let closed = if self.outdated {
+                    Some(OUTDATED.to_owned())
+                } else {
+                    item.closed()
+                };
+                if ui
+                    .add_enabled(closed.is_none(), egui::Button::new("Aperçu"))
+                    .on_disabled_hover_text(closed.unwrap_or_default())
+                    .clicked()
+                {
+                    *gesture = Some(Gesture::Open(part));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    named(ui, item, false);
+                });
+            });
+        });
+        if let Some(danger) = item.danger() {
+            if item.asking {
+                confirmation(ui, part, danger, gesture);
+            } else {
+                caution(ui, danger);
+            }
+        }
+    }
+
+    fn save_button(&self, ui: &mut egui::Ui, item: &Item, label: &str) -> egui::Response {
+        let busy = item.saving || item.to_save;
+        let label = match (busy, item.danger()) {
+            (true, _) => "Enregistrement…".to_owned(),
+            // Les points : le clic ne fait pas l'enregistrement, il pose une question.
+            (false, Some(_)) => format!("{label}…"),
+            (false, None) => label.to_owned(),
+        };
+        ui.add_enabled(
+            !self.outdated && !busy && !item.asking,
+            egui::Button::new(label),
+        )
+        .on_hover_text("Dans le dossier Téléchargements, sans rien remplacer")
+        .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
+    }
+
+    /// L'aperçu, à la place du message.
+    pub fn preview(&mut self, ui: &mut egui::Ui) {
+        let Some(mut preview) = self.preview.take() else {
+            return;
+        };
+        let part = preview.part;
+        let mut gesture = None;
+        let mut close = false;
+        let mut step = None;
+        self.preview_bar(ui, &mut preview, &mut gesture, &mut close, &mut step);
+        ui.separator();
+        if let Some(item) = self.items.get(part)
+            && let Some(danger) = item.danger()
+        {
+            if item.asking {
+                confirmation(ui, part, danger, &mut gesture);
+            } else {
+                caution(ui, danger);
+            }
+            ui.add_space(4.0);
+        }
+        let wanted = content(ui, &mut preview);
+        if let Some((usage, max_side)) = wanted
+            && let Some(bytes) = &preview.bytes
+        {
+            self.asks.push(Ask::Decode {
+                key: Picture {
+                    id: self.id,
+                    part,
+                    usage,
+                },
+                bytes: bytes.clone(),
+                max_side,
+            });
+        }
+        self.preview = Some(preview);
+        match gesture {
+            Some(Gesture::Save(part)) => self.save(part),
+            Some(Gesture::Confirm(part)) => self.write(part),
+            Some(Gesture::Refuse(part)) => self.refuse(part),
+            _ => {}
+        }
+        if close {
+            self.close();
+        } else if let Some(forward) = step {
+            self.step(forward);
+        }
+    }
+
+    fn preview_bar(
+        &self,
+        ui: &mut egui::Ui,
+        preview: &mut Preview,
+        gesture: &mut Option<Gesture>,
+        close: &mut bool,
+        step: &mut Option<bool>,
+    ) {
+        let part = preview.part;
+        let Some(item) = self.items.get(part) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.set_height(ROW);
+            let back = egui::Button::new("← Message").shortcut_text(hint("Échap"));
+            if ui.add(back).clicked() {
+                *close = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self
+                    .save_button(ui, item, "Enregistrer")
+                    .on_hover_text(format!("Touche {}", SAVE_KEY.name()))
+                    .clicked()
+                {
+                    *gesture = Some(Gesture::Save(part));
+                }
+                let open = |it: &Item| it.closed().is_none();
+                let after = self.items[part + 1..].iter().any(open);
+                let before = self.items[..part].iter().any(open);
+                if before || after {
+                    // De droite à gauche : le bouton « suivant » se pose en premier.
+                    let next = ui.add_enabled(after, egui::Button::new("→"));
+                    if next.on_hover_text("Pièce suivante").clicked() {
+                        *step = Some(true);
+                    }
+                    let previous = ui.add_enabled(before, egui::Button::new("←"));
+                    if previous.on_hover_text("Pièce précédente").clicked() {
+                        *step = Some(false);
+                    }
+                }
+                if let Content::Image {
+                    original: Some([width, height]),
+                    ..
+                } = &preview.content
+                {
+                    let label = if preview.actual_size {
+                        "Ajuster"
+                    } else {
+                        "100 %"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(format!("{width} × {height} pixels"))
+                        .clicked()
+                    {
+                        preview.actual_size = !preview.actual_size;
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| named(ui, item, true));
+    }
+}
+
+fn hint(key: &str) -> egui::RichText {
+    egui::RichText::new(key.to_owned()).monospace().small()
+}
+
+/// Le nom, coupé **au milieu** pour garder l'extension, puis le type et la taille.
+fn named(ui: &mut egui::Ui, item: &Item, strong: bool) {
+    let meta = format!("{} · {}", item.label(), human::bytes(item.size));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = |ui: &egui::Ui, text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::BLACK)
+            .size()
+            .x
+    };
+    let beside = width(ui, &meta, egui::FontId::proportional(12.0));
+    let room = ui.available_width() - beside - ui.spacing().item_spacing.x * 2.0;
+    let fits = |text: &str| width(ui, text, font.clone()) <= room;
+    let shown = elided(&item.name, fits);
+    let text = egui::RichText::new(&shown);
+    let text = if strong { text.strong() } else { text };
+    let label = ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+    if shown != item.name {
+        label.on_hover_text(&item.name);
+    }
+    ui.label(egui::RichText::new(meta).weak().size(12.0));
+}
+
+/// Coupe au milieu ce qui ne tient pas. L'extension reste : c'est elle qu'il faut lire.
+fn elided(name: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(name) {
+        return name.to_owned();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let cut = |kept: usize| -> String {
+        // Un tiers au bout, et jamais moins que l'extension et quelques lettres.
+        let tail = (kept / 3).max(8).min(kept);
+        chars[..kept - tail]
+            .iter()
+            .copied()
+            .chain(['…'])
+            .chain(chars[chars.len() - tail..].iter().copied())
+            .collect()
+    };
+    let (mut low, mut high) = (8.min(chars.len()), chars.len());
+    while low + 1 < high {
+        let middle = usize::midpoint(low, high);
+        if fits(&cut(middle)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    cut(low)
+}
+
+fn caution(ui: &mut egui::Ui, danger: Danger) {
+    let text = egui::RichText::new(format!("⚠ {}", danger.reason()))
+        .color(theme::warn(ui.ctx()))
+        .size(12.0);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// La question, à la place de l'avertissement. Rien n'y répond qu'un clic.
+fn confirmation(ui: &mut egui::Ui, part: usize, danger: Danger, gesture: &mut Option<Gesture>) {
+    ui.horizontal_wrapped(|ui| {
+        let text = format!("⚠ {}. L'enregistrer ?", danger.reason());
+        ui.colored_label(theme::warn(ui.ctx()), text);
+        if ui.button("Annuler").clicked() {
+            *gesture = Some(Gesture::Refuse(part));
+        }
+        if ui.button("Enregistrer quand même").clicked() {
+            *gesture = Some(Gesture::Confirm(part));
+        }
+    });
+}
+
+/// Le rectangle d'une image contenue dans un cadre, sans l'agrandir ni la recadrer.
+fn contained(image: egui::Vec2, frame: egui::Rect) -> egui::Rect {
+    let scale = (frame.width() / image.x.max(1.0))
+        .min(frame.height() / image.y.max(1.0))
+        .min(1.0);
+    egui::Rect::from_center_size(frame.center(), image * scale)
+}
+
+const WHOLE: egui::Rect = egui::Rect {
+    min: egui::Pos2::ZERO,
+    max: egui::pos2(1.0, 1.0),
+};
+
+/// Une vignette : sa case est réservée avant que l'image n'arrive, rien ne saute.
+fn thumbnail(ui: &mut egui::Ui, item: &Item) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(THUMB + egui::vec2(0.0, 18.0), egui::Sense::click());
+    let frame = egui::Rect::from_min_size(rect.min, THUMB);
+    let visuals = ui.style().interact(&response);
+    let (fill, stroke) = (ui.visuals().extreme_bg_color, visuals.bg_stroke);
+    ui.painter().rect_filled(frame, 0, fill);
+    match &item.thumb {
+        Thumb::Ready(texture) => {
+            // En pixels d'écran : une petite image ne s'étale pas.
+            let size = texture.size_vec2() / 2.0;
+            let size = if texture.size()[0] < THUMB_PIXELS as usize
+                && texture.size()[1] < THUMB_PIXELS as usize
+            {
+                texture.size_vec2()
+            } else {
+                size.max(egui::vec2(1.0, 1.0))
+            };
+            let at = contained(size, frame.shrink(1.0));
+            ui.painter().rect_filled(at, 0, egui::Color32::WHITE);
+            ui.painter()
+                .image(texture.id(), at, WHOLE, egui::Color32::WHITE);
+        }
+        state => {
+            let text = if matches!(state, Thumb::Broken) {
+                "Illisible"
+            } else {
+                "Lecture…"
+            };
+            ui.painter().text(
+                frame.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(11.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+    }
+    let border = if response.hovered() {
+        egui::Stroke::new(1.0, theme::accent(ui.ctx()))
+    } else if stroke.width > 0.0 {
+        stroke
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke
+    };
+    ui.painter()
+        .rect_stroke(frame, 0, border, egui::StrokeKind::Inside);
+    let font = egui::FontId::proportional(12.0);
+    let color = ui.visuals().text_color();
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), color)
+            .size()
+            .x
+            <= THUMB.x
+    };
+    ui.painter().text(
+        frame.left_bottom() + egui::vec2(0.0, 2.0),
+        egui::Align2::LEFT_TOP,
+        elided(&item.name, measure),
+        font.clone(),
+        color,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Aperçu de {}", item.name),
+        )
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(&item.name)
+}
+
+/// Le contenu de l'aperçu. Rend l'image qu'il faudrait décoder, et à quelle taille.
+fn content(ui: &mut egui::Ui, preview: &mut Preview) -> Option<(Use, u32)> {
+    match &mut preview.content {
+        Content::Reading => {
+            ui.weak("Lecture…");
+            None
+        }
+        Content::Trouble(why) => {
+            ui.colored_label(theme::warn(ui.ctx()), why.as_str());
+            None
+        }
+        Content::Text(text) => {
+            show_text(ui, text);
+            None
+        }
+        Content::Image {
+            fit,
+            full,
+            original,
+        } => {
+            let room = ui.available_size();
+            let density = ui.pixels_per_point();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let side = ui
+                .input(|it| it.max_texture_side)
+                .min(mailview::MAX_SIDE as usize) as u32;
+            let (usage, slot) = if preview.actual_size {
+                (Use::Full, &mut *full)
+            } else {
+                (Use::Fit, &mut *fit)
+            };
+            let idle = matches!(slot, Shown::Idle);
+            if idle {
+                *slot = Shown::Asked;
+            }
+            let mut wanted = None;
+            if idle {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pane = (room.max_elem() * density).ceil().clamp(64.0, 65_536.0) as u32;
+                wanted = Some((
+                    usage,
+                    if preview.actual_size {
+                        side
+                    } else {
+                        pane.min(side)
+                    },
+                ));
+            }
+            // En attendant les pixels du 100 %, l'image ajustée reste.
+            let best = if preview.actual_size { &*full } else { &*fit };
+            let texture = match (best, &*fit) {
+                (Shown::Ready(texture), _) | (_, Shown::Ready(texture)) => Some(texture),
+                _ => None,
+            };
+            match (texture, *original) {
+                (Some(texture), Some(original)) => {
+                    if show_image(ui, texture, original, preview.actual_size) {
+                        preview.actual_size = !preview.actual_size;
+                    }
+                }
+                _ => {
+                    ui.weak("Lecture…");
+                }
+            }
+            wanted
+        }
+    }
+}
+
+/// L'image, ajustée au volet ou à un pixel pour un pixel. Rend vrai si on a cliqué dessus.
+#[allow(clippy::cast_precision_loss)]
+fn show_image(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    [width, height]: [u32; 2],
+    actual_size: bool,
+) -> bool {
+    let natural = egui::vec2(width as f32, height as f32) / ui.pixels_per_point();
+    let paint = |ui: &egui::Ui, at: egui::Rect| {
+        // Une image transparente se lit sur du blanc, dans les deux thèmes.
+        ui.painter().rect_filled(at, 0, egui::Color32::WHITE);
+        ui.painter()
+            .image(texture.id(), at, WHOLE, egui::Color32::WHITE);
+    };
+    if actual_size {
+        egui::ScrollArea::both()
+            .id_salt("image")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (rect, response) = ui.allocate_exact_size(natural, egui::Sense::click());
+                paint(ui, rect);
+                response
+                    .on_hover_cursor(egui::CursorIcon::ZoomOut)
+                    .clicked()
+            })
+            .inner
+    } else {
+        let (frame, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let mut at = contained(natural, frame);
+        // En haut, comme un message : une petite image au milieu d'un grand vide se cherche.
+        at = at.translate(egui::vec2(0.0, frame.top() - at.top()));
+        paint(ui, at);
+        ui.interact(at, ui.id().with("image"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::ZoomIn)
+            .clicked()
+    }
+}
+
+/// Le texte d'une pièce : sélectionnable, jamais modifiable, jamais interprété.
+fn show_text(ui: &mut egui::Ui, text: &TextPreview) {
+    ui.horizontal_wrapped(|ui| {
+        let lines = if text.lines > 1 { "lignes" } else { "ligne" };
+        ui.weak(format!(
+            "{} · {} {lines}",
+            text.encoding.label(),
+            text.lines
+        ));
+        if let Some(note) = text.note() {
+            ui.colored_label(theme::warn(ui.ctx()), note);
+        }
+    });
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical()
+        .id_salt("texte")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Un `&str` : egui n'y écrit pas, et rien n'est recopié à chaque image.
+            let mut shown = text.text.as_str();
+            ui.add(
+                egui::TextEdit::multiline(&mut shown)
+                    .font(egui::FontId::monospace(13.0))
+                    .desired_width(f32::INFINITY),
+            );
+        });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::pieces::Saved;
+    use std::sync::Arc;
+
+    fn piece(name: &str, bytes: &[u8]) -> Piece {
+        Piece {
+            bytes: PartBytes(Arc::new(bytes.to_vec())),
+            class: pieces::classify(Some(name), bytes),
+            text: pieces::text_preview(Some(name), bytes),
+        }
+    }
+
+    fn read(name: &str, bytes: &[u8]) -> Outcome {
+        Outcome::Read(Box::new(piece(name, bytes)))
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n....";
+    const EXE: &[u8] = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00";
+
+    fn attachment(name: &str, mime: &str, size: u64) -> dto::Attachment {
+        dto::Attachment {
+            name: Some(name.to_owned()),
+            mime: mime.to_owned(),
+            size,
+            content_id: None,
+        }
+    }
+
+    fn opened(list: &[(&str, &str, u64)]) -> Parts {
+        let attachments: Vec<_> = list
+            .iter()
+            .map(|(name, mime, size)| attachment(name, mime, *size))
+            .collect();
+        let mut parts = Parts::default();
+        parts.reset(1, &attachments, &[]);
+        parts.thumbs_from = None;
+        parts
+    }
+
+    fn fetched(asks: &[Ask]) -> Vec<String> {
+        asks.iter()
+            .filter_map(|it| match it {
+                Ask::Fetch(order) => Some(format!("{order:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn saves(asks: &[Ask]) -> usize {
+        asks.iter()
+            .filter(|it| matches!(it, Ask::Fetch(Order::Save { .. })))
+            .count()
+    }
+
+    fn a_picture() -> Decoded {
+        Decoded {
+            image: Arc::new(egui::ColorImage::filled([4, 3], egui::Color32::RED)),
+            original: [400, 300],
+        }
+    }
+
+    #[test]
+    fn a_panel_nobody_touched_asks_for_nothing_but_thumbnails() {
+        let mut parts = opened(&[
+            ("photo.png", "image/png", 100),
+            ("notes.txt", "text/plain", 100),
+            ("maj.exe", "application/octet-stream", 100),
+        ]);
+        egui::__run_test_ui(|ui| {
+            for _ in 0..3 {
+                parts.panel(ui);
+            }
+            assert!(parts.take_asks().is_empty());
+            parts.pump(ui.ctx());
+            parts.pump(ui.ctx());
+        });
+        assert_eq!(fetched(&parts.take_asks()), ["Order(Preview(1, 0))"]);
+    }
+
+    #[test]
+    fn thumbnails_are_bounded_and_read_one_at_a_time() {
+        let many: Vec<(&str, &str, u64)> = (0..40).map(|_| ("a.png", "image/png", 10)).collect();
+        let mut parts = opened(&many);
+        egui::__run_test_ui(|ui| {
+            for part in 0..40 {
+                parts.pump(ui.ctx());
+                let asked = fetched(&parts.take_asks());
+                assert_eq!(asked.len(), usize::from(part < THUMBS), "pièce {part}");
+                parts.arrived(1, part, read("a.png", PNG));
+                parts.pump(ui.ctx());
+                assert!(fetched(&parts.take_asks()).is_empty(), "deux à la fois");
+                let key = Picture {
+                    id: 1,
+                    part,
+                    usage: Use::Thumb,
+                };
+                parts.decoded(ui.ctx(), key, Ok(a_picture()));
+            }
+        });
+        // Trop lourde, ou pas annoncée comme image : jamais lue d'office.
+        for (name, mime, size) in [
+            ("a.png", "image/png", THUMB_BYTES + 1),
+            ("a.png", "image/png", 0),
+            ("a.txt", "text/plain", 10),
+            ("a.png.exe", "image/png", 10),
+        ] {
+            let mut parts = opened(&[(name, mime, size)]);
+            egui::__run_test_ui(|ui| parts.pump(ui.ctx()));
+            assert!(parts.take_asks().is_empty(), "{name} {size}");
+        }
+    }
+
+    #[test]
+    fn a_click_while_the_thumbnail_is_read_shares_its_answer() {
+        let mut parts = opened(&[("photo.png", "image/png", 100)]);
+        egui::__run_test_ui(|ui| parts.pump(ui.ctx()));
+        parts.open(0);
+        parts.save(0);
+        assert_eq!(fetched(&parts.take_asks()).len(), 1, "une seule lecture");
+        parts.arrived(1, 0, read("photo.png", PNG));
+        let asks = parts.take_asks();
+        assert_eq!(saves(&asks), 1);
+        assert!(asks.iter().any(|it| matches!(it, Ask::Decode { .. })));
+        assert!(matches!(
+            parts.preview.as_ref().unwrap().content,
+            Content::Image { .. }
+        ));
+    }
+
+    #[test]
+    fn an_answer_for_another_message_changes_nothing() {
+        let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+        parts.open(0);
+        parts.reset(2, &[attachment("notes.txt", "text/plain", 100)], &[]);
+        assert!(
+            parts
+                .take_asks()
+                .iter()
+                .any(|it| matches!(it, Ask::Cancel { id: 1, part: 0 })),
+            "la lecture du message quitté continue"
+        );
+        parts.open(0);
+        parts.arrived(1, 0, read("notes.txt", b"secret du premier"));
+        assert!(matches!(
+            parts.preview.as_ref().unwrap().content,
+            Content::Reading
+        ));
+        egui::__run_test_ui(|ui| {
+            let key = Picture {
+                id: 1,
+                part: 0,
+                usage: Use::Thumb,
+            };
+            parts.decoded(ui.ctx(), key, Ok(a_picture()));
+        });
+        assert!(matches!(parts.items[0].thumb, Thumb::None));
+        // Le contrôle : la bonne réponse, elle, s'affiche.
+        parts.arrived(2, 0, read("notes.txt", b"le second"));
+        assert!(matches!(
+            &parts.preview.as_ref().unwrap().content,
+            Content::Text(text) if text.text.contains("le second")
+        ));
+        // Et rien n'en reste au message suivant.
+        parts.reset(3, &[], &[]);
+        assert!(parts.preview.is_none() && parts.items.is_empty());
+    }
+
+    #[test]
+    fn a_dangerous_piece_is_never_written_without_the_confirmation() {
+        // Dangereuse par son nom, puis par ses octets seuls : une « photo » qui est un programme.
+        for (name, mime, bytes) in [
+            ("maj.exe", "application/octet-stream", &b"factice"[..]),
+            ("photo.png", "image/png", EXE),
+        ] {
+            let mut parts = opened(&[(name, mime, 100)]);
+            for _ in 0..3 {
+                parts.save(0);
+                parts.save_previewed();
+                parts.save_all();
+            }
+            parts.arrived(1, 0, read(name, bytes));
+            parts.save(0);
+            egui::__run_test_ui(|ui| parts.panel(ui));
+            assert_eq!(saves(&parts.take_asks()), 0, "{name} écrite sans accord");
+            assert!(
+                parts.items[0].asking,
+                "{name} : la question n'est pas posée"
+            );
+            parts.refuse(0);
+            assert!(!parts.items[0].asking && parts.items[0].held.is_none());
+            assert_eq!(saves(&parts.take_asks()), 0);
+            // Le contrôle : confirmée, elle s'enregistre, une fois.
+            parts.save(0);
+            parts.write(0);
+            parts.save(0);
+            assert_eq!(saves(&parts.take_asks()), 1, "{name}");
+        }
+        // Et une pièce ordinaire ne pose pas de question.
+        let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+        parts.save(0);
+        parts.arrived(1, 0, read("notes.txt", b"bonjour"));
+        assert_eq!(saves(&parts.take_asks()), 1);
+        assert!(!parts.items[0].asking);
+    }
+
+    #[test]
+    fn a_program_has_no_preview_and_a_page_shows_its_source() {
+        let mut parts = opened(&[
+            ("maj.exe", "application/octet-stream", 100),
+            ("doc.pdf", "application/pdf", 100),
+            ("maquette.html", "text/html", 100),
+        ]);
+        parts.open(0);
+        parts.open(1);
+        assert!(!parts.is_previewing());
+        parts.open_first();
+        parts.arrived(1, 2, read("maquette.html", b"<script>alert(1)</script>"));
+        assert!(matches!(
+            &parts.preview.as_ref().unwrap().content,
+            Content::Text(text) if text.text.contains("<script>")
+        ));
+        // Une « image » qui est un programme : lue, et refusée.
+        let mut parts = opened(&[("photo.png", "image/png", 100)]);
+        parts.open(0);
+        parts.arrived(1, 0, read("photo.png", EXE));
+        assert!(matches!(
+            parts.preview.as_ref().unwrap().content,
+            Content::Trouble(_)
+        ));
+        assert!(
+            !parts
+                .take_asks()
+                .iter()
+                .any(|it| matches!(it, Ask::Decode { .. }))
+        );
+    }
+
+    #[test]
+    fn a_save_survives_leaving_the_message_and_a_danger_still_stops_it() {
+        for (bytes, written) in [(&b"bonjour"[..], 1), (EXE, 0)] {
+            let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+            parts.save(0);
+            parts.reset(2, &[], &[]);
+            let left = parts.take_asks();
+            assert!(!left.iter().any(|it| matches!(it, Ask::Cancel { .. })));
+            parts.arrived(1, 0, read("notes.txt", bytes));
+            let asks = parts.take_asks();
+            assert_eq!(saves(&asks), written);
+            assert_eq!(
+                asks.iter().filter(|it| matches!(it, Ask::Say(..))).count(),
+                1 - written
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_server_greys_everything_and_says_why() {
+        let mut parts = opened(&[
+            ("photo.png", "image/png", 100),
+            ("notes.txt", "text/plain", 100),
+        ]);
+        parts.open(1);
+        parts.arrived(
+            1,
+            1,
+            Outcome::Failed {
+                reason: Reason::Outdated,
+                saving: false,
+                message: "trop ancien".to_owned(),
+            },
+        );
+        parts.close();
+        parts.take_asks();
+        parts.open(1);
+        parts.save(1);
+        parts.save_all();
+        egui::__run_test_ui(|ui| {
+            parts.pump(ui.ctx());
+            parts.panel(ui);
+        });
+        assert!(parts.take_asks().is_empty() && !parts.is_previewing());
+        // Au message suivant aussi : c'est le serveur qui est ancien.
+        parts.reset(2, &[attachment("b.png", "image/png", 10)], &[]);
+        parts.thumbs_from = None;
+        egui::__run_test_ui(|ui| parts.pump(ui.ctx()));
+        assert!(parts.take_asks().is_empty());
+    }
+
+    #[test]
+    fn a_giving_up_is_not_a_failure() {
+        let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+        parts.open(0);
+        parts.close();
+        parts.open(0);
+        // La réponse du premier renoncement arrive pendant la seconde lecture.
+        parts.arrived(
+            1,
+            0,
+            Outcome::Failed {
+                reason: Reason::Cancelled,
+                saving: false,
+                message: String::new(),
+            },
+        );
+        assert!(matches!(
+            parts.preview.as_ref().unwrap().content,
+            Content::Reading
+        ));
+        parts.arrived(1, 0, read("notes.txt", b"bonjour"));
+        assert!(parts.settled());
+    }
+
+    #[test]
+    fn the_arrows_walk_through_what_can_be_seen() {
+        let mut parts = opened(&[
+            ("a.txt", "text/plain", 1),
+            ("b.exe", "application/octet-stream", 1),
+            ("c.txt", "text/plain", 1),
+        ]);
+        let at = |parts: &Parts| parts.preview.as_ref().map(|it| it.part);
+        parts.step(true);
+        assert_eq!(at(&parts), None);
+        parts.open_first();
+        parts.step(false);
+        assert_eq!(at(&parts), Some(0));
+        parts.step(true);
+        assert_eq!(at(&parts), Some(2));
+        parts.step(true);
+        assert_eq!(at(&parts), Some(2));
+        parts.step(false);
+        assert_eq!(at(&parts), Some(0));
+    }
+
+    #[test]
+    fn what_was_written_is_said_wherever_we_are() {
+        let mut parts = opened(&[]);
+        let saved = Saved {
+            path: "Téléchargements/notes (2).txt".into(),
+            marked: true,
+        };
+        parts.arrived(99, 0, Outcome::Saved(saved));
+        assert!(matches!(
+            parts.take_asks().as_slice(),
+            [Ask::Say(Tone::Done, text)] if text.contains("notes (2).txt")
+        ));
+    }
+
+    #[test]
+    fn an_elided_name_keeps_its_extension() {
+        let long = format!("rapport-{}.pdf.exe", "tres-long-".repeat(20));
+        for room in [12, 20, 60] {
+            let shown = elided(&long, |it| it.chars().count() <= room);
+            assert!(shown.ends_with(".exe"), "{shown}");
+            assert!(shown.contains('…'));
+            assert!(shown.chars().count() <= room, "{shown}");
+        }
+        assert_eq!(elided("court.txt", |_| true), "court.txt");
+        // Même quand rien ne tient, l'extension reste et rien ne panique.
+        assert!(elided(&long, |_| false).ends_with(".exe"));
+        assert_eq!(elided("é", |_| false).chars().count(), 2);
+    }
+
+    #[test]
+    fn every_state_draws() {
+        let list = [
+            ("photo.png", "image/png", 100),
+            ("notes.txt", "text/plain", 100),
+            ("maj.exe", "application/octet-stream", 100),
+            ("doc.pdf", "application/pdf", 100),
+        ];
+        egui::__run_test_ui(|ui| {
+            let mut parts = opened(&list);
+            parts.pump(ui.ctx());
+            parts.panel(ui);
+            parts.arrived(1, 0, read("photo.png", PNG));
+            let key = |usage| Picture {
+                id: 1,
+                part: 0,
+                usage,
+            };
+            parts.decoded(ui.ctx(), key(Use::Thumb), Ok(a_picture()));
+            parts.save(2);
+            parts.panel(ui);
+            parts.open(0);
+            parts.preview(ui);
+            parts.arrived(1, 0, read("photo.png", PNG));
+            parts.take_asks();
+            parts.preview(ui);
+            // Une demande de décodage, une seule, quel que soit le nombre d'images dessinées.
+            parts.preview(ui);
+            let asks = parts.take_asks();
+            assert_eq!(asks.len(), 1, "{asks:?}");
+            parts.decoded(ui.ctx(), key(Use::Fit), Ok(a_picture()));
+            parts.preview(ui);
+            assert!(parts.settled());
+            parts.preview.as_mut().unwrap().actual_size = true;
+            parts.preview(ui);
+            parts.decoded(ui.ctx(), key(Use::Full), Err(mailview::Failure::Corrupt));
+            parts.preview(ui);
+            parts.step(true);
+            parts.arrived(1, 1, read("notes.txt", b"bonjour"));
+            parts.preview(ui);
+            assert!(parts.is_previewing());
+        });
+    }
+}

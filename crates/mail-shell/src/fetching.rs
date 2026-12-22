@@ -130,7 +130,6 @@ pub struct Piece {
 /// Une image embarquée, prête pour le rendu.
 #[derive(Debug, Clone)]
 pub struct InlineImage {
-    pub part: usize,
     pub cid: String,
     /// Une image matricielle, vérifiée sur ses premiers octets — et pas décodée.
     pub bytes: PartBytes,
@@ -398,7 +397,6 @@ impl Shared {
                     .filter_map(|(it, bytes)| {
                         let bytes = bytes.filter(|bytes| pieces::is_image(bytes))?;
                         Some(InlineImage {
-                            part: it.part,
                             cid: it.cid.clone(),
                             bytes: PartBytes(Arc::new(bytes)),
                         })

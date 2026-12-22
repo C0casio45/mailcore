@@ -24,6 +24,8 @@ struct Shot {
     screen: String,
     theme: &'static str,
     size: &'static str,
+    /// Pixels par point.
+    scale: &'static str,
 }
 
 fn shot(name: impl Into<String>, screen: impl Into<String>) -> Shot {
@@ -32,12 +34,24 @@ fn shot(name: impl Into<String>, screen: impl Into<String>) -> Shot {
         screen: screen.into(),
         theme: "light",
         size: "1280x800",
+        scale: "1",
     }
 }
 
 impl Shot {
     fn dark(mut self) -> Self {
         self.theme = "dark";
+        self
+    }
+
+    /// Après l'ouverture : `text`, `preview:P`, `danger:P` ou `link`.
+    fn then(mut self, act: &str) -> Self {
+        self.screen = format!("{}/{act}", self.screen);
+        self
+    }
+
+    fn scaled(mut self, scale: &'static str) -> Self {
+        self.scale = scale;
         self
     }
 
@@ -90,6 +104,32 @@ fn series() -> Result<Vec<Shot>> {
         shot("33-sombre-redaction", "compose").dark(),
         message("40-petite-newsletter", "newsletter")?.sized("800x500"),
         message("41-petite-noms", "noms")?.sized("800x500"),
+        message("50-large", "large")?,
+        message("51-newsletter-texte", "newsletter")?.then("text"),
+        message("52-newsletter-hidpi", "newsletter")?.scaled("1.5"),
+        message("53-newsletter-grande", "newsletter")?.sized("1800x900"),
+        message("60-apercu-photo", "photos")?.then("preview:1"),
+        message("61-apercu-texte", "textes")?.then("preview:1"),
+        message("62-apercu-source", "html-svg")?.then("preview:0"),
+        message("63-apercu-abime", "corrompue")?.then("preview:0"),
+        message("64-danger", "exe")?.then("danger:0"),
+        message("65-lien", "liens")?.then("link"),
+        message("70-sombre-apercu-photo", "photos")?
+            .then("preview:0")
+            .dark(),
+        message("71-sombre-apercu-texte", "textes")?
+            .then("preview:2")
+            .dark(),
+        message("72-sombre-danger", "noms")?.then("danger:1").dark(),
+        message("73-sombre-lien", "liens")?.then("link").dark(),
+        message("74-sombre-photos", "photos")?.dark(),
+        message("80-petite-photos", "photos")?.sized("800x500"),
+        message("81-petite-apercu", "photos")?
+            .then("preview:1")
+            .sized("800x500"),
+        message("82-petite-lien", "liens")?
+            .then("link")
+            .sized("800x500"),
     ]);
     Ok(shots)
 }
@@ -164,6 +204,7 @@ fn capture(
         .env("MAILCORE_UI_CAPTURE_SCREEN", &shot.screen)
         .env("MAILCORE_UI_CAPTURE_THEME", shot.theme)
         .env("MAILCORE_UI_CAPTURE_SIZE", shot.size)
+        .env("MAILCORE_UI_CAPTURE_SCALE", shot.scale)
         .env("RUST_LOG", "warn,html5ever=error")
         .stdout(Stdio::null())
         .stderr(traces)
