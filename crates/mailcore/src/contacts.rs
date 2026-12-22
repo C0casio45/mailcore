@@ -80,15 +80,10 @@ impl Contact {
     ///
     /// `Marie Dupont <marie@exemple.fr>` quand on a un nom, l'adresse seule sinon. C'est aussi
     /// la forme qu'un champ de destinataire accepte : la proposition est **insérable telle
-    /// quelle**, et `mailsmtp::compose::Address` la relit.
+    /// quelle**, parce que [`crate::addresses`] écrit et relit — un nom à virgule y est cité.
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.name {
-            Some(name) if !name.is_empty() && name != &self.address => {
-                format!("{name} <{}>", self.address)
-            }
-            _ => self.address.clone(),
-        }
+        crate::addresses::write(self.name.as_deref(), &self.address)
     }
 
     /// Le rang de cette adresse. Plus grand est meilleur.
@@ -945,8 +940,8 @@ mod tests {
 
     #[test]
     fn the_label_is_insertable_in_a_recipient_field() {
-        // La proposition doit pouvoir être insérée telle quelle : c'est
-        // `mailsmtp::compose::Address` qui la relira.
+        // La proposition doit pouvoir être insérée telle quelle, quel que soit le nom : il vient
+        // d'un tiers.
         let with_name = Contact {
             address: "marie@x.fr".to_owned(),
             name: Some("Marie Dupont".to_owned()),
@@ -955,6 +950,16 @@ mod tests {
             last_seen: 0,
         };
         assert_eq!(with_name.label(), "Marie Dupont <marie@x.fr>");
+        for name in ["Dupont, Marie", "pirate@autre.invalid, Marie"] {
+            let label = Contact {
+                name: Some(name.to_owned()),
+                ..with_name.clone()
+            }
+            .label();
+            let read = crate::addresses::split(&label);
+            assert_eq!(read, [label.as_str()], "un destinataire de plus");
+            assert_eq!(crate::addresses::one(read[0]).1, "marie@x.fr");
+        }
 
         let bare = Contact {
             name: None,

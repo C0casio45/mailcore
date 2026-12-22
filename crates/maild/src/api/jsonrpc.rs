@@ -1821,7 +1821,7 @@ fn draft(
     let parse_all = |raw: &[String]| -> Result<Vec<Address>, Error> {
         raw.iter()
             .map(|it| {
-                Address::parse(it, None)
+                Address::mailbox(it)
                     .map_err(|source| Error::invalid_params(format!("{it:?} : {source}")))
             })
             .collect()

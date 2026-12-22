@@ -331,6 +331,8 @@ pub struct Compose {
     /// Le numéro de la fenêtre, pour que les réponses du service la retrouvent — elle et pas une
     /// autre. Ne quitte pas la coquille. Voir `crate::drafting`.
     pub window: u64,
+    /// Ce que l'utilisateur doit savoir avant d'envoyer, dit dans la fenêtre. Ne part pas.
+    pub notice: Option<String>,
 }
 
 impl Default for Compose {
@@ -354,6 +356,7 @@ impl Default for Compose {
             sign: true,
             draft: None,
             window: 0,
+            notice: None,
         }
     }
 }
@@ -367,11 +370,10 @@ impl Compose {
     /// signaler.
     #[must_use]
     pub fn recipients(field: &str) -> Vec<String> {
-        field
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|it| !it.is_empty())
-            .map(ToOwned::to_owned)
+        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom.
+        mailcore::addresses::split(field)
+            .into_iter()
+            .map(|it| mailcore::addresses::one(it).1)
             .collect()
     }
 
@@ -610,16 +612,23 @@ impl Worker {
     /// Un fil qui n'existe pas : de quoi monter une coquille dans un test.
     #[cfg(test)]
     pub(crate) fn idle() -> Self {
-        let (requests, _) = channel();
-        let (_, replies) = channel();
+        Self::listened().0
+    }
+
+    /// Un fil joué par un test : ce qu'on lui demande se lit, ce qu'il répond s'écrit.
+    #[cfg(test)]
+    pub(crate) fn listened() -> (Self, Receiver<Request>, Sender<Reply>) {
+        let (requests, asked) = channel();
+        let (says, replies) = channel();
         let (_, fetched) = channel();
-        Self {
+        let worker = Self {
             requests,
             replies,
             fetched,
             context: Arc::default(),
             remote: false,
-        }
+        };
+        (worker, asked, says)
     }
 
     /// Démarre les fils autour d'un dos, embarqué ou distant.

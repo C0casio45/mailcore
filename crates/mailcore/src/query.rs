@@ -240,6 +240,8 @@ pub struct MessageDetail {
     pub references: Vec<String>,
     /// Les destinataires, décodés.
     pub to: Vec<String>,
+    /// L'en-tête `Reply-To` : où les réponses doivent aller. Vide quand le message n'en a pas.
+    pub reply_to: Vec<String>,
     /// Le corps, aplati en texte et tronqué à [`MAX_BODY_TEXT`].
     pub body: String,
     /// Vrai si le corps a été tronqué.
@@ -898,6 +900,7 @@ impl Mailbox {
         let mut body = String::new();
         let mut attachments = Vec::new();
         let mut to = Vec::new();
+        let mut reply_to = Vec::new();
         let mut rfc822_id = None;
         let mut references = Vec::new();
         let mut invitation = None;
@@ -906,6 +909,7 @@ impl Mailbox {
             rfc822_id = parsed.message_id().map(str::to_owned);
             references = reference_chain(parsed);
             collect_recipients(parsed, &mut to);
+            reply_to = reply_addresses(parsed);
             flatten_body(parsed, &mut body);
             invitation = invitation_in(parsed);
             for part in parsed.attachments() {
@@ -946,6 +950,7 @@ impl Mailbox {
             rfc822_id,
             references,
             to,
+            reply_to,
             body,
             body_truncated,
             attachments,
@@ -1235,14 +1240,26 @@ fn reference_chain(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 /// Ajoute les adresses de `To` et `Cc`.
 fn collect_recipients(parsed: &mail_parser::Message<'_>, out: &mut Vec<String>) {
     for header in [parsed.to(), parsed.cc()].into_iter().flatten() {
-        for addr in header.iter() {
-            match (addr.name(), addr.address()) {
-                (Some(name), Some(email)) => out.push(format!("{name} <{email}>")),
-                (None, Some(email)) => out.push(email.to_owned()),
-                _ => {}
-            }
-        }
+        out.extend(mailboxes(header));
     }
+}
+
+/// Les boîtes d'un en-tête d'adresses, chacune relisible par [`crate::addresses`] : le nom vient de
+/// l'expéditeur, et il est cité dès qu'il pourrait passer pour un destinataire de plus.
+pub(crate) fn mailboxes(header: &mail_parser::Address<'_>) -> Vec<String> {
+    header
+        .iter()
+        .filter_map(|it| Some(crate::addresses::write(it.name(), it.address()?)))
+        .collect()
+}
+
+/// Où les réponses doivent aller, quand le message le demande.
+///
+/// Une valeur sans arobase n'est pas une adresse : y répondre serait refusé par tout serveur.
+fn reply_addresses(parsed: &mail_parser::Message<'_>) -> Vec<String> {
+    let mut all = parsed.reply_to().map(mailboxes).unwrap_or_default();
+    all.retain(|it| crate::addresses::one(it).1.contains('@'));
+    all
 }
 
 /// Aplatit le corps en texte : parties texte telles quelles, parties HTML débalisées.

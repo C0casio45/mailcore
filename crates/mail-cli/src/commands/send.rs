@@ -525,7 +525,7 @@ fn body(it: &Message) -> Result<String> {
 /// laisserait l'utilisateur croire que tout est parti.
 fn parse_all(raw: &[String]) -> Result<Vec<Address>> {
     raw.iter()
-        .map(|it| Address::parse(it, None).with_context(|| format!("adresse invalide : {it:?}")))
+        .map(|it| Address::mailbox(it).with_context(|| format!("adresse invalide : {it:?}")))
         .collect()
 }
 

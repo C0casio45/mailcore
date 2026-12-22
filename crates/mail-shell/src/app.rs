@@ -25,6 +25,7 @@
 use std::time::Instant;
 
 use mailapi::dto;
+use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
 use crate::theme::{self, ROW_HEIGHT};
@@ -49,6 +50,11 @@ mod closing;
 #[path = "end_to_end.rs"]
 #[allow(dead_code, clippy::unwrap_used)]
 pub mod end_to_end;
+
+/// Ce que la coquille fait de réponses en retard, en échec ou dans le désordre.
+#[cfg(test)]
+#[path = "answers.rs"]
+mod answers;
 
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
@@ -2263,6 +2269,48 @@ impl Shell {
             .map(|it| it.id)
     }
 
+    /// Le compte sous lequel répondre à ce message, ou le transférer : **celui qui l'a reçu**.
+    ///
+    /// La boîte de la ligne d'abord. Une recherche n'en a pas : c'est alors le destinataire qui le
+    /// dit, puis le dossier du message s'il ne se trouve que dans un compte. Un compte qui ne sait
+    /// pas envoyer ne répond pas. Rien ne tranche : le compte par défaut, visible et modifiable.
+    fn sender_for(&self, message: &dto::Message) -> Option<i64> {
+        let owner = |folder: &dto::Folder| folder.account_id;
+        let opened = self
+            .folder_of(message.row.id)
+            .filter(|_| self.results.is_none())
+            .and_then(|id| self.folders.iter().find(|it| it.id == id))
+            .and_then(owner);
+        let addressed = || {
+            let to: Vec<String> = message
+                .to
+                .iter()
+                .map(|it| addresses::one(it).1.to_lowercase())
+                .collect();
+            let mine = |it: &&dto::Account| own_address(it).is_some_and(|own| to.contains(&own));
+            self.accounts
+                .iter()
+                .filter(|it| it.can_send && it.enabled)
+                .find(mine)
+                .map(|it| it.id)
+        };
+        let filed = || {
+            let holds = |it: &&dto::Folder| message.folders.iter().any(|at| at.path == it.path);
+            let mut owners = self.folders.iter().filter(holds).filter_map(owner);
+            let first = owners.next()?;
+            owners.all(|it| it == first).then_some(first)
+        };
+        let able = |id: &i64| {
+            let mut all = self.accounts.iter();
+            all.any(|it| it.id == *id && it.can_send && it.enabled)
+        };
+        opened
+            .filter(able)
+            .or_else(addressed)
+            .or_else(|| filed().filter(able))
+            .or_else(|| self.default_sender())
+    }
+
     /// Ouvre la fenêtre de rédaction, vide.
     fn start_compose(&mut self) {
         let Some(account) = self.default_sender() else {
@@ -2329,7 +2377,7 @@ impl Shell {
         let Some(message) = self.message.as_ref() else {
             return;
         };
-        let Some(account) = self.default_sender() else {
+        let Some(account) = self.sender_for(message) else {
             self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
             return;
         };
@@ -2345,21 +2393,28 @@ impl Shell {
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
+        //
+        // On compare des **adresses entières** : `anne@x.fr` n'est pas `marianne@x.fr`. Et chaque
+        // ligne de `to` est une boîte, quoi que dise le nom que l'expéditeur y a mis.
+        let elsewhere = answers_elsewhere(message);
+        let to = if elsewhere {
+            message.reply_to.clone()
+        } else {
+            vec![message.row.from.clone()]
+        };
         let cc = if everyone {
-            let mine: Vec<&str> = self
-                .accounts
+            let known: Vec<String> = to
                 .iter()
-                .filter_map(|it| it.address.as_deref())
+                .map(|it| addresses::one(it).1.to_lowercase())
+                .chain(self.accounts.iter().filter_map(own_address))
+                .chain([message.row.from.to_lowercase()])
                 .collect();
             let others: Vec<String> = message
                 .to
                 .iter()
-                .filter(|address| {
-                    let address = address.to_lowercase();
-                    !mine.iter().any(|own| address.contains(&own.to_lowercase()))
-                        && !address.contains(&message.row.from.to_lowercase())
-                })
-                .cloned()
+                .map(|it| addresses::one(it))
+                .filter(|(_, address)| !known.contains(&address.to_lowercase()))
+                .map(|(name, address)| addresses::write(name.as_deref(), &address))
                 .collect();
             others.join(", ")
         } else {
@@ -2368,8 +2423,15 @@ impl Shell {
 
         let next = Compose {
             account,
-            to: message.row.from.clone(),
+            to: to.join(", "),
             cc,
+            notice: elsewhere.then(|| {
+                format!(
+                    "Ce message demande que la réponse aille à cette adresse, qui n'est pas celle \
+                     de son expéditeur ({}).",
+                    message.row.from
+                )
+            }),
             subject,
             text: quoted(message),
             in_reply_to: threading.in_reply_to,
@@ -2403,7 +2465,7 @@ impl Shell {
         let Some(message) = self.message.as_ref() else {
             return;
         };
-        let Some(account) = self.default_sender() else {
+        let Some(account) = self.sender_for(message) else {
             self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
             return;
         };
@@ -2734,6 +2796,20 @@ impl Shell {
         }
     }
 
+    /// Demande la signature de ce compte, une seule fois.
+    fn know_signature(&mut self, account: i64) {
+        let unknown = match self.signatures.entry(account) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(None);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        if unknown {
+            self.worker.ask(Request::Signature { account });
+        }
+    }
+
     fn compose_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.compose.clone() else {
             return;
@@ -2744,18 +2820,7 @@ impl Shell {
         //
         // L'entrée est posée **avant** la demande, et c'est ce qui borne la demande à une : la
         // réponse écrasera ce `None` par ce que le store a.
-        let unknown = match self.signatures.entry(draft.account) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(None);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        if unknown {
-            self.worker.ask(Request::Signature {
-                account: draft.account,
-            });
-        }
+        self.know_signature(draft.account);
         let mut open = true;
         // Ce que le formulaire relève pendant le dessin, et que cette fonction consomme après.
         let mut pending = Pending::default();
@@ -3000,6 +3065,10 @@ impl Shell {
                 ui.end_row();
             });
 
+        if let Some(notice) = &draft.notice {
+            ui.colored_label(theme::warn(ui.ctx()), notice);
+        }
+
         // **Les propositions sont une liste déroulante sous le champ**, et non plus une rangée
         // de pastilles sous le formulaire.
         //
@@ -3039,7 +3108,7 @@ impl Shell {
                             suggestion.seen_to, suggestion.seen_from
                         ));
                         if response.clicked() {
-                            pending.insert = Some((*field, suggestion.label.clone()));
+                            pending.insert = Some((*field, insertable(suggestion)));
                         }
                     }
                 });
@@ -5194,6 +5263,26 @@ fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
         ui.add_space(4.0);
         recipients(ui, message);
     }
+    // Un expéditeur connu et une réponse qui part ailleurs : le ressort de bien des hameçonnages,
+    // et le fonctionnement ordinaire d'une liste. On le dit, sans juger.
+    if let Some(message) = message.filter(|it| answers_elsewhere(it)) {
+        ui.add_space(4.0);
+        let text = format!("Les réponses iront à {}", message.reply_to.join(", "));
+        let text = egui::RichText::new(text).size(SECONDARY_TEXT);
+        ui.add(egui::Label::new(text.color(theme::warn(ui.ctx()))).wrap());
+    }
+}
+
+/// Le message demande une réponse ailleurs que chez son expéditeur.
+fn answers_elsewhere(message: &dto::Message) -> bool {
+    let from = &message.row.from;
+    let other = |it: &String| !addresses::one(it).1.eq_ignore_ascii_case(from);
+    message.reply_to.iter().any(other)
+}
+
+/// L'adresse d'un compte, pour s'y reconnaître.
+fn own_address(account: &dto::Account) -> Option<String> {
+    account.address.as_ref().map(|it| it.to_lowercase())
 }
 
 /// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
@@ -6205,6 +6294,7 @@ mod tests {
             message_id: Some("<parent@exemple.fr>".to_owned()),
             references: Vec::new(),
             to: to.iter().map(|it| (*it).to_owned()).collect(),
+            reply_to: Vec::new(),
             body: body.to_owned(),
             body_truncated: false,
             html: None,
@@ -7170,12 +7260,15 @@ const LINE_GUESS: f32 = 18.0;
 /// **Fonction pure**, pour être testable : le découpage des adresses est la seule logique de la
 /// fenêtre qui ait une bonne et une mauvaise réponse.
 fn last_fragment(field: &str) -> String {
-    field
-        .rsplit([',', ';'])
-        .next()
-        .unwrap_or(field)
-        .trim()
-        .to_owned()
+    // Un séparateur fait un octet.
+    let from = addresses::last_separator(field).map_or(0, |at| at + 1);
+    field[from..].trim().to_owned()
+}
+
+/// Ce qu'une proposition écrit dans le champ.
+fn insertable(suggestion: &dto::Suggestion) -> String {
+    // Pas `label` : un service d'avant la citation l'écrit nu, et son nom vient d'un tiers.
+    addresses::write(suggestion.name.as_deref(), &suggestion.address)
 }
 
 /// Remplace le fragment en cours par une adresse choisie, et prépare la suivante.
@@ -7185,7 +7278,7 @@ fn last_fragment(field: &str) -> String {
 ///
 /// **Fonction pure**, comme [`last_fragment`], et pour la même raison.
 fn replace_last(field: &str, chosen: &str) -> String {
-    match field.rfind([',', ';']) {
+    match addresses::last_separator(field) {
         // Tout ce qui précède le dernier séparateur est conservé tel quel, séparateur compris,
         // puis normalisé en « , » — un champ collé depuis Outlook arrive en points-virgules, et
         // mélanger les deux dans un même champ se lit mal.

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod attachtext;
 pub mod contacts;
 pub mod dedup;

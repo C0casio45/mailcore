@@ -402,8 +402,13 @@ pub struct Message {
     /// qui regroupe sur `References` verrait deux fils au lieu d'un.
     #[serde(default)]
     pub references: Vec<String>,
-    /// Les destinataires (`To` et `Cc`), décodés.
+    /// Les destinataires (`To` et `Cc`), décodés. Chacun est **une** boîte, relisible par
+    /// `mailcore::addresses`.
     pub to: Vec<String>,
+    /// Où le message demande qu'on réponde (`Reply-To`). Absent quand il ne demande rien — et d'un
+    /// démon qui ne sait pas le dire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_to: Vec<String>,
     /// Le corps, **aplati en texte**. Toujours présent, quel que soit le format demandé :
     /// c'est le repli quand le rendu HTML n'est pas disponible ou pas voulu.
     pub body: String,
@@ -789,7 +794,7 @@ pub struct Suggestion {
     /// Ce qu'un champ de destinataire doit insérer : `Nom <adresse>`, ou l'adresse seule.
     ///
     /// Calculé par le service et non par le client, parce que la forme doit rester relisible par
-    /// `mailsmtp::compose::Address` — et c'est le service qui l'écrira dans l'en-tête.
+    /// `mailcore::addresses` — et c'est le service qui l'écrira dans l'en-tête.
     pub label: String,
     /// Combien de fois l'utilisateur a écrit à cette adresse.
     pub seen_to: u32,
