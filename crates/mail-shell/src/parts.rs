@@ -739,6 +739,15 @@ impl Parts {
         }
     }
 
+    /// Échap répond non à toutes les questions posées. Rend faux s'il n'y en avait pas.
+    pub fn refuse_all(&mut self) -> bool {
+        let asked = self.items.iter().any(|it| it.asking);
+        for part in 0..self.items.len() {
+            self.refuse(part);
+        }
+        asked
+    }
+
     fn refuse(&mut self, part: usize) {
         if let Some(item) = self.items.get_mut(part) {
             item.asking = false;

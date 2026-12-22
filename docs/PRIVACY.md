@@ -93,11 +93,11 @@ indépendantes, parce qu'une CSP mal formée ne doit pas être un point de défa
 
 ### Ce que la mise en œuvre a précisé — 2026-08-30
 
-**Les URL du CSS sont écartées par le nom de la propriété, pas par la valeur.** La liste
+**Les URL du CSS sont écartées par le nom de la propriété, puis par la valeur.** La liste
 blanche des propriétés autorisées dans un attribut `style` ne contient aucune propriété
 porteuse d'`url()` — ni `background`, ni `background-image`, ni `content`, ni `cursor`, ni
-`filter`. Une URL ne peut donc pas entrer par le CSS sans qu'on inspecte la moindre valeur,
-et il n'y a rien à contourner par un encodage. `position`, `top`, `left`, `z-index` et
+`filter`. Ce texte en concluait qu'il n'y avait aucune valeur à inspecter ; c'était faux, voir plus
+bas la correction du 2026-12-22. `position`, `top`, `left`, `z-index` et
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
 ce qui est affiché.
 
@@ -118,6 +118,17 @@ pour ce message seulement, §5 demande qu'aucune URL distante ne sorte : les deu
 ensemble que si l'assainisseur prend une politique et qu'on le rappelle. Rien n'est
 persisté, parce qu'il n'y a rien à persister — et le nombre d'images bloquées est un
 sous-produit du rendu, donc il ne peut pas mentir sur ce qui a été retiré.
+
+**Le nom de la propriété ne suffit pas — 2026-12-22.** `border: url(…)` porte un nom permis, et
+ressortait intact ; un moteur conforme jette la déclaration, mais la garantie dépendait alors de lui.
+Toute déclaration dont la valeur contient une fonction qui désigne une ressource (`url(`, `src(`,
+`image-set(`…) ou un échappement CSS part entière.
+
+**Un document démesuré est rendu en texte — 2026-12-22.** L'assainissement a lieu sous le verrou de
+la boîte, et l'analyse HTML a des règles quadratiques : un demi-mégaoctet de `<div>` figeait toutes
+les lectures plus de vingt secondes. Le coût se mesure donc avant, avec l'analyseur d'`ammonia`
+lui-même et sans construire l'arbre (`mailhtml::bounds`) : 8 Mio, 512 niveaux, 100 000 éléments, et
+un plafond de comparaisons. Au-delà, le message s'affiche en texte et le dit.
 
 ### La coquille native change la nature de la garantie — 2026-09-02
 
@@ -148,7 +159,8 @@ Trois conséquences, dont deux sont des reculs à nommer :
    décodeur d'images sur une entrée hostile — un `image` de plus dans l'arbre de dépendances, et
    une surface d'attaque nouvelle sur des octets écrits par un inconnu. Phase 2, avec des tests
    sur des fichiers malformés.
-2. **Les liens ne sont pas cliquables** dans le volet de lecture. Ils sont soulignés, leur cible
+2. **Les liens ne sont pas cliquables** dans le volet de lecture — ils le sont depuis le
+   2026-12-22, avec une confirmation : §6. Ils sont soulignés, leur cible
    est connue, et rien ne s'ouvre. Un clic ouvrirait une URL écrite par l'expéditeur, ce qui est
    exactement la classe d'action qui doit rester explicite (§6).
 3. **La fidélité baisse sur le mail très mis en page.** Une newsletter à tables imbriquées se
@@ -212,6 +224,12 @@ rendu, ni dans un message ni en pièce jointe : c'est un document, pas une image
 - Avertissement quand le texte du lien ressemble à une URL différente de la cible,
   ou quand le domaine est en punycode.
 - Ouverture dans le navigateur système, jamais dans le webview du client.
+
+**La coquille native suit les liens depuis le 2026-12-22** (`mail-shell::links`). Un clic n'ouvre
+rien : il affiche l'hôte à part, l'adresse entière, et ce qui la rend suspecte — un texte qui nomme un
+autre domaine, un domaine en punycode, une adresse IP, un nom d'utilisateur placé devant l'hôte.
+« Annuler » a le focus. `http`, `https` et `mailto` seulement, vérifiés à l'affichage **et** à
+l'ouverture. Ce qui s'ouvre ensuite dans le navigateur n'est plus tenu par nous.
 
 ## 6 bis. Ce qui part porte ce qu'on peut lire — 2026-09-11
 

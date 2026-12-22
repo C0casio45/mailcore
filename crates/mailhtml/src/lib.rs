@@ -19,6 +19,7 @@
 
 mod background;
 pub mod blocks;
+mod bounds;
 pub mod csp;
 pub mod plain;
 pub mod rich;

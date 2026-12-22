@@ -57,6 +57,7 @@ impl Shell {
             self.parts.pump(ctx);
         }
         self.serve_parts(ctx);
+        self.studio.relieve(ctx);
         // L'enfant se lance d'avance, mais **après** les premières lignes : il ne prend rien au
         // démarrage. Jamais dans un banc, qui mesurerait alors deux processus.
         if !self.studio_warmed && self.rows_announced && self.bench == Bench::None {
@@ -238,6 +239,9 @@ impl Shell {
         // Pendant qu'un autre message s'ouvre, celui qu'on voit encore ne reçoit aucun geste.
         if !self.acts_on_shown() {
             return false;
+        }
+        if pressed(egui::Key::Escape) && self.parts.refuse_all() {
+            return true;
         }
         if pressed(PREVIEW_KEY) {
             self.parts.open_first();

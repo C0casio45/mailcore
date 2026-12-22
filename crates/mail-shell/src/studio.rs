@@ -4,13 +4,17 @@
 //! attend à la fois — la dernière demandée remplace la précédente —, et elle passe devant les
 //! images des pièces.
 //!
+//! `Viewer` ne s'interrompt pas. Un message piégé qu'on a quitté retiendrait donc le suivant vingt
+//! secondes : passé une seconde, son fil est laissé finir seul et un autre prend la suite.
+//!
 //! **egui ne décode rien.** Ce qui sort d'ici est déjà des pixels, découpés en tuiles à la taille
 //! que la carte graphique accepte : la conversion de quarante millions de pixels n'a pas sa place
 //! dans une image de l'interface.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use mailview::{Failure, ImageRequest, InlinePart, Link, Picture, RenderRequest, Rendered, Viewer};
 
@@ -23,6 +27,11 @@ const TILE: u32 = 512;
 /// Jusqu'où un message plus large que le volet est réduit. En dessous il ne se lirait plus : il
 /// garde sa taille et défile de côté.
 pub const SHRINK_AT_MOST: f32 = 0.7;
+
+/// Ce qu'un travail dont plus personne ne veut peut prendre au suivant.
+const HOLDS_UP: Duration = Duration::from_secs(1);
+/// Combien de fils peuvent finir seuls à la fois. Chacun tient un enfant, borné par `mailview`.
+const STRAYS: usize = 2;
 
 /// Une image embarquée remise au rendu.
 #[derive(Clone)]
@@ -92,6 +101,10 @@ struct Slots<K> {
     pictures: VecDeque<PictureJob<K>>,
     warm: bool,
     closing: bool,
+    /// Depuis quand le fil travaille.
+    busy: Option<Instant>,
+    /// Vrai si ce travail est pour un message qu'on a quitté.
+    unwanted: bool,
 }
 
 struct Shared<K> {
@@ -114,12 +127,16 @@ enum Job<K> {
 impl<K> Slots<K> {
     /// La demande suivante : la page qu'on regarde d'abord.
     fn next(&mut self) -> Option<Job<K>> {
+        self.busy = None;
+        self.unwanted = false;
         if let Some(page) = self.page.take() {
             self.warm = false;
+            self.busy = Some(Instant::now());
             return Some(Job::Page(page));
         }
         if let Some(picture) = self.pictures.pop_front() {
             self.warm = false;
+            self.busy = Some(Instant::now());
             return Some(Job::Picture(picture));
         }
         std::mem::take(&mut self.warm).then_some(Job::Warm)
@@ -133,24 +150,35 @@ pub struct Studio<K> {
     inbox: Receiver<Done<K>>,
     /// Le fil démarre à la première demande : jamais avant la première image.
     running: bool,
+    /// Les fils laissés finir seuls, tant qu'ils vivent.
+    strays: Vec<Weak<Shared<K>>>,
+}
+
+impl<K> Shared<K> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::new(Slots {
+                page: None,
+                pictures: VecDeque::new(),
+                warm: false,
+                closing: false,
+                busy: None,
+                unwanted: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
 }
 
 impl<K: Send + 'static> Studio<K> {
     pub fn new() -> Self {
         let (outbox, inbox) = channel();
         Self {
-            shared: Arc::new(Shared {
-                slots: Mutex::new(Slots {
-                    page: None,
-                    pictures: VecDeque::new(),
-                    warm: false,
-                    closing: false,
-                }),
-                changed: Condvar::new(),
-            }),
+            shared: Shared::new(),
             outbox,
             inbox,
             running: false,
+            strays: Vec::new(),
         }
     }
 
@@ -177,6 +205,46 @@ impl<K: Send + 'static> Studio<K> {
         let mut slots = self.shared.slots();
         slots.page = None;
         slots.pictures.clear();
+        slots.unwanted = slots.busy.is_some();
+    }
+
+    /// Ne laisse pas un travail dont plus personne ne veut retenir ce qu'on attend. À chaque image.
+    pub fn relieve(&mut self, ctx: &egui::Context) {
+        match self.hand_over() {
+            Some(left) if left.is_zero() => self.wake(ctx),
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
+        }
+    }
+
+    /// Passe ce qui attend à un fil neuf, s'il le faut. Rend le temps qui reste avant de le faire :
+    /// zéro quand c'est fait.
+    fn hand_over(&mut self) -> Option<Duration> {
+        let mut slots = self.shared.slots();
+        let waiting = slots.page.is_some() || !slots.pictures.is_empty();
+        let since = slots.busy.filter(|_| slots.unwanted && waiting)?;
+        let left = HOLDS_UP.saturating_sub(since.elapsed());
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.strays.retain(|it| it.strong_count() > 0);
+        if self.strays.len() >= STRAYS {
+            // Son tour viendra : `mailview` borne chaque travail.
+            return None;
+        }
+        let next = Shared::new();
+        {
+            let mut taken = next.slots();
+            taken.page = slots.page.take();
+            taken.pictures = std::mem::take(&mut slots.pictures);
+        }
+        // Ce fil-là s'arrête à la fin de son travail, et son enfant avec lui.
+        slots.closing = true;
+        drop(slots);
+        self.strays.push(Arc::downgrade(&self.shared));
+        self.shared = next;
+        self.running = false;
+        Some(Duration::ZERO)
     }
 
     /// Ce qui est arrivé depuis la dernière image.
@@ -439,6 +507,56 @@ mod tests {
         assert_eq!(shrink(100.0, 500.0), Some(1.0));
         assert_eq!(shrink(625.0, 500.0), Some(0.8));
         assert_eq!(shrink(1000.0, 500.0), None);
+    }
+
+    /// Un travail quitté ne retient pas le suivant ; un travail voulu, si.
+    #[test]
+    fn a_job_nobody_wants_does_not_hold_up_the_next_message() {
+        let old = Instant::now().checked_sub(HOLDS_UP * 2).unwrap();
+        for (unwanted, since, replaced) in [
+            (true, old, true),
+            (false, old, false),
+            (true, Instant::now(), false),
+        ] {
+            let mut studio = Studio::<u8>::new();
+            // Un fil occupé, sans en lancer un : il tient `held`.
+            studio.running = true;
+            let held = Arc::clone(&studio.shared);
+            {
+                let mut slots = held.slots();
+                slots.busy = Some(since);
+                slots.unwanted = unwanted;
+                slots.pictures.push_back(PictureJob {
+                    key: 1,
+                    bytes: PartBytes(Arc::default()),
+                    max_side: 1,
+                });
+            }
+            let _ = studio.hand_over();
+            assert_eq!(!Arc::ptr_eq(&held, &studio.shared), replaced);
+            assert_eq!(held.slots().closing, replaced);
+            assert_eq!(held.slots().pictures.is_empty(), replaced);
+        }
+    }
+
+    #[test]
+    fn threads_left_alone_stay_few() {
+        let mut studio = Studio::<u8>::new();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            studio.running = true;
+            let shared = Arc::clone(&studio.shared);
+            {
+                let mut slots = shared.slots();
+                slots.busy = Instant::now().checked_sub(HOLDS_UP * 2);
+                slots.unwanted = true;
+                slots.warm = false;
+                slots.page = Some(job(1));
+            }
+            held.push(shared);
+            let _ = studio.hand_over();
+        }
+        assert_eq!(studio.strays.len(), STRAYS);
     }
 
     /// Chaque pixel porte sa place : une tuile décalée ou une ligne sautée se voit.
