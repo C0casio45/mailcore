@@ -218,6 +218,13 @@ impl std::fmt::Debug for Page {
 }
 
 impl Page {
+    /// L'arbre mis en page. Pour `examples/mesurer.rs`, qui relève la place des mots et des blocs ;
+    /// l'application ne s'en sert pas. À lire **avant** [`Page::paint`], qui fait défiler.
+    #[must_use]
+    pub fn document(&self) -> &BaseDocument {
+        &self.doc
+    }
+
     /// Peint les lignes `y..y + height` sur fond blanc, bande par bande de `band` lignes au plus,
     /// et les remet dans l'ordre à `emit`.
     ///
