@@ -58,17 +58,26 @@ fn main() {
         ("trop_long", a_child_that_never_answers_is_killed),
         ("jeton", the_environment_is_not_inherited),
     ];
-    let mut ran = 0;
+    let (mut ran, mut failed) = (0, Vec::new());
     for (name, case) in cases {
         if !wanted.is_empty() && !wanted.iter().any(|it| name.contains(it.as_str())) {
             continue;
         }
         let started = Instant::now();
-        case();
+        // Chaque cas se joue, même après un échec : la panique s'est déjà dite elle-même.
+        let passed = std::panic::catch_unwind(case).is_ok();
         ran += 1;
-        println!("{name} ... ok ({:.0?})", started.elapsed());
+        let verdict = if passed { "ok" } else { "FAILED" };
+        println!("test {name} ... {verdict} ({:.0?})", started.elapsed());
+        if !passed {
+            failed.push(*name);
+        }
     }
-    println!("{ran} cas passés");
+    println!("{} cas passés sur {ran}", ran - failed.len());
+    if !failed.is_empty() {
+        println!("en échec : {}", failed.join(", "));
+        std::process::exit(1);
+    }
 }
 
 // ------------------------------------------------------------------ outils
@@ -308,11 +317,12 @@ fn an_exhausted_child_dies_and_the_next_one_serves() {
     let tight = Viewer::with_limits(
         std::env::current_exe().unwrap(),
         Limits {
-            // Sous Linux, la pile réservée du fil de rendu compte dans la borne.
-            memory: if cfg!(windows) { 120 } else { 256 + 120 } * 1024 * 1024,
+            memory: 120 * 1024 * 1024,
             ..Limits::default()
         },
     );
+    // D'abord l'ordinaire : sans lui, un enfant qui ne démarre pas passerait pour un enfant épuisé.
+    assert!(tight.render_html(&request("<p>ordinaire")).is_ok());
     assert_eq!(
         tight.render_html(&request(html.clone())).unwrap_err(),
         Failure::Died
