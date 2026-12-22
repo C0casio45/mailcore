@@ -3517,6 +3517,7 @@ impl Shell {
         let known = self.signatures.get(&draft.account);
         let signature = known.and_then(Option::as_ref);
         let reserved = COMPOSE_FOOTER
+            + ATTACH_LINE
             + match known {
                 Some(Some(_)) if draft.sign => SIGNATURE_LINE + SIGNATURE_PREVIEW,
                 Some(Some(_)) | None => SIGNATURE_LINE,
@@ -3533,9 +3534,12 @@ impl Shell {
                         // `TextEdit` laisserait du vide sous le curseur et le clic dans ce
                         // vide ne placerait pas le curseur.
                         .desired_rows(rows_for(body_height))
-                        .hint_text("Votre message. Un fichier déposé ici est joint."),
+                        .hint_text("Votre message"),
                 );
             });
+
+        // Il n'y a pas de bouton pour joindre : le geste se dit, toujours.
+        ui.weak(ATTACH_HINT);
 
         // **La signature est montrée, pas seulement ajoutée.** `docs/PHASE-3.md` : « rien de ce
         // qu'on ajoute au message n'est invisible à l'utilisateur ». Elle n'est pas collée dans
@@ -7598,6 +7602,12 @@ const COMPOSE_MIN_BODY: f32 = 96.0;
 /// les dérouler toutes pousserait le corps du message hors de l'écran.
 const ATTENDEES_SHOWN: usize = 12;
 
+/// Comment joindre un fichier. Toujours visible pendant la rédaction.
+const ATTACH_HINT: &str = "Déposez un fichier dans cette fenêtre pour le joindre.";
+
+/// La ligne de [`ATTACH_HINT`].
+const ATTACH_LINE: f32 = 22.0;
+
 /// La case « Signature », quand le compte en a une.
 const SIGNATURE_LINE: f32 = 24.0;
 
@@ -7613,7 +7623,8 @@ const SIGNATURE_PREVIEW: f32 = 96.0;
 /// toutes les tailles et le calcul de [`rows_for`] ne servirait à rien. Un test l'aurait dit
 /// aussi ; un `const` le dit avant qu'il existe un binaire pour le tester.
 const _: () = assert!(
-    COMPOSE_MIN_HEIGHT - COMPOSE_FOOTER - SIGNATURE_LINE - SIGNATURE_PREVIEW > COMPOSE_MIN_BODY,
+    COMPOSE_MIN_HEIGHT - COMPOSE_FOOTER - ATTACH_LINE - SIGNATURE_LINE - SIGNATURE_PREVIEW
+        > COMPOSE_MIN_BODY,
     "la fenêtre de rédaction minimale ne laisse pas la place d'un corps utilisable"
 );
 
@@ -7850,6 +7861,7 @@ mod compose_form_tests {
         for hidden in ["De", "Copie cachée", SEND_KEY, "Signature"] {
             assert!(!has(&texts, hidden), "« {hidden} » : {texts:?}");
         }
+        assert!(has(&texts, ATTACH_HINT), "joindre ne se devine pas");
         // La ligne « À » ne prend que sa hauteur, et « Envoyer » reste dans la fenêtre.
         let gap = place(&texts, "Sujet").y - place(&texts, "À").y;
         assert!((10.0..40.0).contains(&gap), "{gap}");
