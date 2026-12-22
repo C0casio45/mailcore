@@ -538,7 +538,12 @@ impl Document {
                 let style = Style {
                     bold: run.style.bold,
                     italic: run.style.italic,
-                    link: run.style.link.clone().filter(|to| link_may_leave(to)),
+                    link: run
+                        .style
+                        .link
+                        .as_deref()
+                        .filter(|to| link_may_leave(to))
+                        .map(str::to_owned),
                 };
                 let at = it.text.len();
                 it.text.push_str(&text);
