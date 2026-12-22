@@ -238,6 +238,8 @@ impl Api {
         {
             self.index_ready().await;
             self.hybrid_search(engine, request.params.clone()).await
+        } else if request.method == mailapi::method::MESSAGES_GET {
+            self.message_get(request.params.clone()).await
         } else {
             if request.method == mailapi::method::SEARCH_QUERY {
                 self.index_ready().await;
@@ -619,6 +621,23 @@ impl Api {
                 ))
             }
         }
+    }
+
+    /// `messages.get`, le corps rendu **hors du verrou de la boîte** : un message lourd ne fait
+    /// attendre que celui qui l'ouvre.
+    async fn message_get(&self, params: Value) -> Result<Value, Error> {
+        let opened = self
+            .read(move |mailbox| mailapi::dispatch::open_message(mailbox, params))
+            .await?;
+        tokio::task::spawn_blocking(move || opened.finish())
+            .await
+            .unwrap_or_else(|source| {
+                tracing::error!(%source, "rendu d'un message interrompu");
+                Err(Error::new(
+                    jsonrpc::INTERNAL_ERROR,
+                    "la lecture a été interrompue",
+                ))
+            })
     }
 
     /// `accounts.list` : les comptes, et lesquels peuvent envoyer.
@@ -3251,8 +3270,36 @@ mod tests {
         call(&api, "accounts.set_signature", set).await;
     }
 
-    /// Le corps s'assainit sous le verrou de la boîte : un message très imbriqué figeait toutes les
-    /// autres lectures. Il revient en texte, et vite.
+    /// Le rendu d'un message lourd, mais permis, laisse la boîte aux autres lectures. Rendu sous le
+    /// verrou, une ou deux passent avant lui et les suivantes attendent sa fin.
+    #[tokio::test]
+    async fn a_heavy_message_is_rendered_without_holding_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let raw = format!(
+            "Subject: x\r\nContent-Type: text/html\r\n\r\n{}",
+            "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000)
+        );
+        let (api, id) = api_with_message(&root, raw.as_bytes());
+
+        let opening = {
+            let api = api.clone();
+            tokio::spawn(async move {
+                call(&api, "messages.get", json!({"id": id, "body": "html"})).await
+            })
+        };
+        let mut served = 0;
+        while !opening.is_finished() {
+            call(&api, "folders.list", Value::Null).await;
+            served += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let message = opening.await.unwrap();
+        assert!(message["html"]["html"].as_str().unwrap().contains("vous"));
+        assert!(served > 10, "{served} lectures pendant le rendu");
+    }
+
+    /// Un message très imbriqué figeait toutes les autres lectures. Il revient en texte, et vite.
     #[tokio::test]
     async fn a_deeply_nested_message_comes_back_as_text_without_holding_the_mailbox() {
         let dir = tempfile::tempdir().unwrap();
