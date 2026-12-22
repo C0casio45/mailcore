@@ -3,8 +3,10 @@
 //! `ammonia` construit l'arbre du message, et plusieurs règles de l'analyse HTML y sont
 //! quadratiques : fermer un `<p>` relit toute la pile des éléments ouverts, un élément mal placé
 //! dans un tableau cherche ce tableau parmi tous ses frères, un attribut est comparé à tous ceux de
-//! sa balise, une mise en forme à toutes celles qui sont encore ouvertes. Un demi-mégaoctet de `<div>` prenait plus de vingt secondes, et l'assainissement a
-//! lieu **sous le verrou de la boîte** : un seul mail figeait toutes les autres lectures.
+//! sa balise, une mise en forme à toutes celles qui sont encore ouvertes. Un demi-mégaoctet de
+//! `<div>` prenait plus de vingt secondes, et l'assainissement avait lieu **sous le verrou de la
+//! boîte** : un seul mail figeait toutes les autres lectures. Il en est sorti depuis, et les bornes
+//! restent : celui qui ouvre le message l'attend toujours.
 //!
 //! ## Le même analyseur, sans l'arbre, et qui s'arrête
 //!
@@ -113,17 +115,28 @@ fn measure(html: &str) -> Cost {
     let input = BufferQueue::default();
     let mut attributes = Attributes::default();
 
-    for piece in Pieces(html) {
+    let feed = |text: &str| {
         tokenizer.sink.spoke.set(false);
-        input.push_back(StrTendril::from_slice(piece));
+        input.push_back(StrTendril::from_slice(text));
         while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+        tokenizer.sink.spoke.get()
+    };
+
+    for piece in Pieces(html) {
+        // Le `<` d'abord, seul : il fait rendre ce que l'analyseur retenait du texte d'avant, et une
+        // balise se lit alors depuis son début.
+        let (opening, rest) = piece.split_at(usize::from(piece.starts_with('<')));
+        if !opening.is_empty() && feed(opening) {
+            attributes = Attributes::default();
+        }
+        let spoke = feed(rest);
 
         // Une balise ne parle qu'à sa fin. Tant que rien n'est sorti, on est dedans, et ses
         // attributs se comptent ici.
         attributes.read(piece);
         let mut cost = tokenizer.sink.builder.sink.cost.get();
         let pending = attributes.count * attributes.count / 2;
-        if tokenizer.sink.spoke.get() {
+        if spoke {
             cost.work = cost.work.saturating_add(pending);
             tokenizer.sink.builder.sink.cost.set(cost);
             attributes = Attributes::default();
@@ -172,7 +185,10 @@ struct Attributes {
 
 #[derive(Default, Clone, Copy)]
 enum InTag {
+    /// Un commentaire, du texte, la suite d'une balise finie : rien à compter.
     #[default]
+    Elsewhere,
+    /// Après un `<`.
     Start,
     /// Le nom de la balise.
     Name,
@@ -182,18 +198,24 @@ enum InTag {
     BeforeValue,
     Bare,
     Quoted(u8),
-    /// Un commentaire, ou du texte : rien à compter.
-    Elsewhere,
 }
 
 impl Attributes {
     fn read(&mut self, piece: &str) {
+        // Une fermeture vide, `</>`, ne fait rien dire à l'analyseur : une balise peut la suivre.
+        if matches!(self.state, InTag::Elsewhere) && piece.starts_with('<') {
+            self.state = InTag::Start;
+            self.count = 0;
+        }
         for &byte in piece.as_bytes() {
             let blank = byte.is_ascii_whitespace();
             self.state = match (self.state, byte) {
                 (InTag::Start, b'<' | b'/') => InTag::Start,
                 (InTag::Start, _) if byte.is_ascii_alphabetic() => InTag::Name,
                 (InTag::Start | InTag::Elsewhere, _) => InTag::Elsewhere,
+                (InTag::Quoted(quote), _) if byte == quote => InTag::BeforeAttribute,
+                (InTag::Quoted(quote), _) => InTag::Quoted(quote),
+                (_, b'>') => InTag::Elsewhere,
                 (InTag::Name | InTag::Attribute | InTag::AfterAttribute, b'/') => {
                     InTag::BeforeAttribute
                 }
@@ -202,7 +224,6 @@ impl Attributes {
                 (InTag::Attribute, _) if blank => InTag::AfterAttribute,
                 (InTag::BeforeValue, b'"' | b'\'') => InTag::Quoted(byte),
                 (InTag::BeforeValue, _) if !blank => InTag::Bare,
-                (InTag::Quoted(quote), _) if byte == quote => InTag::BeforeAttribute,
                 (InTag::BeforeAttribute, b'/') => InTag::BeforeAttribute,
                 (InTag::BeforeAttribute | InTag::AfterAttribute, _) if !blank => {
                     self.count += 1;
@@ -635,6 +656,19 @@ mod tests {
                 "attributs d'une fermeture",
                 Box::new(numbered("</p ", |i| format!("a{i}/"), ">x")),
             ),
+            // Rien n'est rendu pour `</>`, et l'esperluette n'est rendue qu'une fois la balise ouverte.
+            (
+                "attributs après une fermeture vide",
+                Box::new(numbered("</><p ", |i| format!("a{i} "), ">x")),
+            ),
+            (
+                "attributs après une entité",
+                Box::new(numbered("&am<p ", |i| format!("a{i} "), ">x")),
+            ),
+            (
+                "attributs après un commentaire",
+                Box::new(numbered("<!-- <y ' --><p ", |i| format!("a{i} "), ">x")),
+            ),
             (
                 "attributs de html",
                 Box::new(numbered("", |i| format!("<html a{i}>"), "")),
@@ -684,6 +718,19 @@ mod tests {
                 start.elapsed().as_secs() < 10,
                 "{name}, {:?}",
                 start.elapsed()
+            );
+        }
+    }
+
+    /// Les mots d'un texte se comptaient comme des attributs.
+    #[test]
+    fn dense_text_is_not_mistaken_for_attributes() {
+        for before in ["<pre>", "<p>", "<style>", "<b>x</b>"] {
+            let html = format!("{before}{}", "a b c d ".repeat(125_000));
+            assert!(
+                measure(&html).work < 10_000,
+                "{before} {:?}",
+                measure(&html)
             );
         }
     }
