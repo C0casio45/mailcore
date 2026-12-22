@@ -914,7 +914,7 @@ mod tests {
     fn a_signature_is_unsaved_once_it_differs_from_the_stored_one() {
         let mut it = editor("Cordialement", Some((0, 5)));
         assert!(!it.unsaved());
-        crate::settle::tests::settled(&mut crate::settle::tests::Screen::new(), &mut |ui| {
+        crate::settle::tests::settled(&mut crate::settle::tests::Screen::new(), |ui| {
             it.show(ui);
         });
         assert!(!it.unsaved(), "dessiner n'est pas écrire");

@@ -8068,21 +8068,21 @@ mod accounts_tests {
         let button = "Vérifier les comptes…";
         let mut it = Played::new();
         it.shell.jobs = vec![job("sync", "done"), job("index", "failed")];
-        let texts = settled(&mut Screen::new(), &mut |ui| it.shell.activity_body(ui));
+        let texts = settled(&mut Screen::new(), |ui| it.shell.activity_body(ui));
         assert!(!texts.iter().any(|it| it.0 == button), "{texts:?}");
 
         it.shell.jobs = vec![job("sync", "failed")];
         let mut screen = Screen::new();
-        click_through(&mut screen, &[], &mut |ui| it.shell.activity_body(ui));
+        click_through(&mut screen, &[], |ui| it.shell.activity_body(ui));
         assert!(it.shell.settings.is_none(), "ouverts sans clic");
-        click_through(&mut screen, &[button], &mut |ui| it.shell.activity_body(ui));
+        click_through(&mut screen, &[button], |ui| it.shell.activity_body(ui));
         assert!(it.shell.settings.is_some());
     }
 
     #[test]
     fn a_remote_shell_names_no_button_its_settings_do_not_have() {
         let says = |shell: &mut Shell| {
-            let texts = settled(&mut Screen::new(), &mut |ui| shell.folders_pane(ui));
+            let texts = settled(&mut Screen::new(), |ui| shell.folders_pane(ui));
             let pane: String = texts.into_iter().map(|it| it.0 + "\n").collect();
             pane + &shell.where_to_set("Serveur d'envoi…")
         };

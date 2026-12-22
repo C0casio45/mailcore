@@ -26,6 +26,8 @@ mod filters;
 mod gesture;
 #[path = "../src/journal.rs"]
 mod journal;
+#[path = "../src/leaving.rs"]
+mod leaving;
 #[path = "../src/links.rs"]
 mod links;
 #[path = "../src/page.rs"]
