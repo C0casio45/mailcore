@@ -314,6 +314,19 @@ impl Page {
         outcome
     }
 
+    /// Une écriture a abouti : son formulaire se referme, et **seulement** le sien. Un autre peut
+    /// être en cours de frappe — l'attente du navigateur dure cinq minutes. Sur un refus, rien ne
+    /// se ferme : ce qui a été tapé reste à corriger.
+    pub fn written(&mut self, from: crate::worker::AccountWork) {
+        use crate::worker::AccountWork;
+        match from {
+            AccountWork::Declare => self.declaring = None,
+            AccountWork::Submission => self.submitting = None,
+            AccountWork::Consent => self.consent_url = None,
+            AccountWork::Forget => {}
+        }
+    }
+
     /// Vrai si le dernier refus répète ce que la tête de page dit déjà.
     fn says_it_is_remote(&self) -> bool {
         self.remote

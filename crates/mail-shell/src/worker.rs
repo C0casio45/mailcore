@@ -513,7 +513,11 @@ pub enum Reply {
     /// Une phrase et non un accusé muet : ce que l'écriture a fait n'est pas toujours ce que
     /// l'utilisateur croit avoir demandé — réadopter un jeton du trousseau, par exemple, n'a
     /// rien écrit dans le trousseau, et il doit pouvoir le lire.
-    AccountWritten(String),
+    AccountWritten {
+        /// Ce qui l'a demandée : seul son formulaire se ferme.
+        from: AccountWork,
+        said: String,
+    },
     /// Les brouillons, du plus récemment touché au plus ancien.
     Drafts {
         /// Rendu tel que demandé : voir [`Request::Drafts`].
@@ -1532,6 +1536,19 @@ fn wake(context: &Arc<OnceLock<egui::Context>>) {
     }
 }
 
+/// Le nom d'un consentement qui a échoué. À lui, et pas « compte » : lui seul arrête l'attente du
+/// navigateur, qui peut être celle d'un autre compte.
+pub const CONSENT: &str = "consentement";
+
+/// Une écriture de compte, telle que la page l'a demandée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountWork {
+    Declare,
+    Submission,
+    Forget,
+    Consent,
+}
+
 /// Déroule un consentement OAuth2 sur un fil à lui, et rend compte par le canal des réponses.
 ///
 /// ## Pourquoi un fil de plus, et pourquoi il n'est pas joint
@@ -1557,8 +1574,12 @@ fn spawn_consent(
         let host = form.host.trim().to_owned();
         let username = form.username.trim().to_owned();
 
+        let written = |said: String| Reply::AccountWritten {
+            from: AccountWork::Consent,
+            said,
+        };
         let failed = |message: String| Reply::Failed {
-            what: "compte",
+            what: CONSENT,
             message,
             // Pas un échec de transport : le service n'a rien à voir là-dedans, et marquer
             // l'interface « hors ligne » parce qu'un consentement a échoué serait faux.
@@ -1603,9 +1624,9 @@ fn spawn_consent(
                     .map_or(0, |it| it.as_secs() as i64);
                 match mailauth::session::store_tokens(&host, &username, &credentials, &tokens, now)
                 {
-                    Ok(()) => Reply::AccountWritten(format!(
-                        "Jeton obtenu pour {username} et rangé dans le trousseau. \
-                         Déclarez le compte : le formulaire le réadoptera sans rien redemander."
+                    Ok(()) => written(format!(
+                        "Accès autorisé pour {username}. Si ce compte est en pause, \
+                         « Reconnecter… » le réactive sans rien redemander."
                     )),
                     Err(source) => failed(format!("trousseau : {source}")),
                 }
@@ -1627,9 +1648,9 @@ fn spawn_consent(
 fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
     /// Le même traitement pour les trois écritures : une phrase, ou un refus qui n'est pas une
     /// panne de transport — rien n'a été demandé au service.
-    fn wrote(outcome: Result<String, String>) -> Reply {
+    fn wrote(from: AccountWork, outcome: Result<String, String>) -> Reply {
         match outcome {
-            Ok(said) => Reply::AccountWritten(said),
+            Ok(said) => Reply::AccountWritten { from, said },
             Err(message) => Reply::Failed {
                 what: "compte",
                 message,
@@ -1647,9 +1668,9 @@ fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
                 transport: false,
             },
         },
-        Request::DeclareAccount(form) => wrote(link.declare_account(form)),
-        Request::SetSubmission(form) => wrote(link.set_submission(form)),
-        Request::ForgetAccount { id } => wrote(link.forget_account(*id)),
+        Request::DeclareAccount(form) => wrote(AccountWork::Declare, link.declare_account(form)),
+        Request::SetSubmission(form) => wrote(AccountWork::Submission, link.set_submission(form)),
+        Request::ForgetAccount { id } => wrote(AccountWork::Forget, link.forget_account(*id)),
         _ => return None,
     })
 }

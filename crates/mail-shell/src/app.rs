@@ -1239,18 +1239,11 @@ impl Shell {
                         page.consent_url = Some(url);
                     }
                 }
-                Reply::AccountWritten(said) => {
+                Reply::AccountWritten { from, said } => {
                     if let Some(page) = &mut self.settings {
                         page.message = Some(said);
                         page.failed = false;
-                        page.consenting = None;
-                        page.consent_url = None;
-                        // Les formulaires se referment sur un succès, et **seulement** sur un
-                        // succès : sur un refus, ce qui a été tapé doit rester à l'écran pour
-                        // être corrigé. C'est la règle du brouillon qu'un envoi refusé ne ferme
-                        // pas.
-                        page.declaring = None;
-                        page.submitting = None;
+                        page.written(from);
                     }
                     // L'écriture a changé les comptes : les relire tout de suite, ici et pour
                     // le reste de l'interface — la fenêtre de rédaction lit `can_send`.
@@ -1627,7 +1620,7 @@ impl Shell {
                         self.background_unsupported = true;
                         continue;
                     }
-                    if (what == "compte" || what == "comptes")
+                    if (what == "compte" || what == "comptes" || what == crate::worker::CONSENT)
                         && let Some(page) = &mut self.settings
                     {
                         // Dans la page, et en couleur d'alerte : un refus affiché seulement
@@ -1636,8 +1629,11 @@ impl Shell {
                         page.failed = true;
                         // L'attente du navigateur s'arrête aussi : un consentement refusé ou
                         // expiré laisserait sinon un écran « en cours » pour toujours, et
-                        // aucun bouton pour recommencer.
-                        page.consent_url = None;
+                        // aucun bouton pour recommencer. Le refus d'un autre geste, lui, n'y
+                        // touche pas : l'adresse est peut-être le seul moyen de finir.
+                        if what == crate::worker::CONSENT {
+                            page.consent_url = None;
+                        }
                     }
                     if what == "filtres"
                         && let Some(page) = &mut self.filters
@@ -8095,5 +8091,51 @@ mod accounts_tests {
             "{said}"
         );
         assert!(!said.contains("Paramètres"), "{said}");
+    }
+
+    /// La liste reste offerte pendant l'attente du navigateur : ce qu'on y tape ne se perd pas.
+    #[test]
+    fn an_answer_closes_only_the_form_it_answers() {
+        use crate::settings::{AccountForm, Page, SubmissionForm};
+        use crate::worker::{AccountWork, CONSENT};
+        let mut it = Played::new();
+        let typing = || Page {
+            declaring: Some(AccountForm::new()),
+            submitting: Some(SubmissionForm::default()),
+            consent_url: Some("https://exemple.fr".to_owned()),
+            ..Page::default()
+        };
+        // Ce qui reste ouvert : le compte, l'envoi, l'attente du navigateur.
+        for (from, left) in [
+            (AccountWork::Consent, (true, true, false)),
+            (AccountWork::Declare, (false, true, true)),
+            (AccountWork::Submission, (true, false, true)),
+            (AccountWork::Forget, (true, true, true)),
+        ] {
+            it.shell.settings = Some(typing());
+            it.say(Reply::AccountWritten {
+                from,
+                said: "fait".to_owned(),
+            });
+            let page = it.shell.settings.as_ref().unwrap();
+            let open = (
+                page.declaring.is_some(),
+                page.submitting.is_some(),
+                page.consent_url.is_some(),
+            );
+            assert_eq!(open, left, "{from:?}");
+            assert_eq!(page.message.as_deref(), Some("fait"));
+        }
+        for (what, waits) in [("compte", true), ("comptes", true), (CONSENT, false)] {
+            it.shell.settings = Some(typing());
+            it.say(Reply::Failed {
+                what,
+                message: "refusé".to_owned(),
+                transport: false,
+            });
+            let page = it.shell.settings.as_ref().unwrap();
+            assert_eq!(page.consent_url.is_some(), waits, "{what}");
+            assert!(page.failed && page.declaring.is_some(), "{what}");
+        }
     }
 }
