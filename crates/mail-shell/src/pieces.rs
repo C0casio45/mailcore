@@ -947,6 +947,9 @@ const WINDOWS_1252: [char; 32] = [
 /// Combien d'images embarquées sont lues pour un message.
 pub const MAX_INLINE: usize = 40;
 
+/// Combien de références distinctes sont examinées : la plupart des corps en ont moins de dix.
+const MAX_REFERENCES: usize = 1_000;
+
 /// Combien d'octets elles font au plus, ensemble.
 pub const MAX_INLINE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -968,12 +971,20 @@ pub struct InlineWanted {
 pub fn inline_wanted(html: &str, attachments: &[mailapi::dto::Attachment]) -> Vec<InlineWanted> {
     const START: &str = "src=\"cid:";
     let mut wanted: Vec<InlineWanted> = Vec::new();
-    if attachments.iter().all(|it| it.content_id.is_none()) {
+    // Une table, et la première des homonymes : un corps peut citer mille fois ce qu'il n'a pas, à
+    // côté de mille pièces.
+    let mut ranks = std::collections::HashMap::new();
+    for (part, it) in attachments.iter().enumerate() {
+        if let Some(cid) = it.content_id.as_deref() {
+            ranks.entry(cid).or_insert(part);
+        }
+    }
+    if ranks.is_empty() {
         return wanted;
     }
     let mut seen = std::collections::HashSet::new();
     for (at, _) in html.match_indices(START) {
-        if wanted.len() >= MAX_INLINE {
+        if wanted.len() >= MAX_INLINE || seen.len() >= MAX_REFERENCES {
             break;
         }
         let rest = &html[at + START.len()..];
@@ -983,15 +994,17 @@ pub fn inline_wanted(html: &str, attachments: &[mailapi::dto::Attachment]) -> Ve
         if !seen.insert(written.clone()) {
             continue;
         }
-        let decoded = percent_decoded(&written);
-        let found = attachments.iter().enumerate().find_map(|(part, it)| {
-            let cid = it.content_id.as_ref()?;
-            (*cid == written || Some(cid) == decoded.as_ref()).then(|| (part, cid.clone()))
+        let found = ranks.get_key_value(written.as_str()).or_else(|| {
+            let decoded = percent_decoded(&written)?;
+            ranks.get_key_value(decoded.as_str())
         });
-        if let Some((part, cid)) = found
-            && !wanted.iter().any(|it| it.part == part)
+        if let Some((cid, part)) = found
+            && !wanted.iter().any(|it| it.part == *part)
         {
-            wanted.push(InlineWanted { part, cid });
+            wanted.push(InlineWanted {
+                part: *part,
+                cid: (*cid).to_owned(),
+            });
         }
     }
     wanted
@@ -1452,5 +1465,15 @@ mod tests {
             .map(|it| format!(r#"<img src="cid:i{it}">"#))
             .collect();
         assert_eq!(inline_wanted(&html, &listed).len(), MAX_INLINE);
+        // Ni en faire examiner sans fin : la bonne, derrière trop de fausses, n'est plus cherchée.
+        let behind = |others: usize| {
+            let html: String = (0..others)
+                .map(|it| format!(r#"<img src="cid:faux{it}">"#))
+                .chain([r#"<img src="cid:i0">"#.to_owned()])
+                .collect();
+            inline_wanted(&html, &listed).len()
+        };
+        assert_eq!(behind(MAX_REFERENCES - 1), 1);
+        assert_eq!(behind(MAX_REFERENCES), 0);
     }
 }

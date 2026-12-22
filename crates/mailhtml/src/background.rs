@@ -80,7 +80,10 @@ fn declarations(style: &str) -> Option<Vec<&str>> {
             '(' if in_url => return None,
             '(' => {
                 depth += 1;
-                in_url = style[..at].to_ascii_lowercase().ends_with("url");
+                // Trois octets, jamais tout ce qui précède : un attribut fait de parenthèses
+                // coûterait sinon le carré de sa longueur.
+                let before = &style.as_bytes()[at.saturating_sub(3)..at];
+                in_url = before.eq_ignore_ascii_case(b"url");
             }
             ')' => {
                 depth = depth.checked_sub(1)?;
@@ -525,5 +528,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_attribute_made_of_parentheses_stays_linear() {
+        // Huit fois plus long : huit fois plus cher si c'est linéaire, soixante-quatre sinon.
+        let cost = |pairs: usize| {
+            let style = format!("background:red;x:{}", "()".repeat(pairs));
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    assert_ne!(as_colour(&style), style);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (cost(4_000), cost(32_000));
+        assert!(
+            large < small * 24 + std::time::Duration::from_millis(5),
+            "temps non linéaire : {small:?} puis {large:?}"
+        );
     }
 }
