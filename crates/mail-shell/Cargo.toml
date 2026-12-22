@@ -26,6 +26,8 @@ mailauth.workspace = true
 mailapi            = { workspace = true, features = ["token-store"] }
 mailcore.workspace = true
 mailhtml.workspace = true
+# Le rendu fidèle d'un mail et les images jointes, dans un enfant : `mailview::Viewer`.
+mailview.workspace = true
 # La règle de fil d'une réponse — `In-Reply-To` et `References` — vit là-bas, en un seul
 # exemplaire : voir `compose::reply_threading`.
 mailsmtp.workspace = true

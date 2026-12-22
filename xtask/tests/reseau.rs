@@ -55,6 +55,9 @@ const SHIPPED: &[&str] = &[
     // qui ne doit rien pouvoir ouvrir.
     "mailpdf",
     "mailbound",
+    // Le rendu des mails HTML et le décodage des images jointes, depuis le 2026-12-22 : un moteur de
+    // mise en page entier sur du contenu hostile, donc le premier à ne rien pouvoir demander.
+    "mailview",
 ];
 
 /// Les seuls fichiers livrés autorisés à ouvrir une connexion sortante.

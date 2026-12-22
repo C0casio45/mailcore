@@ -95,28 +95,19 @@ mod linux {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
 
-    /// Un objet de travail, dont la poignée se ferme une fois.
+    /// Un objet de travail, dont la poignée se ferme une fois — par `OwnedHandle`, qui se confie
+    /// aussi à un autre fil : l'enfant de rendu est gardé chaud entre deux demandes, et n'est pas
+    /// forcément congédié par le fil qui l'a lancé.
     #[derive(Debug)]
-    pub(super) struct Job(HANDLE);
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` est la poignée rendue par `CreateJobObjectW`, possédée par ce seul
-            // `Job`, jamais copiée, et fermée ici une seule fois.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
+    pub(super) struct Job(OwnedHandle);
 
     pub(super) fn bound(child: &std::process::Child, bytes: usize) -> std::io::Result<Job> {
         // SAFETY: des attributs de sécurité nuls et un nom nul sont documentés comme valides —
@@ -125,7 +116,9 @@ mod windows {
         if handle.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        let job = Job(handle);
+        // SAFETY: `handle` vient d'être rendue non nulle par `CreateJobObjectW`, n'est copiée nulle
+        // part ailleurs, et se ferme par `CloseHandle` — ce que fait `OwnedHandle`, une fois.
+        let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags =
@@ -138,7 +131,7 @@ mod windows {
         // pas au-delà de l'appel.
         let set = unsafe {
             SetInformationJobObject(
-                job.0,
+                job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 size,
@@ -149,7 +142,8 @@ mod windows {
         }
         // SAFETY: la poignée de l'enfant est celle que `std::process::Child` possède, valide tant
         // que `child` vit — il est emprunté pendant l'appel ; Windows n'en prend pas la propriété.
-        let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), child.as_raw_handle()) };
         if assigned == 0 {
             return Err(std::io::Error::last_os_error());
         }
