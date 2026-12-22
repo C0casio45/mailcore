@@ -205,7 +205,9 @@ pub fn watchdog() -> std::io::Result<()> {
                  3 réponse, 4 mise en page, 5 image)",
                 DEADLINE.as_secs()
             );
-            std::process::exit(2);
+            // `abort` et non `exit` : sous Windows, `exit` démonte les bibliothèques et peut rester
+            // bloqué sur un fil principal coincé — le cas même que ce fil couvre.
+            std::process::abort();
         })
         .map(drop)
 }
