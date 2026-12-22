@@ -963,10 +963,10 @@ fn a_long_reply_fits_in_one_request() {
     assert!(saved["result"]["id"].is_i64(), "{}", saved["error"]);
 }
 
-/// Un corps qui fait relire du JSON dans du JSON, cent fois, ne tue pas le démon.
+/// Un corps qui fait relire du JSON dans du JSON, cent fois, ne tue pas le démon, par aucune des deux
+/// surfaces : `/mcp` est lu par `rmcp`, pas par nous.
 #[test]
 fn json_nested_through_raw_values_does_not_kill_the_daemon() {
-    let (_dir, address, token, mut daemon) = daemon();
     let mut nested = String::from("1");
     for _ in 0..200 {
         let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
@@ -977,19 +977,28 @@ fn json_nested_through_raw_values_does_not_kill_the_daemon() {
             break;
         }
     }
-    let body = rpc("server.hello", &nested);
-    let mut stream = TcpStream::connect(address).unwrap();
-    write!(
-        stream,
-        "POST /api HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
-         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let _ = stream.read_to_end(&mut Vec::new());
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(daemon.0.try_wait().unwrap(), None, "le démon est mort");
-
-    let after = post(address, "/api", Some(&token), &rpc("server.hello", "{}"));
-    assert_eq!(after.status, 200);
+    // Un démon par surface, et le verdict à la fin : la première qui meurt ne cache pas l'autre.
+    let mut dead = Vec::new();
+    for (path, method) in [("/api", "server.hello"), ("/mcp", "tools/call")] {
+        let (_dir, address, token, mut daemon) = daemon();
+        let body = rpc(method, &nested);
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             Connection: close\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let _ = stream.read_to_end(&mut Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if daemon.0.try_wait().unwrap().is_some() {
+            dead.push(path);
+            continue;
+        }
+        let after = post(address, "/api", Some(&token), &rpc("server.hello", "{}"));
+        assert_eq!(after.status, 200);
+    }
+    assert!(dead.is_empty(), "le démon est mort par {dead:?}");
 }
