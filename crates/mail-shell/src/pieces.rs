@@ -173,6 +173,12 @@ const fn is_bidi(c: char) -> bool {
     )
 }
 
+/// Vrai si le nom reçu portait des caractères invisibles : [`safe_file_name`] les retire, et il faut
+/// le dire, parce qu'un nom honnête n'en a pas.
+pub fn hides_characters(name: Option<&str>) -> bool {
+    name.is_some_and(|it| it.chars().any(is_invisible))
+}
+
 /// Un caractère qui ne se voit pas, sens d'écriture compris.
 const fn is_invisible(c: char) -> bool {
     is_bidi(c)

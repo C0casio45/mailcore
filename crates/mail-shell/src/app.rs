@@ -220,6 +220,8 @@ pub struct Shell {
     parts: crate::parts::Parts,
     /// Le message dont les images embarquées ont été demandées, pour y renoncer en le quittant.
     inline_of: Option<i64>,
+    /// Le message ouvert a une mise en page à montrer. Jugé une fois, à l'ouverture.
+    has_layout: bool,
     /// Certaines n'ont pas pu être lues.
     inline_missing: bool,
     /// L'enfant a été lancé d'avance.
@@ -572,6 +574,7 @@ impl Shell {
             studio: crate::studio::Studio::new(),
             parts: crate::parts::Parts::default(),
             inline_of: None,
+            has_layout: false,
             inline_missing: false,
             studio_warmed: false,
             following: None,
@@ -1640,13 +1643,16 @@ impl Shell {
         if self.view == View::Messages && self.narrow && self.reader_front {
             let frame = egui::Frame::central_panel(root.style()).inner_margin(READER_MARGIN);
             egui::CentralPanel::default().frame(frame).show(root, |ui| {
-                if ui
-                    .add(egui::Button::new("← Liste").shortcut_text(key_hint("Échap")))
-                    .clicked()
-                {
-                    self.reader_front = false;
+                // L'aperçu d'une pièce a son propre retour, et Échap le prend d'abord.
+                if !self.parts.is_previewing() {
+                    if ui
+                        .add(egui::Button::new("← Liste").shortcut_text(key_hint("Échap")))
+                        .clicked()
+                    {
+                        self.reader_front = false;
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
                 self.reader_pane(ui);
             });
             return;
@@ -3687,12 +3693,17 @@ impl Shell {
                 .show(ui, |ui| {
                     header(ui, message);
                     ui.add_space(8.0);
+                    let mut below = false;
                     let view_actions =
                         |shell: &mut Self, ui: &mut egui::Ui, reply: &mut Option<Answer>| {
-                            if source_button(ui).clicked() {
+                            ui.spacing_mut().item_spacing.x = VIEW_GAP;
+                            let source = ui
+                                .button(SOURCE_SIGN)
+                                .on_hover_text("Source : les octets du message, tels qu'ils sont");
+                            if source.clicked() {
                                 *reply = Some(Answer::Source);
                             }
-                            shell.layout_switch(ui, message);
+                            shell.layout_switch(ui);
                         };
                     // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
                     // barre du haut : elles portent sur **ce** message, et une action
@@ -3767,16 +3778,22 @@ impl Shell {
                         }
                         // Comment on regarde le message : au bout de la ligne, ou sur la suivante
                         // quand il ne reste pas la place, au lieu de se dessiner par-dessus.
-                        if ui.available_size_before_wrap().x < VIEW_ACTIONS {
-                            ui.end_row();
-                            view_actions(self, ui, &mut reply);
-                        } else {
+                        below = ui.available_size_before_wrap().x < self.view_actions_width(ui);
+                        if !below {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| view_actions(self, ui, &mut reply),
                             );
                         }
                     });
+                    if below {
+                        ui.horizontal(|ui| {
+                            if frozen {
+                                ui.disable();
+                            }
+                            view_actions(self, ui, &mut reply);
+                        });
+                    }
                     ui.separator();
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
@@ -6521,8 +6538,10 @@ const BODY_TEXT: f32 = 14.0;
 const READER_MARGIN: i8 = 12;
 const SUBJECT_TEXT: f32 = 17.0;
 const SECONDARY_TEXT: f32 = 12.0;
-/// La place de « Mise en page », « Texte » et « Source ».
-const VIEW_ACTIONS: f32 = 220.0;
+/// « Source », en court : la bascule est à côté, et tout doit tenir sur une ligne.
+const SOURCE_SIGN: &str = "{ }";
+/// Entre elle et la bascule.
+const VIEW_GAP: f32 = 4.0;
 const RECIPIENTS_SHOWN: usize = 3;
 const RECIPIENTS_HEIGHT: f32 = 120.0;
 const ADDRESS_MAX: usize = 120;

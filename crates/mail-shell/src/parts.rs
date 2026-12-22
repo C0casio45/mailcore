@@ -131,6 +131,8 @@ struct Item {
     /// Le nom reçu. **Jamais affiché** : voir [`pieces::safe_file_name`].
     raw: Option<String>,
     name: String,
+    /// Le nom reçu portait des caractères invisibles.
+    disguised: bool,
     size: u64,
     guess: Guess,
     /// Le danger que le nom seul annonce.
@@ -164,6 +166,7 @@ impl Item {
         };
         Self {
             raw: attachment.name.clone(),
+            disguised: pieces::hides_characters(attachment.name.as_deref()),
             name,
             size: attachment.size,
             guess,
@@ -872,11 +875,14 @@ impl Parts {
                 });
             });
         });
+        if item.disguised {
+            caution(ui, DISGUISED);
+        }
         if let Some(danger) = item.danger() {
             if item.asking {
                 confirmation(ui, part, danger, gesture);
             } else {
-                caution(ui, danger);
+                caution(ui, danger.reason());
             }
         }
     }
@@ -914,7 +920,7 @@ impl Parts {
             if item.asking {
                 confirmation(ui, part, danger, &mut gesture);
             } else {
-                caution(ui, danger);
+                caution(ui, danger.reason());
             }
             ui.add_space(4.0);
         }
@@ -1065,8 +1071,11 @@ fn elided(name: &str, fits: impl Fn(&str) -> bool) -> String {
     cut(low)
 }
 
-fn caution(ui: &mut egui::Ui, danger: Danger) {
-    let text = egui::RichText::new(format!("⚠ {}", danger.reason()))
+const DISGUISED: &str = "Le nom reçu contenait des caractères invisibles, qui le faisaient lire \
+                         autrement. Ils sont retirés.";
+
+fn caution(ui: &mut egui::Ui, reason: &str) {
+    let text = egui::RichText::new(format!("⚠ {reason}"))
         .color(theme::warn(ui.ctx()))
         .size(12.0);
     ui.add(egui::Label::new(text).wrap());
@@ -1074,9 +1083,9 @@ fn caution(ui: &mut egui::Ui, danger: Danger) {
 
 /// La question, à la place de l'avertissement. Rien n'y répond qu'un clic.
 fn confirmation(ui: &mut egui::Ui, part: usize, danger: Danger, gesture: &mut Option<Gesture>) {
-    ui.horizontal_wrapped(|ui| {
-        let text = format!("⚠ {}. L'enregistrer ?", danger.reason());
-        ui.colored_label(theme::warn(ui.ctx()), text);
+    let text = format!("⚠ {}. L'enregistrer ?", danger.reason());
+    ui.colored_label(theme::warn(ui.ctx()), text);
+    ui.horizontal(|ui| {
         if ui.button("Annuler").clicked() {
             *gesture = Some(Gesture::Refuse(part));
         }
@@ -1286,12 +1295,10 @@ fn show_image(
 /// Le texte d'une pièce : sélectionnable, jamais modifiable, jamais interprété.
 fn show_text(ui: &mut egui::Ui, text: &TextPreview) {
     ui.horizontal_wrapped(|ui| {
-        let lines = if text.lines > 1 { "lignes" } else { "ligne" };
-        ui.weak(format!(
-            "{} · {} {lines}",
-            text.encoding.label(),
-            text.lines
-        ));
+        // La fin de ligne qui termine un fichier n'en commence pas une autre.
+        let count = text.lines - usize::from(text.lines > 1 && text.text.ends_with('\n'));
+        let lines = if count > 1 { "lignes" } else { "ligne" };
+        ui.weak(format!("{} · {} {lines}", text.encoding.label(), count));
         if let Some(note) = text.note() {
             ui.colored_label(theme::warn(ui.ctx()), note);
         }
@@ -1659,6 +1666,18 @@ mod tests {
             parts.take_asks().as_slice(),
             [Ask::Say(Tone::Done, text)] if text.contains("notes (2).txt")
         ));
+    }
+
+    #[test]
+    fn a_name_that_hid_characters_is_reported_and_an_honest_one_is_not() {
+        let parts = opened(&[
+            ("facture\u{202e}fdp.exe", "application/pdf", 10),
+            ("facture\u{200b}.pdf", "application/pdf", 10),
+            ("été 田中.pdf", "application/pdf", 10),
+        ]);
+        let told: Vec<bool> = parts.items.iter().map(|it| it.disguised).collect();
+        assert_eq!(told, [true, true, false]);
+        assert_eq!(parts.items[0].name, "facturefdp.exe");
     }
 
     #[test]

@@ -2433,7 +2433,8 @@ mod tests {
         }
     }
 
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+    /// Ne borne qu'un blocage : sur une machine qui compile ailleurs, vingt secondes ne suffisaient pas.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// Le même scénario sur une origine : lire, enregistrer deux fois, demander l'absent.
     fn a_part_comes_back(origin: Origin, id: i64) {

@@ -43,7 +43,8 @@ const PART_TYPE: &str = "image/x-mailview-part";
 
 /// Le fond est blanc — un mail est écrit pour du blanc —, et une image absente garde sa place et se
 /// voit, sans rien demander à personne.
-const HOUSE_CSS: &str = "html { background-color: #fff; }
+const HOUSE_CSS: &str =
+    "html { background-color: #fff; font-family: 'Segoe UI', system-ui, sans-serif; }
 img:not([src]) { background-color: #eceef1; }";
 
 /// Que faire de la `height` d'une cellule de tableau, que le moteur prend pour une hauteur exacte

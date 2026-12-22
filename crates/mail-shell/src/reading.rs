@@ -96,6 +96,7 @@ impl Shell {
     pub(super) fn reading_opened(&mut self, opened: &Opened) {
         let id = opened.message.row.id;
         self.reading_closed();
+        self.has_layout = has_layout(&opened.message);
         let embedded: Vec<usize> = opened.inline.iter().map(|it| it.part).collect();
         self.parts.reset(id, &opened.message.attachments, &embedded);
         if !opened.inline.is_empty() && self.bench == Bench::None {
@@ -114,6 +115,7 @@ impl Shell {
             self.worker.ask(Request::CancelPart { id, part: None });
         }
         self.inline_missing = false;
+        self.has_layout = false;
         self.studio.forget();
         self.page.reset(false);
         self.parts.reset(0, &[], &[]);
@@ -123,7 +125,7 @@ impl Shell {
     /// Un banc mesure le texte, qui est ce que l'utilisateur attend. Et un message qu'on quitte n'a
     /// plus besoin d'être mis en page.
     fn wants_page(&self, id: i64) -> bool {
-        self.bench == Bench::None && self.selected == Some(id)
+        self.bench == Bench::None && self.selected == Some(id) && self.has_layout
     }
 
     /// Demande la mise en page du message ouvert si ce volet en veut une nouvelle.
@@ -160,15 +162,30 @@ impl Shell {
 
     /// Vrai si le lecteur n'attend plus rien : le mode capture prend alors son image.
     pub(super) fn reading_settled(&self) -> bool {
-        let laid_out = self.page.mode == Mode::Text
-            || !self.message.as_deref().is_some_and(has_layout)
-            || self.page.settled();
+        let laid_out = self.page.mode == Mode::Text || !self.has_layout || self.page.settled();
         laid_out && self.inline_of.is_none() && self.parts.settled()
     }
 
+    /// La place que prennent la bascule et « Source », mesurée : deux polices n'ont pas la même.
+    pub(super) fn view_actions_width(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let button = |label: &str| {
+            let text =
+                ui.painter()
+                    .layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::BLACK);
+            (text.size().x + ui.spacing().button_padding.x * 2.0).ceil()
+        };
+        let source = button(super::SOURCE_SIGN);
+        if !self.has_layout {
+            return source;
+        }
+        let switch: f32 = crate::page::CHOICES.iter().map(|it| button(it.1)).sum();
+        source + super::VIEW_GAP + switch
+    }
+
     /// La bascule, quand le message a du HTML.
-    pub(super) fn layout_switch(&mut self, ui: &mut egui::Ui, message: &dto::Message) {
-        if has_layout(message) {
+    pub(super) fn layout_switch(&mut self, ui: &mut egui::Ui) {
+        if self.has_layout {
             crate::page::switch(ui, &mut self.page.mode, LAYOUT_KEY.name());
         }
     }
@@ -246,7 +263,7 @@ impl Shell {
         if pressed(PREVIEW_KEY) {
             self.parts.open_first();
         }
-        if pressed(LAYOUT_KEY) && self.message.as_deref().is_some_and(has_layout) {
+        if pressed(LAYOUT_KEY) && self.has_layout {
             self.page.mode = match self.page.mode {
                 Mode::Layout => Mode::Text,
                 Mode::Text => Mode::Layout,
@@ -257,11 +274,19 @@ impl Shell {
 }
 
 /// Vrai si le message a une mise en page à montrer.
+///
+/// Un message en texte seul arrive aussi en HTML, composé par `mailhtml::plain` : des paragraphes et
+/// des citations, sans un attribut. Le lecteur les dessine mieux lui-même, sélectionnables et dans le
+/// thème, et la bascule n'y changerait rien.
 fn has_layout(message: &dto::Message) -> bool {
-    message
-        .html
-        .as_ref()
-        .is_some_and(|it| !it.html.trim().is_empty())
+    const PLAIN: &[&str] = &["p", "br", "div", "blockquote", "b", "strong", "i", "em"];
+    // L'assainisseur échappe tout `<` du texte : ceux qui restent ouvrent une balise.
+    message.html.as_ref().is_some_and(|it| {
+        it.html.split('<').skip(1).any(|tag| {
+            let name = tag.split('>').next().unwrap_or(tag);
+            !PLAIN.contains(&name.trim_matches(['/', ' ']))
+        })
+    })
 }
 
 /// Ce que le message affiche à la place de cette adresse, une entrée par lien.
@@ -398,6 +423,7 @@ mod tests {
         let mut shell = super::super::tests::reading();
         let link = "<p><a href=\"https://a.example/\">ici</a></p>";
         show(&mut shell, arrived(1, link, "un.txt"));
+        assert!(shell.has_layout);
         shell.act(super::super::capture::Act::Link);
         shell.act(super::super::capture::Act::Preview(0));
         shell.page.mode = Mode::Text;
@@ -412,7 +438,7 @@ mod tests {
     #[test]
     fn a_bench_never_asks_for_a_page_and_the_child_waits_for_the_first_rows() {
         let mut shell = super::super::tests::reading();
-        show(&mut shell, arrived(1, "<p>un</p>", "un.txt"));
+        show(&mut shell, arrived(1, "<h1>un</h1>", "un.txt"));
         assert!(shell.wants_page(1));
         assert!(!shell.wants_page(2), "un message qu'on ne regarde pas");
         shell.bench = Bench::Open;
@@ -430,7 +456,7 @@ mod tests {
         use super::super::tests::press;
         use egui::Key;
         let mut shell = super::super::tests::reading();
-        show(&mut shell, arrived(1, "<p>un</p>", "un.txt"));
+        show(&mut shell, arrived(1, "<h1>un</h1>", "un.txt"));
         press(&mut shell, Key::M);
         assert_eq!(shell.page.mode, Mode::Text);
         press(&mut shell, Key::M);
@@ -448,6 +474,23 @@ mod tests {
         press(&mut shell, Key::V);
         press(&mut shell, Key::M);
         assert!(!shell.parts.is_previewing() && shell.page.mode == Mode::Layout);
+    }
+
+    #[test]
+    fn plain_text_is_drawn_by_the_reader_and_anything_more_is_laid_out() {
+        let laid = |html: &str| has_layout(&arrived(1, html, "x").message);
+        let plain = mailhtml::plain::to_html("a < b & <h1>\n\n> cité\nfin");
+        let cleaned = mailhtml::clean(&plain, mailhtml::Policy::default()).html;
+        assert!(!laid(&cleaned), "{cleaned}");
+        assert!(!laid(""));
+        assert!(!laid("<div>un <b>mot</b><br></div>"));
+        for more in [
+            "<table></table>",
+            "<p style=\"color:red\">x</p>",
+            "<p>x</p><img>",
+        ] {
+            assert!(laid(more), "{more}");
+        }
     }
 
     #[test]

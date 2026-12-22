@@ -333,11 +333,14 @@ fn link_at(links: &[Link], x: f32, y: f32) -> Option<&Link> {
     })
 }
 
+/// Les deux choix de la bascule.
+pub const CHOICES: [(Mode, &str); 2] = [(Mode::Layout, "Mise en page"), (Mode::Text, "Texte")];
+
 /// La bascule « Mise en page | Texte », avec sa touche.
 pub fn switch(ui: &mut egui::Ui, mode: &mut Mode, key: &str) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut choices = [(Mode::Layout, "Mise en page"), (Mode::Text, "Texte")];
+        let mut choices = CHOICES;
         // Posée par la droite, la première dessinée est la dernière lue.
         if ui.layout().prefer_right_to_left() {
             choices.reverse();

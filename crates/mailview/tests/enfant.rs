@@ -272,13 +272,9 @@ fn a_hundred_thousand_divs_do_not_hang() {
         result.as_ref().err(),
         started.elapsed()
     );
-    assert!(
-        matches!(
-            result,
-            Err(Failure::TooComplex | Failure::Died | Failure::Timeout)
-        ),
-        "{result:?}"
-    );
+    // `mailhtml::bounds` le refuse avant le moteur : il s'affiche en texte, avec sa phrase. Le refus
+    // du moteur lui-même a son test, sur du HTML qui n'est pas passé par l'assainisseur.
+    assert!(result.is_ok(), "{result:?}");
     // Le contrôle inverse : l'imbrication d'un long fil de citations s'affiche.
     let quoted = format!("{}fin", "<blockquote><div>".repeat(150));
     assert!(survives(quoted).is_ok());
