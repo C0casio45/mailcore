@@ -911,7 +911,7 @@ impl Parts {
         }
         if let Some(danger) = item.danger() {
             if item.asking {
-                confirmation(ui, part, danger, gesture);
+                confirmation(ui, (self.id, part, "liste"), danger, gesture);
             } else {
                 caution(ui, danger.reason());
             }
@@ -950,7 +950,7 @@ impl Parts {
             && let Some(danger) = item.danger()
         {
             if item.asking {
-                confirmation(ui, part, danger, &mut gesture);
+                confirmation(ui, (self.id, part, "aperçu"), danger, &mut gesture);
             } else {
                 caution(ui, danger.reason());
             }
@@ -1114,14 +1114,20 @@ fn caution(ui: &mut egui::Ui, reason: &str) {
 }
 
 /// La question, à la place de l'avertissement. Rien n'y répond qu'un clic.
-fn confirmation(ui: &mut egui::Ui, part: usize, danger: Danger, gesture: &mut Option<Gesture>) {
+fn confirmation(
+    ui: &mut egui::Ui,
+    key: (i64, usize, &str),
+    danger: Danger,
+    gesture: &mut Option<Gesture>,
+) {
+    let part = key.1;
     let text = format!("⚠ {}. L'enregistrer ?", danger.reason());
     ui.colored_label(theme::warn(ui.ctx()), text);
     ui.horizontal(|ui| {
         if ui.button("Annuler").clicked() {
             *gesture = Some(Gesture::Refuse(part));
         }
-        if ui.button("Enregistrer quand même").clicked() {
+        if crate::settle::button(ui, key, "Enregistrer quand même") {
             *gesture = Some(Gesture::Confirm(part));
         }
     });
@@ -1556,6 +1562,27 @@ mod tests {
         parts.arrived(1, 0, read("notes.txt", b"bonjour"));
         assert_eq!(saves(&parts.take_asks()), 1);
         assert!(!parts.items[0].asking);
+    }
+
+    /// Un double-clic sur « Enregistrer… » ne répond pas à la question qu'il fait poser.
+    #[test]
+    fn a_double_click_does_not_confirm_a_dangerous_piece() {
+        use crate::settle::tests::{Screen, click, place};
+        let mut parts = opened(&[("maj.exe", "application/octet-stream", 100)]);
+        parts.save(0);
+        let mut screen = Screen::new();
+        let mut step = |after, events| {
+            let texts = screen.frame(after, events, |ui| parts.panel(ui));
+            (saves(&parts.take_asks()), texts)
+        };
+        step(0.0, Vec::new());
+        let at = place(&step(0.016, Vec::new()).1, "Enregistrer quand même");
+        assert_eq!(step(0.048, click(at)).0, 0);
+        assert_eq!(step(0.2, click(at)).0, 0);
+        // Le contrôle : le même clic, une fois la question lue.
+        step(0.4, Vec::new());
+        step(0.016, Vec::new());
+        assert_eq!(step(0.016, click(at)).0, 1);
     }
 
     #[test]

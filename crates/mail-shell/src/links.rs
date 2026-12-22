@@ -257,7 +257,7 @@ impl Asking {
                 cancel.request_focus();
                 self.focused = true;
             }
-            let open = ui.button("Ouvrir").clicked();
+            let open = crate::settle::button(ui, ("lien", &self.target.url), "Ouvrir");
             if ui.button("Copier l'adresse").clicked() {
                 ui.ctx().copy_text(self.target.url.clone());
             }
@@ -384,14 +384,40 @@ mod tests {
 
     /// Une image de la confirmation, avec ces événements.
     fn frame(ctx: &egui::Context, asking: &mut Asking, events: Vec<egui::Event>) -> Answer {
+        let time = ctx.input(|input| input.time) + 0.016;
+        at(ctx, asking, time, events)
+    }
+
+    fn at(ctx: &egui::Context, asking: &mut Asking, time: f64, events: Vec<egui::Event>) -> Answer {
         let mut answer = Answer::Waiting;
         let input = egui::RawInput {
+            time: Some(time),
             events,
             ..Default::default()
         };
         ctx.run_ui(input, |ui| answer = asking.show(ui.ctx()))
             .drop_without_applying_deltas();
         answer
+    }
+
+    /// Le défaut du 2026-12-22 : la question apparaît sous le second clic d'un double-clic.
+    #[test]
+    fn a_double_click_on_a_link_does_not_open_it() {
+        use crate::settle::tests::{Screen, click, place};
+        let mut screen = Screen::new();
+        let mut asking = Asking::new(judged("https://autre.example/", ""));
+        let mut answer = Answer::Waiting;
+        let mut step = |after, events| {
+            let texts = screen.frame(after, events, |ui| answer = asking.show(ui.ctx()));
+            (answer.clone(), texts)
+        };
+        step(0.0, Vec::new());
+        let at = place(&step(0.016, Vec::new()).1, "Ouvrir");
+        assert_eq!(step(0.048, click(at)).0, Answer::Waiting);
+        assert_eq!(step(0.2, click(at)).0, Answer::Waiting);
+        // Le contrôle : le même clic, une fois la question lue.
+        step(0.4, Vec::new());
+        assert!(matches!(step(0.016, click(at)).0, Answer::Open(_)));
     }
 
     fn press(key: egui::Key) -> Vec<egui::Event> {
@@ -423,8 +449,9 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
         let mut asking = Asking::new(judged("https://autre.example/", ""));
-        for _ in 0..3 {
-            frame(&ctx, &mut asking, Vec::new());
+        // Le temps de lire, puis une image de plus pour que le bouton s'active.
+        for time in [0.0, 0.1, 0.2, 0.8, 0.9] {
+            at(&ctx, &mut asking, time, Vec::new());
         }
         assert_eq!(
             frame(&ctx, &mut asking, press(egui::Key::Tab)),

@@ -36,6 +36,8 @@ mod parts;
 mod pieces;
 #[path = "../src/settings.rs"]
 mod settings;
+#[path = "../src/settle.rs"]
+mod settle;
 #[path = "../src/signature.rs"]
 mod signature;
 #[path = "../src/studio.rs"]

@@ -65,6 +65,7 @@ mod page;
 mod parts;
 mod pieces;
 mod settings;
+mod settle;
 mod signature;
 mod studio;
 mod theme;
