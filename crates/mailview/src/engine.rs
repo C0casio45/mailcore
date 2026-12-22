@@ -152,6 +152,8 @@ impl Engine {
         color_fonts(&mut doc);
         mend_tables(&mut doc);
         separate_borders(&mut doc);
+        free_spanned_columns(&mut doc);
+        settle_boxes(&mut doc);
         relax_cell_heights(&mut doc, self.cells);
         doc.resolve(0.0);
 
@@ -703,10 +705,9 @@ fn separate_borders(doc: &mut BaseDocument) {
     }
 }
 
-/// Vrai si toutes les cellules de ce tableau, sans entrer dans ceux qu'il contient, portent la même
-/// bordure sur leurs quatre côtés, ou aucune.
-fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
-    let mut first: Option<String> = None;
+/// Les cellules d'un tableau, sans entrer dans ceux qu'il contient.
+fn cells_of(doc: &BaseDocument, table: NodeId) -> Vec<NodeId> {
+    let mut found = Vec::new();
     let mut stack: Vec<NodeId> = doc
         .get_node(table)
         .map(|node| node.children.iter().copied().collect())
@@ -715,15 +716,92 @@ fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
         let Some(node) = doc.get_node(id) else {
             continue;
         };
-        let Some(element) = node.element_data() else {
+        match node.element_data().map(|element| &*element.name.local) {
+            Some("td" | "th") => found.push(id),
+            Some("table") | None => {}
+            Some(_) => stack.extend(node.children.iter()),
+        }
+    }
+    found
+}
+
+/// Retire la largeur des cellules qui couvrent plusieurs colonnes, quand d'autres disent celle des
+/// colonnes : le moteur la donne tout entière à la première, et pousse les autres hors de l'image.
+fn free_spanned_columns(doc: &mut BaseDocument) {
+    let mut freed = Vec::new();
+    for table in elements(doc, |name| name == "table") {
+        let (mut spanning, mut informed) = (Vec::new(), false);
+        for id in cells_of(doc, table) {
+            let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
+                continue;
+            };
+            let style = element.attr(local_name!("style")).unwrap_or_default();
+            let sized = element.attr(local_name!("width")).is_some()
+                || declaration(style, "width").is_some();
+            let spans = element
+                .attr(local_name!("colspan"))
+                .and_then(|it| it.trim().parse::<u32>().ok())
+                .is_some_and(|it| it > 1);
+            if sized && spans {
+                spanning.push(id);
+            } else if sized {
+                informed = true;
+            }
+        }
+        if informed {
+            freed.extend(spanning);
+        }
+    }
+    let mut mutator = doc.mutate();
+    for id in freed {
+        mutator.clear_attribute(id, attribute(local_name!("width")));
+        mutator.set_style_property(id, "width", "auto");
+    }
+}
+
+/// Deux écritures que le moteur rend mal : le trait d'un seul côté avec des coins arrondis, qu'il
+/// ne peint pas, et le tableau dont la largeur est un `calc()` d'infolettre, plus étroit que son
+/// contenu, qui déborde alors sur son voisin.
+fn settle_boxes(doc: &mut BaseDocument) {
+    let mut changes: Vec<(NodeId, &str, &str)> = Vec::new();
+    for id in elements(doc, |_| true) {
+        let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
             continue;
         };
-        if !matches!(&*element.name.local, "td" | "th") {
-            if &*element.name.local != "table" {
-                stack.extend(node.children.iter());
-            }
+        let Some(style) = element.attr(local_name!("style")) else {
             continue;
+        };
+        let declared = |name| declaration(style, name).is_some();
+        let one_sided = ["border-top", "border-right", "border-bottom", "border-left"]
+            .into_iter()
+            .any(declared)
+            && !["border", "border-width", "border-style"]
+                .into_iter()
+                .any(declared);
+        if one_sided && declared("border-radius") {
+            changes.push((id, "border-radius", "0"));
         }
+        if &*element.name.local == "table"
+            && declaration(style, "width").is_some_and(|it| it.contains("calc("))
+        {
+            changes.push((id, "width", "auto"));
+            changes.push((id, "min-width", "0"));
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, name, value) in changes {
+        mutator.set_style_property(id, name, value);
+    }
+}
+
+/// Vrai si toutes les cellules de ce tableau, sans entrer dans ceux qu'il contient, portent la même
+/// bordure sur leurs quatre côtés, ou aucune.
+fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
+    let mut first: Option<String> = None;
+    for id in cells_of(doc, table) {
+        let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
+            continue;
+        };
         let borders: String = element
             .attr(local_name!("style"))
             .unwrap_or_default()
@@ -1222,6 +1300,43 @@ mod tests {
         let page = page(html);
         let table = elements(&page.doc, |name| name == "table")[0];
         same_borders(&page.doc, table)
+    }
+
+    #[test]
+    fn a_spanning_cell_does_not_widen_the_first_column() {
+        let html = "<table cellspacing=0 cellpadding=0><tr><td colspan=2 width=300>\
+            <div style='height:5px'></div></td></tr><tr><td width=20></td>\
+            <td width=280 bgcolor=#ff0000><div style='height:5px'></div></td></tr></table>";
+        let mut page = page(html);
+        let first_red = painted(&mut page, 2048)
+            .chunks_exact(4)
+            .position(|it| it[..3] == RED)
+            .unwrap();
+        assert_eq!(first_red % page.width as usize, 8 + 20);
+        assert_eq!(page.width, 400, "rien ne déborde");
+    }
+
+    #[test]
+    fn a_rounded_box_keeps_its_only_border() {
+        let html = "<div style='border-left:4px solid #ff0000;border-radius:6px;height:20px'>";
+        assert!(rows(&mut page(html), RED).is_some());
+    }
+
+    #[test]
+    fn a_calculated_width_does_not_cut_a_floating_table() {
+        let width = "min-width:calc(47%);width:calc(160000px - 40000%)";
+        let table = |color: &str| {
+            format!(
+                "<table align=left cellspacing=0 cellpadding=0 style='{width}'><tr><td>\
+                 <div style='width:190px;height:10px;background-color:{color}'></div></table>"
+            )
+        };
+        let html = format!("{}{}", table("#ff0000"), table("#0000ff"));
+        let rgba = painted(&mut page(&html), 2048);
+        for color in [RED, BLUE] {
+            let seen = rgba.chunks_exact(4).filter(|it| it[..3] == color).count();
+            assert_eq!(seen, 190 * 10, "l'un recouvre l'autre");
+        }
     }
 
     #[test]
