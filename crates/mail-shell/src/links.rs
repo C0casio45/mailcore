@@ -110,7 +110,7 @@ impl Target {
             _ => return None,
         };
         claims.extend(url.host_str().map(str::to_lowercase));
-        let claimed: Vec<String> = texts.iter().filter_map(|it| claimed_domain(it)).collect();
+        let claimed: Vec<String> = texts.iter().flat_map(|it| claimed_domains(it)).collect();
         // Un seul destinataire d'ailleurs suffit.
         if let Some((own, claimed)) = claims.iter().find_map(|own| {
             let other = claimed.iter().find(|it| !related(it, own))?;
@@ -315,11 +315,12 @@ const FILES: &[&str] = &[
     "php", "png", "ppt", "pptx", "rtf", "txt", "webp", "xls", "xlsx", "xml", "zip",
 ];
 
-/// Le domaine qu'un texte de lien **annonce**, s'il en annonce un.
+/// Les domaines qu'un texte de lien **annonce**. Tous, et pas le premier : le texte vient des blocs,
+/// où figure aussi ce que la mise en page cache, et un premier nom caché ferait taire le second.
 ///
 /// Un mot avec `http://`, `https://` ou `www.` compte partout ; un nom nu, seulement s'il est tout
 /// le texte — « Bonjour M.Dupont » n'est pas une adresse.
-fn claimed_domain(text: &str) -> Option<String> {
+fn claimed_domains(text: &str) -> Vec<String> {
     let edges: &[char] = &[
         '<', '>', '(', ')', '[', ']', '"', '\'', ',', ';', '«', '»', '.',
     ];
@@ -329,7 +330,7 @@ fn claimed_domain(text: &str) -> Option<String> {
         .filter(|word| !word.is_empty())
         .collect();
     let alone = words.len() == 1;
-    words.iter().find_map(|word| {
+    let claimed = words.iter().filter_map(|word| {
         let lower = word.to_lowercase();
         let schemed = lower.starts_with("http://") || lower.starts_with("https://");
         if !schemed && !lower.starts_with("www.") && !alone {
@@ -347,7 +348,8 @@ fn claimed_domain(text: &str) -> Option<String> {
         let last = host.rsplit_once('.')?.1;
         let named = last.len() >= 2 && !last.bytes().all(|it| it.is_ascii_digit());
         (named && (schemed || !FILES.contains(&last))).then(|| host.to_owned())
-    })
+    });
+    claimed.collect()
 }
 
 /// La cible, au survol : l'hôte d'abord, l'adresse ensuite.
