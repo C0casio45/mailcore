@@ -34,6 +34,7 @@
 //! hostile, et un débordement de pile serait un déni de service.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Le style d'un fragment de texte. Un seul niveau : gras, italique, code, barré, lien.
 ///
@@ -47,7 +48,9 @@ pub struct Style {
     pub code: bool,
     pub strike: bool,
     /// La cible du lien, telle que le sanitizer l'a laissée. Jamais suivie par ce module.
-    pub link: Option<String>,
+    ///
+    /// Partagée : un lien d'un mégaoctet autour de cent mille fragments en serait autant de copies.
+    pub link: Option<Arc<str>>,
 }
 
 /// Un fragment de texte et son style.
@@ -192,7 +195,7 @@ struct Scanner {
     code: u16,
     strike: u16,
     /// La pile des liens ouverts. Le plus récent gagne.
-    links: Vec<String>,
+    links: Vec<Arc<str>>,
     quote: u8,
     /// La pile des listes : `true` pour une liste numérotée.
     lists: Vec<bool>,
@@ -423,7 +426,7 @@ impl Scanner {
                 self.seal();
                 // Un `<a>` sans `href` est une ancre : du texte, pas un lien.
                 if let Some(href) = attribute(attributes, "href") {
-                    self.links.push(href);
+                    self.links.push(href.into());
                 }
             }
             "b" | "strong" => {
@@ -1009,6 +1012,18 @@ mod tests {
             }
         );
         assert_eq!(found[1].text().trim(), "suite");
+    }
+
+    #[test]
+    fn the_pieces_of_a_link_share_its_address() {
+        let found = blocks("<a href=\"https://bon.example/\">a<b>b</b>c</a>");
+        let links: Vec<&Arc<str>> = found[0]
+            .runs
+            .iter()
+            .filter_map(|run| run.style.link.as_ref())
+            .collect();
+        assert_eq!(links.len(), 3);
+        assert!(links.iter().all(|it| Arc::ptr_eq(it, links[0])));
     }
 
     #[test]

@@ -168,8 +168,12 @@ impl Letter {
                 "cc" => add_mailboxes(&mut it.cc, value),
                 "bcc" => add_mailboxes(&mut it.bcc, value),
                 // Un retour à la ligne dans l'objet y ouvrirait un en-tête.
-                "subject" => it.text.push(("subject", without_controls(&decode(value), ""))),
-                "body" => it.text.push(("body", without_controls(&decode(value), "\r\n\t"))),
+                "subject" => it
+                    .text
+                    .push(("subject", without_controls(&decode(value), ""))),
+                "body" => it
+                    .text
+                    .push(("body", without_controls(&decode(value), "\r\n\t"))),
                 "" => {}
                 key if key.contains("attach") => it.attached = true,
                 _ => it.stripped = true,
@@ -576,7 +580,8 @@ pub mod tests {
         };
         // Dans le texte : encodés.
         assert_eq!(
-            opening("mailto:a@un.example?subject=un \"deux\"%22%20-x&body=l1%0D%0Al2%00%1B").unwrap(),
+            opening("mailto:a@un.example?subject=un \"deux\"%22%20-x&body=l1%0D%0Al2%00%1B")
+                .unwrap(),
             "mailto:a@un.example?subject=un%20%22deux%22%22%20-x&body=l1%0D%0Al2%20%20"
         );
         // Un en-tête de plus caché dans l'objet.

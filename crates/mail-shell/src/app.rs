@@ -5942,7 +5942,7 @@ mod tests {
                 run(
                     "lien",
                     Style {
-                        link: Some("https://exemple.fr".to_owned()),
+                        link: Some("https://exemple.fr".into()),
                         ..Style::default()
                     },
                 ),
