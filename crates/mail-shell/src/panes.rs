@@ -662,7 +662,11 @@ impl Shell {
         };
         let font = egui::FontId::proportional(theme::BODY_SIZE);
         let said = format!("{mark}{text}");
-        let color = tone.color(ui.ctx());
+        // Une bonne nouvelle se lit comme le reste : la couleur est pour ce qui demande quelque chose.
+        let color = match tone {
+            theme::Tone::Done | theme::Tone::Info => ui.visuals().text_color(),
+            theme::Tone::Attention | theme::Tone::Failed => tone.color(ui.ctx()),
+        };
         let shown = super::rows::cut(ui, &said, font, color, ui.available_width() - room);
         ui.add(egui::Label::new(shown)).on_hover_text(&text);
         if let Some(id) = self.cancellable

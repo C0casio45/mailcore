@@ -34,6 +34,8 @@ pub(super) struct Around<'a> {
     pub selected: bool,
     /// Le dossier est connu : le drapeau lu peut se retourner d'ici.
     pub can_mark: bool,
+    /// On ne sait pas si elle est lue : une recherche ne le dit pas, et rend tout « non lu ».
+    pub read_unknown: bool,
     /// Le compte. `Some("")` garde la colonne quand il n'est pas connu ; `None` la retire.
     pub account: Option<&'a str>,
     /// La ligne se prend avec Tab.
@@ -60,9 +62,9 @@ fn sender(row: &dto::Row) -> &str {
 }
 
 /// La ligne telle qu'un lecteur d'écran la dit : ce qui la distingue d'abord.
-pub(super) fn spoken(row: &dto::Row, account: Option<&str>, date: &str) -> String {
+fn spoken(row: &dto::Row, unread: bool, account: Option<&str>, date: &str) -> String {
     let mut out = String::new();
-    if row.unread {
+    if unread {
         out.push_str("Non lu, ");
     }
     out.push_str(sender(row));
@@ -119,12 +121,13 @@ pub(super) fn row_widget(
     };
     let response = ui.interact(rect, id, sense);
     let date = list_date(row.date);
+    let unread = row.unread && !around.read_unknown;
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             true,
             around.selected,
-            spoken(row, around.account, &date),
+            spoken(row, unread, around.account, &date),
         )
     });
 
@@ -157,7 +160,7 @@ pub(super) fn row_widget(
 
     // Le gris sur le fond de sélection se lit moins bien : les détails y passent en texte.
     let aside = if around.selected { text } else { weak };
-    let main = if row.unread { strong } else { text };
+    let main = if unread { strong } else { text };
     let small = egui::FontId::proportional(theme::SMALL_SIZE);
     let body = egui::FontId::proportional(theme::BODY_SIZE);
 
@@ -204,12 +207,12 @@ pub(super) fn row_widget(
     }
 
     // Le point du non-lu : le demi-gras seul se lit mal sur une liste dense.
-    if row.unread {
+    if unread {
         let center = egui::pos2(rect.left() + MARK / 2.0, rect.center().y);
         ui.painter().circle_filled(center, 3.5, accent);
     }
     let left = rect.left() + MARK;
-    let who = if row.unread {
+    let who = if unread {
         theme::strong_font(ui.ctx(), theme::BODY_SIZE)
     } else {
         body.clone()
@@ -430,15 +433,14 @@ mod tests {
     fn a_row_is_said_in_one_sentence() {
         let mut it = row();
         assert_eq!(
-            spoken(&it, Some("Atelier"), "09:42"),
+            spoken(&it, true, Some("Atelier"), "09:42"),
             "Non lu, Claire Fontaine, Devis pour les étagères, 09:42, pièce jointe, Atelier"
         );
-        it.unread = false;
         it.has_attachments = false;
         it.from_name = Some("  ".to_owned());
         it.subject = " ".to_owned();
         assert_eq!(
-            spoken(&it, Some(""), "hier"),
+            spoken(&it, false, Some(""), "hier"),
             "claire@exemple.fr, sans objet, hier"
         );
     }

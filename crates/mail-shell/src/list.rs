@@ -1,6 +1,6 @@
 //! La liste des messages : virtualisée, parcourue au clavier, et la même que l'on cherche ou non.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mailapi::dto;
@@ -23,6 +23,9 @@ pub(super) struct Found {
     words: Vec<String>,
     /// Le dossier des résultats que la liste ouverte connaissait : la recherche n'en donne pas.
     folders: HashMap<i64, i64>,
+    /// Ceux que cette liste montrait non lus. Le service rend tout résultat « non lu », faute de
+    /// dossier où lire le drapeau : croire la réponse mettrait toute la recherche en demi-gras.
+    unread: HashSet<i64>,
 }
 
 /// Les mots à montrer : ni les guillemets, ni `from:quelqu'un`.
@@ -44,11 +47,17 @@ impl Shell {
         spans::words_first(&mut rows);
         let groups = spans::groups(&rows, &self.searched);
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
-        let wanted: std::collections::HashSet<i64> = rows.iter().map(|it| it.id).collect();
+        let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
         self.found = Found {
             spans: Spans::titled(&before),
             groups,
             words: words_of(&self.searched),
+            unread: self
+                .rows
+                .iter()
+                .filter(|it| it.unread && wanted.contains(&it.id))
+                .map(|it| it.id)
+                .collect(),
             folders: self
                 .rows
                 .iter()
@@ -247,6 +256,7 @@ impl Shell {
                 let around = Around {
                     selected: self.selected == Some(row.id),
                     can_mark,
+                    read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
                     account: self.account_of(row),
                     reachable: rank == reachable,
                     words,
@@ -376,6 +386,31 @@ mod tests {
         shell.show_results(Vec::new());
         let texts = settled(&mut Screen::new(), |ui| shell.list_pane(ui));
         assert!(says(&texts, "Rien ne contient « sujet »."));
+    }
+
+    /// Une recherche rend tout « non lu » : seul ce que la liste savait l'est se montre ainsi.
+    #[test]
+    fn a_result_is_unread_only_when_the_list_knew_it() {
+        let mut shell = reading();
+        shell.current = Some(4);
+        shell.searched = "sujet".to_owned();
+        let of = |id, unread| dto::Row {
+            unread,
+            ..row(id, None)
+        };
+        shell.rows = vec![of(1, true), of(2, false)];
+        shell.show_results(vec![of(1, true), of(2, true), of(3, true)]);
+        assert_eq!(shell.found.unread, HashSet::from([1]));
+        // La ligne, elle, garde ce que le service a dit : l'ouvrir la marque lue.
+        assert!(shell.visible().iter().all(|it| it.unread));
+        let ctx = egui::Context::default();
+        let mut dots = 0;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| shell.list_pane(ui));
+        for it in &output.shapes {
+            dots += usize::from(matches!(&it.shape, egui::Shape::Circle(_)));
+        }
+        output.drop_without_applying_deltas();
+        assert_eq!(dots, 1);
     }
 
     /// Ce qui manque à la recherche se lit après ce qu'elle a trouvé, et avant s'il n'y a rien.

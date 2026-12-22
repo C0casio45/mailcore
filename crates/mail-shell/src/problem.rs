@@ -55,7 +55,7 @@ pub fn gravest(
     if let Some(since) = offline {
         return Some(Problem {
             what: format!("Hors ligne depuis {since}."),
-            then: "La liste reste lisible ; ouvrir un message et chercher attendront.".to_owned(),
+            then: "Ouvrir un message et chercher attendront.".to_owned(),
             fix: Fix::Retry,
         });
     }
