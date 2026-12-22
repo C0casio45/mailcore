@@ -2256,15 +2256,13 @@ impl Shell {
         let mut open = true;
         let mut outcome = crate::signature::Outcome::Idle;
 
-        let viewport = egui::ViewportBuilder::default()
-            .with_title("Signature")
-            .with_inner_size([560.0, 420.0])
-            .with_min_inner_size([420.0, 320.0]);
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mailcore-signature"),
-            viewport,
-            |window, _class| {
+        crate::window::show(
+            ctx,
+            "mailcore-signature",
+            "Signature",
+            [560.0, 420.0],
+            [420.0, 320.0],
+            |window| {
                 if window.input(|it| it.viewport().close_requested()) {
                     open = false;
                 }
@@ -2318,15 +2316,13 @@ impl Shell {
         let mut open = true;
         let mut outcome = crate::settings::Outcome::Idle;
 
-        let viewport = egui::ViewportBuilder::default()
-            .with_title("Paramètres")
-            .with_inner_size([720.0, 620.0])
-            .with_min_inner_size([460.0, 360.0]);
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mailcore-settings"),
-            viewport,
-            |window, _class| {
+        crate::window::show(
+            ctx,
+            "mailcore-settings",
+            "Paramètres",
+            [720.0, 620.0],
+            [460.0, 360.0],
+            |window| {
                 if window.input(|it| it.viewport().close_requested()) {
                     open = false;
                 }
@@ -2381,14 +2377,13 @@ impl Shell {
         };
         let mut open = true;
         let mut outcome = crate::filters::Outcome::Idle;
-        let viewport = egui::ViewportBuilder::default()
-            .with_title("Filtres")
-            .with_inner_size([760.0, 620.0])
-            .with_min_inner_size([480.0, 360.0]);
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mailcore-filters"),
-            viewport,
-            |window, _class| {
+        crate::window::show(
+            ctx,
+            "mailcore-filters",
+            "Filtres",
+            [760.0, 620.0],
+            [480.0, 360.0],
+            |window| {
                 if window.input(|it| it.viewport().close_requested()) {
                     open = false;
                 }
@@ -2483,15 +2478,13 @@ impl Shell {
         };
         let mut open = true;
 
-        let viewport = egui::ViewportBuilder::default()
-            .with_title(format!("Source — {}", view.title))
-            .with_inner_size([760.0, 560.0])
-            .with_min_inner_size([420.0, 320.0]);
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mailcore-source"),
-            viewport,
-            |window, _class| {
+        crate::window::show(
+            ctx,
+            "mailcore-source",
+            format!("Source — {}", view.title),
+            [760.0, 560.0],
+            [420.0, 320.0],
+            |window| {
                 if window.input(|it| it.viewport().close_requested()) {
                     open = false;
                 }
@@ -2566,17 +2559,15 @@ impl Shell {
         //
         // Sur un système sans multi-fenêtre, `egui` retombe sur un panneau intégré
         // (`ViewportClass::Embedded`) : dégradé, pas cassé.
-        let viewport = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([620.0, 560.0])
+        crate::window::show(
+            ctx,
+            "mailcore-compose",
+            title,
+            [620.0, 560.0],
             // Le minimum est posé sur la **fenêtre du système** : c'est lui qui empêche de la
             // réduire jusqu'à ce que les étiquettes ne tiennent plus à côté de leurs champs.
-            .with_min_inner_size([COMPOSE_MIN_WIDTH, COMPOSE_MIN_HEIGHT]);
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mailcore-compose"),
-            viewport,
-            |window, _class| {
+            [COMPOSE_MIN_WIDTH, COMPOSE_MIN_HEIGHT],
+            |window| {
                 // La croix de la fenêtre : c'est le système qui la demande, et sans ce relevé
                 // elle ne fermerait rien.
                 if window.input(|it| it.viewport().close_requested()) {

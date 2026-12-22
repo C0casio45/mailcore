@@ -44,6 +44,8 @@ mod signature;
 mod studio;
 #[path = "../src/theme.rs"]
 mod theme;
+#[path = "../src/window.rs"]
+mod window;
 #[path = "../src/worker.rs"]
 mod worker;
 

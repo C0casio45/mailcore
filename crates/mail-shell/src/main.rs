@@ -69,6 +69,7 @@ mod settle;
 mod signature;
 mod studio;
 mod theme;
+mod window;
 mod worker;
 
 use anyhow::{Context, Result};
