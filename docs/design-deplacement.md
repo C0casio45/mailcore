@@ -683,7 +683,11 @@ Ouvertes, et qui ne se tranchent pas d'ici :
   `a_renumbered_source_sends_nothing_and_the_intent_follows_its_message`.
 - **Un passage coupé pendant la moisson d'un dossier renuméroté** perd les gestes des messages
   pas encore relus : `forget_copies` a effacé leurs lignes, et la reposée vient après la moisson.
-  Le message réapparaît dans la source, et le journal le compte ; refaire le geste suffit.
+  Le message réapparaît dans la source, et le journal le compte ; refaire le geste suffit — **sauf
+  pour une ligne déjà copiée**, dont la copie existe : refaire le geste en ferait une seconde.
+  Jusqu'au 2026-12-22, une coupure réseau perdait aussi les gestes des messages déjà relus, la
+  reposée n'ayant lieu que sur une moisson finie ou annulée. Ce qui reste demande de ranger les
+  intentions dans le store, donc une migration.
 - **`--all` et `--dry-run` ne passent pas par le démon.** `--dry-run` lit le store sans l'écrire,
   ce qui n'a de sens que là où est le store ; `--all` demanderait au démon de lister un dossier
   entier pour un client. `messages.move` prend le compte, et `create` y est un chemin plutôt
