@@ -1789,4 +1789,17 @@ mod tests {
         // Et sans identifiant, ce qui part est ce qui partait.
         assert_eq!(serde_json::to_value(&it).unwrap(), old);
     }
+
+    #[test]
+    fn an_unknown_field_of_messages_get_is_ignored() {
+        // C'est ce qui laisse une coquille récente ouvrir un message chez un démon plus ancien :
+        // elle lui envoie `inline_images`, qu'il ne connaît pas.
+        let (_dir, mailbox, id) = store_with(TEXT_ONLY);
+        let read = ok(
+            &mailbox,
+            method::MESSAGES_GET,
+            json!({"id": id, "body": "html", "champ_de_demain": true}),
+        );
+        assert_eq!(read["row"]["id"], id);
+    }
 }
