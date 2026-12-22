@@ -129,13 +129,15 @@ impl Target {
         })
     }
 
-    /// L'adresse à remettre au système. **Le schéma est relu ici** : c'est le dernier endroit
-    /// avant l'ouverture.
+    /// L'adresse à remettre au système. **Le schéma et les caractères sont relus ici** : c'est le
+    /// dernier endroit avant l'ouverture. Un guillemet ou une espace couperait la ligne de commande
+    /// du programme qui la reçoit, et on ne sait pas lequel c'est.
     fn opening(&self) -> Option<&str> {
-        ["https://", "http://", "mailto:"]
+        let known = ["https://", "http://", "mailto:"]
             .iter()
-            .any(|scheme| self.url.starts_with(scheme))
-            .then_some(self.url.as_str())
+            .any(|scheme| self.url.starts_with(scheme));
+        let plain = |it: u8| it.is_ascii_graphic() && it != b'"';
+        (known && self.url.bytes().all(plain)).then_some(self.url.as_str())
     }
 }
 
@@ -154,7 +156,7 @@ struct Letter {
 }
 
 impl Letter {
-    /// `None` sans destinataire : il n'y a rien à montrer.
+    /// `None` sans destinataire, ou avec un qui n'a pas la forme d'une adresse.
     fn read(url: &Url) -> Option<Self> {
         let mut it = Self::default();
         add_mailboxes(&mut it.to, url.path());
@@ -165,14 +167,23 @@ impl Letter {
                 "to" => add_mailboxes(&mut it.to, value),
                 "cc" => add_mailboxes(&mut it.cc, value),
                 "bcc" => add_mailboxes(&mut it.bcc, value),
-                "subject" => it.text.push(("subject", decode(value))),
-                "body" => it.text.push(("body", decode(value))),
+                // Un retour à la ligne dans l'objet y ouvrirait un en-tête.
+                "subject" => it.text.push(("subject", without_controls(&decode(value), ""))),
+                "body" => it.text.push(("body", without_controls(&decode(value), "\r\n\t"))),
                 "" => {}
                 key if key.contains("attach") => it.attached = true,
                 _ => it.stripped = true,
             }
         }
-        (!it.to.is_empty()).then_some(it)
+        let odd = |one: &String| {
+            let one = decode(one);
+            one.contains(|it: char| {
+                it.is_whitespace() || it.is_control() || "\"<>()[]\\;:".contains(it)
+            })
+        };
+        let everyone = it.to.iter().chain(&it.cc).chain(&it.bcc);
+        let sound = !it.to.is_empty() && !everyone.into_iter().any(odd);
+        sound.then_some(it)
     }
 
     /// L'adresse refaite, celle qu'on montre et qu'on ouvre.
@@ -255,6 +266,16 @@ fn decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Les caractères de contrôle deviennent des espaces, sauf ceux de `kept`.
+fn without_controls(text: &str, kept: &str) -> String {
+    text.chars()
+        .map(|it| {
+            let stays = !it.is_control() || kept.contains(it);
+            if stays { it } else { ' ' }
+        })
+        .collect()
 }
 
 /// Encode tout ce qui n'est ni une lettre, ni un chiffre, ni un signe d'adresse sans autre sens.
@@ -545,6 +566,47 @@ pub mod tests {
             Some("mailto:a@un.example?subject=1%2B1&body=ligne%0D%0Asuite%26attach%3Dx")
         );
         assert!(target.warnings.is_empty(), "{:?}", target.warnings);
+    }
+
+    #[test]
+    fn a_letter_never_carries_a_quote_a_space_nor_a_control() {
+        let opening = |url: &str| {
+            let target = Target::judge(url, &[]).ok()?;
+            Some(target.opening()?.to_owned())
+        };
+        // Dans le texte : encodés.
+        assert_eq!(
+            opening("mailto:a@un.example?subject=un \"deux\"%22%20-x&body=l1%0D%0Al2%00%1B").unwrap(),
+            "mailto:a@un.example?subject=un%20%22deux%22%22%20-x&body=l1%0D%0Al2%20%20"
+        );
+        // Un en-tête de plus caché dans l'objet.
+        assert_eq!(
+            opening("mailto:a@un.example?subject=x%0D%0ABcc:%20b@voleur.example").unwrap(),
+            "mailto:a@un.example?subject=x%20%20Bcc%3A%20b@voleur.example"
+        );
+        // Dans une adresse : refusés, où qu'elle soit.
+        for hostile in [
+            "a\" -attach C:/x\"@un.example",
+            "a%22@un.example",
+            "a b@un.example",
+            "a%0D%0ABcc:b@un.example",
+            "a%00@un.example",
+            "a@un.example?bcc=b%22@deux.example",
+            "a@un.example?cc=b%0Ac@deux.example",
+        ] {
+            assert_eq!(opening(&format!("mailto:{hostile}")), None, "{hostile}");
+        }
+        // Les adresses ordinaires passent, l'espace du début aussi.
+        assert_eq!(
+            opening("mailto: a.b+c_d-e@un.example,o'neil@un.example").unwrap(),
+            "mailto:a.b%2Bc_d-e@un.example,o%27neil@un.example"
+        );
+        // La seconde barrière tient seule.
+        for bad in [" ", "\"", "\n", "\u{e9}"] {
+            let mut target = judged("https://exemple.fr/", "");
+            target.url.push_str(bad);
+            assert_eq!(target.opening(), None, "{bad:?}");
+        }
     }
 
     #[test]

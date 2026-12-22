@@ -235,6 +235,12 @@ autre domaine, un domaine en punycode, une adresse IP, un nom d'utilisateur plac
 « Annuler » a le focus. `http`, `https` et `mailto` seulement, vérifiés à l'affichage **et** à
 l'ouverture. Ce qui s'ouvre ensuite dans le navigateur n'est plus tenu par nous.
 
+« Ouvrir » reste inactif une demi-seconde, sans quoi le second clic d'un double-clic y répondait. Une
+adresse de plus de 8 Kio est refusée. Un `mailto:` est **refait** avant d'être montré et ouvert :
+destinataires, copies, copies cachées, objet et texte, rien d'autre. Une pièce demandée par le lien —
+`attach`, un chemin sur cette machine — est retirée et signalée, et une adresse qui contient un
+guillemet, une espace ou un caractère de contrôle refuse le lien entier.
+
 ## 6 bis. Ce qui part porte ce qu'on peut lire — 2026-09-11
 
 `docs/PHASE-3.md` promet que rien n'est ajouté en secret à un message qu'on envoie : pas de
