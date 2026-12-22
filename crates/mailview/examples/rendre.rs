@@ -7,6 +7,9 @@
 //! `mode` : `enfant` passe par [`mailview::Viewer`], comme l'application ; `garder`, `retirer` et
 //! `minimum` rendent dans ce processus avec un traitement donné de la hauteur des cellules.
 //!
+//! `enfant:300` borne l'enfant à 300 Mio : la plus petite borne qui rend tout est la mémoire de
+//! pointe. Le premier lancement est chronométré à part.
+//!
 //! Les échantillons réels vivent hors du dépôt. La sortie ne cite que des noms de fichiers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -16,7 +19,7 @@ use std::time::Instant;
 
 use mail_parser::{MessageParser, MimeHeaders};
 use mailview::engine::{Cells, Engine};
-use mailview::{InlinePart, RenderRequest, Viewer};
+use mailview::{InlinePart, Limits, RenderRequest, Viewer};
 
 fn main() {
     mailview::dispatch();
@@ -38,13 +41,31 @@ fn main() {
     };
     files.sort();
 
-    let viewer = Viewer::new(std::env::current_exe().expect("exécutable"));
+    let mut limits = Limits::default();
+    if let Some(mib) = mode.strip_prefix("enfant:") {
+        limits.memory = mib.parse::<usize>().expect("Mio") * 1024 * 1024;
+    }
+    let viewer = Viewer::with_limits(std::env::current_exe().expect("exécutable"), limits);
     let engine = match mode.as_str() {
         "garder" => Some(Engine::new(Cells::Keep)),
         "retirer" => Some(Engine::new(Cells::Drop)),
         "minimum" => Some(Engine::new(Cells::Minimum)),
         _ => None,
     };
+    if engine.is_none() {
+        let started = Instant::now();
+        let first = viewer.render_html(&RenderRequest {
+            html: "<p>premier".to_owned(),
+            parts: Vec::new(),
+            width,
+            scale,
+        });
+        println!(
+            "démarrage à froid : {:.1?}, {}",
+            started.elapsed(),
+            first.map_or_else(|failure| failure.code(), |_| "rendu")
+        );
+    }
     let mut times = Vec::new();
     for file in files {
         let Some((html, parts)) = read(&file) else {
@@ -52,7 +73,7 @@ fn main() {
             continue;
         };
         let started = Instant::now();
-        let (size, rgba, links, missing, note) = if let Some(engine) = &engine {
+        let (elapsed, size, rgba, links, missing, note) = if let Some(engine) = &engine {
             let parts = parts.into_iter().map(|it| (it.cid, it.bytes)).collect();
             let mut page = engine.lay_out(&html, parts, width, scale).expect("rendu");
             let mut rgba = Vec::new();
@@ -62,6 +83,7 @@ fn main() {
             })
             .expect("peinture");
             (
+                started.elapsed(),
                 (page.width, page.height),
                 rgba,
                 page.links.len(),
@@ -75,8 +97,11 @@ fn main() {
                 width,
                 scale,
             };
-            match viewer.render_html(&request) {
+            let answer = viewer.render_html(&request);
+            let elapsed = started.elapsed();
+            match answer {
                 Ok(it) => (
+                    elapsed,
                     (it.width, it.height),
                     it.bands.iter().flat_map(|band| band.rgba.clone()).collect(),
                     it.links.len(),
@@ -89,7 +114,6 @@ fn main() {
                 }
             }
         };
-        let elapsed = started.elapsed();
         times.push(elapsed);
         println!(
             "{} : {}x{} liens={links} absentes={missing} {note} {:.1} ms",

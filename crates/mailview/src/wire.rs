@@ -105,9 +105,6 @@ pub(crate) fn read_header<T: DeserializeOwned>(input: &mut impl Read) -> io::Res
         }
     }
     let len = usize::try_from(u32::from_le_bytes(len)).map_err(|_| invalid("en-tête trop long"))?;
-    if len > HEADER_CAP {
-        return Err(invalid("en-tête trop long"));
-    }
     let json = read_bytes(input, len, HEADER_CAP)?;
     serde_json::from_slice(&json).map(Some).map_err(Into::into)
 }

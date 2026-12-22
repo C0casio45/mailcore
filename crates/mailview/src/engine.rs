@@ -1267,17 +1267,34 @@ mod tests {
         assert_eq!(clean.images_remote, 1);
     }
 
+    /// Un plafond par image, et un pour toutes : le moteur les garde décodées ensemble.
     #[test]
-    fn an_inline_image_is_capped_by_its_header() {
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbImage::new(9_000, 8_000)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let parts = vec![("grande".to_owned(), png.into_inner())];
-        let engine = Engine::default();
-        let html = r#"<img src="cid:grande" width="10" height="10">"#;
-        let page = engine.lay_out(html, parts, 400, 1.0).unwrap();
-        assert_eq!((page.images_missing, page.refused), (1, 1));
+    fn inline_images_are_capped_one_by_one_and_together() {
+        let png = |width, height| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::GrayImage::new(width, height)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let refused = |sizes: &[(u32, u32)]| {
+            let parts: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(at, &(width, height))| (format!("n{at}"), png(width, height)))
+                .collect();
+            let html: String = (0..parts.len())
+                .map(|at| format!(r#"<img src="cid:n{at}" width="10" height="10">"#))
+                .collect();
+            let page = Engine::default().lay_out(&html, parts, 400, 1.0).unwrap();
+            assert_eq!(page.images_missing, page.refused);
+            page.refused
+        };
+        // 56 millions : au-delà du plafond d'une image, en deçà du total.
+        assert_eq!(refused(&[(8_000, 7_000)]), 1);
+        // 36 millions chacune : chacune passe, la seconde dépasse le total.
+        assert_eq!(refused(&[(6_000, 6_000), (6_000, 6_000)]), 1);
+        assert_eq!(refused(&[(6_000, 6_000)]), 0);
     }
 
     #[test]
