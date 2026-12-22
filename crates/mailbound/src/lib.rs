@@ -93,9 +93,30 @@ pub fn forbid_new_processes() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Appelée **par l'enfant** : il meurt dès que son parent disparaît, même en plein calcul. Son
+/// entrée standard doit être un tube que le parent garde ouvert. Sous Windows, ne fait rien : la
+/// fermeture de l'objet de travail s'en charge.
+///
+/// Sous Linux, un fil attend la fermeture du tube, et non `PR_SET_PDEATHSIG` : celui-ci suit le
+/// **fil** qui a lancé l'enfant, donc tuerait un enfant gardé chaud dès que ce fil se termine, et ne
+/// dit rien d'un parent mort avant l'appel. Le tube, lui, appartient au processus, et sa fermeture
+/// se voit même si elle a déjà eu lieu ou si des octets y restent à lire.
+///
+/// # Errors
+///
+/// Si le fil ne démarre pas.
+pub fn die_with_parent() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    linux::die_with_parent()?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use rustix::process::{Pid, Resource, Rlimit, prlimit, setrlimit};
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{
+        Pid, Resource, Rlimit, Signal, getpid, kill_process, prlimit, setrlimit,
+    };
 
     pub(super) fn forbid_new_processes() -> std::io::Result<()> {
         setrlimit(
@@ -103,6 +124,52 @@ mod linux {
             Rlimit {
                 current: Some(0),
                 maximum: Some(0),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn die_with_parent() -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("mailbound-parent".to_owned())
+            // La pile d'un fil compte dans la borne de mémoire, et celui-ci n'en a pas l'usage.
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let stdin = std::io::stdin();
+                loop {
+                    // Aucun événement demandé : seules la fermeture et l'erreur se signalent, et
+                    // les octets de la demande ne réveillent pas ce fil.
+                    let mut watched = [PollFd::new(&stdin, PollFlags::empty())];
+                    match poll(&mut watched, None) {
+                        Ok(_) if watched[0].revents().is_empty() => {}
+                        Err(rustix::io::Errno::INTR) => {}
+                        _ => break,
+                    }
+                }
+                // Pas `exit`, qui attendrait des verrous que le calcul en cours peut tenir.
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::abort();
+            })
+            .map(drop)
+    }
+
+    /// `RLIMIT_DATA` et non `RLIMIT_AS` : depuis Linux 4.7, il compte le tas et les projections
+    /// privées en écriture — ce qu'alloue un décompresseur —, sans compter les arènes réservées
+    /// jamais touchées, qui feraient échouer un enfant sain sous `RLIMIT_AS`. **La pile d'un fil
+    /// compte, et en entier dès sa création**, touchée ou non : un enfant qui en demande une grande
+    /// l'ajoute à sa borne. Seule celle du fil principal n'est pas comptée.
+    pub(super) fn bound(child: &std::process::Child, bytes: usize) -> std::io::Result<()> {
+        let pid = i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| std::io::Error::other("identifiant de processus hors bornes"))?;
+        let limit = u64::try_from(bytes).unwrap_or(u64::MAX);
+        prlimit(
+            Some(pid),
+            Resource::Data,
+            Rlimit {
+                current: Some(limit),
+                maximum: Some(limit),
             },
         )?;
         Ok(())
@@ -295,5 +362,85 @@ mod tests {
             return;
         }
         assert!(!can_launch("interdit", true));
+    }
+
+    /// Les rôles de la mort du parent : un parent qui lance un enfant occupé, dit son numéro, et
+    /// attend d'être tué.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_and_busy_child() {
+        let Ok(value) = std::env::var("MAILBOUND_ROLE") else {
+            return;
+        };
+        match value.as_str() {
+            "parent-suivi" | "parent-oublie" => {
+                let busy = if value == "parent-suivi" {
+                    "suit"
+                } else {
+                    "oublie"
+                };
+                // Lancé par un fil qui se termine aussitôt : l'enfant doit y survivre.
+                let mut child = std::thread::spawn(move || {
+                    role("parent_and_busy_child", busy)
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .join()
+                .unwrap();
+                // Des octets que l'enfant ne lit pas : ils ne doivent pas cacher la fermeture.
+                child.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
+                println!("enfant={}", child.id());
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                // Jamais atteint quand le test va au bout : il tue ce parent avant.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            other => {
+                if other == "suit" {
+                    super::die_with_parent().unwrap();
+                }
+                let started = std::time::Instant::now();
+                while started.elapsed().as_secs() < 30 {
+                    std::hint::black_box(0);
+                }
+            }
+        }
+    }
+
+    /// Vrai si ce processus tourne encore ; un mort que personne n'a relevé n'en est pas un.
+    #[cfg(target_os = "linux")]
+    fn runs(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().trim().starts_with('Z'))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_child_dies_with_its_parent() {
+        let outlives = |value: &str| {
+            let mut parent = role("parent_and_busy_child", value)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = std::io::BufReader::new(parent.stdout.take().unwrap())
+                .lines()
+                .find_map(|line| Some(line.unwrap().split_once("enfant=")?.1.to_owned()))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            assert!(runs(&pid), "l'enfant est mort avant son parent");
+            parent.kill().unwrap();
+            parent.wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let alive = runs(&pid);
+            if alive {
+                let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+                rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+            }
+            alive
+        };
+        assert!(!outlives("parent-suivi"));
+        // Le contrôle : sans la surveillance, le même enfant calcule toujours.
+        assert!(outlives("parent-oublie"));
     }
 }

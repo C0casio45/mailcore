@@ -559,6 +559,11 @@ fn a_child_launches_nothing() {
         .find(|line| line.starts_with("Max processes"))
         .unwrap();
     assert_eq!(line.split_whitespace().nth(2), Some("0"), "{line}");
+    let watched = std::fs::read_dir(child.join("task")).unwrap().any(|task| {
+        std::fs::read_to_string(task.unwrap().path().join("comm"))
+            .is_ok_and(|name| name.starts_with("mailbound-paren"))
+    });
+    assert!(watched, "personne n'attend la mort du parent");
 }
 
 fn a_child_that_never_answers_is_killed() {
