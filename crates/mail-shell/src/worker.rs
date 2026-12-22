@@ -377,10 +377,19 @@ impl Compose {
     /// signaler.
     #[must_use]
     pub fn recipients(field: &str) -> Vec<String> {
-        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom.
+        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom. Sauf avec un
+        // caractère de contrôle : en extraire une adresse enverrait à quelqu'un un champ que le
+        // démon aurait refusé.
         mailcore::addresses::split(field)
             .into_iter()
-            .map(|it| mailcore::addresses::one(it).1)
+            .map(|it| {
+                let it = it.trim();
+                if it.contains(char::is_control) {
+                    it.to_owned()
+                } else {
+                    mailcore::addresses::one(it).1
+                }
+            })
             .collect()
     }
 
@@ -453,7 +462,10 @@ pub enum Reply {
     Open(Box<Option<Opened>>),
     ///
     /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
-    Thread { of: i64, thread: Box<dto::Thread> },
+    Thread {
+        of: i64,
+        thread: Box<dto::Thread>,
+    },
     ///
     /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
     Search {
