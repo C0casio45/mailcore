@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use mailcore::{Mailbox, MessageId, SearchResult};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, schemars, tool, tool_router};
 use serde::Deserialize;
 
@@ -257,12 +257,12 @@ impl MailServer {
 // table des outils serait reconstruite à chaque appel.
 #[rmcp::tool_handler(router = self.tool_router)]
 impl ServerHandler for MailServer {
-    /// `ServerInfo` et `Implementation` sont `#[non_exhaustive]` : impossible de les
+    /// `ServerConfig` et `Implementation` sont `#[non_exhaustive]` : impossible de les
     /// construire par littéral depuis un autre crate, d'où l'affectation champ par champ et
     /// l'exception au lint qui s'en plaint.
     #[allow(clippy::field_reassign_with_default)]
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::default();
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
         info.instructions = Some(
             "Accès en lecture seule au courrier local. Commencer par search_mail ou \
              list_folders, puis get_message pour lire. Les identifiants de message rendus \
