@@ -978,8 +978,13 @@ fn message_with_parts(root: &std::path::Path) -> i64 {
         --f\r\nContent-Type: image/svg+xml\r\n\
         Content-Disposition: attachment; filename*=utf-8''piege%0D%0AX-Injecte%3A%20oui.svg\r\n\
         Content-Transfer-Encoding: base64\r\n\r\nPHN2Zy8+\r\n--f--\r\n";
+    store_message(root, RAW, "<pieces@exemple.invalid>")
+}
+
+/// Range un message dans la boîte de réception, et rend son identifiant.
+fn store_message(root: &std::path::Path, raw: &[u8], rfc822_id: &str) -> i64 {
     let store = Store::open(camino::Utf8Path::from_path(root).unwrap()).unwrap();
-    let blob = store.blobs().put(RAW).unwrap().hash;
+    let blob = store.blobs().put(raw).unwrap().hash;
     let writer = store.writer().unwrap();
     let account = writer.upsert_account("imap", "compte").unwrap();
     let folder = writer
@@ -988,12 +993,12 @@ fn message_with_parts(root: &std::path::Path) -> i64 {
     let (id, _) = writer
         .insert_message(&NewMessage {
             blob,
-            rfc822_id: Some("<pieces@exemple.invalid>"),
+            rfc822_id: Some(rfc822_id),
             date: 1_600_000_000,
             from_addr: "a@exemple.invalid",
             from_name: None,
             subject: "pieces",
-            size: RAW.len() as u64,
+            size: raw.len() as u64,
             has_attachments: true,
         })
         .unwrap();
@@ -1096,6 +1101,26 @@ fn a_part_needs_the_token_and_a_missing_one_is_not_mistaken_for_an_old_daemon() 
     let (head, _) = get_raw(address, "/messages/1/inconnu/0", Some(&token));
     assert!(head.starts_with("http/1.1 404"), "{head}");
     assert!(!head.contains(mailapi::PART_HEADER), "{head}");
+}
+
+/// Une pièce au-delà de la limite, dans un message qui, lui, se relit : refusée sans un octet, et
+/// avec la marque, pour que le client ne la prenne pas pour un refus d'un autre genre.
+#[test]
+fn a_part_over_the_limit_is_refused_and_marked() {
+    let (dir, address, token, _daemon) = daemon();
+    let head = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+        Content-Type: application/octet-stream; name=\"gros.bin\"\r\n\
+        Content-Transfer-Encoding: binary\r\n\r\n";
+    let limit = usize::try_from(mailapi::MAX_ATTACHMENT).unwrap();
+    for (size, expected) in [(limit, "http/1.1 200"), (limit + 1, "http/1.1 413")] {
+        let mut raw = head.to_vec();
+        raw.resize(head.len() + size, b'x');
+        let id = store_message(dir.path(), &raw, &format!("<{size}@exemple.invalid>"));
+        let (head, body) = get_raw(address, &mailapi::part_path(id, 0), Some(&token));
+        assert!(head.starts_with(expected), "{size} : {head}");
+        assert!(head.contains(mailapi::PART_HEADER), "{head}");
+        assert_eq!(body.len(), if size == limit { limit } else { 0 });
+    }
 }
 
 /// Un corps qui fait relire du JSON dans du JSON, cent fois, ne tue pas le démon.

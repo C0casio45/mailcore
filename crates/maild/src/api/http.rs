@@ -271,9 +271,14 @@ async fn handle_part(
     use axum::http::{HeaderName, HeaderValue, header};
 
     let read = match DECODING.acquire().await {
-        Ok(_permit) => tokio::task::spawn_blocking(move || api.read_part(message, part))
-            .await
-            .unwrap_or(Err(PartError::Store)),
+        // La place part avec le décodage, pas avec la requête : un client qui raccroche fait lâcher
+        // celle-ci, et le décodage, lui, va au bout.
+        Ok(permit) => tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            api.read_part(message, part)
+        })
+        .await
+        .unwrap_or(Err(PartError::Store)),
         Err(_) => Err(PartError::Store),
     };
     let mut response = match read {
@@ -367,6 +372,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -385,5 +391,38 @@ mod tests {
         // d'octets, et tous les deux rendre faux.
         assert!(!constant_time_eq(b"AAAAAAAA", b"BBBBBBBB"));
         assert!(!constant_time_eq(b"AAAAAAAA", b"AAAAAAAB"));
+    }
+
+    /// Un client qui raccroche ne libère pas la place d'un décodage qui tourne encore : sinon des
+    /// demandes abandonnées s'additionneraient en mémoire, au-delà de la borne.
+    #[tokio::test]
+    // Tenir ce verrou pendant l'attente est le sujet du test.
+    #[allow(clippy::await_holding_lock)]
+    async fn an_abandoned_request_keeps_its_place_until_the_decoding_ends() {
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        drop(mailcore::Store::open(&root).unwrap());
+        let mailbox = Arc::new(Mutex::new(mailcore::Mailbox::open(&root).unwrap()));
+        let jobs =
+            crate::jobs::Jobs::start(Arc::clone(&mailbox), root, crate::jobs::Sources::default());
+        let api = Api::new(Arc::clone(&mailbox), jobs);
+
+        let all = DECODING.available_permits();
+        // La boîte tenue retient le décodage sur son fil.
+        let held = mailbox.lock().unwrap();
+        let request = handle_part(State(api), Path((1, 0)));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), request).await;
+        assert!(waited.is_err(), "le décodage devait attendre");
+        assert_eq!(DECODING.available_permits(), all - 1);
+
+        drop(held);
+        for _ in 0..200 {
+            if DECODING.available_permits() == all {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("la place n'est jamais rendue");
     }
 }
