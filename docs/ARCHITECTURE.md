@@ -271,6 +271,13 @@ ne range rien, et la boîte n'est pas verrouillée pendant que les octets arrive
 message n'est pas envoyable tant qu'une de ses pièces voyage, et une pièce ne rejoint que la fenêtre
 qui l'a demandée (`mail-shell::drafting`).
 
+**Il lit une pièce reçue en demandant ses octets — depuis le 2026-12-22.**
+`GET /messages/{id}/attachments/{rang}` rend le fichier, sous le rang que `messages.get` a listé. Toute
+réponse de cette route porte `x-mailcore-attachment`, refus compris : c'est ce qui distingue une pièce
+absente d'un démon trop ancien, qui répond `404` lui aussi — ou `200` avec la page du front. Côté
+coquille, les pièces voyagent sur leurs propres fils, deux au plus, et reviennent sur leur propre canal
+(`mail-shell::fetching`).
+
 **`maild` s'arrête sur `SIGTERM` ou `Ctrl-C` — depuis le même jour** (`Service::stop`). Il cesse de
 servir, annule le job en cours, ferme ses veilles `IDLE`, et attend la fin d'un envoi en cours : le
 couper laisserait un message dont personne ne sait s'il est parti. Un superviseur doit donc lui

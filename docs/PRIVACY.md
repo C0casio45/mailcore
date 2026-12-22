@@ -372,6 +372,22 @@ Ce qui est **écrit pour ne pas le croire absent** : un texte invisible dans un 
 blanc, hors de la page — peut faire remonter un message dans une recherche, comme un texte caché
 dans un HTML aujourd'hui. Il ne montre rien à personne, mais il classe.
 
+### Les octets d'une pièce, eux, sortent sur demande — 2026-12-22
+
+L'utilisateur ouvre et enregistre les pièces de son courrier : leurs **octets** sont donc rendus à la
+coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il est.
+
+- **Une route HTTP, derrière le jeton, et aucun outil MCP.** Un modèle ne peut pas demander une pièce.
+- **Un fichier inerte.** Le démon répond toujours `application/octet-stream`, `nosniff`, `attachment`,
+  sans cache ; ni le type déclaré ni le nom choisi par l'expéditeur ne sont recopiés dans un en-tête.
+- **Le démon n'est pas cru sur parole.** La coquille refuse une taille absente ou au-delà de 100 Mio,
+  et ne rend pas une pièce plus courte ou plus longue qu'annoncé.
+- **Le type vient des octets.** HTML et SVG se montrent en source, sans rien interpréter : aucune
+  requête ne peut donc en partir. Un programme, un script ou un raccourci ne s'ouvre pas d'ici.
+- **Rien sur le disque sans un clic.** Un enregistrement va dans Téléchargements, sous un nom assaini,
+  sans rien écraser, avec la marque de provenance « Internet » de Windows — sans adresse ni message.
+- **Le journal** porte l'identifiant interne, le rang et la taille, jamais le nom.
+
 ## 8 ter. La copie de ce qui part — 2026-12-09
 
 Depuis le 2026-12-09, `maild` dépose dans le dossier « Envoyés » du compte la copie de chaque

@@ -84,3 +84,19 @@ pub const ATTACHMENTS_PATH: &str = "/attachments";
 /// 100 Mio : quatre fois ce que la plupart des fournisseurs laissent passer, donc jamais ce qui
 /// empêche un envoi. La borne est là pour qu'une seule requête ne remplisse pas le disque du démon.
 pub const MAX_ATTACHMENT: u64 = 100 * 1024 * 1024;
+
+/// Où un client lit les octets d'une pièce jointe d'un message reçu.
+///
+/// Le rang est celui de la liste que `messages.get` rend, à partir de zéro. Hors du JSON-RPC pour
+/// la même raison que [`ATTACHMENTS_PATH`] : la réponse **est** le fichier.
+#[must_use]
+pub fn part_path(message: i64, part: usize) -> String {
+    format!("/messages/{message}/attachments/{part}")
+}
+
+/// L'en-tête que le démon pose sur **toute** réponse de [`part_path`], refus compris.
+///
+/// Sans lui, un démon plus ancien ne se reconnaît pas : il répond `404` — comme une pièce absente
+/// —, et s'il sert un front, il répond `200` avec la page d'accueil, qu'un client enregistrerait à
+/// la place de la pièce.
+pub const PART_HEADER: &str = "x-mailcore-attachment";

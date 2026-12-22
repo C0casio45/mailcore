@@ -25,7 +25,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -93,6 +94,34 @@ pub enum Error {
     )]
     Changed,
 
+    /// Le démon ne sait pas rendre les pièces jointes : il est plus ancien que ce client.
+    #[error("le serveur doit être mis à jour pour ouvrir les pièces jointes")]
+    Outdated,
+
+    /// Le démon n'a pas, ou plus, cette pièce.
+    #[error("cette pièce jointe n'existe plus sur le serveur")]
+    MissingPart,
+
+    /// La pièce dépasse [`crate::MAX_ATTACHMENT`] : dite par le démon, ou annoncée par lui.
+    #[error(
+        "cette pièce jointe dépasse {} Mo, la limite",
+        crate::MAX_ATTACHMENT / 1_048_576
+    )]
+    PartTooLarge,
+
+    /// Les octets reçus ne sont pas ceux qui étaient annoncés. **Rien n'est rendu** : une pièce
+    /// tronquée ressemble à une pièce.
+    #[error("la pièce jointe est arrivée incomplète : réessayer")]
+    Incomplete,
+
+    /// Le téléchargement n'avance plus, ou dure depuis trop longtemps.
+    #[error("le téléchargement de la pièce jointe n'avance plus")]
+    TooSlow,
+
+    /// L'appelant a renoncé.
+    #[error("téléchargement annulé")]
+    Cancelled,
+
     /// La réponse n'est pas exploitable.
     #[error("réponse illisible du démon")]
     Malformed,
@@ -109,6 +138,105 @@ fn status_message(status: u16) -> String {
         404 | 405 => "le démon ne connaît pas cette demande : le mettre à jour".to_owned(),
         413 => "la demande est trop grosse pour le démon".to_owned(),
         other => format!("le démon a répondu {other}"),
+    }
+}
+
+/// Ce qu'un téléchargement accepte d'attendre.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// Sans un seul octet nouveau. Couvre aussi le temps que le démon met à décoder la pièce.
+    pub stall: Duration,
+    /// Du début à la fin : un goutte-à-goutte ne déclenche jamais le premier.
+    pub total: Duration,
+}
+
+impl Default for Patience {
+    /// Une minute sans rien, une demi-heure en tout — 100 Mo à 60 Ko/s.
+    fn default() -> Self {
+        Self {
+            stall: Duration::from_secs(60),
+            total: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// À quel rythme un téléchargement regarde s'il est annulé.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Taille maximale du bloc d'en-têtes d'une pièce.
+const MAX_HEAD: usize = 16 * 1024;
+
+/// Une lecture qui sait s'arrêter : annulée, muette, ou trop longue.
+struct Bounded<'a> {
+    stream: BufReader<TcpStream>,
+    cancelled: &'a AtomicBool,
+    patience: Patience,
+    started: Instant,
+    last: Instant,
+}
+
+impl Bounded<'_> {
+    /// Lit ce qui arrive, dans `into`. Zéro : le démon a fermé.
+    fn read(&mut self, into: &mut [u8]) -> Result<usize> {
+        use std::io::ErrorKind as Kind;
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if self.started.elapsed() >= self.patience.total
+                || self.last.elapsed() >= self.patience.stall
+            {
+                return Err(Error::TooSlow);
+            }
+            match self.stream.read(into) {
+                Ok(read) => {
+                    self.last = Instant::now();
+                    return Ok(read);
+                }
+                // Windows dit `TimedOut` là où Unix dit `WouldBlock`.
+                Err(source)
+                    if matches!(
+                        source.kind(),
+                        Kind::WouldBlock | Kind::TimedOut | Kind::Interrupted
+                    ) => {}
+                // Un processus tué produit une réinitialisation sous Windows et une fin de flux
+                // sous Linux : c'est le même fait, donc la même réponse.
+                Err(source)
+                    if matches!(
+                        source.kind(),
+                        Kind::ConnectionReset | Kind::ConnectionAborted | Kind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok(0);
+                }
+                Err(source) => return Err(Error::Io(source)),
+            }
+        }
+    }
+
+    /// Le statut et les en-têtes, bornés : un démon qui en enverrait sans fin est arrêté.
+    fn head(&mut self) -> Result<(u16, Vec<(String, String)>)> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            if head.len() >= MAX_HEAD || self.read(&mut byte)? == 0 {
+                return Err(Error::Malformed);
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .filter(|line| line.starts_with("HTTP/1."))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or(Error::Malformed)?;
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
+        Ok((status, headers))
     }
 }
 
@@ -295,6 +423,112 @@ impl Client {
         Ok(deposited)
     }
 
+    /// Télécharge les octets d'une pièce jointe d'un message reçu.
+    ///
+    /// `part` est le rang dans la liste de `messages.get`, à partir de zéro. `cancelled` est
+    /// regardé dix fois par seconde : un autre fil peut renoncer à tout moment.
+    ///
+    /// **Le démon n'est pas cru sur parole** : la taille annoncée est exigée et plafonnée avant le
+    /// premier octet, la mémoire suit ce qui est réellement reçu, et une pièce plus courte ou plus
+    /// longue qu'annoncé n'est pas rendue.
+    ///
+    /// **La connexion est consommée**, comme par [`Client::deposit`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Outdated`] si le démon ne connaît pas cette route, [`Error::MissingPart`],
+    /// [`Error::PartTooLarge`], [`Error::Incomplete`], [`Error::TooSlow`], [`Error::Cancelled`], ou
+    /// une erreur de transport.
+    pub fn download(
+        mut self,
+        message: i64,
+        part: usize,
+        patience: Patience,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>> {
+        self.stream
+            .get_ref()
+            .set_write_timeout(Some(WRITE_TIMEOUT))?;
+        self.stream
+            .get_ref()
+            .set_read_timeout(Some(TICK.min(patience.stall)))?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+             Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            path = crate::part_path(message, part),
+            host = self.host,
+            token = self.token,
+        );
+        self.stream.get_mut().write_all(request.as_bytes())?;
+        self.stream.get_mut().flush()?;
+
+        let now = Instant::now();
+        let mut incoming = Bounded {
+            stream: self.stream,
+            cancelled,
+            patience,
+            started: now,
+            last: now,
+        };
+        let (status, headers) = incoming.head()?;
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(it, _)| it == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        // Le jeton d'abord : la couche qui le vérifie est devant la route, donc sans sa marque.
+        if status == 401 {
+            return Err(Error::Status(status));
+        }
+        // La marque avant le statut : voir `PART_HEADER`.
+        if header(crate::PART_HEADER).is_none() {
+            return Err(match status {
+                200..=299 | 404 | 405 => Error::Outdated,
+                other => Error::Status(other),
+            });
+        }
+        match status {
+            200 => {}
+            404 => return Err(Error::MissingPart),
+            413 => return Err(Error::PartTooLarge),
+            other => return Err(Error::Status(other)),
+        }
+        if header("transfer-encoding").is_some() || header("content-encoding").is_some() {
+            return Err(Error::Malformed);
+        }
+        // Deux longueurs annoncées, ou une illisible : ni l'une ni l'autre ne vaut.
+        let mut lengths = headers.iter().filter(|(it, _)| it == "content-length");
+        let announced: u64 = match (lengths.next(), lengths.next()) {
+            (Some((_, value)), None) => value.parse().map_err(|_| Error::Malformed)?,
+            _ => return Err(Error::Malformed),
+        };
+        if announced > crate::MAX_ATTACHMENT {
+            return Err(Error::PartTooLarge);
+        }
+        let announced = usize::try_from(announced).map_err(|_| Error::PartTooLarge)?;
+
+        // Jamais la taille annoncée d'un coup : elle ne coûte rien à écrire.
+        let mut bytes = Vec::new();
+        let mut chunk = vec![0; 64 * 1024];
+        while bytes.len() < announced {
+            let room = chunk.len().min(announced - bytes.len());
+            match incoming.read(&mut chunk[..room])? {
+                0 => return Err(Error::Incomplete),
+                read => bytes.extend_from_slice(&chunk[..read]),
+            }
+        }
+        // Le démon ferme après le dernier octet (`Connection: close`). Un octet de plus veut dire
+        // que la taille annoncée était fausse, donc que ce qui précède est un début de fichier.
+        incoming.patience.stall = incoming.patience.stall.min(Duration::from_secs(2));
+        match incoming.read(&mut [0]) {
+            Ok(0) | Err(Error::TooSlow | Error::Io(_)) => Ok(bytes),
+            Ok(_) => Err(Error::Incomplete),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Lit une réponse HTTP : statut et corps.
     ///
     /// Le corps se lit par sa `Content-Length`, exactement, pour que la connexion reste
@@ -384,5 +618,186 @@ mod tests {
     fn an_unresolvable_host_is_named_as_such() {
         let error = Client::connect("hote.invalide.qui.nexiste.pas:7847", "jeton").unwrap_err();
         assert!(matches!(error, Error::Address(_)), "{error:?}");
+    }
+
+    /// Un faux démon : lit la demande, écrit ce que `answer` écrit, et ferme.
+    fn liar(answer: impl FnOnce(&mut TcpStream) + Send + 'static) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            answer(&mut stream);
+        });
+        address
+    }
+
+    const QUICK: Patience = Patience {
+        stall: Duration::from_millis(300),
+        total: Duration::from_millis(1_500),
+    };
+
+    fn fetch(host: &str) -> Result<Vec<u8>> {
+        Client::connect(host, "jeton")?.download(7, 1, QUICK, &AtomicBool::new(false))
+    }
+
+    /// Une réponse conforme, à la taille annoncée près.
+    fn part(announced: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\n{}: 1\r\nContent-Length: {announced}\r\n\r\n",
+            crate::PART_HEADER
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn answered(raw: Vec<u8>) -> Result<Vec<u8>> {
+        fetch(&liar(move |stream| {
+            let _ = stream.write_all(&raw);
+        }))
+    }
+
+    #[test]
+    fn an_honest_part_is_returned_whole() {
+        // Le témoin de tous les refus qui suivent : le même faux démon, sans le mensonge.
+        assert_eq!(answered(part("5", b"bytes")).unwrap(), b"bytes");
+        assert_eq!(answered(part("0", b"")).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_wrong_length_never_yields_a_truncated_file() {
+        for (announced, body) in [("9", &b"court"[..]), ("3", &b"trop long"[..])] {
+            let error = answered(part(announced, body)).unwrap_err();
+            assert!(
+                matches!(error, Error::Incomplete),
+                "{announced} : {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_size_beyond_the_limit_is_refused_before_the_body() {
+        let huge = (crate::MAX_ATTACHMENT + 1).to_string();
+        let error = answered(part(&huge, b"")).unwrap_err();
+        assert!(matches!(error, Error::PartTooLarge), "{error:?}");
+        // À la limite exacte, c'est le corps manquant qui est refusé : la borne n'est pas trop basse.
+        let exact = crate::MAX_ATTACHMENT.to_string();
+        let error = answered(part(&exact, b"x")).unwrap_err();
+        assert!(matches!(error, Error::Incomplete), "{error:?}");
+    }
+
+    #[test]
+    fn a_length_that_is_absent_double_or_unreadable_is_refused() {
+        let marked = |rest: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\n{}: 1\r\n{rest}\r\nabc",
+                crate::PART_HEADER
+            )
+            .into_bytes()
+        };
+        for raw in [
+            marked(""),
+            marked("Content-Length: 3\r\nContent-Length: 2\r\n"),
+            marked("Content-Length: -3\r\n"),
+            marked("Content-Length: 3\r\nTransfer-Encoding: chunked\r\n"),
+        ] {
+            let error = answered(raw).unwrap_err();
+            assert!(matches!(error, Error::Malformed), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn an_endless_answer_is_stopped() {
+        // Des en-têtes sans fin : arrêtés par la taille, bien avant l'échéance.
+        let started = Instant::now();
+        let error = fetch(&liar(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+            while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Error::Malformed), "{error:?}");
+        assert!(started.elapsed() < QUICK.total);
+
+        // Un corps sans fin derrière une petite annonce : jamais plus que l'annonce en mémoire.
+        let error = fetch(&liar(|stream| {
+            let _ = stream.write_all(&part("10", b""));
+            while stream.write_all(&[7; 4096]).is_ok() {}
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Error::Incomplete), "{error:?}");
+    }
+
+    #[test]
+    fn a_silent_or_dripping_daemon_does_not_hold_the_thread() {
+        let error = fetch(&liar(|stream| {
+            let _ = stream.write_all(&part("10", b"abc"));
+            std::thread::sleep(Duration::from_secs(5));
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Error::TooSlow), "{error:?}");
+
+        // Un octet toutes les 50 ms n'est jamais muet 300 ms : seule l'échéance totale l'arrête.
+        let started = Instant::now();
+        let error = fetch(&liar(|stream| {
+            let _ = stream.write_all(&part("1000", b""));
+            while stream.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Error::TooSlow), "{error:?}");
+        assert!(started.elapsed() >= QUICK.total);
+    }
+
+    #[test]
+    fn a_download_can_be_given_up() {
+        let host = liar(|stream| {
+            let _ = stream.write_all(&part("10", b"abc"));
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let other = std::sync::Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let error = Client::connect(&host, "jeton")
+            .unwrap()
+            .download(7, 1, Patience::default(), &cancelled)
+            .unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_older_daemon_is_named_as_such_and_nothing_else_is() {
+        // Sans front, il répond 404. Avec un front, il rend sa page d'accueil en 200 : c'est le
+        // cas dangereux, celui qui enregistrerait du HTML sous le nom d'une facture.
+        for raw in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n<html>",
+        ] {
+            let error = answered(raw.into()).unwrap_err();
+            assert!(matches!(error, Error::Outdated), "{error:?}");
+            assert!(error.to_string().contains("mis à jour"));
+        }
+
+        // Le même 404, marqué : la pièce manque, le démon est à jour.
+        let missing = format!(
+            "HTTP/1.1 404 Not Found\r\n{}: 1\r\nContent-Length: 0\r\n\r\n",
+            crate::PART_HEADER
+        );
+        let error = answered(missing.into()).unwrap_err();
+        assert!(matches!(error, Error::MissingPart), "{error:?}");
+        // Et un jeton refusé reste un jeton refusé.
+        let refused = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        let error = answered(refused.into()).unwrap_err();
+        assert!(matches!(error, Error::Status(401)), "{error:?}");
     }
 }
