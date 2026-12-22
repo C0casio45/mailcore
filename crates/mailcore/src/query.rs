@@ -175,7 +175,7 @@ pub struct Attachment {
 /// Le corps HTML d'un message, assaini et accompagné de ce qui en a été retiré.
 ///
 /// Ce qui manque ici volontairement : le HTML brut. Il n'existe qu'entre la lecture du blob
-/// et l'assainissement, à l'intérieur de [`Mailbox::render`], et ne traverse aucune frontière
+/// et l'assainissement, à l'intérieur de [`BodySource::render`], et ne traverse aucune frontière
 /// de module. C'est ce qui fait qu'aucun appelant ne peut oublier de l'assainir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -195,6 +195,91 @@ pub struct Rendered {
     pub remote_resources: usize,
     /// Les traceurs relevés, sans doublon. Voir `mailhtml::trackers`.
     pub trackers: Vec<mailhtml::Tracker>,
+}
+
+/// Un message lu et pas encore rendu : ce que [`Mailbox::render`] fait en deux temps.
+///
+/// Le rendu ne demande rien à la boîte, et un message lourd y passe du temps : celui qui la partage
+/// derrière un verrou lit ceci dessous, et appelle [`BodySource::render`] une fois le verrou rendu.
+///
+/// Opaque : les octets n'en sortent qu'assainis.
+pub struct BodySource(Vec<u8>);
+
+impl std::fmt::Debug for BodySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BodySource").finish_non_exhaustive()
+    }
+}
+
+impl BodySource {
+    /// Assainit le corps. Voir [`Mailbox::render`].
+    #[must_use]
+    pub fn render(&self, policy: mailhtml::Policy) -> Rendered {
+        let parser = MessageParser::default();
+        let Some(parsed) = parser.parse(&self.0) else {
+            // Un message que le parseur refuse n'a pas de corps HTML : ce n'est pas une
+            // erreur, c'est un message vide de ce point de vue.
+            return Rendered::default();
+        };
+
+        // Les parties HTML dans l'ordre du message. Plusieurs parties arrivent sur les
+        // messages composés — une signature dans une partie séparée, par exemple — et les
+        // concaténer est ce que fait un client mail.
+        //
+        // **`mail-parser` compte aussi les parties `text/plain` ici**, et c'est pourquoi la
+        // conversion est faite par [`mailhtml::plain`] au lieu d'être laissée à `body_html`.
+        // Celle de `mail-parser` remplace `\n` par `<br/>` et s'arrête là : une citation en
+        // texte brut — des lignes préfixées de `>` — en ressort en texte ordinaire, donc
+        // invisible à `mailhtml::blocks`, donc affichée comme le reste. Trouvé le 2026-09-21
+        // en écrivant la passe de vectorisation, qui avale ces citations pour la même raison.
+        // Un seul détecteur de citation dans le projet, et il est ici.
+        //
+        // Elle n'échappe pas non plus `&` : un `&amp;` écrit en toutes lettres ressortait en
+        // `&`. Le symétrique du piège que la version précédente de ce commentaire relevait
+        // pour `<script>` — là l'échappement sauvait le texte, ici son absence le mangeait.
+        let mut source = String::new();
+        for id in &parsed.html_body {
+            match parsed.part(*id).map(|part| &part.body) {
+                Some(mail_parser::PartType::Text(text)) => {
+                    source.push_str(&mailhtml::plain::to_html(text));
+                }
+                Some(mail_parser::PartType::Html(html)) => source.push_str(html),
+                _ => {}
+            }
+        }
+
+        if source.is_empty() {
+            // Un message sans corps du tout. Rare, mais il existe : un message qui n'a que
+            // des pièces jointes, ou dont le corps n'a pas survécu au transport.
+            return Rendered::default();
+        }
+
+        // Le relevé se fait sur la source **brute** : après assainissement, les URL
+        // distantes ont disparu et il ne resterait rien à compter.
+        let trackers = mailhtml::trackers::scan(&source);
+        let cleaned = mailhtml::sanitize::clean(&source, policy);
+
+        let truncated = cleaned.html.len() > MAX_BODY_HTML;
+        let mut html = cleaned.html;
+        if truncated {
+            // Tronquer du HTML produit du balisage non fermé — sans conséquence, un moteur
+            // ferme les éléments ouverts en fin de document. Couper sur une frontière de
+            // caractère reste obligatoire, sinon `truncate` panique.
+            let mut cut = MAX_BODY_HTML;
+            while cut > 0 && !html.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            html.truncate(cut);
+        }
+
+        Rendered {
+            html,
+            truncated,
+            blocked_images: cleaned.blocked_images,
+            remote_resources: trackers.remote_resources,
+            trackers: trackers.trackers,
+        }
+    }
 }
 
 /// Un message ouvert : métadonnées, corps en texte, pièces jointes, dossiers.
@@ -920,6 +1005,15 @@ impl Mailbox {
     ///
     /// [`crate::Error::Sqlite`] ou [`crate::Error::Io`] si le store est illisible.
     pub fn render(&self, id: MessageId, policy: mailhtml::Policy) -> Result<Option<Rendered>> {
+        Ok(self.body_source(id)?.map(|source| source.render(policy)))
+    }
+
+    /// La moitié de [`Self::render`] qui a besoin de la boîte.
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes.
+    pub fn body_source(&self, id: MessageId) -> Result<Option<BodySource>> {
         let Some(item) = self.store.message(id)? else {
             return Ok(None);
         };
@@ -932,70 +1026,7 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
 
-        let parser = MessageParser::default();
-        let Some(parsed) = parser.parse(&raw) else {
-            // Un message que le parseur refuse n'a pas de corps HTML : ce n'est pas une
-            // erreur, c'est un message vide de ce point de vue.
-            return Ok(Some(Rendered::default()));
-        };
-
-        // Les parties HTML dans l'ordre du message. Plusieurs parties arrivent sur les
-        // messages composés — une signature dans une partie séparée, par exemple — et les
-        // concaténer est ce que fait un client mail.
-        //
-        // **`mail-parser` compte aussi les parties `text/plain` ici**, et c'est pourquoi la
-        // conversion est faite par [`mailhtml::plain`] au lieu d'être laissée à `body_html`.
-        // Celle de `mail-parser` remplace `\n` par `<br/>` et s'arrête là : une citation en
-        // texte brut — des lignes préfixées de `>` — en ressort en texte ordinaire, donc
-        // invisible à `mailhtml::blocks`, donc affichée comme le reste. Trouvé le 2026-09-21
-        // en écrivant la passe de vectorisation, qui avale ces citations pour la même raison.
-        // Un seul détecteur de citation dans le projet, et il est ici.
-        //
-        // Elle n'échappe pas non plus `&` : un `&amp;` écrit en toutes lettres ressortait en
-        // `&`. Le symétrique du piège que la version précédente de ce commentaire relevait
-        // pour `<script>` — là l'échappement sauvait le texte, ici son absence le mangeait.
-        let mut source = String::new();
-        for id in &parsed.html_body {
-            match parsed.part(*id).map(|part| &part.body) {
-                Some(mail_parser::PartType::Text(text)) => {
-                    source.push_str(&mailhtml::plain::to_html(text));
-                }
-                Some(mail_parser::PartType::Html(html)) => source.push_str(html),
-                _ => {}
-            }
-        }
-
-        if source.is_empty() {
-            // Un message sans corps du tout. Rare, mais il existe : un message qui n'a que
-            // des pièces jointes, ou dont le corps n'a pas survécu au transport.
-            return Ok(Some(Rendered::default()));
-        }
-
-        // Le relevé se fait sur la source **brute** : après assainissement, les URL
-        // distantes ont disparu et il ne resterait rien à compter.
-        let trackers = mailhtml::trackers::scan(&source);
-        let cleaned = mailhtml::sanitize::clean(&source, policy);
-
-        let truncated = cleaned.html.len() > MAX_BODY_HTML;
-        let mut html = cleaned.html;
-        if truncated {
-            // Tronquer du HTML produit du balisage non fermé — sans conséquence, un moteur
-            // ferme les éléments ouverts en fin de document. Couper sur une frontière de
-            // caractère reste obligatoire, sinon `truncate` panique.
-            let mut cut = MAX_BODY_HTML;
-            while cut > 0 && !html.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            html.truncate(cut);
-        }
-
-        Ok(Some(Rendered {
-            html,
-            truncated,
-            blocked_images: cleaned.blocked_images,
-            remote_resources: trackers.remote_resources,
-            trackers: trackers.trackers,
-        }))
+        Ok(Some(BodySource(raw)))
     }
 
     /// Les octets RFC 5322 d'un message reçu, rendus lisibles.

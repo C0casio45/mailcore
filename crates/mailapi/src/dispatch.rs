@@ -709,6 +709,51 @@ pub struct JobParams {
     pub id: u64,
 }
 
+/// Un message lu, dont le corps reste à rendre. Voir [`open_message`].
+#[derive(Debug)]
+pub struct Opened {
+    message: Option<dto::Message>,
+    body: Option<(mailcore::BodySource, mailhtml::Policy)>,
+}
+
+/// `messages.get`, sans le rendu du corps.
+///
+/// Le rendu est ce qui coûte, et il ne demande rien à la boîte : celui qui la partage derrière un
+/// verrou le rend entre ceci et [`Opened::finish`], et un message lourd ne retarde que lui-même.
+///
+/// # Errors
+///
+/// Celles de [`call`].
+pub fn open_message(mailbox: &Mailbox, params: Value) -> Result<Opened, Error> {
+    let params: GetParams = decode(params)?;
+    let id = MessageId(params.id);
+    let message = mailbox.message(id).map_err(opaque)?.map(message);
+    let body = if message.is_some() && params.body == BodyFormat::Html {
+        let policy = mailhtml::Policy {
+            allow_remote_images: params.remote_images,
+        };
+        let source = mailbox.body_source(id).map_err(opaque)?;
+        source.map(|source| (source, policy))
+    } else {
+        None
+    };
+    Ok(Opened { message, body })
+}
+
+impl Opened {
+    /// Rend le corps, et la réponse entière.
+    ///
+    /// # Errors
+    ///
+    /// Une réponse qui ne se sérialise pas.
+    pub fn finish(mut self) -> Result<Value, Error> {
+        if let (Some(message), Some((source, policy))) = (&mut self.message, self.body) {
+            message.html = Some(html(source.render(policy)));
+        }
+        value(&self.message)
+    }
+}
+
 /// Exécute une méthode.
 ///
 /// # Errors
@@ -768,22 +813,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             })
         }
 
-        method::MESSAGES_GET => {
-            let params: GetParams = decode(params)?;
-            let id = MessageId(params.id);
-            let Some(detail) = mailbox.message(id).map_err(opaque)? else {
-                return value(&Option::<dto::Message>::None);
-            };
-
-            let mut converted = message(detail);
-            if params.body == BodyFormat::Html {
-                let policy = mailhtml::Policy {
-                    allow_remote_images: params.remote_images,
-                };
-                converted.html = mailbox.render(id, policy).map_err(opaque)?.map(html);
-            }
-            value(&Some(converted))
-        }
+        method::MESSAGES_GET => open_message(mailbox, params)?.finish(),
 
         method::MESSAGES_SOURCE => {
             let params: MessageParams = decode(params)?;
