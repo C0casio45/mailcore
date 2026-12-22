@@ -4910,7 +4910,7 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
     let mut previous = None;
     for block in body {
         if let Some(previous) = previous {
-            ui.add_space(block_gap(previous, &block.kind));
+            ui.add_space(block_gap(previous, block));
         }
         previous = Some(&block.kind);
         match &block.kind {
@@ -4962,16 +4962,13 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
     }
 }
 
-/// Ce qui sépare deux blocs qui se suivent. Les lignes d'un `<pre>` sont un bloc chacune et se
-/// touchent ; les puces d'une liste restent groupées.
-///
-/// `mailhtml::blocks` rend `<br>`, `<div>` et `<p>` par le même [`Kind::Paragraph`] : une ligne
-/// coupée d'un `<br>` est donc espacée comme un paragraphe.
-fn block_gap(previous: &Kind, next: &Kind) -> f32 {
-    match (previous, next) {
-        (Kind::Pre, Kind::Pre) => 0.0,
+/// Ce qui sépare deux blocs qui se suivent. Une ligne suivante ([`Block::tight`]) touche la
+/// précédente, les puces respirent un peu, le reste est un paragraphe ou une ligne vide.
+fn block_gap(previous: &Kind, next: &Block) -> f32 {
+    match (previous, &next.kind) {
+        _ if !next.tight => 8.0,
         (Kind::Item { .. }, Kind::Item { .. }) => 2.0,
-        _ => 8.0,
+        _ => 0.0,
     }
 }
 
@@ -5708,6 +5705,7 @@ mod tests {
             style,
         };
         let block = Block {
+            tight: false,
             kind: Kind::Paragraph,
             runs: vec![
                 run("a ", Style::default()),
@@ -5770,8 +5768,9 @@ mod tests {
 
     #[test]
     fn the_lines_of_a_preformatted_text_stay_together() {
-        assert!(block_gap(&Kind::Pre, &Kind::Pre) < 1.0);
-        assert!(block_gap(&Kind::Paragraph, &Kind::Paragraph) > 7.0);
+        let pre = mailhtml::blocks::blocks("<pre>a\nb\n\nc</pre>");
+        assert!(block_gap(&pre[0].kind, &pre[1]) < 1.0);
+        assert!(block_gap(&pre[1].kind, &pre[2]) > 7.0);
         let html = "<p>un <b>gras</b></p><ul><li>puce</li></ul><blockquote>cité</blockquote>\
                     <pre>a\nb</pre><hr><h1>titre</h1><img src=\"cid:x\">";
         let blocks = mailhtml::blocks::blocks(html);

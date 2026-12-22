@@ -97,6 +97,10 @@ pub struct Block {
     pub kind: Kind,
     /// Les fragments du bloc. Vide pour [`Kind::Rule`] et [`Kind::Image`].
     pub runs: Vec<Run>,
+    /// Vrai quand le bloc est la ligne suivante du précédent, sans blanc entre les deux : après un
+    /// `<br>`, d'un `<div>` à l'autre. Faux entre deux paragraphes et après une ligne vide voulue.
+    /// Un booléen, donc jamais plus d'une ligne vide à la suite.
+    pub tight: bool,
 }
 
 impl Block {
@@ -196,6 +200,11 @@ struct Scanner {
     item: bool,
     heading: Option<u8>,
     pre: u16,
+    /// Un blanc est dû avant le prochain bloc.
+    gap: bool,
+    /// La ligne en cours a déjà montré quelque chose : un `<br>` la termine au lieu d'en laisser
+    /// une vide.
+    line_used: bool,
 }
 
 impl Scanner {
@@ -256,21 +265,48 @@ impl Scanner {
         let runs = std::mem::take(&mut self.runs);
         // Un bloc qui ne contient que des blancs n'apporte rien à l'écran. Fréquent : les
         // générateurs de mail empilent les `<div>` vides.
+        // Mais un blanc **écrit** — `&nbsp;`, la ligne vide d'Outlook ; un blanc ordinaire ne
+        // produit aucun fragment — est une ligne vide voulue : le blanc est dû.
         if runs.iter().all(|run| run.text.trim().is_empty()) {
+            self.gap = true;
             return;
         }
         let kind = self.kind();
-        self.out.push(Block { kind, runs });
+        self.push(kind, runs);
+    }
+
+    fn push(&mut self, kind: Kind, runs: Vec<Run>) {
+        let tight = !std::mem::take(&mut self.gap) && !self.out.is_empty();
+        self.line_used = true;
+        self.out.push(Block { kind, runs, tight });
+    }
+
+    /// Termine la ligne en cours, sans blanc : la frontière d'un `<div>`, d'une rangée.
+    fn line(&mut self) {
+        self.flush();
+        self.line_used = false;
+    }
+
+    /// Termine le paragraphe en cours : un blanc est dû avant la suite.
+    fn paragraph_break(&mut self) {
+        self.line();
+        self.gap = true;
+    }
+
+    /// Un saut de ligne écrit : `<br>`, ou une fin de ligne dans un `<pre>`. Sur une ligne qui
+    /// n'a rien montré, c'est une ligne vide voulue.
+    fn line_break(&mut self) {
+        self.flush();
+        if !std::mem::take(&mut self.line_used) {
+            self.gap = true;
+        }
     }
 
     /// Ajoute un bloc sans texte — un filet, une image.
     fn standalone(&mut self, kind: Kind) {
         self.flush();
         if self.out.len() < MAX_BLOCKS {
-            self.out.push(Block {
-                kind,
-                runs: Vec::new(),
-            });
+            self.push(kind, Vec::new());
         }
     }
 
@@ -303,7 +339,7 @@ impl Scanner {
         if self.pre > 0 {
             if byte == b'\n' {
                 // Une nouvelle ligne dans du préformaté est une nouvelle ligne à l'écran.
-                self.flush();
+                self.line_break();
             } else {
                 self.pending.push(char::from(byte));
             }
@@ -327,9 +363,11 @@ impl Scanner {
     /// Une balise ouvrante.
     fn open(&mut self, name: &str, attributes: &str) {
         match name {
-            // Coupures de bloc.
-            "p" | "div" | "table" | "tr" | "dl" | "dt" | "dd" | "figure" | "figcaption"
-            | "address" | "center" | "caption" | "br" => self.flush(),
+            // Coupures de bloc : avec un blanc, ou d'une ligne à la suivante.
+            "p" | "dl" | "figure" => self.paragraph_break(),
+            "div" | "table" | "tr" | "dt" | "dd" | "figcaption" | "address" | "center"
+            | "caption" => self.line(),
+            "br" => self.line_break(),
             "td" | "th" => {
                 // Une cellule ne mérite pas un bloc à elle seule : la ligne est le bloc, et
                 // les cellules y sont séparées par un blanc. Une table de mise en page — le
@@ -337,29 +375,38 @@ impl Scanner {
                 self.space = true;
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.flush();
+                self.paragraph_break();
                 // `as u8` sur un chiffre ASCII connu : le nom vient d'être reconnu.
                 self.heading = name.as_bytes().get(1).map(|byte| byte - b'0');
             }
             "blockquote" => {
-                self.flush();
+                self.paragraph_break();
                 self.quote = self.quote.saturating_add(1).min(MAX_DEPTH);
             }
             "ul" | "ol" => {
-                self.flush();
+                // Une liste imbriquée reste collée à son élément.
+                if self.lists.is_empty() {
+                    self.paragraph_break();
+                } else {
+                    self.line();
+                }
                 if self.lists.len() < usize::from(MAX_DEPTH) {
                     self.lists.push(name == "ol");
                 }
             }
             "li" => {
-                self.flush();
+                self.line();
                 self.item = true;
             }
             "pre" => {
-                self.flush();
+                self.paragraph_break();
                 self.pre = self.pre.saturating_add(1);
             }
-            "hr" => self.standalone(Kind::Rule),
+            "hr" => {
+                self.paragraph_break();
+                self.standalone(Kind::Rule);
+                self.gap = true;
+            }
             "img" => {
                 let alt = attribute(attributes, "alt").unwrap_or_default();
                 let source = attribute(attributes, "src").map(|src| {
@@ -404,28 +451,30 @@ impl Scanner {
     /// Une balise fermante.
     fn close(&mut self, name: &str) {
         match name {
-            "p" | "div" | "table" | "tr" | "dl" | "dt" | "dd" | "figure" | "figcaption"
-            | "address" | "center" | "caption" => self.flush(),
+            "p" | "dl" | "figure" => self.paragraph_break(),
+            "div" | "table" | "tr" | "dt" | "dd" | "figcaption" | "address" | "center"
+            | "caption" => self.line(),
             "td" | "th" => self.space = true,
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.flush();
+                self.paragraph_break();
                 self.heading = None;
             }
             "blockquote" => {
-                self.flush();
+                self.paragraph_break();
                 self.quote = self.quote.saturating_sub(1);
             }
             "ul" | "ol" => {
-                self.flush();
+                self.line();
                 self.item = false;
                 self.lists.pop();
+                self.gap |= self.lists.is_empty();
             }
             "li" => {
-                self.flush();
+                self.line();
                 self.item = false;
             }
             "pre" => {
-                self.flush();
+                self.paragraph_break();
                 self.pre = self.pre.saturating_sub(1);
             }
             "a" => {
@@ -687,6 +736,72 @@ mod tests {
 
     fn texts(html: &str) -> Vec<String> {
         blocks(html).iter().map(Block::text).collect()
+    }
+
+    /// Chaque bloc, précédé de `¶` quand un blanc le sépare du précédent.
+    fn lines(html: &str) -> Vec<String> {
+        blocks(html)
+            .iter()
+            .enumerate()
+            .map(|(at, it)| {
+                let mark = if at == 0 || it.tight { "" } else { "¶" };
+                format!("{mark}{}", it.text())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_break_and_a_div_are_lines_and_a_paragraph_is_spaced() {
+        assert_eq!(lines("a<br>b<br />c"), ["a", "b", "c"]);
+        assert_eq!(lines("<div>a</div><div>b</div>"), ["a", "b"]);
+        assert_eq!(lines("<p>a</p><p>b</p>"), ["a", "¶b"]);
+        assert_eq!(lines("<div>a<br></div><div>b</div>"), ["a", "b"]);
+        assert_eq!(
+            lines("<table><tr><td>a</td></tr><tr><td>b</td></tr></table>"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            lines("x<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>y"),
+            ["x", "¶a", "b", "c", "¶y"]
+        );
+        assert_eq!(lines("<img src=\"cid:x\"><br>a").len(), 2);
+        assert!(blocks("<img src=\"cid:x\"><br>a")[1].tight);
+    }
+
+    #[test]
+    fn a_wanted_blank_line_shows_and_never_stacks() {
+        for html in [
+            "a<br><br>b",
+            "a<br><br><br><br><br>b",
+            "<div>a</div><div><br></div><div>b</div>",
+            "<div>a</div><div><br></div><div><br></div><div><br></div><div>b</div>",
+            "<div>a</div><div>&nbsp;</div><div>b</div>",
+            "<div>a</div><br><div>b</div>",
+            "<pre>a\n\n\n\nb</pre>",
+        ] {
+            assert_eq!(lines(html), ["a", "¶b"], "{html}");
+        }
+        assert_eq!(lines("<pre>a\nb</pre>"), ["a", "b"]);
+        assert_eq!(
+            lines(&crate::plain::to_html("un\ndeux\n\n\n\ntrois")),
+            ["un", "deux", "¶trois"]
+        );
+    }
+
+    #[test]
+    fn broken_line_markup_neither_panics_nor_piles_blanks() {
+        for html in [
+            "<br><br><br>",
+            "</p></div></br></ul></li></pre>",
+            "<div><div><div><br",
+            "&nbsp;<br>&nbsp;<br>&nbsp;",
+        ] {
+            assert!(blocks(html).is_empty(), "{html}");
+        }
+        assert_eq!(lines("<br><br></ul>a"), ["a"]);
+        assert_eq!(lines("</ul></ol>a<br></p></p>b"), ["a", "¶b"]);
+        let many = "<br>x".repeat(MAX_BLOCKS + 10) + "<hr><img>";
+        assert_eq!(blocks(&many).len(), MAX_BLOCKS);
     }
 
     #[test]
