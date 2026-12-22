@@ -29,11 +29,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use mailmcp::MailServer;
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -46,6 +46,13 @@ const MCP_PATH: &str = "/mcp";
 
 /// Le chemin sur lequel l'API des clients non-MCP répond.
 const API_PATH: &str = "/api";
+
+/// La route de [`mailapi::part_path`], telle qu'`axum` l'écrit.
+const PART_ROUTE: &str = "/messages/{message}/attachments/{part}";
+
+/// Combien de pièces se décodent en même temps. Chacune tient son message en mémoire : une rafale
+/// de demandes attend son tour au lieu de s'additionner.
+static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Taille maximale d'une requête JSON-RPC acceptée sur `/api`.
 ///
@@ -102,6 +109,7 @@ pub async fn serve(
         .nest_service(MCP_PATH, service)
         .route(API_PATH, post(handle_api))
         .route(mailapi::ATTACHMENTS_PATH, post(handle_deposit))
+        .route(PART_ROUTE, get(handle_part))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(api)
         // Posée en dernier, donc exécutée en premier : une requête non authentifiée
@@ -247,6 +255,50 @@ async fn handle_deposit(
         Err(DepositError::Interrupted) => StatusCode::BAD_REQUEST.into_response(),
         Err(DepositError::Store) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+/// Rend les octets d'une pièce jointe d'un message reçu.
+///
+/// **Toujours un fichier inerte** : `application/octet-stream`, `nosniff`, `attachment`, une
+/// politique de contenu fermée, et aucun cache. Ni le type déclaré par l'expéditeur, ni le nom
+/// qu'il a choisi ne sont recopiés dans un en-tête — un navigateur qui afficherait ces octets les
+/// exécuterait sous l'origine du front. Le client a déjà le nom, par `messages.get`.
+async fn handle_part(
+    State(api): State<Api>,
+    Path((message, part)): Path<(i64, usize)>,
+) -> Response {
+    use crate::api::jsonrpc::PartError;
+    use axum::http::{HeaderName, HeaderValue, header};
+
+    let read = match DECODING.acquire().await {
+        Ok(_permit) => tokio::task::spawn_blocking(move || api.read_part(message, part))
+            .await
+            .unwrap_or(Err(PartError::Store)),
+        Err(_) => Err(PartError::Store),
+    };
+    let mut response = match read {
+        // `Content-Length` vient de la taille du tampon, posé par `hyper`.
+        Ok(bytes) => bytes.into_response(),
+        Err(PartError::Missing) => StatusCode::NOT_FOUND.into_response(),
+        Err(PartError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(PartError::Store) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    for (name, value) in [
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_DISPOSITION, "attachment"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+        (header::CACHE_CONTROL, "no-store"),
+        (HeaderName::from_static(mailapi::PART_HEADER), "1"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
 }
 
 /// Sert un message JSON-RPC posté sur `/api`.

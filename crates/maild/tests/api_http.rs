@@ -962,3 +962,138 @@ fn a_long_reply_fits_in_one_request() {
     let saved: serde_json::Value = serde_json::from_str(&saved.body).expect("réponse");
     assert!(saved["result"]["id"].is_i64(), "{}", saved["error"]);
 }
+
+/// Range un message à pièces dans le store d'un démon qui tourne, et rend son identifiant.
+fn message_with_parts(root: &std::path::Path) -> i64 {
+    // Un message joint d'abord : c'est ce qui décale les rangs de qui parcourrait autrement. Puis
+    // un nom qui essaie d'écrire des en-têtes.
+    const RAW: &[u8] = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+        --f\r\nContent-Type: text/plain\r\n\r\nLe corps.\r\n\
+        --f\r\nContent-Type: message/rfc822\r\n\r\n\
+        From: b@exemple.invalid\r\nContent-Type: multipart/mixed; boundary=\"g\"\r\n\r\n\
+        --g\r\nContent-Type: application/pdf; name=\"interne.pdf\"\r\n\r\ninterne\r\n--g--\r\n\
+        --f\r\nContent-Type: text/html; name=\"page.html\"\r\n\
+        Content-Disposition: attachment; filename=\"page.html\"\r\n\r\n<script>x()</script>\r\n\
+        --f\r\nContent-Type: image/svg+xml\r\n\
+        Content-Disposition: attachment; filename*=utf-8''piege%0D%0AX-Injecte%3A%20oui.svg\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nPHN2Zy8+\r\n--f--\r\n";
+    let store = Store::open(camino::Utf8Path::from_path(root).unwrap()).unwrap();
+    let blob = store.blobs().put(RAW).unwrap().hash;
+    let writer = store.writer().unwrap();
+    let account = writer.upsert_account("imap", "compte").unwrap();
+    let folder = writer
+        .upsert_folder(account, "INBOX", FolderKind::Inbox)
+        .unwrap();
+    let (id, _) = writer
+        .insert_message(&NewMessage {
+            blob,
+            rfc822_id: Some("<pieces@exemple.invalid>"),
+            date: 1_600_000_000,
+            from_addr: "a@exemple.invalid",
+            from_name: None,
+            subject: "pieces",
+            size: RAW.len() as u64,
+            has_attachments: true,
+        })
+        .unwrap();
+    writer
+        .insert_ref(id, folder, 1_600_000_000, MessageFlags::empty())
+        .unwrap();
+    writer.commit().unwrap();
+    id.0
+}
+
+/// Lit un chemin, et rend le bloc d'en-têtes en minuscules puis le corps.
+fn get_raw(address: SocketAddr, path: &str, token: Option<&str>) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).expect("connexion au démon");
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .expect("en-têtes");
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let at = raw
+        .windows(4)
+        .position(|it| it == b"\r\n\r\n")
+        .expect("une réponse HTTP");
+    let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+    (head, raw[at + 4..].to_vec())
+}
+
+#[test]
+fn a_part_is_served_under_the_rank_it_is_listed_at() {
+    let (dir, address, token, _daemon) = daemon();
+    let id = message_with_parts(dir.path());
+
+    let detail = post(
+        address,
+        "/api",
+        Some(&token),
+        &rpc("messages.get", &format!(r#"{{"id":{id}}}"#)),
+    );
+    let detail: serde_json::Value = serde_json::from_str(&detail.body).unwrap();
+    let listed = detail["result"]["attachments"].as_array().unwrap();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert_eq!(listed[1]["name"], "page.html");
+
+    for (part, expected) in [(1, &b"<script>x()</script>"[..]), (2, b"<svg/>")] {
+        let (head, body) = get_raw(address, &mailapi::part_path(id, part), Some(&token));
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert_eq!(body, expected, "rang {part}");
+        assert_eq!(listed[part]["size"].as_u64(), Some(body.len() as u64));
+    }
+    // Le message joint, à son rang : ses propres pièces n'en prennent aucun.
+    let (_, body) = get_raw(address, &mailapi::part_path(id, 0), Some(&token));
+    assert!(body.starts_with(b"From: b@exemple.invalid"));
+}
+
+#[test]
+fn a_part_leaves_as_an_inert_file_that_says_nothing_of_its_sender() {
+    let (dir, address, token, _daemon) = daemon();
+    let id = message_with_parts(dir.path());
+    let (head, body) = get_raw(address, &mailapi::part_path(id, 2), Some(&token));
+
+    for expected in [
+        "content-type: application/octet-stream",
+        "x-content-type-options: nosniff",
+        "content-disposition: attachment",
+        "content-security-policy: default-src 'none'; sandbox",
+        "cache-control: no-store",
+        &format!("content-length: {}", body.len()),
+        &format!("{}: 1", mailapi::PART_HEADER),
+    ] {
+        // Ligne entière : `attachment; filename=…` ne passerait pas.
+        assert!(
+            head.lines().any(|line| line == expected),
+            "{expected}\n{head}"
+        );
+    }
+    assert!(!head.contains("injecte") && !head.contains("svg"), "{head}");
+}
+
+#[test]
+fn a_part_needs_the_token_and_a_missing_one_is_not_mistaken_for_an_old_daemon() {
+    let (dir, address, token, _daemon) = daemon();
+    let id = message_with_parts(dir.path());
+
+    let path = mailapi::part_path(id, 1);
+    for wrong in [None, Some("pas-le-bon-jeton")] {
+        let (head, body) = get_raw(address, &path, wrong);
+        assert!(head.starts_with("http/1.1 401"), "{head}");
+        assert!(body.is_empty(), "un octet est sorti sans jeton");
+    }
+
+    for absent in [mailapi::part_path(id, 9), mailapi::part_path(999_999, 0)] {
+        let (head, body) = get_raw(address, &absent, Some(&token));
+        assert!(head.starts_with("http/1.1 404"), "{head}");
+        assert!(head.contains(mailapi::PART_HEADER), "{head}");
+        assert!(body.is_empty());
+    }
+    // Une route qui n'existe pas n'est pas marquée : c'est ce qu'un vieux démon répondrait.
+    let (head, _) = get_raw(address, "/messages/1/inconnu/0", Some(&token));
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    assert!(!head.contains(mailapi::PART_HEADER), "{head}");
+}

@@ -257,7 +257,7 @@ pub struct Page {
     pub revision: String,
 }
 
-/// Une pièce jointe : décrite, jamais rendue.
+/// Une pièce jointe, décrite. Ses octets se demandent à part : voir [`crate::part_path`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     /// Le nom de fichier déclaré, s'il y en a un.

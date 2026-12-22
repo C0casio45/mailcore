@@ -157,11 +157,11 @@ pub struct SearchResult {
     pub score: f32,
 }
 
-/// Une pièce jointe, décrite mais jamais rendue.
+/// Une pièce jointe, décrite. **Ses octets n'accompagnent jamais la description.**
 ///
-/// La phase 1 les liste, ne les ouvre pas (`docs/PHASE-1.md`). Rendre le contenu d'une pièce
-/// jointe à un client — un modèle, par exemple — sortirait des octets écrits par un inconnu
-/// hors de leur bac à sable.
+/// Ils se demandent à part, par [`attachment_bytes`] et un rang : l'utilisateur les demande d'un
+/// geste, et aucun outil MCP ne les rend — donner à un modèle des octets écrits par un inconnu les
+/// sortirait de leur bac à sable.
 #[derive(Debug, Clone)]
 pub struct Attachment {
     /// Le nom déclaré, s'il y en a un.
@@ -169,6 +169,9 @@ pub struct Attachment {
     /// Le type MIME déclaré.
     pub mime: String,
     /// La taille en octets, après décodage.
+    ///
+    /// Une indication : celle d'une pièce texte est comptée après conversion en UTF-8, et
+    /// [`attachment_bytes`] rend les octets d'origine.
     pub size: usize,
 }
 
@@ -1270,6 +1273,13 @@ fn parts_of(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 /// Rend le nom déclaré et les octets **décodés** — base64, quoted-printable — ou `None` si le
 /// rang n'existe pas.
 ///
+/// ## Une pièce texte revient à l'octet près
+///
+/// `mail-parser` convertit en UTF-8 toute partie `text/*`. C'est bon pour lire, et c'est une
+/// perte pour un fichier : un CSV en Windows-1252 sans jeu de caractères déclaré revenait avec un
+/// `U+FFFD` à la place de chaque accent. Les octets sont donc repris du message lui-même — voir
+/// [`original_text`].
+///
 /// ## Ce que ça coûte
 ///
 /// Le message entier est analysé, et la pièce sort en mémoire. Pour une pièce de 25 Mo, c'est
@@ -1284,7 +1294,27 @@ pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
         .attachment_name()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("piece-{}", rank + 1));
-    Some((name, part.contents().to_vec()))
+    let bytes = original_text(raw, part).unwrap_or_else(|| part.contents().to_vec());
+    Some((name, bytes))
+}
+
+/// Les octets d'origine d'une partie `text/*`, décodés de leur encodage de transfert et de rien
+/// d'autre. `None` quand la partie n'est pas du texte, ou que son encodage ment : le contenu que
+/// l'analyseur a récupéré est alors ce qu'il y a de mieux.
+fn original_text(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Option<Vec<u8>> {
+    use mail_parser::{Encoding, PartType, decoders};
+
+    if part.is_encoding_problem || !matches!(part.body, PartType::Text(_) | PartType::Html(_)) {
+        return None;
+    }
+    let start = usize::try_from(part.offset_body).ok()?;
+    let end = usize::try_from(part.offset_end).ok()?;
+    let encoded = raw.get(start..end)?;
+    match part.encoding {
+        Encoding::None => Some(encoded.to_vec()),
+        Encoding::Base64 => decoders::base64::base64_decode(encoded),
+        Encoding::QuotedPrintable => decoders::quoted_printable::quoted_printable_decode(encoded),
+    }
 }
 
 /// L'invitation d'un message **déjà analysé**, s'il en porte une.
@@ -2558,5 +2588,51 @@ mod tests {
         let (_dir, mailbox) = mailbox();
         let absent = crate::BlobHash::of(b"jamais range");
         assert_eq!(mailbox.outgoing_subject(absent).unwrap(), None);
+    }
+
+    #[test]
+    fn a_text_attachment_comes_back_byte_for_byte() {
+        // `é` en Windows-1252, sans jeu de caractères déclaré : le cas d'un export de tableur.
+        // `mail-parser` en fait un U+FFFD, et enregistrer ça abîmerait le fichier.
+        let mut raw = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+            --f\r\nContent-Type: text/plain\r\n\r\nLe corps.\r\n"
+            .to_vec();
+        for (encoding, body) in [
+            ("base64", &b"Y2Fm6TsxDQo="[..]),
+            ("quoted-printable", &b"caf=E9;1=0D=0A"[..]),
+            ("8bit", &b"caf\xe9;1\r\n"[..]),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--f\r\nContent-Type: text/csv; name=\"a.csv\"\r\n\
+                     Content-Disposition: attachment; filename=\"a.csv\"\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            raw.extend_from_slice(body);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"--f--\r\n");
+
+        for rank in 0..3 {
+            let (name, bytes) = attachment_bytes(&raw, rank).unwrap();
+            assert_eq!(name, "a.csv");
+            assert_eq!(bytes, b"caf\xe9;1\r\n", "rang {rank}");
+        }
+        assert!(attachment_bytes(&raw, 3).is_none());
+    }
+
+    #[test]
+    fn a_text_attachment_whose_encoding_lies_is_still_returned() {
+        // Annoncée en base64, elle n'en est pas : le contenu récupéré, pas rien ni une panique.
+        let raw = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+            --f\r\nContent-Type: text/plain; name=\"a.txt\"\r\n\
+            Content-Disposition: attachment; filename=\"a.txt\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n!!! pas du base64 !!!\r\n--f--\r\n";
+        let (_, bytes) = attachment_bytes(raw, 0).unwrap();
+        assert!(bytes.starts_with(b"!!! pas du base64 !!!"), "{bytes:?}");
     }
 }

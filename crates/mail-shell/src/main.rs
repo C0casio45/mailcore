@@ -56,9 +56,19 @@ mod cache;
 mod clock;
 mod drafting;
 mod failure;
+#[allow(
+    dead_code,
+    reason = "les pièces ne sont pas encore branchées dans `app.rs` : à retirer avec le premier appel"
+)]
+mod fetching;
 mod filters;
 mod gesture;
 mod journal;
+#[allow(
+    dead_code,
+    reason = "les pièces ne sont pas encore branchées dans `app.rs` : à retirer avec le premier appel"
+)]
+mod pieces;
 mod settings;
 mod signature;
 mod theme;
