@@ -257,7 +257,9 @@ impl Shell {
                 self.parts.close();
             } else if pressed(SAVE_KEY) && self.acts_on_shown() {
                 self.parts.save_previewed();
-            } else if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft) {
+            } else if !super::on_widget(ctx)
+                && (pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft))
+            {
                 self.parts.step(pressed(egui::Key::ArrowRight));
             }
             return true;

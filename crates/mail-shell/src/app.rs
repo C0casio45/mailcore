@@ -4007,17 +4007,20 @@ impl Shell {
     /// `j`/`k` et les flèches pour se déplacer, `Entrée` pour ouvrir, `/` ou Ctrl+F pour chercher,
     /// `Échap` pour revenir au dossier. Les mêmes que la liste du front web.
     fn keyboard(&mut self, ctx: &egui::Context) {
-        // Rien quand une saisie a le focus : sinon taper « j » dans la recherche déplacerait
-        // la sélection.
-        if ctx.egui_wants_keyboard_input() || self.is_closing() || self.reading_keys(ctx) {
+        // Rien quand une **saisie** a le focus : sinon taper « j » dans la recherche déplacerait
+        // la sélection. Un bouton atteint par Tab, lui, ne prend que ses touches (`on_widget`).
+        if ctx.text_edit_focused() || self.is_closing() || self.reading_keys(ctx) {
             return;
         }
+        let on_widget = on_widget(ctx);
 
         let (down, up, open, search, escape, page) = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::J)
+                    || (!on_widget && input.key_pressed(egui::Key::ArrowDown)),
+                input.key_pressed(egui::Key::K)
+                    || (!on_widget && input.key_pressed(egui::Key::ArrowUp)),
+                !on_widget && input.key_pressed(egui::Key::Enter),
                 // « / » demande Maj sur un clavier AZERTY, d'où le second chemin.
                 input.key_pressed(egui::Key::Slash)
                     || (input.modifiers.command && input.key_pressed(egui::Key::F)),
@@ -5240,6 +5243,12 @@ fn block_job(
     job
 }
 
+/// Vrai si un bouton ou un lien a le focus. Entrée le choisit et les flèches le quittent : ces
+/// touches-là sont à lui, les lettres restent à la liste.
+fn on_widget(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused().is_some())
+}
+
 /// Applique le style d'un fragment.
 ///
 /// Un lien est souligné et coloré. Le suivre passe par [`crate::links`] : la cible se voit au
@@ -6123,6 +6132,42 @@ mod tests {
         shell.message.as_mut().unwrap().row.id = 2;
         assert!(reader_says(&mut shell).contains("Répondre"));
         assert!(shell.behind.is_none());
+    }
+
+    /// Le défaut du 2026-12-22 : après Tab, J, K et V ne faisaient plus rien.
+    #[test]
+    fn a_focused_button_leaves_the_letters_to_the_list_and_a_field_does_not() {
+        use crate::settle::tests::{Screen, key};
+        // Ce que fait une touche quand le focus est sur ce que `draw` dessine.
+        let selected = |pressed: egui::Key, field: bool| {
+            let mut shell = reading();
+            let row = shell.message.as_ref().unwrap().row.clone();
+            shell.rows = (1..=3).map(|id| dto::Row { id, ..row.clone() }).collect();
+            let mut screen = Screen::new();
+            let mut typed = String::new();
+            for events in [Vec::new(), Vec::new(), vec![key(pressed, true)]] {
+                screen.frame(0.1, events, |ui| {
+                    let widget = if field {
+                        ui.text_edit_singleline(&mut typed)
+                    } else {
+                        ui.button("Un bouton")
+                    };
+                    if ui.memory(|it| it.focused().is_none()) {
+                        widget.request_focus();
+                    }
+                    shell.keyboard(ui.ctx());
+                });
+            }
+            shell.selected
+        };
+        assert_eq!(selected(egui::Key::J, false), Some(2));
+        assert_eq!(
+            selected(egui::Key::J, true),
+            Some(1),
+            "« j » tapé dans un champ"
+        );
+        // La flèche passe d'un bouton à l'autre : elle ne change pas de message en même temps.
+        assert_eq!(selected(egui::Key::ArrowDown, false), Some(1));
     }
 
     /// Frappe une touche et laisse le clavier de la coquille la lire.
