@@ -85,6 +85,11 @@ pub fn show<T>(
     out
 }
 
+/// Ramène devant une fenêtre déjà ouverte.
+pub fn raise(ctx: &egui::Context, name: &str) {
+    ctx.send_viewport_cmd_to(ViewportId::from_hash_of(name), ViewportCommand::Focus);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

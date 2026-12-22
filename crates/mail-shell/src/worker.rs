@@ -1736,14 +1736,19 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
     // la première, comme avant.
     if inboxes(&folders) > 1 {
         let (method, params) = page_call(HOME, None, limit);
-        if let Outcome::Done(result) = link.call(method, params)
-            && let Ok(page) = serde_json::from_value(result)
-        {
-            return Reply::Bootstrap {
-                folders,
-                folder: HOME,
-                page: Box::new(page),
-            };
+        match link.call(method, params) {
+            Outcome::Done(result) => {
+                if let Ok(page) = serde_json::from_value(result) {
+                    return Reply::Bootstrap {
+                        folders,
+                        folder: HOME,
+                        page: Box::new(page),
+                    };
+                }
+            }
+            Outcome::Refused(_) => {}
+            // Une panne ne dit rien de ce que le service sait faire.
+            down => return failed(down, "page illisible"),
         }
     }
 

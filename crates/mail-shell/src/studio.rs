@@ -238,7 +238,8 @@ impl<K: Send + 'static> Studio<K> {
     pub fn forget_piece(&self) {
         let mut slots = self.shared.slots();
         slots.piece = None;
-        slots.unwanted |= slots.laying == Some(Sheet::Piece);
+        // Tout sauf la page du message : une image longue à décoder retiendrait la pièce suivante.
+        slots.unwanted |= slots.busy.is_some() && slots.laying != Some(Sheet::Message);
     }
 
     /// Ne laisse pas un travail dont plus personne ne veut retenir ce qu'on attend. À chaque image.

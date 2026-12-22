@@ -353,9 +353,34 @@ fn hostile_images_are_refused_and_the_child_lives() {
     assert_eq!(picture.rgba.len(), 64 * 32 * 4);
     assert_eq!(picture.rgba[..4], [0, 160, 0, 255]);
 
-    assert_eq!(
-        decode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap_err(),
-        Failure::Format
+    // Un dessin joint sort en pixels, réduit comme une photo ; ce qu'il désigne n'est pas lu.
+    let drawing = |inside: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+             width='200' height='100'>{inside}</svg>"
+        )
+    };
+    let picture = decode(drawing("<rect width='200' height='100' fill='#00a000'/>").as_bytes());
+    let picture = picture.unwrap();
+    assert_eq!((picture.width, picture.height), (64, 32));
+    assert_eq!(picture.rgba[..4], [0, 160, 0, 255]);
+    let file = std::env::temp_dir().join(format!("mailview-dessin-{}.png", std::process::id()));
+    std::fs::write(&file, &good).unwrap();
+    let path = file.to_string_lossy().replace('\\', "/");
+    for target in [path.clone(), format!("file:///{path}")] {
+        let inside = format!("<image width='200' height='100' xlink:href='{target}'/>");
+        let picture = decode(drawing(&inside).as_bytes()).unwrap();
+        assert!(picture.rgba.iter().all(|&it| it == 0), "{target} a été lu");
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(decode(b"<svg xmlns=").unwrap_err(), Failure::Corrupt);
+    // Un caractère qu'aucune police n'a les fait toutes parcourir, à chaque étiquette.
+    let labels = "<text y='20'>\u{e000}</text>".repeat(50);
+    let started = Instant::now();
+    decode(drawing(&labels).as_bytes()).unwrap();
+    println!(
+        "    50 étiquettes sans police : {} ms",
+        started.elapsed().as_millis()
     );
     assert_eq!(decode(b"").unwrap_err(), Failure::Format);
     assert_eq!(
@@ -514,7 +539,13 @@ fn lie_as(lie: &str) {
         let _ = out.write_all(&[255; 1600]);
     }
     let _ = out.flush();
-    std::thread::sleep(Duration::from_millis(500));
+    // « differe » doit être encore là au message suivant : mort, il serait remplacé, et c'est un
+    // enfant neuf qui répondrait, honnêtement. Le parent le tue bien avant.
+    std::thread::sleep(if lie == "differe" {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(500)
+    });
 }
 
 fn lying_children_are_failures() {

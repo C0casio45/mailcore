@@ -267,6 +267,8 @@ struct Preview {
     actual_size: bool,
     /// Le texte d'un dessin : ce qu'on montre s'il ne se dessine pas.
     source: Option<TextPreview>,
+    /// Un dessin qui contient d'autres images : elles n'y paraissent pas, et l'aperçu le dit.
+    holes: bool,
 }
 
 /// Un « Tout enregistrer » en cours : une phrase à la fin, au lieu d'une par pièce dont seule la
@@ -509,6 +511,7 @@ impl Parts {
             bytes: None,
             actual_size: false,
             source: None,
+            holes: false,
         });
         self.read(part);
     }
@@ -863,6 +866,7 @@ impl Parts {
                 (Some(why), ..) => Content::Trouble(why),
                 (None, Kind::Text { .. }, source) if drawing => {
                     preview.source = source;
+                    preview.holes = bytes.0.windows(6).any(|it| it == b"<image");
                     Content::Image {
                         fit: Shown::Idle,
                         full: Shown::Idle,
@@ -1588,6 +1592,9 @@ fn content(ui: &mut egui::Ui, preview: &mut Preview) -> Option<(Use, u32)> {
             full,
             original,
         } => {
+            if preview.holes {
+                ui.weak("Ce dessin contient des images qui ne sont pas affichées.");
+            }
             let room = ui.available_size();
             let density = ui.pixels_per_point();
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

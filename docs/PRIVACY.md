@@ -225,7 +225,9 @@ d'être réservées, taille d'image calculée et non lue, cibles de liens revér
 d'erreur n'est pas recopiée au journal, qui ne reçoit qu'un code de motif.
 
 Une image distante reste un emplacement gris avec son texte de remplacement. Un SVG n'est jamais
-rendu, ni dans un message ni en pièce jointe : c'est un document, pas une image.
+rendu **dans un message** : c'est un document, pas une image. **Joint**, il se dessine depuis le
+2026-12-22, sur un clic, dans ce même enfant borné : aucun script n'y tourne, et ce qu'il désigne —
+fichier local, serveur, autre image — n'est ni lu ni demandé. Il y manque, voilà tout.
 
 ## 6. Liens
 
@@ -452,7 +454,8 @@ coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il 
   sans cache ; ni le type déclaré ni le nom choisi par l'expéditeur ne sont recopiés dans un en-tête.
 - **Le démon n'est pas cru sur parole.** La coquille refuse une taille absente ou au-delà de 100 Mio,
   et ne rend pas une pièce plus courte ou plus longue qu'annoncé.
-- **Le type vient des octets.** Un SVG se montre en source, sans rien interpréter. Une page HTML
+- **Le type vient des octets.** Un SVG se dessine dans l'enfant borné (§5) ; s'il
+  n'y arrive pas, sa source s'affiche avec la raison. Une page HTML
   s'ouvre mise en page depuis le 2026-12-22, par **le même chemin qu'un message** : `mailhtml::clean`
   dans la coquille, puis encore dans l'enfant borné (§5). Ni script, ni formulaire, ni chargement
   distant n'y survit, ni feuille de style — l'aperçu le dit —, et ses liens passent par la même

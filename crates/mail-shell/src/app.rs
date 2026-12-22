@@ -147,9 +147,14 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
+const SETTINGS_WINDOW: &str = "mailcore-settings";
+const FILTERS_WINDOW: &str = "mailcore-filters";
+
 /// Les touches, telles que le menu les montre.
-const SHORTCUTS: [(&str, &str); 12] = [
-    ("J  K", "Message suivant, précédent"),
+const SHORTCUTS: [(&str, &str); 15] = [
+    ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
+    ("Page préc., suiv.", "Faire défiler le message"),
+    ("Entrée", "Ouvrir le message choisi"),
     ("/", "Rechercher"),
     ("C", "Écrire"),
     ("R", "Répondre"),
@@ -159,6 +164,7 @@ const SHORTCUTS: [(&str, &str); 12] = [
     ("M", "Mise en page, texte"),
     ("V", "Aperçu de la première pièce jointe"),
     ("S", "Enregistrer la pièce en aperçu"),
+    ("←  →", "Pièce précédente, suivante"),
     ("Échap", "Revenir en arrière"),
     ("Ctrl+Entrée", "Envoyer"),
 ];
@@ -489,6 +495,10 @@ pub struct Shell {
 
     /// Ce qui est déplié dans la colonne de gauche.
     folds: crate::side::Folds,
+    /// La colonne, refaite seulement quand les dossiers ou les plis changent.
+    side: Vec<crate::side::Line>,
+    /// Ce que [`Self::home`] comptait quand sa liste s'est trouvée complète.
+    counted: u64,
     /// Toutes les boîtes de réception réunies, quand il y en a plusieurs. Voir [`HOME`].
     home: Option<dto::Folder>,
     /// Le service ne sait pas les réunir.
@@ -670,6 +680,8 @@ impl Shell {
         );
 
         Self {
+            side: crate::side::lines(&folders, &folds),
+            counted: 0,
             folds,
             home: home_of(&folders),
             home_unknown: false,
@@ -773,9 +785,31 @@ impl Shell {
         self.folders.iter().find(|it| it.id == id)
     }
 
+    /// Le service ne sait pas réunir les boîtes : on ouvre la première, et on n'en parle plus.
+    fn without_home(&mut self) {
+        self.home_unknown = true;
+        self.home = None;
+        if let Some(id) = self.first_folder() {
+            self.open_folder(id);
+        }
+    }
+
+    /// Ce qu'on ouvre quand rien n'est ouvert.
+    fn first_folder(&self) -> Option<i64> {
+        if self.home.is_some() {
+            return Some(HOME);
+        }
+        self.folders
+            .iter()
+            .find(|it| it.kind == "inbox")
+            .or_else(|| self.folders.first())
+            .map(|it| it.id)
+    }
+
     /// Retient la liste des dossiers, et ce qui s'en déduit.
     fn know_folders(&mut self, folders: Vec<dto::Folder>) {
         self.home = home_of(&folders).filter(|_| !self.home_unknown);
+        self.side = crate::side::lines(&folders, &self.folds);
         self.folders = folders;
     }
 
@@ -880,10 +914,23 @@ impl Shell {
         // Les identifiants de la page fraîche : ce qu'on retire d'en dessous pour ne pas
         // afficher deux fois la même ligne.
         let fresh: std::collections::HashSet<i64> = rows.iter().map(|it| it.id).collect();
-        let kept: Vec<dto::Row> = std::mem::take(&mut self.rows)
+        let before = self.rows.len();
+        let mut kept: Vec<dto::Row> = std::mem::take(&mut self.rows)
             .into_iter()
             .filter(|it| !fresh.contains(&it.id))
             .collect();
+
+        // **L'accueil complet ne compte que ses lignes** : du courrier ancien arrivé derrière lui —
+        // un compte qu'on vient d'ajouter — manquerait sans que rien ne le dise. Quand il est venu
+        // plus que la tête n'en montre, la liste se relit depuis le haut.
+        let now = self.home.as_ref().map_or(0, |it| it.total);
+        if self.current == Some(HOME) && self.exhausted && next.is_some() {
+            let arrived = (rows.len() + kept.len()).saturating_sub(before) as u64;
+            if now > self.counted + arrived {
+                kept.clear();
+            }
+        }
+        self.counted = now;
 
         let had_rows = !kept.is_empty();
         self.rows = rows;
@@ -896,6 +943,11 @@ impl Shell {
             self.exhausted = next.is_none();
         }
         self.save_cache();
+    }
+
+    /// Retient ce que l'accueil comptait : voir [`Self::merge_head`].
+    fn count_home(&mut self) {
+        self.counted = self.home.as_ref().map_or(0, |it| it.total);
     }
 
     /// Demande la page suivante, si elle a un sens.
@@ -940,10 +992,8 @@ impl Shell {
         // Filtrer ici sur la ligne de liste demanderait de la retrouver, et la ligne peut ne
         // pas être chargée.
         // Une capture ne change pas la boîte : la suivante doit montrer la même liste.
-        if !self.capturing
-            && let Some(folder) = self.folder_of(id)
-        {
-            self.worker.ask(Request::MarkRead { id, folder });
+        if !self.capturing {
+            self.mark_read(id);
         }
     }
 
@@ -983,6 +1033,7 @@ impl Shell {
                     self.rows = page.rows;
                     self.cursor = page.next.clone();
                     self.exhausted = page.next.is_none();
+                    self.count_home();
                     // Le premier écran du démon est exactement ce qu'il faut garder pour le
                     // prochain démarrage.
                     self.save_cache();
@@ -1007,16 +1058,10 @@ impl Shell {
                     self.know_folders(folders);
                     // À la première liste, ouvrir la boîte de réception : sans ça, la
                     // première image serait un panneau de dossiers et un vide.
-                    if self.current.is_none() {
-                        let chosen = self
-                            .folders
-                            .iter()
-                            .find(|it| it.kind == "inbox")
-                            .or_else(|| self.folders.first())
-                            .map(|it| it.id);
-                        if let Some(id) = chosen {
-                            self.open_folder(id);
-                        }
+                    if self.current.is_none()
+                        && let Some(id) = self.first_folder()
+                    {
+                        self.open_folder(id);
                     }
                 }
                 Reply::Page {
@@ -1042,6 +1087,7 @@ impl Shell {
                         self.rows.extend(page.rows);
                         self.cursor = page.next.clone();
                         self.exhausted = page.next.is_none();
+                        self.count_home();
                         self.save_cache();
                     } else {
                         tracing::debug!(
@@ -1470,6 +1516,16 @@ impl Shell {
                     }
                     if what == "page" {
                         self.loading_page = false;
+                        self.refreshing_head = false;
+                        if !transport {
+                            // Refusée, elle le serait encore : la redemander à chaque image serait
+                            // une boucle. Rouvrir le dossier la redemande.
+                            self.exhausted = true;
+                            if self.current == Some(HOME) {
+                                self.without_home();
+                                continue;
+                            }
+                        }
                     }
                     if what == "message" {
                         self.opening = false;
@@ -1763,9 +1819,13 @@ impl Shell {
         // du haut, n'apparaissait qu'avec un message et poussait les trois colonnes vers le bas
         // à chaque fois : la liste sautait de vingt points sous la souris au moment précis où
         // l'utilisateur venait d'agir.
-        egui::Panel::bottom("etat")
-            .resizable(false)
-            .show(root, |ui| self.status_bar(ui));
+        // Seulement quand elle a quelque chose à dire. En bas, elle raccourcit la liste sans décaler
+        // aucune ligne.
+        if self.has_status() {
+            egui::Panel::bottom("etat")
+                .resizable(false)
+                .show(root, |ui| self.status_bar(ui));
+        }
         // **Les largeurs se bornent à la place réelle.** Sous la somme des trois minima, la
         // liste et le lecteur ne tiennent pas côte à côte : un seul des deux est dessiné.
         let width = root.available_width();
@@ -1930,8 +1990,13 @@ impl Shell {
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("⚙", |ui| {
             ui.set_min_width(180.0);
+            // Déjà ouverte, la fenêtre revient devant : la refaire effacerait ce qu'on y a tapé.
             if ui.button("Paramètres").clicked() {
-                self.open_settings();
+                if self.settings.is_some() {
+                    crate::window::raise(ui.ctx(), SETTINGS_WINDOW);
+                } else {
+                    self.open_settings();
+                }
                 ui.close();
             }
             if ui
@@ -1939,7 +2004,11 @@ impl Shell {
                 .on_hover_text("Ranger le courrier qui arrive dans des dossiers")
                 .clicked()
             {
-                self.open_filters();
+                if self.filters.is_some() {
+                    crate::window::raise(ui.ctx(), FILTERS_WINDOW);
+                } else {
+                    self.open_filters();
+                }
                 ui.close();
             }
             ui.separator();
@@ -1978,6 +2047,13 @@ impl Shell {
 
     /// La ligne d'état : la dernière phrase, dans la couleur de ce qu'elle dit, et à droite la
     /// tâche de fond en cours.
+    /// Vrai si la barre du bas a quelque chose à dire. Vide, elle ne se dessine pas.
+    fn has_status(&self) -> bool {
+        self.status.is_some()
+            || self.parts.saving() > 0
+            || self.jobs.iter().any(|job| job.state == "running")
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.set_height(ROW_HEIGHT);
@@ -2469,7 +2545,7 @@ impl Shell {
 
         crate::window::show(
             ctx,
-            "mailcore-settings",
+            SETTINGS_WINDOW,
             "Paramètres",
             [720.0, 620.0],
             [460.0, 360.0],
@@ -2530,7 +2606,7 @@ impl Shell {
         let mut outcome = crate::filters::Outcome::Idle;
         crate::window::show(
             ctx,
-            "mailcore-filters",
+            FILTERS_WINDOW,
             "Filtres",
             [760.0, 620.0],
             [480.0, 360.0],
@@ -3571,7 +3647,6 @@ impl Shell {
         let mut to_show = None;
         let mut to_fold = None;
         let in_messages = self.view == View::Messages;
-        let lines = crate::side::lines(&self.folders, &self.folds);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -3598,7 +3673,7 @@ impl Shell {
                     }
                     ui.add_space(8.0);
                 }
-                for line in &lines {
+                for line in &self.side {
                     let done = side_line(ui, line, here);
                     if done.open {
                         to_open = line.folder;
@@ -3693,6 +3768,7 @@ impl Shell {
             });
         if let Some(key) = to_fold {
             self.folds.toggle(&key);
+            self.side = crate::side::lines(&self.folders, &self.folds);
         }
         if let Some(id) = to_open {
             self.open_folder(id);
@@ -3797,6 +3873,31 @@ impl Shell {
         }
     }
 
+    /// Marque lu dans le dossier ouvert.
+    ///
+    /// Depuis l'accueil, dans **toutes** les boîtes de réception : le même message peut y être deux
+    /// fois, l'accueil montre la copie non lue, et n'en marquer qu'une le laisserait non lu. Sans
+    /// effet là où il n'est pas ; et rien à dire quand il est déjà lu.
+    fn mark_read(&self, id: i64) {
+        for folder in self.read_in(id) {
+            self.worker.ask(Request::MarkRead { id, folder });
+        }
+    }
+
+    fn read_in(&self, id: i64) -> Vec<i64> {
+        if self.current != Some(HOME) {
+            return self.current.into_iter().collect();
+        }
+        if !self.visible().iter().any(|it| it.id == id && it.unread) {
+            return Vec::new();
+        }
+        self.folders
+            .iter()
+            .filter(|it| it.kind == "inbox")
+            .map(|it| it.id)
+            .collect()
+    }
+
     /// Le dossier d'un message de la liste ouverte. Quand elle réunit plusieurs boîtes, c'est la
     /// ligne qui le dit.
     fn folder_of(&self, id: i64) -> Option<i64> {
@@ -3831,11 +3932,11 @@ impl Shell {
         else {
             return;
         };
-        self.worker.ask(if unread {
-            Request::MarkRead { id, folder }
+        if unread {
+            self.mark_read(id);
         } else {
-            Request::MarkUnread { id, folder }
-        });
+            self.worker.ask(Request::MarkUnread { id, folder });
+        }
     }
 
     /// Le volet de lecture.
@@ -4162,7 +4263,12 @@ impl Shell {
     fn keyboard(&mut self, ctx: &egui::Context) {
         // Rien quand une **saisie** a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection. Un bouton atteint par Tab, lui, ne prend que ses touches (`on_widget`).
-        if ctx.text_edit_focused() || self.is_closing() || self.reading_keys(ctx) {
+        // Un menu ouvert prend les touches : Échap le ferme, lui et rien d'autre.
+        if ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx)
+            || self.is_closing()
+            || self.reading_keys(ctx)
+        {
             return;
         }
         let on_widget = on_widget(ctx);
@@ -6306,8 +6412,35 @@ mod tests {
         // Dans un dossier ordinaire, c'est lui, ligne chargée ou non.
         shell.open_folder(6);
         assert_eq!(shell.markable_folder(99), Some(6));
-        // Un service trop ancien : l'accueil ne se propose plus.
-        shell.home_unknown = true;
+        // Lu depuis l'accueil : dans toutes les boîtes, et rien si c'était déjà lu.
+        shell.open_folder(HOME);
+        shell.rows = [(1, true), (2, false), (3, false)]
+            .map(|(id, unread)| dto::Row {
+                id,
+                unread,
+                folder: Some(4),
+                ..row.clone()
+            })
+            .to_vec();
+        assert_eq!(shell.read_in(1), [4, 6]);
+        assert!(shell.read_in(2).is_empty());
+        // Complet, puis un compte apporte du courrier ancien : la liste se rouvre par le bas.
+        shell.exhausted = true;
+        shell.count_home();
+        // La tête que rend le service, et une ligne plus ancienne derrière elle.
+        let head = shell.rows[..2].to_vec();
+        shell.merge_head(head.clone(), Some("suite".to_owned()));
+        assert!(shell.exhausted, "rien de neuf : rien à relire");
+        shell.know_folders(vec![
+            a_folder(4, 1, "inbox", 2),
+            a_folder(6, 2, "inbox", 900),
+        ]);
+        shell.merge_head(head, Some("suite".to_owned()));
+        assert!(!shell.exhausted && shell.cursor.is_some());
+        assert_eq!(shell.total(), 902);
+        // Un service trop ancien : la première boîte s'ouvre, et l'accueil ne se propose plus.
+        shell.without_home();
+        assert_eq!(shell.current, Some(4));
         shell.know_folders(shell.folders.clone());
         assert!(shell.home.is_none());
     }
@@ -6335,6 +6468,7 @@ mod tests {
             ["2", "Toutes les boîtes", "1", "compte-1", "1", "compte-2"]
         );
         shell.folds.toggle("compte-1");
+        shell.know_folders(shell.folders.clone());
         let said = says(&mut shell);
         for name in ["Réception", "Envoyés"] {
             assert!(said.iter().any(|it| it == name), "{said:?}");

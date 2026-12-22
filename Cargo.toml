@@ -168,7 +168,7 @@ anyrender_vello_cpu = "0.19.0"
 # Rust ; pas de TIFF, pas d'AVIF, pas d'EXR.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Le dessin d'un SVG joint, dans le même enfant. Sans `raster-images` ni `svgz` : pas de décodeur de plus.
-resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 # Appliqué par `lints.workspace = true` dans chaque crate.
 [workspace.lints.rust]
