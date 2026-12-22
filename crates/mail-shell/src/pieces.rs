@@ -38,6 +38,7 @@ const MAX_EXTENSION: usize = 20;
 /// authentification Windows en prime. Afficher le dossier Téléchargements suffit.
 const READ_BY_EXPLORER: &[&str] = &[
     "appref-ms",
+    "deskthemepack",
     "inf",
     "library-ms",
     "lnk",
@@ -1117,6 +1118,7 @@ mod tests {
         assert_eq!(safe("Facture.lnk"), "Facture.lnk.txt");
         assert_eq!(safe("x.SCF"), "x.SCF.txt");
         assert_eq!(safe("a.library-ms"), "a.library-ms.txt");
+        assert_eq!(safe("a.deskthemepack"), "a.deskthemepack.txt");
         // Et le danger reste dit, d'après le nom d'origine.
         assert_eq!(
             classify(Some("a.url"), b"[InternetShortcut]").danger,
