@@ -751,11 +751,20 @@ impl Parts {
                     ..
                 }
             );
-            if !cancelled {
-                let orphan = self.orphans.swap_remove(at);
-                self.finish_orphan(orphan, outcome);
+            if cancelled {
+                return;
             }
-            return;
+            let orphan = self.orphans.swap_remove(at);
+            // Le même message rouvert attend peut-être la même lecture : il n'y en a qu'une, donc
+            // qu'une réponse, et elle sert aux deux. S'il doit aussi l'enregistrer, il s'en charge.
+            let item = self.items.get(part).filter(|_| id == self.id);
+            if item.is_none_or(|it| !it.reading) {
+                self.finish_orphan(orphan, outcome);
+                return;
+            }
+            if item.is_some_and(|it| !it.to_save) {
+                self.finish_orphan(orphan, outcome.clone());
+            }
         }
         // Un message quitté : rien de lui ne s'affiche.
         if id != self.id || part >= self.items.len() {
@@ -1757,6 +1766,33 @@ pub(crate) mod tests {
         parts.reset(1, &attachments, &[]);
         parts.thumbs_from = None;
         parts
+    }
+
+    /// Rouvert pendant qu'une pièce s'enregistre, un message attend la même lecture qu'elle.
+    #[test]
+    fn one_answer_serves_the_save_left_behind_and_the_piece_on_screen() {
+        let list = [attachment("notes.txt", "text/plain", 100)];
+        for save_again in [false, true] {
+            let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+            parts.save(0);
+            parts.reset(1, &list, &[]);
+            parts.open(0);
+            if save_again {
+                parts.save(0);
+            }
+            parts.take_asks();
+            parts.arrived(1, 0, read("notes.txt", b"bonjour"));
+            let content = &parts.preview.as_ref().unwrap().content;
+            assert!(!matches!(content, Content::Reading), "l'aperçu tourne sans fin");
+            let writes = |it: &&Ask| matches!(it, Ask::Fetch(Order::Save { .. }));
+            assert_eq!(parts.take_asks().iter().filter(writes).count(), 1);
+            let done = Outcome::Saved(pieces::Saved {
+                path: "x".into(),
+                marked: true,
+            });
+            parts.arrived(1, 0, done);
+            assert_eq!(parts.saving(), 0, "la fermeture attendrait pour toujours");
+        }
     }
 
     fn fetched(asks: &[Ask]) -> Vec<String> {

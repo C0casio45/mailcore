@@ -2943,6 +2943,28 @@ mod tests {
         service.stop();
     }
 
+    /// « Enregistrer » une pièce jamais lue commence par la lire, sous la forme d'un aperçu.
+    #[test]
+    fn leaving_a_message_does_not_stop_a_piece_being_read() {
+        let (host, _) = mute();
+        let token = TOKEN.to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            outbox,
+            || None,
+            || {},
+        );
+        fetcher.ask(preview(1, 0));
+        fetcher.cancel(1, None);
+        let quiet = fetched.recv_timeout(std::time::Duration::from_millis(700));
+        assert!(quiet.is_err(), "arrêtée sans un mot : {quiet:?}");
+        // Le contrôle : nommée, elle s'arrête.
+        fetcher.cancel(1, Some(0));
+        assert_eq!(fetched.recv_timeout(PATIENCE).unwrap().part, Some(0));
+    }
+
     #[test]
     fn leaving_a_message_stops_its_images_and_not_its_saves() {
         let (host, seen) = mute();
