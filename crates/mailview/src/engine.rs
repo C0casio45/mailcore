@@ -142,6 +142,9 @@ impl Engine {
                 UserAgentStylesheet::default_sheet(),
                 UserAgentStylesheet::parse(HOUSE_CSS),
             ],
+            // Une reprise refait tout : en mode incrémental, un élément rétréci garderait le
+            // débordement de la mise en page d'avant, et la page une marge vide à droite.
+            incremental: Some(false),
             ..DocumentConfig::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
@@ -463,7 +466,7 @@ fn attribute(name: blitz_dom::LocalName) -> QualName {
 ///
 /// Le texte compte : beaucoup d'infolettres écrivent leurs boutons et leurs titres dans des images,
 /// et les images distantes ne se chargent pas.
-fn set_aside_missing_images(doc: &mut BaseDocument) -> (u32, Vec<NodeId>) {
+fn set_aside_missing_images(doc: &mut BaseDocument) -> (u32, HashSet<NodeId>) {
     let missing: Vec<(NodeId, Option<Caption>)> = elements(doc, |name| name == "img")
         .into_iter()
         .filter_map(|id| {
@@ -474,7 +477,7 @@ fn set_aside_missing_images(doc: &mut BaseDocument) -> (u32, Vec<NodeId>) {
                 .then(|| (id, Caption::of(element)))
         })
         .collect();
-    let mut captions = Vec::new();
+    let mut captions = HashSet::new();
     let mut mutator = doc.mutate();
     for (id, caption) in &missing {
         mutator.clear_attribute(*id, attribute(local_name!("src")));
@@ -496,7 +499,7 @@ fn set_aside_missing_images(doc: &mut BaseDocument) -> (u32, Vec<NodeId>) {
                 mutator.set_style_property(boxed, "display", "inline-block");
             }
             mutator.replace_node_with(*id, &[boxed]);
-            captions.push(boxed);
+            captions.insert(boxed);
         }
     }
     drop(mutator);
@@ -963,7 +966,7 @@ fn within_any(doc: &BaseDocument, id: NodeId, set: &HashSet<NodeId>) -> bool {
 /// largeur est plafonnée à celle de sa cellule — le moteur l'impose au tableau qui la contient —, et
 /// la plus large colonne d'un tableau dont la somme des largeurs dépasse la sienne. Vrai si quelque
 /// chose a changé.
-fn compress(doc: &mut BaseDocument, captions: &[NodeId]) -> bool {
+fn compress(doc: &mut BaseDocument, captions: &HashSet<NodeId>) -> bool {
     let mut images = Vec::new();
     for id in elements(doc, |name| name == "img")
         .into_iter()
@@ -1353,7 +1356,7 @@ fn canvas(doc: &BaseDocument, asked: u32) -> (u32, u32, bool) {
 }
 
 /// Les images d'un élément — ou ce qui les remplace — quand il ne contient rien d'autre à lire.
-fn only_images(doc: &BaseDocument, id: NodeId, captions: &[NodeId]) -> Vec<NodeId> {
+fn only_images(doc: &BaseDocument, id: NodeId, captions: &HashSet<NodeId>) -> Vec<NodeId> {
     let mut images = Vec::new();
     let mut stack = vec![id];
     while let Some(at) = stack.pop() {
@@ -1406,7 +1409,7 @@ fn only_tables(doc: &BaseDocument, id: NodeId) -> bool {
 /// Les liens et leurs rectangles.
 fn links(
     doc: &BaseDocument,
-    captions: &[NodeId],
+    captions: &HashSet<NodeId>,
     scale: f32,
     width: u32,
     height: u32,
@@ -1718,6 +1721,15 @@ mod tests {
         assert!(page.width > 600);
     }
 
+    /// Ce qui a rétréci n'annonce plus sa largeur d'avant : pas de marge vide à droite.
+    #[test]
+    fn a_page_made_narrower_forgets_its_first_width() {
+        let html = "<table style='width:100%;max-width:300px;margin:0 auto'><tr><td>\
+            <table width=100%><tr><td style='padding:0 20px'><p>un texte</p></td></tr></table>\
+            <img alt='un titre' style='width:600px;max-width:100%'></td></tr></table>";
+        assert_eq!(page(html).width, 400);
+    }
+
     #[test]
     fn a_cell_as_wide_as_its_table_does_not_overflow() {
         let html = "<table width=384 cellspacing=0 cellpadding=0><tr>\
@@ -1765,8 +1777,8 @@ mod tests {
     #[test]
     fn a_capped_button_stays_centred() {
         let mut page = page(
-            "<table width=384 cellspacing=0 cellpadding=0><tr><td align=center>\
-             <a style='display:inline-block;width:100%;max-width:100px;background-color:#ff0000'>x</a>\
+            "<table width=384 cellspacing=0 cellpadding=0><tr>\
+             <td style='text-align:center'><a style='display:inline-block;width:100%;max-width:100px;background-color:#ff0000'>x</a>\
              </td></tr></table>",
         );
         assert_eq!(columns(&mut page, RED), Some((150, 100)));
