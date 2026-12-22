@@ -451,8 +451,15 @@ pub enum Reply {
         page: Box<dto::Page>,
     },
     Open(Box<Option<Opened>>),
-    Thread(Box<dto::Thread>),
-    Search(Box<dto::Results>),
+    ///
+    /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
+    Thread { of: i64, thread: Box<dto::Thread> },
+    ///
+    /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
+    Search {
+        query: String,
+        results: Box<dto::Results>,
+    },
     Sources(Vec<dto::Source>),
     Jobs(Vec<dto::Job>),
     /// `None` : le service ne propose pas la recherche par le sens.
@@ -2066,12 +2073,18 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 }
             })))
         }
-        Request::Thread { .. } => Reply::Thread(Box::new(from(result)?)),
+        Request::Thread { id } => Reply::Thread {
+            of: id,
+            thread: Box::new(from(result)?),
+        },
         Request::Source { of } => Reply::Source {
             of,
             found: Box::new(from(result)?),
         },
-        Request::Search { .. } => Reply::Search(Box::new(from(result)?)),
+        Request::Search { query, .. } => Reply::Search {
+            query,
+            results: Box::new(from(result)?),
+        },
         Request::Sources => Reply::Sources(from(result)?),
         // **Un accusé de réception, et non une liste vide.** Rendre `Reply::Jobs(vec![])`
         // faisait écraser la liste des tâches par un vide au moment précis où on venait d'en

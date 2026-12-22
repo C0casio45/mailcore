@@ -677,3 +677,59 @@ fn a_cancelled_send_comes_back_to_the_screen() {
     it.say(cancelled(false, None));
     assert!(it.shell.compose.is_none());
 }
+
+fn thread_of(ids: &[i64]) -> Box<dto::Thread> {
+    Box::new(dto::Thread {
+        count: ids.len(),
+        rows: ids.iter().copied().map(row).collect(),
+    })
+}
+
+fn found(ids: &[i64]) -> Box<dto::Results> {
+    Box::new(dto::Results {
+        count: ids.len(),
+        truncated: false,
+        rows: ids.iter().copied().map(row).collect(),
+        search_available: true,
+        semantic: None,
+    })
+}
+
+#[test]
+fn the_thread_of_another_message_is_never_shown() {
+    let mut it = Played::new();
+    it.shell.open_message(2, false);
+    it.say(opened_reply(2));
+    let thread = || thread_of(&[1, 7]);
+    it.say(Reply::Thread {
+        of: 1,
+        thread: thread(),
+    });
+    assert!(it.shell.thread.is_empty());
+    it.say(Reply::Thread {
+        of: 2,
+        thread: thread(),
+    });
+    assert_eq!(it.shell.thread.len(), 2);
+}
+
+#[test]
+fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
+    let mut it = Played::new();
+    let answer = |query: &str| Reply::Search {
+        query: query.to_owned(),
+        results: found(&[]),
+    };
+    it.shell.query = "facture".to_owned();
+    it.shell.run_search();
+    it.shell.open_folder(4);
+    it.say(answer("facture"));
+    assert!(it.shell.results.is_none());
+    // Le contrôle : attendue, elle s'affiche — et dit ce qui a été cherché, pas la saisie.
+    it.shell.run_search();
+    it.shell.query = "facture mars".to_owned();
+    it.say(answer("facture"));
+    let texts = Screen::new().frame(0.1, Vec::new(), |ui| it.shell.list_pane(ui));
+    let says = |text: &str| texts.iter().any(|it| it.0.contains(text));
+    assert!(says("« facture »") && !says("mars"), "{texts:?}");
+}

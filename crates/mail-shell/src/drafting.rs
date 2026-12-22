@@ -72,6 +72,12 @@ impl InFlight {
         self.sending.is_some()
     }
 
+    /// Vrai pendant que le message de cette fenêtre part.
+    #[must_use]
+    pub fn sends(&self, window: u64) -> bool {
+        self.sending.is_some_and(|(it, _)| it == window)
+    }
+
     /// L'envoi en vol est en file. Rend sa fenêtre, et le brouillon qu'elle avait.
     pub fn sent(&mut self) -> Option<(u64, Option<i64>)> {
         let sent = self.sending.take();
