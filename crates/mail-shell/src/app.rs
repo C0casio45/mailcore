@@ -1803,7 +1803,7 @@ impl Shell {
             ui.set_height(ROW_HEIGHT);
             if let Some((tone, text)) = self.status.clone() {
                 let mark = match tone {
-                    theme::Tone::Done => "✓ ",
+                    theme::Tone::Done => "✔ ",
                     theme::Tone::Failed => "✖ ",
                     theme::Tone::Attention => "⚠ ",
                     theme::Tone::Info => "",
@@ -3786,6 +3786,7 @@ impl Shell {
                         appointment(ui, invitation);
                         ui.separator();
                     }
+                    ui.add_space(8.0);
                     if !self.parts.is_empty() {
                         self.parts.panel(ui);
                         ui.add_space(8.0);
