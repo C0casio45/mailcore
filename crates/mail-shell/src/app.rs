@@ -2225,7 +2225,10 @@ impl Shell {
                     )
                     .on_hover_text(with_key("Nouveau message", WRITE_KEY))
                     .on_disabled_hover_text(
-                        "Aucun compte n'a de serveur d'envoi. Paramètres → « Serveur d'envoi… ».",
+                        format!(
+                            "Aucun compte n'a de serveur d'envoi. {}",
+                            self.where_to_set("Serveur d'envoi…")
+                        ),
                     )
                     .clicked()
                 {
@@ -2611,13 +2614,25 @@ impl Shell {
             .or_else(|| self.default_sender())
     }
 
+    /// Où régler un compte : le bouton de Paramètres, ou l'autre ordinateur. À distance la page
+    /// n'a ni compte ni bouton, donc aucun n'est nommé.
+    fn where_to_set(&self, button: &str) -> String {
+        if self.worker.is_remote() {
+            "À régler sur l'ordinateur qui relève le courrier.".to_owned()
+        } else {
+            format!("⚙ → Paramètres → « {button} ».")
+        }
+    }
+
     /// Ouvre la fenêtre de rédaction, vide.
     fn start_compose(&mut self) {
         let Some(account) = self.default_sender() else {
             self.say(
                 theme::Tone::Attention,
-                "Aucun compte ne peut envoyer. Paramètres → « Serveur d'envoi… » sur le compte \
-                 qui doit écrire.",
+                format!(
+                    "Aucun compte ne peut envoyer. {}",
+                    self.where_to_set("Serveur d'envoi…")
+                ),
             );
             return;
         };
@@ -3337,12 +3352,14 @@ impl Shell {
                                         // démon le refuserait de toute façon. Un compte en pause
                                         // — « Oublier… » — passait : il garde son serveur d'envoi.
                                         let why = if account.enabled {
-                                            "Pas de serveur d'envoi : Paramètres → « Serveur \
-                                         d'envoi… »."
-                                                .to_owned()
+                                            format!(
+                                                "Pas de serveur d'envoi. {}",
+                                                self.where_to_set("Serveur d'envoi…")
+                                            )
+                                        } else if self.worker.is_remote() {
+                                            format!("Compte en pause. {}", self.where_to_set(""))
                                         } else {
-                                            "Compte en pause : reconnectez-le dans Paramètres pour \
-                                         envoyer avec lui."
+                                            "Compte en pause : reconnectez-le dans Paramètres pour                                              envoyer avec lui."
                                                 .to_owned()
                                         };
                                         ui.add_enabled(
@@ -4117,7 +4134,10 @@ impl Shell {
             .show(ui, |ui| {
                 if self.folders.is_empty() {
                     ui.add_space(6.0);
-                    ui.weak("Aucun dossier. ⚙ puis Paramètres pour ajouter un compte.");
+                    ui.weak(format!(
+                        "Aucun dossier. {}",
+                        self.where_to_set("Ajouter un compte…")
+                    ));
                 }
                 let here = self
                     .current
@@ -8055,5 +8075,25 @@ mod accounts_tests {
         assert!(it.shell.settings.is_none(), "ouverts sans clic");
         click_through(&mut screen, &[button], &mut |ui| it.shell.activity_body(ui));
         assert!(it.shell.settings.is_some());
+    }
+
+    #[test]
+    fn a_remote_shell_names_no_button_its_settings_do_not_have() {
+        let says = |shell: &mut Shell| {
+            let texts = settled(&mut Screen::new(), &mut |ui| shell.folders_pane(ui));
+            let pane: String = texts.into_iter().map(|it| it.0 + "\n").collect();
+            pane + &shell.where_to_set("Serveur d'envoi…")
+        };
+        let mut shell = super::tests::reading();
+        let said = says(&mut shell);
+        assert!(said.contains("« Ajouter un compte… »"), "{said}");
+        assert!(said.contains("« Serveur d'envoi… »"), "{said}");
+        shell.worker = Worker::far();
+        let said = says(&mut shell);
+        assert!(
+            said.contains("Aucun dossier. À régler sur l'ordinateur"),
+            "{said}"
+        );
+        assert!(!said.contains("Paramètres"), "{said}");
     }
 }

@@ -657,6 +657,15 @@ impl Worker {
         Self::listened().0
     }
 
+    /// Le même, devant un service distant.
+    #[cfg(test)]
+    pub(crate) fn far() -> Self {
+        Self {
+            remote: true,
+            ..Self::idle()
+        }
+    }
+
     /// Un fil joué par un test : ce qu'on lui demande se lit, ce qu'il répond s'écrit.
     #[cfg(test)]
     pub(crate) fn listened() -> (Self, Receiver<Request>, Sender<Reply>) {
