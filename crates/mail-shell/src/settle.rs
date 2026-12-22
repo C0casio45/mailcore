@@ -18,8 +18,6 @@ struct Seen {
     /// Depuis quand il est à l'écran. Compté depuis l'image **suivante** : la première n'est
     /// affichée qu'à sa fin, et elle peut avoir duré.
     since: Option<f64>,
-    /// Il a déjà été dessiné actif. Un clic arrivé pendant une image lente précède ce dessin.
-    offered: bool,
 }
 
 /// Dessine le bouton, et rend vrai s'il a été choisi après [`DELAY`] à l'écran.
@@ -35,6 +33,8 @@ pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
     let left = before
         .and_then(|it| it.since)
         .map_or(DELAY, |since| DELAY - (now - since));
+    // egui juge un clic sur ce que montrait l'image **précédente** : celui qui attendait derrière une
+    // image lente trouve encore le bouton inactif.
     let response = ui.add_enabled(left <= 0.0, egui::Button::new(label));
 
     // Hors de la partie visible, ou dans une passe de mesure, personne ne l'a vu.
@@ -42,7 +42,6 @@ pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
         let seen = Seen {
             last: frame,
             since: before.and_then(|it| it.since.or((it.last < frame).then_some(now))),
-            offered: left <= 0.0,
         };
         ctx.data_mut(|data| data.insert_temp(id, seen));
         if left > 0.0 {
@@ -50,9 +49,7 @@ pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.min(DELAY)));
         }
     }
-    response.clicked()
-        && before.is_some_and(|it| it.offered)
-        && (response.clicked_by(egui::PointerButton::Primary) || !held_down(&ctx))
+    response.clicked() && (response.clicked_by(egui::PointerButton::Primary) || !held_down(&ctx))
 }
 
 /// Vrai si la touche qui valide est tenue depuis plus tôt : elle répète, elle ne répond pas.
@@ -247,6 +244,8 @@ pub mod tests {
                 button(ui, 1, "Ouvrir");
             });
         }
-        assert!(!alone(&mut screen, 0.016, click(at)).0);
+        for _ in 0..3 {
+            assert!(!alone(&mut screen, 0.016, click(at)).0);
+        }
     }
 }

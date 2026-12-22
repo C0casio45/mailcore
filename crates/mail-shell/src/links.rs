@@ -599,6 +599,8 @@ pub mod tests {
                 .unwrap(),
             "mailto:a@un.example?subject=un%20%22deux%22%22%20-x&body=l1%0D%0Al2%20%20"
         );
+        // `url` l'encoderait aussi : ici, par nous.
+        assert_eq!(encode("\" \r\u{e9}+&"), "%22%20%0D%C3%A9%2B%26");
         // Un en-tête de plus caché dans l'objet.
         assert_eq!(
             opening("mailto:a@un.example?subject=x%0D%0ABcc:%20b@voleur.example").unwrap(),
