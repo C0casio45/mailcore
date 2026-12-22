@@ -163,7 +163,7 @@ impl Engine {
         relax_cell_heights(&mut doc, self.cells);
         doc.resolve(0.0);
         // Les deux reprises ne coûtent une seconde mise en page qu'aux messages qui en ont besoin.
-        if canvas(&doc, asked).0 > asked && compress(&mut doc, &captions) {
+        if canvas(&doc, asked, scale).0 > asked && compress(&mut doc, &captions) {
             doc.resolve(0.0);
         }
         for _ in 0..WIDENINGS {
@@ -173,7 +173,7 @@ impl Engine {
             doc.resolve(0.0);
         }
 
-        let (width, height, truncated) = canvas(&doc, asked);
+        let (width, height, truncated) = canvas(&doc, asked, scale);
         let links = links(&doc, &captions, scale, width, height);
         Ok(Page {
             doc,
@@ -1348,9 +1348,24 @@ fn pixels(value: f64, max: u32) -> u32 {
 }
 
 /// Les dimensions de l'image : tout le contenu, débordement compris, dans les plafonds.
-fn canvas(doc: &BaseDocument, asked: u32) -> (u32, u32, bool) {
+///
+/// **La marge de droite vaut celle de gauche.** Le `margin` par défaut du corps décale le contenu à
+/// gauche ; ce qui dépasse à droite, un navigateur le laisse toucher le bord. Celle que
+/// l'expéditeur a retirée ne nous le dit pas : `<body>` et son style ne passent pas l'assainisseur.
+fn canvas(doc: &BaseDocument, asked: u32, scale: f32) -> (u32, u32, bool) {
     let content = *doc.root_element().scrollable_overflow();
-    let width = pixels(content.x1.ceil(), MAX_WIDTH).max(asked);
+    let mut right = content.x1.ceil();
+    for body in elements(doc, |name| name == "body").into_iter().take(1) {
+        if let (Some(at), Some(node)) = (doc.get_client_bounding_rect(body), doc.get_node(body)) {
+            let margin = (at.x * f64::from(scale)).max(0.0);
+            // Moins d'un pixel au-delà n'est qu'un arrondi : il ne vaut pas une seconde mise en page.
+            let filled = margin + node.scrollable_overflow().x1 + margin;
+            if filled >= f64::from(asked) + 1.0 {
+                right = right.max(filled.ceil());
+            }
+        }
+    }
+    let width = pixels(right, MAX_WIDTH).max(asked);
     let wanted = pixels(content.y1.ceil(), u32::MAX).max(1);
     let most = u32::try_from(MAX_PIXELS / u64::from(width)).unwrap_or(u32::MAX);
     (width, wanted.min(most), wanted > most)
@@ -1729,6 +1744,45 @@ mod tests {
             <table width=100%><tr><td style='padding:0 20px'><p>un texte</p></td></tr></table>\
             <img alt='un titre' style='width:600px;max-width:100%'></td></tr></table>";
         assert_eq!(page(html).width, 400);
+    }
+
+    /// Un message plus large que le volet garde à droite la marge qu'il a à gauche, et la page
+    /// refaite à sa largeur aussi : c'est ce que fait la coquille pour le réduire.
+    #[test]
+    fn the_right_margin_equals_the_left_one() {
+        // Très large, puis assez pour n'entamer que la marge.
+        for (wide, natural) in [(600, 616), (388, 404)] {
+            let html = format!(
+                "<table width=100% cellspacing=0 cellpadding=0><tr><td align=center>\
+                 <table width={wide} cellspacing=0 cellpadding=0><tr>\
+                 <td bgcolor=#ff0000>x</td></tr></table></td></tr></table>"
+            );
+            for scale in [1.0, 1.5] {
+                let mut width = 400;
+                for _ in 0..2 {
+                    let mut page = Engine::default()
+                        .lay_out(&html, Vec::new(), width, scale)
+                        .unwrap();
+                    let real = |it: f32| (it * scale).round() as usize;
+                    assert_eq!(
+                        page.width as usize,
+                        real(natural as f32),
+                        "{wide} à {width}"
+                    );
+                    let (left, across) = columns(&mut page, RED).unwrap();
+                    assert_eq!(left, real(8.0), "{wide} à {width}");
+                    assert_eq!(across, real(wide as f32), "{wide} à {width}");
+                    width = natural;
+                }
+            }
+        }
+        // Le contrôle : ce qui tient dans le volet n'est ni élargi, ni réduit.
+        for html in [
+            "<p>un</p>",
+            "<table width=384 bgcolor=#ff0000><tr><td>x</table>",
+        ] {
+            assert_eq!(page(html).width, 400, "{html}");
+        }
     }
 
     #[test]
