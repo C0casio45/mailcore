@@ -214,6 +214,12 @@ avant qu'il ne lise un octet, son temps processeur par le parent. **Ce qui n'est
 n'est pas un bac à sable. Du code arbitraire dans l'enfant aurait les droits de l'utilisateur ; ce
 qui l'empêche d'y arriver est que moteur et décodeurs sont en Rust.
 
+Exactement : cet enfant ne peut pas lancer de processus, il ne survit pas à l'application, et il ne
+peut pas dépasser sa mémoire ; il **peut** lire et écrire tous les fichiers de l'utilisateur et ouvrir
+des connexions, parce qu'il en garde les droits et que rien dans le système ne les lui retire. Sous
+Linux, deux réserves de plus : le superutilisateur est exempté de l'interdiction de lancer, et
+l'enfant peut se **remplacer** par un autre programme, sans en ajouter un.
+
 **Ce qu'il répond n'est pas cru.** Il vient de lire un message hostile : longueurs plafonnées avant
 d'être réservées, taille d'image calculée et non lue, cibles de liens revérifiées. Sa sortie
 d'erreur n'est pas recopiée au journal, qui ne reçoit qu'un code de motif.
