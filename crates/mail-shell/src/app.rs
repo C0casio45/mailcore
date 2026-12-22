@@ -1562,6 +1562,7 @@ impl Shell {
             egui::Panel::right("lecture")
                 .default_size((root.available_width() * 0.45).clamp(READER_MIN, READER_DEFAULT))
                 .size_range(READER_MIN..=READER_MAX)
+                .frame(egui::Frame::side_top_panel(root.style()).inner_margin(READER_MARGIN))
                 .show(root, |ui| self.reader_pane(ui));
         }
         egui::CentralPanel::default().show(root, |ui| match self.view {
@@ -3649,35 +3650,44 @@ impl Shell {
                         appointment(ui, invitation);
                     }
                     ui.separator();
-                    if body.is_empty() {
-                        // Pas de partie HTML : le texte tel que le service l'a extrait.
-                        ui.label(&message.body);
-                    } else {
-                        // **Le corps est borné, contrairement à la liste qui est virtualisée.**
-                        // Un bloc n'a pas de hauteur fixe, donc `show_rows` ne s'applique pas :
-                        // il faudrait mettre en page chaque bloc pour connaître sa taille, ce
-                        // qui est exactement le travail qu'on veut éviter. `mailhtml::blocks`
-                        // plafonne à 20 000 blocs ; les construire tous à chaque image
-                        // coûterait des dizaines de millisecondes sur un mail pathologique.
-                        //
-                        // Le plafond est donc ici, et il est **visible** : le lecteur sait
-                        // qu'il manque quelque chose et peut en demander plus.
-                        let shown = self.body_shown.min(body.len());
-                        render_blocks(ui, &body[..shown]);
-                        if shown < body.len() {
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak(format!("{} blocs affichés sur {} —", shown, body.len()));
-                                if ui.button("afficher la suite").clicked() {
-                                    more = true;
-                                }
-                            });
+                    // **La colonne de lecture.** Bornée pour le corps seul : le volet, lui,
+                    // garde la largeur qu'on lui a donnée.
+                    ui.scope(|ui| {
+                        ui.set_max_width(ui.available_width().min(READ_MEASURE));
+                        if body.is_empty() {
+                            // Pas de partie HTML : le texte tel que le service l'a extrait.
+                            ui.label(egui::RichText::new(&message.body).size(BODY_TEXT));
+                        } else {
+                            // **Le corps est borné, contrairement à la liste qui est virtualisée.**
+                            // Un bloc n'a pas de hauteur fixe, donc `show_rows` ne s'applique pas :
+                            // il faudrait mettre en page chaque bloc pour connaître sa taille, ce
+                            // qui est exactement le travail qu'on veut éviter. `mailhtml::blocks`
+                            // plafonne à 20 000 blocs ; les construire tous à chaque image
+                            // coûterait des dizaines de millisecondes sur un mail pathologique.
+                            //
+                            // Le plafond est donc ici, et il est **visible** : le lecteur sait
+                            // qu'il manque quelque chose et peut en demander plus.
+                            let shown = self.body_shown.min(body.len());
+                            render_blocks(ui, &body[..shown]);
+                            if shown < body.len() {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.weak(format!(
+                                        "{} blocs affichés sur {} —",
+                                        shown,
+                                        body.len()
+                                    ));
+                                    if ui.button("afficher la suite").clicked() {
+                                        more = true;
+                                    }
+                                });
+                            }
                         }
-                    }
-                    if message.body_truncated {
-                        ui.add_space(6.0);
-                        ui.weak("[corps tronqué par le service]");
-                    }
+                        if message.body_truncated {
+                            ui.add_space(6.0);
+                            ui.weak("[corps tronqué par le service]");
+                        }
+                    });
                     to_open = self.thread_pane(ui, message.row.id);
                 });
         }
@@ -4807,7 +4817,12 @@ fn monospace(ui: &mut egui::Ui, text: &str) {
 }
 
 fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
+    let mut previous = None;
     for block in body {
+        if let Some(previous) = previous {
+            ui.add_space(block_gap(previous, &block.kind));
+        }
+        previous = Some(&block.kind);
         match &block.kind {
             Kind::Rule => {
                 ui.separator();
@@ -4831,7 +4846,7 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
                 let size = match level {
                     1 => 17.0,
                     2 => 15.0,
-                    _ => 13.5,
+                    _ => BODY_TEXT,
                 };
                 paragraph(ui, block, Some(size), true, 0.0);
             }
@@ -4842,10 +4857,13 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
             }
             Kind::Item { depth, ordered } => {
                 let indent = f32::from(*depth) * 12.0;
-                ui.horizontal_wrapped(|ui| {
+                // En colonnes : les lignes suivantes restent alignées sous le texte, pas sous
+                // la puce.
+                ui.horizontal_top(|ui| {
                     ui.add_space(indent);
                     ui.weak(if *ordered { "—" } else { "•" });
-                    runs(ui, block);
+                    let job = block_job(ui.style(), block, None, false);
+                    ui.add(egui::Label::new(job).wrap());
                 });
             }
             Kind::Pre => paragraph(ui, block, None, false, 0.0),
@@ -4854,26 +4872,62 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) {
     }
 }
 
-/// Un bloc de texte, avec son indentation et ses fragments.
+/// Ce qui sépare deux blocs qui se suivent. Les lignes d'un `<pre>` sont un bloc chacune et se
+/// touchent ; les puces d'une liste restent groupées.
+///
+/// `mailhtml::blocks` rend `<br>`, `<div>` et `<p>` par le même [`Kind::Paragraph`] : une ligne
+/// coupée d'un `<br>` est donc espacée comme un paragraphe.
+fn block_gap(previous: &Kind, next: &Kind) -> f32 {
+    match (previous, next) {
+        (Kind::Pre, Kind::Pre) => 0.0,
+        (Kind::Item { .. }, Kind::Item { .. }) => 2.0,
+        _ => 8.0,
+    }
+}
+
+/// Un bloc de texte, avec son indentation.
 fn paragraph(ui: &mut egui::Ui, block: &Block, size: Option<f32>, strong: bool, indent: f32) {
-    ui.horizontal_wrapped(|ui| {
-        if indent > 0.0 {
+    let job = block_job(ui.style(), block, size, strong);
+    if indent > 0.0 {
+        ui.horizontal_top(|ui| {
             ui.add_space(indent);
             // La barre de citation : un filet, pas une couleur de fond — la hiérarchie passe
             // par l'espacement.
             ui.weak("│");
-        }
-        for run in &block.runs {
-            ui.add(egui::Label::new(styled(run, size, strong)));
-        }
-    });
+            ui.add(egui::Label::new(job).wrap());
+        });
+    } else {
+        ui.add(egui::Label::new(job).wrap());
+    }
 }
 
-/// Les fragments d'un bloc, sans indentation.
-fn runs(ui: &mut egui::Ui, block: &Block) {
+/// Les fragments d'un bloc en **un seul texte** : un `Label` par fragment laissait un trou de
+/// l'espacement horizontal autour de chaque gras et de chaque lien.
+///
+/// Refait à chaque image : egui met en cache la mise en page, et la construction seule coûte
+/// moins que les `Label` séparés qu'elle remplace.
+fn block_job(
+    style: &egui::Style,
+    block: &Block,
+    size: Option<f32>,
+    strong: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
     for run in &block.runs {
-        ui.add(egui::Label::new(styled(run, None, false)));
+        styled(
+            run,
+            size.unwrap_or(BODY_TEXT),
+            strong,
+            style.visuals.hyperlink_color,
+        )
+        .append_to(
+            &mut job,
+            style,
+            egui::FontSelection::Default,
+            egui::Align::BOTTOM,
+        );
     }
+    job
 }
 
 /// Applique le style d'un fragment.
@@ -4888,8 +4942,13 @@ fn runs(ui: &mut egui::Ui, block: &Block) {
 /// navigateur » qui donnait accès aux liens en écrivant le corps assaini dans `%TEMP%` ; elle a
 /// été retirée le 2026-09-08, parce qu'elle laissait sur le disque, en clair et pour toujours,
 /// le corps du dernier message lu.
-fn styled(run: &mailhtml::blocks::Run, size: Option<f32>, strong: bool) -> egui::RichText {
-    let mut text = egui::RichText::new(&run.text);
+fn styled(
+    run: &mailhtml::blocks::Run,
+    size: f32,
+    strong: bool,
+    link_color: egui::Color32,
+) -> egui::RichText {
+    let mut text = egui::RichText::new(&run.text).size(size);
     let Style {
         bold,
         italic,
@@ -4897,9 +4956,6 @@ fn styled(run: &mailhtml::blocks::Run, size: Option<f32>, strong: bool) -> egui:
         strike,
         link,
     } = &run.style;
-    if let Some(size) = size {
-        text = text.size(size);
-    }
     if *bold || strong {
         text = text.strong();
     }
@@ -4913,7 +4969,7 @@ fn styled(run: &mailhtml::blocks::Run, size: Option<f32>, strong: bool) -> egui:
         text = text.strikethrough();
     }
     if link.is_some() {
-        text = text.underline();
+        text = text.underline().color(link_color);
     }
     text
 }
@@ -5555,6 +5611,84 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_is_one_text_that_keeps_every_style() {
+        use mailhtml::blocks::Run;
+        let run = |text: &str, style: Style| Run {
+            text: text.to_owned(),
+            style,
+        };
+        let block = Block {
+            kind: Kind::Paragraph,
+            runs: vec![
+                run("a ", Style::default()),
+                run(
+                    "gras ",
+                    Style {
+                        bold: true,
+                        ..Style::default()
+                    },
+                ),
+                run(
+                    "penché ",
+                    Style {
+                        italic: true,
+                        ..Style::default()
+                    },
+                ),
+                run(
+                    "code ",
+                    Style {
+                        code: true,
+                        ..Style::default()
+                    },
+                ),
+                run(
+                    "barré ",
+                    Style {
+                        strike: true,
+                        ..Style::default()
+                    },
+                ),
+                run(
+                    "lien",
+                    Style {
+                        link: Some("https://exemple.fr".to_owned()),
+                        ..Style::default()
+                    },
+                ),
+            ],
+        };
+        let style = egui::Style::default();
+        let job = block_job(&style, &block, None, false);
+        assert_eq!(job.text, block.text(), "le texte copié est celui du bloc");
+        let at = |word: &str| {
+            let start = job.text.find(word).unwrap();
+            &job.sections
+                .iter()
+                .find(|it| it.byte_range.start.0 <= start && start < it.byte_range.end.0)
+                .unwrap()
+                .format
+        };
+        assert_eq!(at("gras").color, style.visuals.strong_text_color());
+        assert!(at("penché").italics);
+        assert_eq!(at("code").font_id.family, egui::FontFamily::Monospace);
+        assert!(at("barré").strikethrough.width > 0.0);
+        assert!(at("lien").underline.width > 0.0);
+        assert_eq!(at("lien").color, style.visuals.hyperlink_color);
+        assert!(!at("a ").italics && at("a ").underline.width == 0.0);
+    }
+
+    #[test]
+    fn the_lines_of_a_preformatted_text_stay_together() {
+        assert!(block_gap(&Kind::Pre, &Kind::Pre) < 1.0);
+        assert!(block_gap(&Kind::Paragraph, &Kind::Paragraph) > 7.0);
+        let html = "<p>un <b>gras</b></p><ul><li>puce</li></ul><blockquote>cité</blockquote>\
+                    <pre>a\nb</pre><hr><h1>titre</h1><img src=\"cid:x\">";
+        let blocks = mailhtml::blocks::blocks(html);
+        egui::__run_test_ui(|ui| render_blocks(ui, &blocks));
+    }
+
+    #[test]
     fn a_quote_carries_an_attribution_line_and_prefixes_every_line() {
         // Sans citation, le destinataire d'une réponse ne sait pas à quoi elle répond — surtout
         // si elle arrive trois jours plus tard.
@@ -5895,6 +6029,10 @@ const ROW_PAD: f32 = 8.0;
 const COLUMN_GAP: f32 = 8.0;
 const UNREAD_DOT: f32 = 6.0;
 const DATE_COLUMN: f32 = 56.0;
+/// La largeur de lecture, environ quatre-vingts caractères, et la taille du corps.
+const READ_MEASURE: f32 = 640.0;
+const BODY_TEXT: f32 = 14.0;
+const READER_MARGIN: i8 = 12;
 const SENDER_MIN: f32 = 100.0;
 const SENDER_MAX: f32 = 200.0;
 const SENDER_SHARE: f32 = 0.28;
