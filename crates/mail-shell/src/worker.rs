@@ -580,6 +580,8 @@ pub enum Reply {
     Changed,
     /// Le transport est revenu. Émis une fois, après un échec.
     Online,
+    /// Le service est trop ancien pour réunir les boîtes de réception.
+    HomeUnknown,
     /// Un appel refusé ou en échec. `what` nomme la demande, pour que l'interface sache quel
     /// état marquer en erreur.
     Failed {
@@ -806,10 +808,21 @@ fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) {
 enum Outcome {
     /// Le service a répondu.
     Done(Value),
-    /// Le service a refusé : méthode inconnue, paramètres invalides, message absent.
+    /// Le service a refusé : paramètres invalides, message absent, lecture interrompue.
     Refused(String),
+    /// Le service ne connaît pas la méthode : il est trop ancien, et le restera.
+    Unknown(String),
     /// Le transport a échoué : rien n'a été servi, et rien ne le sera tant que ça dure.
     Down(String),
+}
+
+/// Le refus d'un service, selon son code.
+fn refusal(code: Option<i64>, message: String) -> Outcome {
+    if code == Some(i64::from(mailapi::jsonrpc::METHOD_NOT_FOUND)) {
+        Outcome::Unknown(message)
+    } else {
+        Outcome::Refused(message)
+    }
 }
 
 /// Le lien d'un fil vers le service. **Le seul endroit qui sait par où passe un appel.**
@@ -1262,7 +1275,9 @@ impl Link {
                 match open.call(method, params) {
                     Ok(result) => Outcome::Done(result),
                     // Le service a répondu, et il a dit non.
-                    Err(mailapi::client::Error::Rpc(error)) => Outcome::Refused(error.message),
+                    Err(mailapi::client::Error::Rpc(error)) => {
+                        refusal(Some(error.code.into()), error.message)
+                    }
                     // Une demande trop grosse est un refus de **cette** demande, pas une panne : le
                     // bandeau « injoignable » ferait attendre un retour qui a déjà eu lieu. La
                     // connexion est jetée, le démon ayant pu fermer sans tout lire.
@@ -1477,7 +1492,7 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                         continue;
                     }
                 },
-                Outcome::Refused(_) => {
+                Outcome::Refused(_) | Outcome::Unknown(_) => {
                     std::thread::sleep(BACKOFF);
                     continue;
                 }
@@ -1512,7 +1527,7 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                     }
                 }
             }
-            Outcome::Refused(_) => {
+            Outcome::Refused(_) | Outcome::Unknown(_) => {
                 known = None;
                 missed = true;
                 std::thread::sleep(BACKOFF);
@@ -1733,7 +1748,8 @@ fn serve(link: &mut Link, request: Request) -> Reply {
         Outcome::Done(result) => {
             decode(request, result).unwrap_or_else(|message| failed(message, false))
         }
-        Outcome::Refused(message) => failed(message, false),
+        Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
+        Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
     }
 }
@@ -1750,7 +1766,7 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
                 message,
                 transport: true,
             },
-            Outcome::Refused(message) => Reply::Failed {
+            Outcome::Refused(message) | Outcome::Unknown(message) => Reply::Failed {
                 what: WHAT,
                 message,
                 transport: false,
@@ -1810,7 +1826,9 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
                     };
                 }
             }
-            Outcome::Refused(_) => {}
+            Outcome::Unknown(_) => {}
+            // Un refus passager : l'interface la redemande, et le dit s'il se répète.
+            Outcome::Refused(_) => return Reply::Folders(folders),
             // Une panne ne dit rien de ce que le service sait faire.
             down => return failed(down, "page illisible"),
         }
@@ -2029,7 +2047,7 @@ fn extract(response: &str) -> Outcome {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("erreur sans message");
-        return Outcome::Refused(message.to_owned());
+        return refusal(error.get("code").and_then(Value::as_i64), message.to_owned());
     }
     Outcome::Done(
         parsed
@@ -2943,6 +2961,76 @@ mod tests {
         // Le contrôle : nommée, elle s'arrête.
         fetcher.cancel(1, Some(0));
         assert_eq!(fetched.recv_timeout(PATIENCE).unwrap().part, Some(0));
+    }
+
+    /// Un démon qui répond à chaque méthode par ce que rend `answer` : `result` ou `error`.
+    fn answering(answer: impl Fn(&str) -> serde_json::Value + Send + 'static) -> Link {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            loop {
+                let (mut size, mut line) = (0, String::new());
+                while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = it.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).unwrap();
+                let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return;
+                };
+                let mut said = answer(call["method"].as_str().unwrap());
+                said["jsonrpc"] = "2.0".into();
+                said["id"] = call["id"].clone();
+                let body = said.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream.get_mut().write_all((head + &body).as_bytes()).unwrap();
+            }
+        });
+        Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        }
+    }
+
+    /// Seul « méthode inconnue » dit que le service est trop ancien pour réunir les boîtes.
+    #[test]
+    fn only_a_service_that_does_not_know_the_method_loses_the_joined_inbox() {
+        for (code, ancient) in [(-32_601, true), (-32_603, false), (-32_602, false)] {
+            let mut link = answering(move |method| {
+                let inbox = |id: i64| {
+                    serde_json::json!({"id": id, "account": format!("compte-{id}"),
+                        "account_id": id, "path": "INBOX", "kind": "inbox", "total": 1, "unread": 0})
+                };
+                match method {
+                    "folders.list" => serde_json::json!({"result": [inbox(4), inbox(6)]}),
+                    "messages.inbox" => {
+                        serde_json::json!({"error": {"code": code, "message": "non"}})
+                    }
+                    _ => serde_json::json!({"result": {"rows": [], "next": null, "revision": ""}}),
+                }
+            });
+            let page = Request::Page {
+                folder: super::HOME,
+                after: None,
+                limit: 10,
+            };
+            match super::serve(&mut link, page) {
+                Reply::HomeUnknown => assert!(ancient, "{code}"),
+                Reply::Failed { what: "page", transport: false, .. } => assert!(!ancient, "{code}"),
+                other => panic!("{other:?}"),
+            }
+            match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {
+                Reply::Bootstrap { folder: 4, .. } => assert!(ancient, "{code}"),
+                Reply::Folders(found) => assert!(!ancient && found.len() == 2, "{code}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Un démon qui dit la révision 1, coupe, puis dit la révision 2 et ne bouge plus.

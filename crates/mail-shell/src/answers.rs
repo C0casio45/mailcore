@@ -475,6 +475,79 @@ fn a_page_that_fails_by_the_network_is_not_asked_at_every_frame() {
     assert!(asked.iter().any(|it| matches!(it, Request::Page { .. })));
 }
 
+/// Deux boîtes, donc l'accueil, dont la première page est refusée.
+fn home_refused() -> Played {
+    let mut it = Played::new();
+    it.shell
+        .know_folders(vec![folder(4, 1, "INBOX", 100), folder(6, 2, "INBOX", 100)]);
+    it.shell.open_folder(HOME);
+    assert_eq!(it.take().len(), 1);
+    it.say(failed("page", false));
+    it
+}
+
+/// Un refus passager n'est pas un service trop ancien.
+#[test]
+fn a_page_refused_once_keeps_the_joined_inbox_and_can_be_asked_again() {
+    let mut it = home_refused();
+    assert_eq!(it.shell.current, Some(HOME), "une autre boîte s'est ouverte");
+    assert!(it.shell.home.is_some(), "retirée jusqu'au redémarrage");
+    for _ in 0..10 {
+        draw_list(&mut it.shell);
+    }
+    assert!(it.take().is_empty(), "une demande par image");
+    it.shell.open_folder(HOME);
+    it.say(Reply::Page {
+        folder: HOME,
+        after: None,
+        page: page(&[9], None),
+    });
+    assert_eq!(ids(&it.shell), [9]);
+}
+
+#[test]
+fn a_refused_page_says_it_in_the_list_with_the_gesture_to_retry() {
+    let mut it = home_refused();
+    let mut screen = Screen::new();
+    let mut frame = |it: &mut Played, events| {
+        screen.frame(0.3, events, |ui| it.shell.list_pane(ui))
+    };
+    frame(&mut it, Vec::new());
+    let texts = frame(&mut it, Vec::new());
+    let refused = texts.iter().filter(|it| it.0.contains("n'a pas répondu")).count();
+    assert_eq!(refused, 1, "{texts:?}");
+    assert!(!texts.iter().any(|it| it.0.contains("vide")), "{texts:?}");
+    frame(&mut it, click(place(&texts, "Réessayer")));
+    let asked = it.take();
+    assert!(
+        matches!(asked[..], [Request::Page { folder: HOME, .. }]),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_service_too_old_to_join_the_inboxes_opens_the_first_and_stops_proposing_it() {
+    let mut it = home_refused();
+    it.say(Reply::HomeUnknown);
+    assert_eq!(it.shell.current, Some(4));
+    it.say(Reply::Folders(it.shell.folders.clone()));
+    assert!(it.shell.home.is_none());
+}
+
+/// Le premier écran n'a eu que les dossiers : l'accueil se demande encore, une fois.
+#[test]
+fn a_first_screen_without_its_page_asks_for_the_joined_inbox() {
+    let mut it = Played::new();
+    it.shell.current = None;
+    it.say(Reply::Folders(vec![
+        folder(4, 1, "INBOX", 1),
+        folder(6, 2, "INBOX", 1),
+    ]));
+    assert_eq!(it.shell.current, Some(HOME));
+    let pages = |it: &Request| matches!(it, Request::Page { folder: HOME, .. });
+    assert_eq!(it.take().iter().filter(|it| pages(it)).count(), 1);
+}
+
 #[test]
 fn a_search_by_meaning_that_fails_is_not_repeated_without_end() {
     let mut it = Played::new();
