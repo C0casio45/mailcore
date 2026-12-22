@@ -93,11 +93,11 @@ indépendantes, parce qu'une CSP mal formée ne doit pas être un point de défa
 
 ### Ce que la mise en œuvre a précisé — 2026-08-30
 
-**Les URL du CSS sont écartées par le nom de la propriété, pas par la valeur.** La liste
+**Les URL du CSS sont écartées par le nom de la propriété, puis par la valeur.** La liste
 blanche des propriétés autorisées dans un attribut `style` ne contient aucune propriété
 porteuse d'`url()` — ni `background`, ni `background-image`, ni `content`, ni `cursor`, ni
-`filter`. Une URL ne peut donc pas entrer par le CSS sans qu'on inspecte la moindre valeur,
-et il n'y a rien à contourner par un encodage. `position`, `top`, `left`, `z-index` et
+`filter`. Ce texte en concluait qu'il n'y avait aucune valeur à inspecter ; c'était faux, voir plus
+bas la correction du 2026-12-22. `position`, `top`, `left`, `z-index` et
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
 ce qui est affiché.
 
