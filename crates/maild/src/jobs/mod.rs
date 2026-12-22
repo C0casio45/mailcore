@@ -44,6 +44,7 @@
 //! une commande d'import et offrir à quiconque détient le jeton la lecture de n'importe quel
 //! fichier de la machine du démon.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -711,6 +712,10 @@ impl Jobs {
     }
 }
 
+/// Ce que l'utilisateur lit sur un job qui a paniqué.
+const PANICKED: &str = "la tâche s'est arrêtée sur une erreur interne et n'est pas relancée : voir le \
+                        journal du démon";
+
 /// Le fil de travail : un job à la fois, dans l'ordre de la file.
 struct Worker {
     registry: Arc<Mutex<Vec<Entry>>>,
@@ -751,7 +756,18 @@ impl Worker {
 
         tracing::info!(id, kind = kind.as_str(), "job démarré");
         let mut filter = None;
-        let outcome = self.execute(kind, draft, &progress, &mut filter);
+        // **Une panique coûte ce job, pas le fil.** Elle l'emportait : le job restait « en cours »,
+        // et plus aucune synchronisation ni indexation ne tournait jusqu'au redémarrage. Le job
+        // est rendu `failed` et n'est pas rejoué. Son store se ferme avec lui, donc une transaction
+        // ouverte est annulée.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.execute(kind, draft, &progress, &mut filter)
+        }))
+        .unwrap_or_else(|_| {
+            // Pas la charge de la panique, qui peut citer un message : `crate::panics` dit où.
+            tracing::error!(id, kind = kind.as_str(), "panique d'un job");
+            Err(PANICKED.to_owned())
+        });
 
         let (state, message) = match outcome {
             Ok(summary) if progress.is_cancelled() => (State::Cancelled, Some(summary)),
@@ -787,6 +803,17 @@ impl Worker {
         progress: &Progress,
         filter: &mut Option<mailapi::dto::FilterApplied>,
     ) -> Result<String, String> {
+        #[cfg(test)]
+        assert!(
+            !matches!(
+                kind,
+                Kind::FilterApply {
+                    filter: tests::PANICS,
+                    ..
+                }
+            ),
+            "panique voulue par le test, avec un contenu-de-message"
+        );
         let store = Store::open(&self.store).map_err(|source| {
             tracing::error!(%source, "ouverture du store pour un job");
             "le store est inutilisable".to_owned()
@@ -1367,6 +1394,37 @@ mod tests {
             assert!(Instant::now() < deadline, "le job n'a jamais fini");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Le filtre dont l'application panique, dans les tests seulement : aucune entrée connue ne
+    /// fait paniquer un job à coup sûr une fois corrigée.
+    pub(super) const PANICS: i64 = i64::MIN;
+
+    #[test]
+    fn a_job_that_panics_fails_alone_and_the_next_one_runs() {
+        let (_dir, jobs) = jobs(Sources::default());
+        let broken = jobs
+            .enqueue(Kind::FilterApply {
+                filter: PANICS,
+                dry_run: true,
+            })
+            .unwrap();
+        let next = jobs.enqueue(Kind::Contacts).unwrap();
+
+        // La suivante aboutit : le fil est toujours là.
+        assert_eq!(wait_final(&jobs, next).state, State::Done);
+
+        let broken = jobs.get(broken).unwrap();
+        assert_eq!(broken.state, State::Failed);
+        let said = broken.message.unwrap();
+        assert!(said.contains("n'est pas relancée"), "{said}");
+        assert!(!said.contains("contenu-de-message"), "{said}");
+        // Et rien ne l'a remise en file.
+        assert_eq!(jobs.list().len(), 2);
+        assert!(
+            jobs.settle(Duration::ZERO),
+            "un job passe encore pour en cours"
+        );
     }
 
     /// Un registre monté sur un store vide et jetable.
