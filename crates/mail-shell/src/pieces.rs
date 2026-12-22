@@ -940,6 +940,85 @@ const WINDOWS_1252: [char; 32] = [
     'ž', 'Ÿ',
 ];
 
+// ---------------------------------------------------------------------------------------------
+// Les images embarquées
+// ---------------------------------------------------------------------------------------------
+
+/// Combien d'images embarquées sont lues pour un message.
+pub const MAX_INLINE: usize = 40;
+
+/// Combien d'octets elles font au plus, ensemble.
+pub const MAX_INLINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Une pièce que le corps désigne par `cid:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineWanted {
+    /// Son rang dans `dto::Message::attachments`.
+    pub part: usize,
+    /// Son `Content-ID`, tel que la liste le donne.
+    pub cid: String,
+}
+
+/// Les pièces que le HTML **assaini** montre en image, dans l'ordre du corps, chacune une fois.
+///
+/// Une référence sans pièce est ignorée, et de deux pièces au même identifiant la première gagne.
+/// Le texte d'un message qui écrirait `src="cid:…"` en toutes lettres ferait au pire lire une de
+/// ses propres pièces.
+#[must_use]
+pub fn inline_wanted(html: &str, attachments: &[mailapi::dto::Attachment]) -> Vec<InlineWanted> {
+    const START: &str = "src=\"cid:";
+    let mut wanted: Vec<InlineWanted> = Vec::new();
+    if attachments.iter().all(|it| it.content_id.is_none()) {
+        return wanted;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (at, _) in html.match_indices(START) {
+        if wanted.len() >= MAX_INLINE {
+            break;
+        }
+        let rest = &html[at + START.len()..];
+        let Some(end) = rest.find('"') else { break };
+        // L'assainisseur n'écrit qu'une entité possible dans un identifiant.
+        let written = rest[..end].replace("&amp;", "&");
+        if !seen.insert(written.clone()) {
+            continue;
+        }
+        let decoded = percent_decoded(&written);
+        let found = attachments.iter().enumerate().find_map(|(part, it)| {
+            let cid = it.content_id.as_ref()?;
+            (*cid == written || Some(cid) == decoded.as_ref()).then(|| (part, cid.clone()))
+        });
+        if let Some((part, cid)) = found
+            && !wanted.iter().any(|it| it.part == part)
+        {
+            wanted.push(InlineWanted { part, cid });
+        }
+    }
+    wanted
+}
+
+/// Un identifiant sans ses `%XX`. `None` s'il en porte un faux.
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            let (high, low) = (digit()?, digit()?);
+            out.push(u8::try_from(high * 16 + low).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Vrai si ces octets sont une image matricielle : rien d'autre n'est remis au rendu.
+#[must_use]
+pub fn is_image(bytes: &[u8]) -> bool {
+    image_format(bytes).is_some()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1335,5 +1414,43 @@ mod tests {
         );
         let it = preview(&bytes);
         assert_eq!((it.encoding, it.invalid), (Encoding::Utf16Le, 0));
+    }
+
+    fn attachment(content_id: Option<&str>) -> mailapi::dto::Attachment {
+        mailapi::dto::Attachment {
+            name: None,
+            mime: "image/png".to_owned(),
+            size: 1,
+            content_id: content_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_body_names_its_images_and_gets_their_ranks() {
+        let listed = [
+            attachment(None),
+            attachment(Some("b@x")),
+            attachment(Some("a&b")),
+            attachment(Some("b@x")),
+            attachment(Some("jamais-cité")),
+        ];
+        let html = r#"<img src="cid:a&amp;b"><img src="cid:b%40x"><img src="cid:b@x">
+            <img src="cid:absent"><img src="cid:%zz"><img src="cid:"#;
+        let wanted = inline_wanted(html, &listed);
+        let ranks: Vec<(usize, &str)> = wanted.iter().map(|it| (it.part, &*it.cid)).collect();
+        // Dans l'ordre du corps, la première des deux homonymes, une seule fois.
+        assert_eq!(ranks, [(2, "a&b"), (1, "b@x")]);
+        assert!(inline_wanted("<p>rien</p>", &listed).is_empty());
+    }
+
+    #[test]
+    fn a_body_cannot_ask_for_more_images_than_the_limit() {
+        let listed: Vec<_> = (0..100)
+            .map(|it| attachment(Some(&format!("i{it}"))))
+            .collect();
+        let html: String = (0..100)
+            .map(|it| format!(r#"<img src="cid:i{it}">"#))
+            .collect();
+        assert_eq!(inline_wanted(&html, &listed).len(), MAX_INLINE);
     }
 }

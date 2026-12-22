@@ -350,6 +350,12 @@ pub struct GetParams {
     /// (`docs/PRIVACY.md`, §2 — le déblocage ne persiste pas).
     #[serde(default)]
     pub remote_images: bool,
+    /// Garder les `src="cid:…"` des images : elles désignent une pièce de ce message, que le
+    /// client sait lire par son rang.
+    ///
+    /// Faux par défaut : un client qui ne les résout pas les reçoit retirées, comme avant.
+    #[serde(default)]
+    pub inline_images: bool,
 }
 
 /// Paramètres de `search.query`.
@@ -779,6 +785,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             if params.body == BodyFormat::Html {
                 let policy = mailhtml::Policy {
                     allow_remote_images: params.remote_images,
+                    keep_cid: params.inline_images,
                 };
                 converted.html = mailbox.render(id, policy).map_err(opaque)?.map(html);
             }
@@ -1099,6 +1106,7 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
                 name: attachment.name,
                 mime: attachment.mime,
                 size: attachment.size as u64,
+                content_id: attachment.content_id,
             })
             .collect(),
         folders: detail
@@ -1745,5 +1753,40 @@ mod tests {
         let after: dto::Revision =
             serde_json::from_value(ok(&mailbox, method::STORE_REVISION, Value::Null)).unwrap();
         assert_ne!(before.revision, after.revision);
+    }
+
+    #[test]
+    fn inline_images_are_kept_only_for_a_client_that_asks() {
+        let (_dir, mailbox, id) = store_with(
+            b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+              Content-Type: multipart/related; boundary=\"f\"\r\n\r\n\
+              --f\r\nContent-Type: text/html\r\n\r\n\
+              <img src=\"cid:logo\"><img src=\"https://pisteur.invalid/p.gif\">\r\n\
+              --f\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n\r\nx\r\n--f--\r\n",
+        );
+        let get = |params: Value| -> dto::Message {
+            serde_json::from_value(ok(&mailbox, method::MESSAGES_GET, params)).unwrap()
+        };
+        // Tout autre client reçoit exactement ce qu'il recevait.
+        let before = get(json!({"id": id, "body": "html"})).html.unwrap();
+        assert!(!before.html.contains("cid:"), "{}", before.html);
+        assert_eq!(before.blocked_images, 1);
+
+        let asked = get(json!({"id": id, "body": "html", "inline_images": true}));
+        assert_eq!(asked.attachments[0].content_id.as_deref(), Some("logo"));
+        let html = asked.html.unwrap();
+        assert!(html.html.contains("src=\"cid:logo\""), "{}", html.html);
+        // Demander les images du message ne débloque pas celles des autres.
+        assert!(!html.html.contains("pisteur"), "{}", html.html);
+        assert_eq!(html.blocked_images, 1);
+    }
+
+    #[test]
+    fn an_attachment_from_an_older_daemon_still_reads() {
+        let old = json!({"name": "a.png", "mime": "image/png", "size": 3});
+        let it: dto::Attachment = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(it.content_id, None);
+        // Et sans identifiant, ce qui part est ce qui partait.
+        assert_eq!(serde_json::to_value(&it).unwrap(), old);
     }
 }

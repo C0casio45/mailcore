@@ -384,6 +384,10 @@ coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il 
   et ne rend pas une pièce plus courte ou plus longue qu'annoncé.
 - **Le type vient des octets.** HTML et SVG se montrent en source, sans rien interpréter : aucune
   requête ne peut donc en partir. Un programme, un script ou un raccourci ne s'ouvre pas d'ici.
+- **Une image embarquée (`cid:`) désigne une pièce du même message.** Le HTML ne la garde que pour un
+  client qui la demande (`Policy::keep_cid`, faux par défaut), sur `src` d'une image et nulle part
+  ailleurs. La coquille la lit par son rang : 40 images et 32 Mio au plus par message, et seulement ce
+  qui commence comme une image matricielle.
 - **Rien sur le disque sans un clic.** Un enregistrement va dans Téléchargements, sous un nom assaini,
   sans rien écraser, avec la marque de provenance « Internet » de Windows — sans adresse ni message.
 - **Le journal** porte l'identifiant interne, le rang et la taille, jamais le nom.

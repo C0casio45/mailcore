@@ -141,21 +141,24 @@ fn status_message(status: u16) -> String {
     }
 }
 
-/// Ce qu'un téléchargement accepte d'attendre.
+/// Ce qu'un téléchargement accepte d'attendre et de recevoir.
 #[derive(Debug, Clone, Copy)]
-pub struct Patience {
+pub struct Limits {
     /// Sans un seul octet nouveau. Couvre aussi le temps que le démon met à décoder la pièce.
     pub stall: Duration,
     /// Du début à la fin : un goutte-à-goutte ne déclenche jamais le premier.
     pub total: Duration,
+    /// La plus grosse pièce acceptée, en octets. Jamais plus que [`crate::MAX_ATTACHMENT`].
+    pub bytes: u64,
 }
 
-impl Default for Patience {
+impl Default for Limits {
     /// Une minute sans rien, une demi-heure en tout — 100 Mo à 60 Ko/s.
     fn default() -> Self {
         Self {
             stall: Duration::from_secs(60),
             total: Duration::from_secs(30 * 60),
+            bytes: crate::MAX_ATTACHMENT,
         }
     }
 }
@@ -170,7 +173,7 @@ const MAX_HEAD: usize = 16 * 1024;
 struct Bounded<'a> {
     stream: BufReader<TcpStream>,
     cancelled: &'a AtomicBool,
-    patience: Patience,
+    limits: Limits,
     started: Instant,
     last: Instant,
 }
@@ -183,8 +186,8 @@ impl Bounded<'_> {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            if self.started.elapsed() >= self.patience.total
-                || self.last.elapsed() >= self.patience.stall
+            if self.started.elapsed() >= self.limits.total
+                || self.last.elapsed() >= self.limits.stall
             {
                 return Err(Error::TooSlow);
             }
@@ -443,7 +446,7 @@ impl Client {
         mut self,
         message: i64,
         part: usize,
-        patience: Patience,
+        limits: Limits,
         cancelled: &AtomicBool,
     ) -> Result<Vec<u8>> {
         self.stream
@@ -451,7 +454,7 @@ impl Client {
             .set_write_timeout(Some(WRITE_TIMEOUT))?;
         self.stream
             .get_ref()
-            .set_read_timeout(Some(TICK.min(patience.stall)))?;
+            .set_read_timeout(Some(TICK.min(limits.stall)))?;
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
              Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
@@ -466,7 +469,7 @@ impl Client {
         let mut incoming = Bounded {
             stream: self.stream,
             cancelled,
-            patience,
+            limits,
             started: now,
             last: now,
         };
@@ -504,7 +507,7 @@ impl Client {
             (Some((_, value)), None) => value.parse().map_err(|_| Error::Malformed)?,
             _ => return Err(Error::Malformed),
         };
-        if announced > crate::MAX_ATTACHMENT {
+        if announced > crate::MAX_ATTACHMENT.min(limits.bytes) {
             return Err(Error::PartTooLarge);
         }
         let announced = usize::try_from(announced).map_err(|_| Error::PartTooLarge)?;
@@ -521,7 +524,7 @@ impl Client {
         }
         // Le démon ferme après le dernier octet (`Connection: close`). Un octet de plus veut dire
         // que la taille annoncée était fausse, donc que ce qui précède est un début de fichier.
-        incoming.patience.stall = incoming.patience.stall.min(Duration::from_secs(2));
+        incoming.limits.stall = incoming.limits.stall.min(Duration::from_secs(2));
         match incoming.read(&mut [0]) {
             Ok(0) | Err(Error::TooSlow | Error::Io(_)) => Ok(bytes),
             Ok(_) => Err(Error::Incomplete),
@@ -636,9 +639,10 @@ mod tests {
         address
     }
 
-    const QUICK: Patience = Patience {
+    const QUICK: Limits = Limits {
         stall: Duration::from_millis(300),
         total: Duration::from_millis(1_500),
+        bytes: crate::MAX_ATTACHMENT,
     };
 
     fn fetch(host: &str) -> Result<Vec<u8>> {
@@ -769,7 +773,7 @@ mod tests {
         let started = Instant::now();
         let error = Client::connect(&host, "jeton")
             .unwrap()
-            .download(7, 1, Patience::default(), &cancelled)
+            .download(7, 1, Limits::default(), &cancelled)
             .unwrap_err();
         assert!(matches!(error, Error::Cancelled), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -799,5 +803,21 @@ mod tests {
         let refused = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
         let error = answered(refused.into()).unwrap_err();
         assert!(matches!(error, Error::Status(401)), "{error:?}");
+    }
+
+    #[test]
+    fn a_caller_can_ask_for_less_than_the_limit() {
+        let small = |bytes| {
+            let limits = Limits { bytes, ..QUICK };
+            let host = liar(|stream| {
+                let _ = stream.write_all(&part("5", b"bytes"));
+            });
+            Client::connect(&host, "jeton")
+                .unwrap()
+                .download(7, 1, limits, &AtomicBool::new(false))
+        };
+        assert_eq!(small(5).unwrap(), b"bytes");
+        let error = small(4).unwrap_err();
+        assert!(matches!(error, Error::PartTooLarge), "{error:?}");
     }
 }
