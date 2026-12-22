@@ -363,7 +363,7 @@ fn main() -> Result<()> {
             // Les brouillons avec la file, et pour la même raison : ce sont les deux réponses à
             // « qu'est-ce qui n'est pas encore parti ? », et le compteur du bouton doit être
             // juste dès le premier écran.
-            worker.ask(worker::Request::Drafts);
+            worker.ask(worker::Request::Drafts { opening: None });
             Ok(worker)
         })
         .context("lancement du fil d'ouverture")?;

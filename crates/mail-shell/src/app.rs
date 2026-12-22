@@ -153,6 +153,7 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
+const COMPOSE_WINDOW: &str = "mailcore-compose";
 const SETTINGS_WINDOW: &str = "mailcore-settings";
 const FILTERS_WINDOW: &str = "mailcore-filters";
 
@@ -459,6 +460,8 @@ pub struct Shell {
     last_sent: Option<(i64, Compose)>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
+    /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
+    reopening: Option<dto::Draft>,
     /// Les propositions de complétion affichées, et pour quel champ.
     ///
     /// ## Pourquoi le champ fait partie de l'état
@@ -761,6 +764,7 @@ impl Shell {
             sending: None,
             last_sent: None,
             unsaved: Vec::new(),
+            reopening: None,
             suggestions: Vec::new(),
             suggesting: None,
             suggest_token: 0,
@@ -1322,7 +1326,22 @@ impl Shell {
                     }
                 }
                 Reply::Outbox(outbox) => self.outbox = outbox,
-                Reply::Drafts(drafts) => self.drafts = drafts,
+                Reply::Drafts { opening, found } => {
+                    self.drafts = found;
+                    if let Some(wanted) = self
+                        .reopening
+                        .take_if(|it| opening.is_some() && it.id == opening)
+                    {
+                        let fresh = self.drafts.iter().find(|it| it.id == wanted.id).cloned();
+                        match fresh {
+                            Some(draft) => self.replace_compose(draft),
+                            None => self.say(
+                                theme::Tone::Attention,
+                                "Ce brouillon n'existe plus : il a été envoyé ou jeté ailleurs.",
+                            ),
+                        }
+                    }
+                }
                 Reply::Saved { window, id } => {
                     self.flight.saved(window);
                     self.closing.stored(window);
@@ -1340,7 +1359,7 @@ impl Shell {
                         // une autre fenêtre, il lui ferait écraser celui-ci.
                         compose.draft = id;
                     }
-                    self.worker.ask(Request::Drafts);
+                    self.worker.ask(Request::Drafts { opening: None });
                 }
                 Reply::SaveFailed {
                     draft,
@@ -1431,7 +1450,7 @@ impl Shell {
                     self.cancellable = (queued.hold > 0).then_some(queued.id);
                     self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
-                    self.worker.ask(Request::Drafts);
+                    self.worker.ask(Request::Drafts { opening: None });
                 }
                 Reply::Cancelled {
                     id,
@@ -1469,7 +1488,7 @@ impl Shell {
                     self.worker.ask(Request::Outbox);
                     // Et les brouillons : un autre client — la CLI, un modèle — peut en avoir
                     // écrit un, et le compteur doit le dire sans qu'on clique.
-                    self.worker.ask(Request::Drafts);
+                    self.worker.ask(Request::Drafts { opening: None });
                     // Et le sens : une moisson apporte du courrier à vectoriser, et la passe de
                     // fond pose ses drapeaux dans le store. C'est ce qui fait voir un rattrapage
                     // qui commence ; la relève des tâches le suit ensuite jusqu'au bout.
@@ -1567,6 +1586,17 @@ impl Shell {
                         // croire à un message sans en-têtes.
                         view.error = Some(message.clone());
                     }
+                    if what == "brouillons"
+                        && let Some(wanted) = self.reopening.take()
+                    {
+                        // Service injoignable : mieux vaut la copie qu'on a que rien, et celle qu'on
+                        // garde ici est la plus récente.
+                        let id = wanted.id;
+                        match self.unsaved.iter().position(|it| it.draft == id) {
+                            Some(at) => self.reopen_unsaved(at),
+                            None => self.replace_compose(wanted),
+                        }
+                    }
                     if what == "annulation" {
                         self.flight.cancelled();
                         if transport {
@@ -1652,7 +1682,7 @@ impl Shell {
             );
             return;
         };
-        self.worker.ask(Request::Drafts);
+        self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
         back.window = self.flight.open();
         if !known {
@@ -1990,7 +2020,7 @@ impl Shell {
         match view {
             View::Messages => {}
             View::Outbox => self.worker.ask(Request::Outbox),
-            View::Drafts => self.worker.ask(Request::Drafts),
+            View::Drafts => self.worker.ask(Request::Drafts { opening: None }),
             View::Activity => {
                 self.worker.ask(Request::Sources);
                 self.jobs_polled = None;
@@ -2261,7 +2291,28 @@ impl Shell {
         );
         ui.separator();
 
-        if self.drafts.is_empty() {
+        // Ce que le service n'a pas pris n'existe qu'ici : sans cette liste, un brouillon refusé
+        // derrière une autre rédaction n'était visible nulle part.
+        let mut to_recover = None;
+        for (at, draft) in self.unsaved.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.set_height(ROW_HEIGHT);
+                if ui.button("Rouvrir").clicked() {
+                    to_recover = Some(at);
+                }
+                let label = [&draft.subject, &draft.to, &draft.text]
+                    .into_iter()
+                    .find(|it| !it.trim().is_empty())
+                    .map_or("sans objet", |it| it.trim());
+                let text = format!("Pas encore rangé : {}", elide(label, 70));
+                ui.colored_label(theme::warn(ui.ctx()), text);
+            });
+        }
+        if let Some(at) = to_recover {
+            self.reopen_unsaved(at);
+        }
+
+        if self.drafts.is_empty() && self.unsaved.is_empty() {
             empty_state(
                 ui,
                 "Aucun brouillon.",
@@ -2310,24 +2361,15 @@ impl Shell {
             });
 
         if let Some(draft) = to_open {
-            // Ce qui est en cours d'écriture est enregistré avant d'être remplacé.
-            if let Some(current) = self.compose.clone() {
-                self.save_draft(current);
+            if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
+                // Déjà ouvert : ce qu'on y a tapé est plus récent que cette liste.
+                crate::window::raise(ui.ctx(), COMPOSE_WINDOW);
+            } else {
+                // La liste date peut-être d'avant le dernier enregistrement : on ouvre ce que le
+                // service rendra, jamais cette copie — la refermer l'écrirait par-dessus.
+                self.worker.ask(Request::Drafts { opening: draft.id });
+                self.reopening = Some(draft);
             }
-            self.compose = Some(Compose {
-                account: draft.account,
-                to: draft.to,
-                cc: draft.cc,
-                bcc: draft.bcc,
-                subject: draft.subject,
-                text: draft.body,
-                in_reply_to: draft.in_reply_to,
-                references: draft.references,
-                sign: draft.sign,
-                attachments: draft.attachments,
-                draft: draft.id,
-                window: self.flight.open(),
-            });
         }
         if let Some(id) = to_delete {
             // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture
@@ -2339,9 +2381,31 @@ impl Shell {
                 compose.draft = None;
             }
             self.worker.ask(Request::DeleteDraft { id });
-            self.worker.ask(Request::Drafts);
+            self.worker.ask(Request::Drafts { opening: None });
         }
     }
+
+    /// Ouvre ce brouillon, et range ce qui était en cours d'écriture.
+    fn replace_compose(&mut self, draft: dto::Draft) {
+        if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
+            return;
+        }
+        let next = self.reopened(draft);
+        self.park_compose();
+        self.compose = Some(next);
+    }
+
+    /// Rouvre un brouillon que le service n'a pas pris.
+    fn reopen_unsaved(&mut self, at: usize) {
+        if at >= self.unsaved.len() {
+            return;
+        }
+        let mut next = self.unsaved.remove(at);
+        next.window = self.flight.open();
+        self.park_compose();
+        self.compose = Some(next);
+    }
+
     /// Le compte sous lequel écrire, par défaut.
     ///
     /// Le premier qui peut envoyer. Pas le premier de la liste : ouvrir la fenêtre sur un
@@ -2953,7 +3017,7 @@ impl Shell {
         // (`ViewportClass::Embedded`) : dégradé, pas cassé.
         crate::window::show(
             ctx,
-            "mailcore-compose",
+            COMPOSE_WINDOW,
             title,
             [620.0, 560.0],
             // Le minimum est posé sur la **fenêtre du système** : c'est lui qui empêche de la

@@ -38,8 +38,9 @@ impl Played {
     /// Répond à chaque lecture des brouillons demandée.
     pub fn answer_drafts(&mut self, drafts: &[dto::Draft]) {
         for request in self.take() {
-            if matches!(request, Request::Drafts) {
-                self.say(Reply::Drafts(drafts.to_vec()));
+            if let Request::Drafts { opening } = request {
+                let found = drafts.to_vec();
+                self.say(Reply::Drafts { opening, found });
             }
         }
     }

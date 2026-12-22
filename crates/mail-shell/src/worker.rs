@@ -206,7 +206,10 @@ pub enum Request {
     /// encore, sauf ses enregistrements.
     CancelPart { id: i64, part: Option<usize> },
     /// Les brouillons connus.
-    Drafts,
+    ///
+    /// `opening` : celui qu'on veut rouvrir. Il revient avec la réponse, qui est la première à savoir
+    /// ce que les enregistrements demandés avant elle ont écrit.
+    Drafts { opening: Option<i64> },
     /// Enregistrer un brouillon, ou mettre à jour celui qu'il porte.
     ///
     /// **Rien n'est validé** : c'est ce qui était à l'écran, adresse à moitié tapée comprise.
@@ -501,7 +504,11 @@ pub enum Reply {
     /// rien écrit dans le trousseau, et il doit pouvoir le lire.
     AccountWritten(String),
     /// Les brouillons, du plus récemment touché au plus ancien.
-    Drafts(Vec<dto::Draft>),
+    Drafts {
+        /// Rendu tel que demandé : voir [`Request::Drafts`].
+        opening: Option<i64>,
+        found: Vec<dto::Draft>,
+    },
     /// Un brouillon a été enregistré — ou effacé parce qu'il était vide.
     ///
     /// L'identifiant rendu est celui à renvoyer au prochain enregistrement : sans lui, chaque
@@ -1902,7 +1909,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             m::MESSAGES_STAGE_PART,
             json!({"id": id, "part": part}),
         ),
-        Request::Drafts => ("brouillons", m::DRAFTS_LIST, Value::Null),
+        Request::Drafts { .. } => ("brouillons", m::DRAFTS_LIST, Value::Null),
         Request::SaveDraft(it) => (
             "enregistrement du brouillon",
             m::DRAFTS_SAVE,
@@ -2098,7 +2105,10 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             window,
             attached: Box::new(from(result)?),
         },
-        Request::Drafts => Reply::Drafts(from(result)?),
+        Request::Drafts { opening } => Reply::Drafts {
+            opening,
+            found: from(result)?,
+        },
         Request::SaveDraft(it) => {
             // `null` veut dire « il n'y avait rien à garder » : le service a effacé, ou n'a
             // rien créé. Le distinguer d'un identifiant est ce qui évite d'enregistrer en
