@@ -261,6 +261,8 @@ pub fn nth_weekday(year: i32, month: u32, rank: i32, weekday: u32) -> u32 {
     if length == 0 {
         return 1;
     }
+    // Un mois n'a pas de sixième dimanche : un rang au-delà ne vient pas d'une règle de fuseau.
+    let rank = rank.clamp(-5, 5);
     if rank >= 0 {
         let first = Civil {
             year,

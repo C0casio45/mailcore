@@ -479,15 +479,17 @@ pub fn read(text: &str) -> Invitation {
 
     let end = match (&end_raw, &duration, &start) {
         (Some(property), _, _) => moment(property, &zones, &mut gaps),
-        (None, Some(text), Some(start)) => match parse_duration(text) {
-            Some(seconds) => Some(shift(start, seconds)),
-            None => {
-                gaps.push(Gap::UnreadableDuration {
-                    value: text.clone(),
-                });
-                None
+        (None, Some(text), Some(start)) => {
+            match parse_duration(text).and_then(|seconds| shift(start, seconds)) {
+                Some(end) => Some(end),
+                None => {
+                    gaps.push(Gap::UnreadableDuration {
+                        value: text.clone(),
+                    });
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
     if end.is_none() && events > 0 && start.is_some() {
@@ -601,24 +603,35 @@ fn moment(property: &Property, zones: &[Timezone], gaps: &mut Vec<Gap>) -> Optio
 /// le dernier dimanche de mars — et le corriger demanderait de porter le fuseau entier dans
 /// chaque `Moment` au lieu d'un décalage. L'instant, lui, reste juste dans tous les cas : c'est
 /// lui qui compte pour placer le rendez-vous.
-fn shift(from: &Moment, seconds: i64) -> Moment {
+///
+/// `None` quand la date obtenue ne s'écrit pas dans ce format, qui a quatre chiffres pour l'année.
+fn shift(from: &Moment, seconds: i64) -> Option<Moment> {
+    /// De l'an 0 à la fin de 9999, en secondes Unix.
+    const WRITABLE: std::ops::Range<i64> = -62_167_219_200..253_402_300_800;
+
     let offset = match &from.zone {
         Zone::Named { offset, .. } => offset.map_or(0, i64::from),
         _ => 0,
     };
-    let unix = from.unix.map(|it| it + seconds);
+    let unix = match from.unix {
+        Some(unix) => Some(unix.checked_add(seconds)?),
+        None => None,
+    };
     // L'heure murale se recalcule depuis l'instant décalé : sans ça, une réunion d'une heure
     // commencée à 14:00 finirait « à 14:00 ». Sans instant — heure flottante — l'arithmétique
     // se fait sur l'heure murale elle-même, qui est tout ce qu'on a.
     let wall = match unix {
-        Some(unix) => civil_from_unix(unix + offset),
-        None => civil_from_unix(from.wall.as_unix_utc() + seconds),
+        Some(unix) => unix.checked_add(offset)?,
+        None => from.wall.as_unix_utc().checked_add(seconds)?,
     };
-    Moment {
-        wall,
+    if !WRITABLE.contains(&wall) {
+        return None;
+    }
+    Some(Moment {
+        wall: civil_from_unix(wall),
         zone: from.zone.clone(),
         unix,
-    }
+    })
 }
 
 /// La date civile d'un instant traité comme de l'UTC.
@@ -848,7 +861,9 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
     // producteur qui écrit autre chose qu'une règle de fuseau.
     let value = value.split(',').next()?.trim();
     let at = value.len().checked_sub(2)?;
-    let (rank, day) = value.split_at(at);
+    // Deux octets ne sont pas deux caractères : une valeur qui n'est pas un jour peut finir ici au
+    // milieu de l'un d'eux.
+    let (rank, day) = value.split_at_checked(at)?;
     let weekday = match day.to_ascii_uppercase().as_str() {
         "SU" => 0,
         "MO" => 1,
