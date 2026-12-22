@@ -79,6 +79,10 @@ pub struct Editor {
     target: String,
     /// La ligne des liens est dépliée.
     linking: bool,
+    /// Ce qui est rangé : l'éditeur ouvert, avant toute frappe.
+    stored: Document,
+    /// La question posée quand on ferme sur une signature pas enregistrée.
+    pub leaving: crate::leaving::Leaving,
 }
 
 impl Editor {
@@ -90,11 +94,21 @@ impl Editor {
             account,
             saving: false,
             buffer: document.text.clone(),
+            stored: document.clone(),
             document,
             selection: None,
             target: String::new(),
             linking: false,
+            leaving: crate::leaving::Leaving::default(),
         }
+    }
+
+    /// Vrai si la signature à l'écran diffère de celle qui est rangée.
+    ///
+    /// Le tampon aussi : il a une image d'avance sur le document.
+    #[must_use]
+    pub fn unsaved(&self) -> bool {
+        self.buffer != self.stored.text || self.document != self.stored
     }
 
     /// Le document tel qu'il est, pour l'enregistrer ou l'afficher ailleurs.
@@ -894,5 +908,21 @@ mod tests {
             it.document().style_at(0).link.as_deref(),
             Some("https://mailcore.invalid")
         );
+    }
+
+    #[test]
+    fn a_signature_is_unsaved_once_it_differs_from_the_stored_one() {
+        let mut it = editor("Cordialement", Some((0, 5)));
+        assert!(!it.unsaved());
+        crate::settle::tests::settled(&mut crate::settle::tests::Screen::new(), &mut |ui| {
+            it.show(ui);
+        });
+        assert!(!it.unsaved(), "dessiner n'est pas écrire");
+        it.type_in_the_middle('x');
+        assert!(it.unsaved());
+        // Un style seul compte aussi : le texte est le même.
+        let mut it = editor("Cordialement", Some((0, 5)));
+        it.toggle(Toggle::Bold);
+        assert!(it.unsaved());
     }
 }

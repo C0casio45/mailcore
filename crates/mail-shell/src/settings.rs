@@ -64,7 +64,7 @@ pub struct AccountDetail {
 /// `#[derive(Debug)]` sur un type qui porte un secret est le **défaut dangereux** : il a déjà
 /// affiché le mot de passe de `Credential`, des deux côtés du projet. Ici, `Request` dérive
 /// `Debug` et une demande qui échoue peut se retrouver dans un journal.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AccountForm {
     /// Nom d'hôte du serveur IMAP.
     pub host: String,
@@ -242,6 +242,8 @@ pub struct Page {
     /// Sur cette page parce que c'est là qu'on vient quand quelque chose ne marche pas : un
     /// journal dont personne ne sait où il est ne sert pas plus qu'aucun journal.
     pub journal: Option<camino::Utf8PathBuf>,
+    /// La question posée quand on ferme sur un formulaire pas enregistré.
+    pub leaving: crate::leaving::Leaving,
 }
 
 /// L'hôte de soumission le plus probable pour un hôte de lecture.
@@ -312,6 +314,21 @@ impl Page {
             self.journal(ui);
         }
         outcome
+    }
+
+    /// Vrai si un formulaire ouvert porte autre chose que ce que la page y a mis.
+    #[must_use]
+    pub fn unsaved(&self) -> bool {
+        let typed = |it: &str| !it.trim().is_empty();
+        self.declaring.as_ref().is_some_and(|form| {
+            *form != AccountForm::new() && !self.accounts.iter().any(|it| form_of(it) == *form)
+        }) || self
+            .submitting
+            .as_ref()
+            .is_some_and(|it| typed(&it.host) || typed(&it.port))
+            || self.consenting.as_ref().is_some_and(|it| {
+                typed(&it.client_id) || typed(&it.client_secret) || typed(&it.redirect_port)
+            })
     }
 
     /// Une écriture a abouti : son formulaire se referme, et **seulement** le sien. Un autre peut
@@ -1501,5 +1518,32 @@ mod tests {
         });
         after(&mut page, &["Reconnecter…"]);
         assert!(page.declaring.is_some());
+    }
+
+    #[test]
+    fn a_form_is_unsaved_once_something_was_typed_in_it() {
+        let mut page = with(an_account());
+        assert!(!page.unsaved());
+        for path in [
+            &["＋ Ajouter un compte…"][..],
+            &["Plus", "Serveur d'envoi…"],
+            &["Autoriser l'accès…"],
+        ] {
+            let mut page = with(an_account());
+            after(&mut page, path);
+            assert!(!page.unsaved(), "{path:?} : ouvert, rien de tapé");
+        }
+        page.declaring = Some(form_of(&an_account()));
+        assert!(!page.unsaved());
+        page.declaring.as_mut().unwrap().secret = "x".to_owned();
+        assert!(page.unsaved());
+        page.declaring = None;
+        page.submitting = Some(submission_of(1));
+        page.submitting.as_mut().unwrap().host = "smtp.exemple.fr".to_owned();
+        assert!(page.unsaved());
+        page.submitting = None;
+        page.consenting = Some(consent_of(&an_account()));
+        page.consenting.as_mut().unwrap().client_id = "1".to_owned();
+        assert!(page.unsaved());
     }
 }

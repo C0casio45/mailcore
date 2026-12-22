@@ -185,6 +185,8 @@ pub struct Page {
     pub message: Option<String>,
     /// Vrai si c'était un refus.
     pub failed: bool,
+    /// La question posée quand on ferme sur un filtre pas enregistré.
+    pub leaving: crate::leaving::Leaving,
 }
 
 impl Page {
@@ -195,6 +197,23 @@ impl Page {
             account,
             ..Self::default()
         }
+    }
+
+    /// Vrai si le formulaire ouvert diffère de ce qui est rangé.
+    #[must_use]
+    pub fn unsaved(&self) -> bool {
+        let Some(form) = &self.editing else {
+            return false;
+        };
+        let Some(id) = form.id else {
+            return *form != Form::new(form.account);
+        };
+        // Un filtre que la liste n'a plus : ce qui est à l'écran n'est rangé nulle part.
+        self.filters
+            .iter()
+            .flatten()
+            .find(|it| it.id == id)
+            .is_none_or(|it| Form::of(it) != *form)
     }
 
     /// Dessine la page et rend ce qu'elle demande.
@@ -217,7 +236,10 @@ impl Page {
             ui.add_space(8.0);
         }
 
-        self.account_choice(ui, accounts, &mut outcome);
+        // Pas pendant qu'on écrit un filtre : en choisir un autre l'effacerait.
+        if self.editing.is_none() {
+            self.account_choice(ui, accounts, &mut outcome);
+        }
 
         if let Some(message) = &self.message {
             let color = if self.failed {
@@ -1357,5 +1379,26 @@ mod tests {
         let (asked, said) = after(&mut page, &["Comment ça marche ?"]);
         assert_eq!(asked, Outcome::Idle);
         assert!(said.contains("Thunderbird"), "{said}");
+    }
+
+    #[test]
+    fn a_filter_being_written_is_not_lost_to_another_account() {
+        let mut second = account();
+        second.id = 2;
+        second.name = "autre".to_owned();
+        let accounts = [account(), second];
+        let mut page = two();
+        let first = page.filters.as_ref().unwrap()[0].clone();
+        assert!(!page.unsaved());
+        assert!(after_with(&mut page, &[], &accounts).1.contains("Compte\n"));
+        for untouched in [Form::new(1), Form::of(&first)] {
+            page.editing = Some(untouched);
+            assert!(!page.unsaved(), "ouvert, rien de tapé");
+            page.editing.as_mut().unwrap().name = "autre nom".to_owned();
+            assert!(page.unsaved());
+            let (asked, said) = after_with(&mut page, &[], &accounts);
+            assert_eq!(asked, Outcome::Idle);
+            assert!(!said.contains("Compte\n"), "{said}");
+        }
     }
 }

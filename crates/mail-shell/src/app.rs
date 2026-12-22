@@ -2879,10 +2879,12 @@ impl Shell {
             [560.0, 420.0],
             [420.0, 320.0],
             |window| {
-                if window.input(|it| it.viewport().close_requested()) {
-                    open = false;
-                }
+                let closing = window.input(|it| it.viewport().close_requested());
                 egui::CentralPanel::default().show(window, |ui| {
+                    let unsaved = editor.unsaved();
+                    if editor.leaving.settle(ui, closing, unsaved) {
+                        open = false;
+                    }
                     let account = self
                         .accounts
                         .iter()
@@ -2939,10 +2941,12 @@ impl Shell {
             [720.0, 620.0],
             [460.0, 360.0],
             |window| {
-                if window.input(|it| it.viewport().close_requested()) {
-                    open = false;
-                }
+                let closing = window.input(|it| it.viewport().close_requested());
                 egui::CentralPanel::default().show(window, |ui| {
+                    let unsaved = page.unsaved();
+                    if page.leaving.settle(ui, closing, unsaved) {
+                        open = false;
+                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -2998,10 +3002,12 @@ impl Shell {
             [760.0, 620.0],
             [480.0, 360.0],
             |window| {
-                if window.input(|it| it.viewport().close_requested()) {
-                    open = false;
-                }
+                let closing = window.input(|it| it.viewport().close_requested());
                 egui::CentralPanel::default().show(window, |ui| {
+                    let unsaved = page.unsaved();
+                    if page.leaving.settle(ui, closing, unsaved) {
+                        open = false;
+                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
