@@ -274,6 +274,37 @@ mod tests {
         assert!(!window.close().cancelled);
     }
 
+    /// Réduite et fermée depuis la barre des tâches : eframe n'appelle alors que `logic`, sans rien
+    /// dessiner.
+    #[test]
+    fn a_minimised_window_waits_too_and_comes_back_to_ask() {
+        let mut window = Window::saving();
+        window.wait();
+        let close = |window: &mut Window| {
+            let mut input = egui::RawInput::default();
+            let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.events.push(egui::ViewportEvent::Close);
+            root.minimized = Some(true);
+            let shell = &mut window.shell;
+            let output = window.ctx.run_logic(&input, |ctx| shell.guard_closing(ctx));
+            output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let commands = close(&mut window);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        // La première image mesure la question, la suivante la montre.
+        window.wait();
+        assert!(window.wait().says("devis.pdf"));
+        // Le contrôle : sans rien en route, elle se ferme.
+        let mut idle = Window::new(super::super::tests::reading());
+        idle.wait();
+        assert!(close(&mut idle).is_empty());
+    }
+
     #[test]
     fn closing_with_nothing_to_save_is_immediate() {
         let drawn = Window::new(super::super::tests::reading()).close();
