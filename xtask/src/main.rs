@@ -41,6 +41,8 @@ mod scan;
 mod schema;
 mod secrets;
 mod semantic;
+mod tolerance;
+mod tolerance_queries;
 mod ui;
 mod vectors;
 mod words;
@@ -133,6 +135,16 @@ enum Command {
         /// Taille de la boîte de réception synthétique.
         #[arg(long, default_value_t = 30_000)]
         messages: usize,
+    },
+
+    /// La recherche par mots devant ce qu'on tape vraiment : accents oubliés, pluriels, féminins,
+    /// conjugaisons — 120 requêtes gelées sur un corpus inventé, et la règle qui juge.
+    ///
+    /// **Aucun `--store`** : le banc écrit, donc il crée son propre répertoire jetable sous `work`.
+    MeasureTolerance {
+        /// Où créer le répertoire jetable.
+        #[arg(long, default_value = "target/measure-tolerance")]
+        work: Utf8PathBuf,
     },
 
     /// Ce que coûte et rapporte la fusion des segments de l'index plein texte, sur deux répliques
@@ -1144,6 +1156,7 @@ fn run() -> Result<()> {
         Command::MeasureReplies { store, limit } => replies::measure(&store, limit),
         Command::MeasureFollowup { messages } => followup::measure(messages),
         Command::MeasureFilters { messages } => filters::measure(messages),
+        Command::MeasureTolerance { work } => tolerance::measure(&work),
         Command::MeasureMerge {
             store,
             arrivals,
