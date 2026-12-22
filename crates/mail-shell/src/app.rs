@@ -191,6 +191,7 @@ pub struct Shell {
     body_shown: usize,
     opening: bool,
     open_error: Option<String>,
+    /// Toujours faux aujourd'hui : aucun geste ne demande les images, faute d'un rendu qui les charge.
     images_shown: bool,
     /// Le fil du message ouvert, quand il en a un. Vide sinon.
     thread: Vec<dto::Row>,
