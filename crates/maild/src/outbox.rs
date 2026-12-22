@@ -380,12 +380,12 @@ fn hold(store: &Store, job: &Outgoing, now: i64, note: &str) {
 fn unauthenticated(error: &mailauth::Error) -> &'static str {
     match error {
         mailauth::Error::Consent { .. } => {
-            "Le jeton de ce compte a expiré ou a été retiré : Paramètres → « Refaire le \
-             consentement… », et le message repartira de lui-même. Ou annulez-le."
+            "Le jeton de ce compte a expiré ou a été retiré : Paramètres → « Autoriser \
+             l'accès… », et le message repartira de lui-même. Ou annulez-le."
         }
         mailauth::Error::NotFound { .. } | mailauth::Error::Empty => {
-            "Aucun secret n'est enregistré pour ce compte : redéclarez-le dans Paramètres, et \
-             le message repartira de lui-même. Ou annulez-le."
+            "Aucun secret n'est enregistré pour ce compte : reconnectez-le dans Paramètres, \
+             et le message repartira de lui-même. Ou annulez-le."
         }
         mailauth::Error::Network(_) | mailauth::Error::Tls { .. } => {
             "Le fournisseur n'a pas pu être joint pour renouveler le jeton : le message \
@@ -397,7 +397,7 @@ fn unauthenticated(error: &mailauth::Error) -> &'static str {
         }
         _ => {
             "Le compte n'a pas pu s'authentifier auprès du fournisseur : le message attend. \
-             Paramètres permet de redéclarer le compte, ou annulez le message."
+             Dans Paramètres, changez son mot de passe ou redonnez l'accès, ou annulez le message."
         }
     }
 }
@@ -752,7 +752,7 @@ mod tests {
         let consent = super::unauthenticated(&mailauth::Error::Consent {
             reason: "invalid_grant".to_owned(),
         });
-        assert!(consent.contains("Refaire le consentement"), "{consent}");
+        assert!(consent.contains("« Autoriser l'accès… »"), "{consent}");
         let network = super::unauthenticated(&mailauth::Error::Network(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
         )));

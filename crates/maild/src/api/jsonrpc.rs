@@ -1135,7 +1135,7 @@ impl Api {
                 // d'un compte que l'utilisateur croyait oublié. Relevé le 2026-10-19.
                 if !account.enabled {
                     return Err(Error::invalid_params(format!(
-                        "le compte #{} est en pause : redéclarez-le dans Paramètres pour envoyer \
+                        "le compte #{} est en pause : reconnectez-le dans Paramètres pour envoyer \
                          avec lui",
                         params.account
                     )));

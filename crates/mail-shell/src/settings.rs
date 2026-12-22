@@ -559,14 +559,34 @@ impl Page {
             // **Le geste que l'alerte appelle est à portée de clic** ; les autres sont dans
             // « Plus ».
             if writable {
-                if oauth && !account.secret {
-                    if ui.button("Autoriser l'accès…").clicked() {
-                        self.consenting = Some(consent_of(account));
-                    }
-                } else if (!account.enabled || !account.secret)
+                // Toujours là, même quand un jeton existe : la page sait qu'il y en a un, pas
+                // qu'il a expiré. Le service nomme ce bouton dans ses refus — `maild::outbox`.
+                if oauth
                     && ui
+                        .button("Autoriser l'accès…")
+                        .on_hover_text(
+                            "Redemande l'accès au fournisseur, dans le navigateur, quand \
+                             l'autorisation manque ou a expiré.",
+                        )
+                        .clicked()
+                {
+                    self.consenting = Some(consent_of(account));
+                }
+                // En pause avec son autorisation, il ne reste qu'à le réactiver. Même raison que
+                // plus haut pour le mot de passe : un refus du fournisseur ne se voit pas d'ici.
+                let paused = !account.enabled && (!oauth || account.secret);
+                if paused || (!oauth && !account.secret) {
+                    if ui
                         .button("Reconnecter…")
-                        .on_hover_text("Redéclare ce compte, ce qui le réactive.")
+                        .on_hover_text("Enregistre ce compte à nouveau, ce qui le réactive.")
+                        .clicked()
+                    {
+                        self.declaring = Some(form_of(account));
+                    }
+                } else if !oauth
+                    && ui
+                        .button("Changer le mot de passe…")
+                        .on_hover_text("Si votre fournisseur refuse celui qui est enregistré.")
                         .clicked()
                 {
                     self.declaring = Some(form_of(account));
@@ -617,21 +637,6 @@ impl Page {
     fn rare(&mut self, ui: &mut egui::Ui, account: &AccountDetail) {
         if account.submission.is_some() && ui.button("Serveur d'envoi…").clicked() {
             self.submitting = Some(submission_of(account.id));
-            ui.close();
-        }
-        // Offert même quand un jeton existe : un jeton périmé est présent et inutilisable. Le
-        // service nomme ce bouton dans ses refus — `maild::outbox` — : le libellé ne change pas.
-        if account.auth == "oauth2"
-            && account.secret
-            && ui
-                .button("Refaire le consentement…")
-                .on_hover_text(
-                    "Redemande l'accès au fournisseur, dans le navigateur, quand l'autorisation a \
-                     expiré.",
-                )
-                .clicked()
-        {
-            self.consenting = Some(consent_of(account));
             ui.close();
         }
         if ui
@@ -1252,7 +1257,7 @@ mod tests {
         assert_eq!(page.submitting.as_ref().map(|it| it.account), Some(1));
 
         let mut page = with(an_account());
-        after(&mut page, &["Plus", "Refaire le consentement…"]);
+        after(&mut page, &["Autoriser l'accès…"]);
         let form = page.consenting.as_ref().map(|it| it.host.as_str());
         assert_eq!(form, Some("imap.gmail.com"));
 
@@ -1451,5 +1456,37 @@ mod tests {
         // `settled` échoue sur un identifiant en double. Le premier « Plus » est celui du premier.
         let (_, said) = after(&mut page, &["Plus"]);
         assert!(said.contains("Compte n° 1") && !said.contains("Compte n° 2"));
+    }
+
+    #[test]
+    fn a_refused_password_is_replaced_without_opening_a_menu() {
+        // Rien n'a l'air cassé : le mot de passe est là, et c'est le fournisseur qui le refuse.
+        let mut page = with(AccountDetail {
+            auth: "password".to_owned(),
+            ..an_account()
+        });
+        let (asked, said) = after(&mut page, &[]);
+        assert!(matches!(asked, Outcome::Idle));
+        assert!(!said.contains("Autoriser l'accès…"), "{said}");
+        after(&mut page, &["Changer le mot de passe…"]);
+        let form = page.declaring.as_ref().unwrap();
+        assert_eq!(
+            (
+                form.host.as_str(),
+                form.username.as_str(),
+                form.secret.as_str()
+            ),
+            ("imap.gmail.com", "marie@exemple.fr", "")
+        );
+        // Un compte autorisé par le navigateur n'a pas de mot de passe à changer.
+        let (_, said) = after(&mut with(an_account()), &[]);
+        assert!(!said.contains("Changer le mot de passe"), "{said}");
+        // En pause mais autorisé : les deux gestes, et « Reconnecter… » le réactive.
+        let mut page = with(AccountDetail {
+            enabled: false,
+            ..an_account()
+        });
+        after(&mut page, &["Reconnecter…"]);
+        assert!(page.declaring.is_some());
     }
 }

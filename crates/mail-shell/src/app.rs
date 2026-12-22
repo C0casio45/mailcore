@@ -2265,13 +2265,8 @@ impl Shell {
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("⚙", |ui| {
             ui.set_min_width(180.0);
-            // Déjà ouverte, la fenêtre revient devant : la refaire effacerait ce qu'on y a tapé.
             if ui.button("Paramètres").clicked() {
-                if self.settings.is_some() {
-                    crate::window::raise(ui.ctx(), SETTINGS_WINDOW);
-                } else {
-                    self.open_settings();
-                }
+                self.show_settings(ui.ctx());
                 ui.close();
             }
             if ui
@@ -3045,6 +3040,16 @@ impl Shell {
         self.worker.ask(Request::Folders);
     }
 
+    /// Montre les paramètres. Déjà ouverte, la fenêtre revient devant : la refaire effacerait ce
+    /// qu'on y a tapé.
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if self.settings.is_some() {
+            crate::window::raise(ctx, SETTINGS_WINDOW);
+        } else {
+            self.open_settings();
+        }
+    }
+
     /// Ouvre la page de paramètres et demande l'état des comptes.
     fn open_settings(&mut self) {
         self.settings = Some(crate::settings::Page {
@@ -3336,7 +3341,7 @@ impl Shell {
                                          d'envoi… »."
                                                 .to_owned()
                                         } else {
-                                            "Compte en pause : redéclarez-le dans Paramètres pour \
+                                            "Compte en pause : reconnectez-le dans Paramètres pour \
                                          envoyer avec lui."
                                                 .to_owned()
                                         };
@@ -3936,6 +3941,7 @@ impl Shell {
         if self.jobs.is_empty() {
             ui.weak("Aucune tâche depuis le démarrage du service.");
         }
+        let mut repair = false;
         for job in &self.jobs {
             ui.horizontal(|ui| {
                 ui.set_height(ROW_HEIGHT);
@@ -3960,11 +3966,27 @@ impl Shell {
                     }
                     _ => {}
                 }
+                // Une synchronisation qui échoue est d'abord un mot de passe ou une autorisation
+                // refusés : l'écran qui les remplace est à côté de l'erreur. À distance, il ne
+                // peut rien écrire.
+                if job.kind == "sync"
+                    && job.state == "failed"
+                    && !self.worker.is_remote()
+                    && ui
+                        .small_button("Vérifier les comptes…")
+                        .on_hover_text("Changer un mot de passe, ou redonner une autorisation")
+                        .clicked()
+                {
+                    repair = true;
+                }
                 if let Some(message) = &job.message {
                     ui.add(egui::Label::new(egui::RichText::new(message).weak()).truncate())
                         .on_hover_text(message);
                 }
             });
+        }
+        if repair {
+            self.show_settings(ui.ctx());
         }
 
         // La passe de fond n'est pas une tâche — on ne l'annule pas, elle cède d'elle-même à
@@ -7997,5 +8019,41 @@ mod compose_form_tests {
         );
         after(&shell, &mut Screen::new(), &mut draft, &[unknown]);
         assert!(!draft.sign);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod accounts_tests {
+    use super::answers::Played;
+    use super::*;
+    use crate::settle::tests::{Screen, click_through, settled};
+
+    #[test]
+    fn a_failed_synchronisation_leads_to_the_accounts() {
+        let job = |kind: &str, state: &str| dto::Job {
+            id: 1,
+            kind: kind.to_owned(),
+            state: state.to_owned(),
+            done: 0,
+            total: 0,
+            fraction: None,
+            message: Some("aucun compte".to_owned()),
+            queued_at: 1,
+            finished_at: Some(2),
+            filter: None,
+        };
+        let button = "Vérifier les comptes…";
+        let mut it = Played::new();
+        it.shell.jobs = vec![job("sync", "done"), job("index", "failed")];
+        let texts = settled(&mut Screen::new(), &mut |ui| it.shell.activity_body(ui));
+        assert!(!texts.iter().any(|it| it.0 == button), "{texts:?}");
+
+        it.shell.jobs = vec![job("sync", "failed")];
+        let mut screen = Screen::new();
+        click_through(&mut screen, &[], &mut |ui| it.shell.activity_body(ui));
+        assert!(it.shell.settings.is_none(), "ouverts sans clic");
+        click_through(&mut screen, &[button], &mut |ui| it.shell.activity_body(ui));
+        assert!(it.shell.settings.is_some());
     }
 }
