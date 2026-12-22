@@ -1292,7 +1292,11 @@ impl Shell {
                     // ne doit pas passer pour complet. Reste un blob orphelin, que `mail doctor`
                     // compte.
                     match crate::drafting::addressed(&mut self.compose, window) {
-                        Some(draft) => draft.attachments.push(*attached),
+                        Some(draft) => {
+                            // Déposée de nouveau après un échec : elle ne manque plus.
+                            draft.missing.retain(|it| !it.contains(&attached.filename));
+                            draft.attachments.push(*attached);
+                        }
                         None => self.say(
                             theme::Tone::Attention,
                             format!(
@@ -1312,8 +1316,12 @@ impl Shell {
                     if transport {
                         self.offline = Some(message.clone());
                     }
-                    // Dit même si le service est injoignable : le bandeau disparaît à son retour, et
-                    // la pièce, elle, manque toujours.
+                    // Dans la fenêtre du message, qui est celle qu'on regarde ; et ici, même si le
+                    // service est injoignable : le bandeau disparaît à son retour, la pièce manque
+                    // toujours.
+                    if let Some(open) = crate::drafting::addressed(&mut self.compose, window) {
+                        open.missing.push(message.clone());
+                    }
                     self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
                 }
                 // Une écriture est passée. Le `Changed` de l'abonnement suivra et rechargera
@@ -1718,6 +1726,7 @@ impl Shell {
             draft: draft.id,
             window: self.flight.open(),
             notice: None,
+            missing: Vec::new(),
         }
     }
 
@@ -3310,6 +3319,17 @@ impl Shell {
                 }
             });
         }
+        if !draft.missing.is_empty() {
+            ui.separator();
+            for missing in &draft.missing {
+                let text = format!("Pièce non jointe : {missing}");
+                let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
+                ui.add(egui::Label::new(text).wrap());
+            }
+            if ui.button("Continuer sans").clicked() {
+                draft.missing.clear();
+            }
+        }
         ui.separator();
         // **Le corps prend la place qui reste, pour de bon.** Il avait une hauteur figée de
         // 320 px, et le commentaire d'à côté prétendait le contraire : agrandir la fenêtre
@@ -3388,7 +3408,10 @@ impl Shell {
             // **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et
             // personne ne le verrait avant le destinataire.
             let awaited = self.flight.awaited(draft.window);
-            let ready = draft.is_sendable() && !self.flight.is_sending() && awaited == 0;
+            let ready = draft.is_sendable()
+                && !self.flight.is_sending()
+                && awaited == 0
+                && draft.missing.is_empty();
             if ui
                 .add_enabled(ready, primary(ui, "Envoyer", SEND_KEY))
                 .on_hover_text("Met le message dans la file d'envoi")
@@ -3405,6 +3428,8 @@ impl Shell {
                 ui.weak(format!(
                     "{awaited} pièce(s) jointe(s) en route : l'envoi les attend."
                 ));
+            } else if !draft.missing.is_empty() {
+                ui.weak("Une pièce manque : la déposer de nouveau, ou continuer sans.");
             } else if !draft.is_sendable() {
                 ui.weak("Au moins un destinataire.");
             } else {

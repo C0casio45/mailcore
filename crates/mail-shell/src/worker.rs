@@ -336,6 +336,9 @@ pub struct Compose {
     pub window: u64,
     /// Ce que l'utilisateur doit savoir avant d'envoyer, dit dans la fenêtre. Ne part pas.
     pub notice: Option<String>,
+    /// Les pièces demandées et jamais arrivées, avec leur raison. **Tant qu'il y en a, il ne part
+    /// pas** : c'est à l'utilisateur de dire qu'il s'en passe.
+    pub missing: Vec<String>,
 }
 
 impl Default for Compose {
@@ -360,6 +363,7 @@ impl Default for Compose {
             draft: None,
             window: 0,
             notice: None,
+            missing: Vec::new(),
         }
     }
 }
