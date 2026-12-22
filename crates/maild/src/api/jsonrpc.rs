@@ -3321,34 +3321,43 @@ mod tests {
     #[tokio::test]
     async fn only_so_many_messages_are_rendered_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
-        let raw = format!(
-            "Subject: x\r\nContent-Type: text/html\r\n\r\n{}",
-            "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000)
-        );
-        let (api, id) = api_with_message(&root, raw.as_bytes());
-        let open = || {
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = |name: &str, body: &str| {
+            let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}");
+            let root = root.join(name);
+            std::fs::create_dir(&root).unwrap();
+            api_with_message(&root, raw.as_bytes())
+        };
+        let open = |api: &Api, id: i64| {
             let api = api.clone();
             tokio::spawn(async move {
                 call(&api, "messages.get", json!({"id": id, "body": "html"})).await
             })
         };
 
+        // Un message d'une ligne : seule la place manquante peut le retenir.
+        let (api, id) = store("court", "<p>Bonjour</p>");
         let all = Arc::clone(&api.renders)
             .acquire_many_owned(RENDERS as u32)
             .await
             .unwrap();
-        let waiting = open();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let waiting = open(&api, id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         call(&api, "folders.list", Value::Null).await;
-        assert!(!waiting.is_finished());
+        assert!(!waiting.is_finished(), "ouvert sans place");
         drop(all);
         assert!(waiting.await.unwrap()["html"].is_object());
 
-        let abandoned = open();
-        while api.renders.available_permits() == RENDERS {
-            tokio::task::yield_now().await;
-        }
+        let heavy = "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000);
+        let (api, id) = store("lourd", &heavy);
+        let abandoned = open(&api, id);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while api.renders.available_permits() == RENDERS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aucune place prise");
         abandoned.abort();
         assert!(abandoned.await.unwrap_err().is_cancelled());
         assert_eq!(api.renders.available_permits(), RENDERS - 1);
