@@ -40,7 +40,6 @@ pub struct Embedded {
     pub bytes: PartBytes,
 }
 
-/// Une mise en page demandée.
 /// À qui sert une mise en page. Chacun a sa place : l'une n'efface jamais l'autre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sheet {
@@ -50,6 +49,7 @@ pub enum Sheet {
     Piece,
 }
 
+/// Une mise en page demandée.
 pub struct PageJob {
     pub sheet: Sheet,
     /// Ce qui distingue cette demande des précédentes ; rendu tel quel.
