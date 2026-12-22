@@ -108,12 +108,9 @@ impl Engine {
     }
 
     /// La suite, sur du HTML **déjà assaini**. Séparée pour une seule raison : le test qui prouve
-    /// que la deuxième barrière tient quand la première manque.
-    ///
-    /// # Errors
-    ///
-    /// Voir [`Engine::lay_out`].
-    pub fn lay_out_unsanitised(
+    /// que la deuxième barrière tient quand la première manque. Privée : hors de ce module, aucun
+    /// chemin n'évite l'assainisseur.
+    fn lay_out_unsanitised(
         &self,
         html: &str,
         parts: Vec<(String, Vec<u8>)>,
@@ -239,10 +236,12 @@ impl Page {
     }
 }
 
-/// De combien de lignes remonter depuis `y` pour tomber sur un pixel CSS entier. Zéro si aucune des
-/// soixante-quatre lignes du dessus n'y tombe : l'échelle n'est alors pas une de celles d'un écran.
+/// De combien de lignes remonter depuis `y` pour tomber sur un pixel CSS entier : le plus loin
+/// possible dans les 128 lignes du dessus, pour que ce qui chevauche la couture garde une position
+/// positive — l'arrondi d'une demie change de sens sous zéro. Zéro si aucune n'y tombe.
 fn whole_scroll(y: u32, scale: f64) -> u32 {
-    (0..=y.min(64))
+    (0..=y.min(128))
+        .rev()
         .find(|extra| (f64::from(y - extra) / scale).fract() == 0.0)
         .unwrap_or(0)
 }
@@ -759,9 +758,8 @@ fn free_spanned_columns(doc: &mut BaseDocument) {
     }
 }
 
-/// Deux écritures que le moteur rend mal : le trait d'un seul côté avec des coins arrondis, qu'il
-/// ne peint pas, et le tableau dont la largeur est un `calc()` d'infolettre, plus étroit que son
-/// contenu, qui déborde alors sur son voisin.
+/// Le trait d'un seul côté avec des coins arrondis : le moteur ne le peint pas. Le trait compte plus
+/// que l'arrondi.
 fn settle_boxes(doc: &mut BaseDocument) {
     let mut changes: Vec<(NodeId, &str, &str)> = Vec::new();
     for id in elements(doc, |_| true) {
@@ -780,12 +778,6 @@ fn settle_boxes(doc: &mut BaseDocument) {
                 .any(declared);
         if one_sided && declared("border-radius") {
             changes.push((id, "border-radius", "0"));
-        }
-        if &*element.name.local == "table"
-            && declaration(style, "width").is_some_and(|it| it.contains("calc("))
-        {
-            changes.push((id, "width", "auto"));
-            changes.push((id, "min-width", "0"));
         }
     }
     let mut mutator = doc.mutate();
@@ -1149,9 +1141,7 @@ mod tests {
     const RED: [u8; 3] = [255, 0, 0];
     const BLUE: [u8; 3] = [0, 0, 255];
 
-    /// Peindre par bandes, c'est peindre. Exact aux échelles dont le pixel CSS tombe juste ; à 1,5,
-    /// une position à mi-pixel peut s'arrondir autrement d'une bande à l'autre, et un caractère à
-    /// cheval sur la couture bouger d'un pixel : toléré, borné, et rien de plus.
+    /// Peindre par bandes, c'est peindre : aucune couture, aux échelles d'un écran Windows.
     #[test]
     fn bands_are_the_page_cut_in_slices() {
         let html = format!(
@@ -1160,7 +1150,7 @@ mod tests {
              href='https://x.invalid/'>lien</a></td></tr>"
                 .repeat(40)
         );
-        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
             let engine = Engine::default();
             let mut page = engine.lay_out(&html, Vec::new(), 400, scale).unwrap();
             let whole = painted(&mut page, 60_000);
@@ -1175,13 +1165,8 @@ mod tests {
                     .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
                     .map(|(at, (a, b))| (at % wide, at / wide, a, b))
                     .collect();
-                let tolerated = if scale.to_bits() == 1.5_f32.to_bits() {
-                    whole.len() / 4 / 1_000
-                } else {
-                    0
-                };
                 assert!(
-                    wrong.len() <= tolerated,
+                    wrong.is_empty(),
                     "échelle {scale}, bandes de {band} : {} pixels, dont {:?}",
                     wrong.len(),
                     &wrong[..wrong.len().min(8)]
@@ -1320,23 +1305,6 @@ mod tests {
     fn a_rounded_box_keeps_its_only_border() {
         let html = "<div style='border-left:4px solid #ff0000;border-radius:6px;height:20px'>";
         assert!(rows(&mut page(html), RED).is_some());
-    }
-
-    #[test]
-    fn a_calculated_width_does_not_cut_a_floating_table() {
-        let width = "min-width:calc(47%);width:calc(160000px - 40000%)";
-        let table = |color: &str| {
-            format!(
-                "<table align=left cellspacing=0 cellpadding=0 style='{width}'><tr><td>\
-                 <div style='width:190px;height:10px;background-color:{color}'></div></table>"
-            )
-        };
-        let html = format!("{}{}", table("#ff0000"), table("#0000ff"));
-        let rgba = painted(&mut page(&html), 2048);
-        for color in [RED, BLUE] {
-            let seen = rgba.chunks_exact(4).filter(|it| it[..3] == color).count();
-            assert_eq!(seen, 190 * 10, "l'un recouvre l'autre");
-        }
     }
 
     #[test]

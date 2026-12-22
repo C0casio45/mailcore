@@ -216,7 +216,7 @@ impl Viewer {
         )
     }
 
-    /// Une demande et sa réponse. Après toute erreur que l'enfant n'a pas motivée, il est tué.
+    /// Une demande et sa réponse. Après toute erreur, l'enfant est tué.
     fn converse<T>(
         &self,
         ask: impl FnOnce(u64) -> Ask,
@@ -258,17 +258,9 @@ impl Viewer {
             result
         };
 
-        // Un refus motivé a laissé le protocole en ordre et l'enfant sain. Le reste, non.
-        let healthy = !timed_out
-            && !matches!(
-                result,
-                Err(Failure::Died
-                    | Failure::Protocol
-                    | Failure::Timeout
-                    | Failure::Spawn
-                    | Failure::Bound)
-            );
-        if healthy {
+        // Après toute erreur, même motivée, un enfant neuf : celui-ci vient de lire de quoi en
+        // produire une.
+        if !timed_out && result.is_ok() {
             warm.served += 1;
             warm.since = Instant::now();
             state.warm = Some(warm);
