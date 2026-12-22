@@ -570,6 +570,19 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// Un fil qui n'existe pas : de quoi monter une coquille dans un test.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        let (requests, _) = channel();
+        let (_, replies) = channel();
+        Self {
+            requests,
+            replies,
+            context: Arc::default(),
+            remote: false,
+        }
+    }
+
     /// Démarre les fils autour d'un dos, embarqué ou distant.
     ///
     /// Le dos est **déplacé** dans les fils : personne d'autre ne le touche, donc il n'y a pas
