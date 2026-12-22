@@ -208,6 +208,8 @@ pub struct Shell {
     /// Combien de blocs du corps sont affichés. Voir [`BODY_STEP`].
     body_shown: usize,
     opening: bool,
+    /// Depuis quand le lecteur montre autre chose que le message choisi.
+    behind: Option<Instant>,
     open_error: Option<String>,
     /// Toujours faux aujourd'hui : aucun geste ne demande les images, faute d'un rendu qui les charge.
     images_shown: bool,
@@ -575,6 +577,7 @@ impl Shell {
             body: Vec::new(),
             body_shown: BODY_STEP,
             opening: false,
+            behind: None,
             open_error: None,
             images_shown: false,
             narrow: false,
@@ -3674,6 +3677,9 @@ impl Shell {
     /// Le volet de lecture.
     fn reader_pane(&mut self, ui: &mut egui::Ui) {
         fill_panel(ui);
+        if self.shows_the_next(ui) {
+            return;
+        }
         if let Some(error) = &self.open_error {
             ui.colored_label(ui.visuals().error_fg_color, format!("✖ {error}"));
             ui.add_space(8.0);
@@ -3698,7 +3704,7 @@ impl Shell {
         }
 
         if self.parts.is_previewing() {
-            self.parts.preview(ui);
+            ui.add_enabled_ui(self.acts_on_shown(), |ui| self.parts.preview(ui));
             return;
         }
 
@@ -3721,7 +3727,7 @@ impl Shell {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    header(ui, message);
+                    header(ui, &message.row, Some(message));
                     ui.add_space(8.0);
                     let mut below = false;
                     let view_actions =
@@ -3835,7 +3841,7 @@ impl Shell {
                     }
                     ui.add_space(8.0);
                     if !self.parts.is_empty() {
-                        self.parts.panel(ui);
+                        ui.add_enabled_ui(!frozen, |ui| self.parts.panel(ui));
                         ui.add_space(8.0);
                     }
                     if image_banner(ui, message, self.images_shown) {
@@ -3953,6 +3959,36 @@ impl Shell {
             });
         }
         to_open
+    }
+
+    /// Pendant qu'un message s'ouvre : le sien, dès que ça dure (DESIGN §3.8). Rend vrai si le
+    /// volet est à lui.
+    ///
+    /// L'ancien reste [`HANDOVER`] à l'écran, sans actions : le retirer tout de suite ferait
+    /// clignoter le volet à chaque J. Au-delà, on croirait lire celui qu'on a choisi.
+    ///
+    /// On compare ce qui est **choisi** à ce qui est montré, et pas `opening` : dans une rafale, la
+    /// réponse d'un message déjà quitté le remet à faux.
+    fn shows_the_next(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(wanted) = self.selected.filter(|_| {
+            self.message.is_some() && self.open_error.is_none() && !self.acts_on_shown()
+        }) else {
+            self.behind = None;
+            return false;
+        };
+        let since = *self.behind.get_or_insert_with(Instant::now);
+        let rest = HANDOVER.saturating_sub(since.elapsed());
+        if !rest.is_zero() {
+            ui.ctx().request_repaint_after(rest);
+            return false;
+        }
+        let mut rows = self.visible().iter().chain(&self.thread);
+        if let Some(row) = rows.find(|row| row.id == wanted) {
+            header(ui, row, None);
+            ui.add_space(8.0);
+        }
+        ui.weak("Ouverture…");
+        true
     }
 
     /// Vrai quand le message affiché est celui qu'on a choisi et qu'aucune ouverture n'a échoué.
@@ -4838,11 +4874,11 @@ fn semantic_banner(
 }
 
 /// L'en-tête d'un message ouvert.
-fn header(ui: &mut egui::Ui, message: &dto::Message) {
+fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
     ui.add_space(4.0);
     // Deux lignes au plus, puis élidé : egui met alors le sujet entier en infobulle.
     let mut subject = egui::text::LayoutJob::default();
-    egui::RichText::new(&message.row.subject)
+    egui::RichText::new(&row.subject)
         .strong()
         .size(SUBJECT_TEXT)
         .append_to(
@@ -4863,47 +4899,39 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let date = ui.label(
-                egui::RichText::new(long_date(message.row.date))
+                egui::RichText::new(long_date(row.date))
                     .size(SECONDARY_TEXT)
                     .weak(),
             );
             // Le dossier se vérifie, il ne se lit pas à chaque message : au survol de la date.
-            if !message.folders.is_empty() {
+            if let Some(message) = message.filter(|it| !it.folders.is_empty()) {
                 let paths: Vec<&str> = message.folders.iter().map(|it| it.path.as_str()).collect();
                 date.on_hover_text(format!("dans {}", paths.join(", ")));
             }
             ui.with_layout(
                 egui::Layout::left_to_right(egui::Align::Center),
-                |ui| match message
-                    .row
-                    .from_name
-                    .as_deref()
-                    .filter(|it| !it.trim().is_empty())
-                {
-                    Some(name) if name != message.row.from => {
+                |ui| match row.from_name.as_deref().filter(|it| !it.trim().is_empty()) {
+                    Some(name) if name != row.from => {
                         ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&message.row.from)
-                                    .size(SECONDARY_TEXT)
-                                    .weak(),
+                                egui::RichText::new(&row.from).size(SECONDARY_TEXT).weak(),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(&message.row.from);
+                        .on_hover_text(&row.from);
                     }
                     _ => {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(&message.row.from).strong())
-                                .truncate(),
+                            egui::Label::new(egui::RichText::new(&row.from).strong()).truncate(),
                         )
-                        .on_hover_text(&message.row.from);
+                        .on_hover_text(&row.from);
                     }
                 },
             );
         });
     });
-    if !message.to.is_empty() {
+    if let Some(message) = message.filter(|it| !it.to.is_empty()) {
         ui.add_space(4.0);
         recipients(ui, message);
     }
@@ -6007,10 +6035,10 @@ mod tests {
         message.row.subject = "Un sujet qui n'en finit pas ".repeat(40);
         message.to = to;
         egui::__run_test_ui(|ui| {
-            header(ui, &message);
+            header(ui, &message.row, Some(&message));
             let key = egui::Id::new(("destinataires", message.row.id));
             ui.data_mut(|data| data.insert_temp(key, true));
-            header(ui, &message);
+            header(ui, &message.row, Some(&message));
         });
     }
 
@@ -6052,6 +6080,49 @@ mod tests {
         )));
         shell.selected = Some(1);
         shell
+    }
+
+    /// Les textes du lecteur, tel qu'il se dessine maintenant.
+    fn reader_says(shell: &mut Shell) -> String {
+        let mut screen = crate::settle::tests::Screen::new();
+        let mut said = String::new();
+        for _ in 0..2 {
+            let texts = screen.frame(0.01, Vec::new(), |ui| shell.reader_pane(ui));
+            said = texts.into_iter().map(|it| it.0 + "\n").collect();
+        }
+        said
+    }
+
+    /// Le défaut du 2026-12-22 : après une rafale de J, l'ancien message restait sous les yeux.
+    #[test]
+    fn a_message_that_is_long_to_open_does_not_leave_the_previous_one_up() {
+        let mut shell = reading();
+        let mut next = shell.message.as_ref().unwrap().row.clone();
+        shell.message.as_mut().unwrap().row.subject = "Le premier".to_owned();
+        next.id = 2;
+        next.subject = "Le second".to_owned();
+        shell.rows = vec![next];
+        shell.selected = Some(2);
+        // Tout de suite : rien ne bouge.
+        assert!(reader_says(&mut shell).contains("Le premier"));
+        std::thread::sleep(HANDOVER);
+        // `opening` est faux : la réponse d'un message déjà quitté vient d'arriver.
+        assert!(!shell.opening);
+        let said = reader_says(&mut shell);
+        assert!(
+            said.contains("Le second") && said.contains("Ouverture…"),
+            "{said}"
+        );
+        for old in ["Le premier", "corps", "Répondre", "Non lu"] {
+            assert!(!said.contains(old), "{old} : {said}");
+        }
+        // Et les touches ne visent pas l'ancien.
+        press(&mut shell, REPLY_KEY);
+        assert!(shell.compose.is_none());
+        // Il arrive : le lecteur est à lui, et le compte repart de zéro.
+        shell.message.as_mut().unwrap().row.id = 2;
+        assert!(reader_says(&mut shell).contains("Répondre"));
+        assert!(shell.behind.is_none());
     }
 
     /// Frappe une touche et laisse le clavier de la coquille la lire.
@@ -6555,6 +6626,9 @@ const VIEW_HEADER: f32 = 28.0;
 
 /// L'espace au-dessus d'un état vide : assez pour qu'il ne se lise pas comme un en-tête.
 const EMPTY_TOP: f32 = 48.0;
+
+/// Ce que l'ancien message reste à l'écran pendant que le suivant s'ouvre.
+const HANDOVER: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Les colonnes d'une ligne de liste. La date tient « 09/10/25 » ; l'expéditeur suit la largeur,
 /// entre deux bornes.

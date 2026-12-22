@@ -255,7 +255,7 @@ impl Shell {
             // bouge pas dessous.
             if pressed(egui::Key::Escape) {
                 self.parts.close();
-            } else if pressed(SAVE_KEY) {
+            } else if pressed(SAVE_KEY) && self.acts_on_shown() {
                 self.parts.save_previewed();
             } else if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft) {
                 self.parts.step(pressed(egui::Key::ArrowRight));
