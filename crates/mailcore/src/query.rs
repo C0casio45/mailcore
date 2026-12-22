@@ -1227,7 +1227,7 @@ fn visible_subject(subject: &str) -> String {
 ///
 /// Seul `References`, et pas `In-Reply-To` : voir [`MessageDetail::references`]. Un en-tête
 /// absent donne une chaîne vide, ce qui est le cas normal d'un message qui ouvre un fil.
-fn reference_chain(parsed: &mail_parser::Message<'_>) -> Vec<String> {
+pub(crate) fn reference_chain(parsed: &mail_parser::Message<'_>) -> Vec<String> {
     match parsed.header("References") {
         Some(mail_parser::HeaderValue::Text(value)) => vec![value.to_string()],
         Some(mail_parser::HeaderValue::TextList(values)) => {
@@ -1385,6 +1385,20 @@ pub fn attachments_bytes(raw: &[u8], ranks: &[usize], budget: usize) -> Vec<Opti
             Some(bytes)
         })
         .collect()
+}
+
+/// Toutes les pièces d'un message déjà analysé : nom, type et contenu, dans l'ordre du message.
+pub(crate) fn attached_files<'a>(
+    raw: &'a [u8],
+    parsed: &'a mail_parser::Message<'a>,
+) -> impl Iterator<Item = (String, String, Vec<u8>)> + 'a {
+    parsed.attachments().enumerate().map(move |(rank, part)| {
+        let mime = part.content_type().map_or_else(
+            || "application/octet-stream".to_owned(),
+            |it| format!("{}/{}", it.ctype(), it.subtype().unwrap_or("octet-stream")),
+        );
+        (attachment_name(part, rank), mime, decoded(raw, part))
+    })
 }
 
 fn attachment_name(part: &mail_parser::MessagePart<'_>, rank: usize) -> String {

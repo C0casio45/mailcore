@@ -610,3 +610,69 @@ fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {
     assert_eq!(to, ["pirate@z.invalid"]);
     assert!(said && notice.unwrap().contains("a@exemple.fr"));
 }
+
+/// Le défaut : « le message ne partira pas », et son texte n'était plus nulle part.
+#[test]
+fn a_cancelled_send_comes_back_to_the_screen() {
+    let queued = || {
+        Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        }))
+    };
+    let cancelled = |cancelled, draft: Option<dto::Draft>| Reply::Cancelled {
+        id: 3,
+        cancelled,
+        draft: draft.map(Box::new),
+    };
+    let sent = |it: &mut Played| {
+        let compose = written("à relire", Some(7), 1);
+        it.shell.flight.send(1, Some(7));
+        it.shell.sending = Some(compose.clone());
+        it.shell.compose = Some(compose);
+        it.say(queued());
+        assert!(it.shell.compose.is_none());
+    };
+    // Le service rend le brouillon, sous le numéro qu'il lui a donné.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(true, Some(listed(8, "à relire"))));
+    let compose = it.shell.compose.clone().unwrap();
+    assert_eq!((compose.text.as_str(), compose.draft), ("à relire", Some(8)));
+    // Rangé de nouveau, il ne passe pas pour un message parti.
+    it.take();
+    it.say(Reply::Saved {
+        window: compose.window,
+        id: Some(8),
+    });
+    assert!(!it.take().iter().any(|it| matches!(it, Request::DeleteDraft { .. })));
+
+    // Une autre rédaction est ouverte : elle reste, et rien n'est rangé deux fois.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.shell.compose = Some(written("autre", None, 5));
+    it.say(cancelled(true, Some(listed(8, "à relire"))));
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "autre");
+    assert!(it.saved().is_empty());
+
+    // Un démon d'avant n'a rien rendu : la mémoire de la coquille, en brouillon neuf.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(true, None));
+    let compose = it.shell.compose.clone().unwrap();
+    assert_eq!((compose.text.as_str(), compose.draft), ("à relire", None));
+    let mut it = Played::new();
+    sent(&mut it);
+    it.shell.compose = Some(written("autre", None, 5));
+    it.take();
+    it.say(cancelled(true, None));
+    assert_eq!(it.saved(), ["à relire"]);
+
+    // Trop tard : il part, donc rien ne revient.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(false, None));
+    assert!(it.shell.compose.is_none());
+}

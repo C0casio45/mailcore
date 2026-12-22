@@ -695,7 +695,9 @@ pub fn forget(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
 pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     let store = open(root)?;
     let target = mailcore::OutboxId(id);
-    if !store.cancel_outgoing(target)? {
+    let now = now();
+    let recalled = store.recall_outgoing(target, now)?;
+    if recalled == mailcore::Recalled::TooLate {
         let state = store.outgoing(target)?.map_or_else(
             || "inexistant".to_owned(),
             |it| it.state.as_str().to_owned(),
@@ -706,7 +708,13 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
         );
     }
     println!("#{id} annulé : il ne partira pas.");
-    println!("Son contenu devient un blob orphelin — `mail doctor` le compte.");
+    println!(
+        "{}",
+        match recalled {
+            mailcore::Recalled::Draft(_) => "Il est revenu dans les brouillons.",
+            _ => "Son contenu n'a pas pu être relu : il n'est pas dans les brouillons.",
+        }
+    );
     Ok(())
 }
 

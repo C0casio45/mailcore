@@ -524,12 +524,15 @@ pub enum Reply {
     },
     /// Un message est en file. L'interface le verra dans le prochain `outbox.list`.
     Queued(Box<dto::Queued>),
-    /// Une annulation a été tranchée par le store : `true` si la ligne a été retirée.
+    /// Une annulation a été tranchée par le store : `cancelled` si la ligne a été retirée.
     ///
-    /// **`false` n.est pas une erreur**, c.est une course perdue — le facteur avait déjà pris
-    /// la ligne. L.interface doit le dire à l.utilisateur, donc elle a besoin de la valeur et
-    /// pas d.un simple accusé.
-    Cancelled(bool),
+    /// **Faux n'est pas une erreur**, c'est une course perdue : le facteur avait déjà pris la
+    /// ligne. `draft` est le message remis dans les brouillons ; absent d'un démon d'avant.
+    Cancelled {
+        id: i64,
+        cancelled: bool,
+        draft: Option<Box<dto::Draft>>,
+    },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
     /// Une tâche de fond a été mise en file. L'interface la verra dans le prochain `jobs.list`.
@@ -2088,13 +2091,20 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         // **La valeur compte ici, contrairement aux accusés voisins.** Une annulation refusée
         // n.est pas une panne : c.est une course perdue contre le facteur, et l.utilisateur doit
         // lire « trop tard » plutôt que « annulé » ou un message d.erreur.
-        Request::Cancel { .. } => {
+        Request::Cancel { id } => {
             #[derive(serde::Deserialize)]
             struct Cancelled {
                 cancelled: bool,
+                // Un démon d'avant ne rend pas le message : voir `Shell::cancelled`.
+                #[serde(default)]
+                draft: Option<Box<dto::Draft>>,
             }
-            let it: Cancelled = from(result)?;
-            Reply::Cancelled(it.cancelled)
+            let Cancelled { cancelled, draft } = from(result)?;
+            Reply::Cancelled {
+                id,
+                cancelled,
+                draft,
+            }
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,
         // et le `Changed` de l'abonnement le dira.

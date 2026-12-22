@@ -127,64 +127,7 @@ impl Store {
     /// [`crate::Error::Sqlite`] si une écriture échoue.
     pub fn save_draft(&self, draft: &Draft, now: i64) -> Result<DraftId> {
         let tx = self.connection().unchecked_transaction()?;
-        let references = draft.references.join(" ");
-        let id = match draft.id {
-            Some(id) => {
-                let touched = tx.execute(
-                    "UPDATE drafts
-                        SET account_id = ?2, to_field = ?3, cc_field = ?4, bcc_field = ?5,
-                            subject = ?6, body = ?7, in_reply_to = ?8, refs = ?9, sign = ?10,
-                            updated_at = ?11
-                      WHERE id = ?1",
-                    params![
-                        id.0,
-                        draft.account.0,
-                        draft.to,
-                        draft.cc,
-                        draft.bcc,
-                        draft.subject,
-                        draft.body,
-                        draft.in_reply_to,
-                        references,
-                        draft.sign,
-                        now,
-                    ],
-                )?;
-                if touched == 0 {
-                    // Le brouillon a été supprimé entre-temps — par un autre client, ou parce
-                    // que son compte a disparu. Le recréer serait ressusciter ce que quelqu'un
-                    // a jeté ; ne rien faire perdrait la frappe en cours. On insère donc, avec
-                    // un identifiant neuf : c'est ce que l'utilisateur a sous les yeux qui
-                    // gagne.
-                    insert_draft(&tx, draft, &references, now)?
-                } else {
-                    tx.execute(
-                        "DELETE FROM draft_attachments WHERE draft_id = ?1",
-                        params![id.0],
-                    )?;
-                    id
-                }
-            }
-            None => insert_draft(&tx, draft, &references, now)?,
-        };
-
-        for (rank, attachment) in draft.attachments.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO draft_attachments (draft_id, rank, blob_hash, filename, mime, size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    id.0,
-                    i64::try_from(rank).unwrap_or(i64::MAX),
-                    attachment.blob.as_bytes(),
-                    attachment.filename,
-                    attachment.mime,
-                    // SQLite ne stocke que des entiers signés : la taille d'une pièce jointe
-                    // ne les dépasse pas — 25 Mo au plus — et un `MAX` vaudrait mieux qu'une
-                    // panique si un jour elle le faisait.
-                    i64::try_from(attachment.size).unwrap_or(i64::MAX),
-                ],
-            )?;
-        }
+        let id = write_draft(&tx, draft, now)?;
         tx.commit()?;
         Ok(id)
     }
@@ -277,9 +220,72 @@ impl Store {
     }
 }
 
+/// Écrit un brouillon **dans la transaction de l'appelant** : `Store::save_draft` a la sienne,
+/// `Store::recall_outgoing` y retire aussi la ligne de file.
+pub(super) fn write_draft(tx: &rusqlite::Connection, draft: &Draft, now: i64) -> Result<DraftId> {
+    let references = draft.references.join(" ");
+    let id = match draft.id {
+        Some(id) => {
+            let touched = tx.execute(
+                "UPDATE drafts
+                    SET account_id = ?2, to_field = ?3, cc_field = ?4, bcc_field = ?5,
+                        subject = ?6, body = ?7, in_reply_to = ?8, refs = ?9, sign = ?10,
+                        updated_at = ?11
+                  WHERE id = ?1",
+                params![
+                    id.0,
+                    draft.account.0,
+                    draft.to,
+                    draft.cc,
+                    draft.bcc,
+                    draft.subject,
+                    draft.body,
+                    draft.in_reply_to,
+                    references,
+                    draft.sign,
+                    now,
+                ],
+            )?;
+            if touched == 0 {
+                // Le brouillon a été supprimé entre-temps — par un autre client, ou parce que son
+                // compte a disparu. Le recréer serait ressusciter ce que quelqu'un a jeté ; ne
+                // rien faire perdrait la frappe en cours. On insère donc, avec un identifiant
+                // neuf : c'est ce que l'utilisateur a sous les yeux qui gagne.
+                insert_draft(tx, draft, &references, now)?
+            } else {
+                tx.execute(
+                    "DELETE FROM draft_attachments WHERE draft_id = ?1",
+                    params![id.0],
+                )?;
+                id
+            }
+        }
+        None => insert_draft(tx, draft, &references, now)?,
+    };
+
+    for (rank, attachment) in draft.attachments.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO draft_attachments (draft_id, rank, blob_hash, filename, mime, size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id.0,
+                i64::try_from(rank).unwrap_or(i64::MAX),
+                attachment.blob.as_bytes(),
+                attachment.filename,
+                attachment.mime,
+                // SQLite ne stocke que des entiers signés : la taille d'une pièce jointe ne les
+                // dépasse pas — 25 Mo au plus — et un `MAX` vaudrait mieux qu'une panique si un
+                // jour elle le faisait.
+                i64::try_from(attachment.size).unwrap_or(i64::MAX),
+            ],
+        )?;
+    }
+    Ok(id)
+}
+
 /// Insère une ligne de brouillon et rend son identifiant.
 fn insert_draft(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     draft: &Draft,
     references: &str,
     now: i64,

@@ -457,6 +457,10 @@ pub struct Shell {
     ///
     /// Avec lui, les pièces en route et le numéro de chaque fenêtre : voir [`crate::drafting`].
     flight: crate::drafting::InFlight,
+    /// Le message dont l'envoi est en vol, tel qu'il a été confié.
+    sending: Option<Compose>,
+    /// Le dernier mis en file, avec sa ligne : de quoi le rouvrir s'il est annulé.
+    last_sent: Option<(i64, Compose)>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
     /// Les propositions de complétion affichées, et pour quel champ.
@@ -758,6 +762,8 @@ impl Shell {
             outbox: Vec::new(),
             compose: None,
             flight: crate::drafting::InFlight::default(),
+            sending: None,
+            last_sent: None,
             unsaved: Vec::new(),
             suggestions: Vec::new(),
             suggesting: None,
@@ -1420,29 +1426,15 @@ impl Shell {
                     };
                     self.say(theme::Tone::Done, said);
                     self.cancellable = (queued.hold > 0).then_some(queued.id);
+                    self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
                     self.worker.ask(Request::Drafts);
                 }
-                Reply::Cancelled(cancelled) => {
-                    // Les deux phrases disent ce qui s'est passé, pas ce qui était demandé. Un
-                    // « trop tard » est un cas normal de la fenêtre de rétractation : le
-                    // facteur avait déjà la ligne, et le message est parti pour de bon.
-                    if cancelled {
-                        self.say(
-                            theme::Tone::Done,
-                            "Envoi annulé : le message ne partira pas.",
-                        );
-                    } else {
-                        // Pas un échec de l'interface, mais l'annulation demandée n'a pas eu
-                        // lieu : c'est ce que l'utilisateur doit retenir, d'où l'ambre.
-                        self.say(
-                            theme::Tone::Attention,
-                            "Trop tard : le message était déjà en cours de remise.",
-                        );
-                    }
-                    self.cancellable = None;
-                    self.worker.ask(Request::Outbox);
-                }
+                Reply::Cancelled {
+                    id,
+                    cancelled,
+                    draft,
+                } => self.cancelled(id, cancelled, draft.map(|it| *it)),
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1574,7 +1566,20 @@ impl Shell {
                         // croire à un message sans en-têtes.
                         view.error = Some(message.clone());
                     }
+                    if what == "annulation" {
+                        self.flight.cancelled();
+                        if transport {
+                            // Le bandeau dirait « service injoignable », et pas que le message
+                            // part peut-être quand même.
+                            self.say(
+                                theme::Tone::Failed,
+                                "Le service s'est coupé pendant l'annulation : le message part \
+                                 peut-être quand même. Regardez « File d'envoi ».",
+                            );
+                        }
+                    }
                     if what == "envoi" {
+                        self.sending = None;
                         // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
                         // n'est pas en file — une adresse mal écrite, un compte sans serveur
                         // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
@@ -1605,6 +1610,73 @@ impl Shell {
                     }
                 }
             }
+        }
+    }
+
+    /// Une annulation d'envoi est tranchée : **le message revient à l'écran**, prêt à être corrigé.
+    ///
+    /// Le service l'a déjà remis dans les brouillons, dans la même écriture que l'annulation. Un
+    /// démon d'avant ne le fait pas : ce qu'on vient d'envoyer est encore ici, et on le range.
+    fn cancelled(&mut self, id: i64, cancelled: bool, draft: Option<dto::Draft>) {
+        self.flight.cancelled();
+        self.worker.ask(Request::Outbox);
+        let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+        if !cancelled {
+            // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
+            // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
+            self.say(
+                theme::Tone::Attention,
+                "Trop tard : le message était déjà en cours de remise.",
+            );
+            return;
+        }
+        let known = draft.is_some();
+        let back = draft
+            .map(|it| self.reopened(it))
+            .or_else(|| kept.map(|(_, it)| it));
+        let Some(mut back) = back else {
+            self.say(
+                theme::Tone::Attention,
+                "Envoi annulé : le message ne partira pas. Son contenu n'a pas pu être relu.",
+            );
+            return;
+        };
+        self.worker.ask(Request::Drafts);
+        // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
+        back.window = self.flight.open();
+        if !known {
+            back.draft = None;
+        }
+        if self.compose.is_none() {
+            self.compose = Some(back);
+            self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
+            return;
+        }
+        if !known {
+            self.worker.ask(Request::SaveDraft(Box::new(back)));
+        }
+        self.say(
+            theme::Tone::Done,
+            "Envoi annulé : le message est dans les brouillons.",
+        );
+    }
+
+    /// La fenêtre de rédaction d'un brouillon rangé.
+    fn reopened(&mut self, draft: dto::Draft) -> Compose {
+        Compose {
+            account: draft.account,
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            subject: draft.subject,
+            text: draft.body,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            sign: draft.sign,
+            attachments: draft.attachments,
+            draft: draft.id,
+            window: self.flight.open(),
+            notice: None,
         }
     }
 
@@ -2090,6 +2162,7 @@ impl Shell {
                     // Le bouton disparaît tout de suite pour qu'un second clic ne parte pas
                     // pendant que le premier voyage.
                     self.cancellable = None;
+                    self.flight.cancel();
                     self.worker.ask(Request::Cancel { id });
                 }
                 if ui
@@ -2929,6 +3002,7 @@ impl Shell {
         }
         if sending {
             self.flight.send(draft.window, draft.draft);
+            self.sending = Some(draft.clone());
             // **La coquille demande la signature, elle ne la compose pas.** Le brouillon porte
             // `sign`, et c'est le démon qui l'ajoute par `Draft::sign_with` — la même fonction
             // que `mail send --signature`. Une deuxième implémentation ici enverrait un jour à
@@ -3519,6 +3593,7 @@ impl Shell {
             self.worker.ask(Request::Outbox);
         }
         if let Some(id) = cancel {
+            self.flight.cancel();
             self.worker.ask(Request::Cancel { id });
             self.worker.ask(Request::Outbox);
         }

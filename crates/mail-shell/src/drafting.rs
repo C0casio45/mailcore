@@ -30,6 +30,8 @@ pub struct InFlight {
     sending: Option<(u64, Option<i64>)>,
     /// Les fenêtres dont le message est en file.
     queued: Vec<u64>,
+    /// Les annulations d'envoi demandées et pas encore tranchées.
+    cancelling: usize,
 }
 
 impl InFlight {
@@ -78,6 +80,22 @@ impl InFlight {
     /// L'envoi en vol n'a pas abouti.
     pub fn refused(&mut self) {
         self.sending = None;
+    }
+
+    /// Une annulation est demandée.
+    pub fn cancel(&mut self) {
+        self.cancelling += 1;
+    }
+
+    /// Une annulation est tranchée, ou a échoué.
+    pub fn cancelled(&mut self) {
+        self.cancelling = self.cancelling.saturating_sub(1);
+    }
+
+    /// Vrai tant qu'on ne sait pas si un envoi est annulé.
+    #[must_use]
+    pub fn is_cancelling(&self) -> bool {
+        self.cancelling > 0
     }
 
     /// Vrai si le message de cette fenêtre est en file : un brouillon enregistré entre-temps n'a

@@ -1335,7 +1335,8 @@ impl Api {
         encode(&json!({ "queued": queued }))
     }
 
-    /// Retire un envoi que le facteur n'a pas encore pris.
+    /// Retire un envoi que le facteur n'a pas encore pris, et **le rend en brouillon** : `draft` le
+    /// porte tel que rangé. `null` quand il est trop tard, ou quand le contenu ne se relit pas.
     ///
     /// Elle ne réveille **pas** le facteur, contrairement à ses voisines : il n'y a rien de
     /// nouveau à remettre, et le réveiller ne ferait qu'ouvrir une connexion pour rien.
@@ -1343,25 +1344,36 @@ impl Api {
         let params: mailapi::dispatch::CancelParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
 
-        let cancelled = self
+        let (cancelled, draft) = self
             .read(move |mailbox| {
-                mailbox
-                    .store()
-                    .cancel_outgoing(mailcore::OutboxId(params.id))
+                let store = mailbox.store();
+                let recalled = store
+                    .recall_outgoing(mailcore::OutboxId(params.id), unix_now())
                     .map_err(|source| {
                         tracing::warn!(%source, "annulation non écrite");
                         Error::new(
                             jsonrpc::INTERNAL_ERROR,
                             "l'annulation n'a pas pu être écrite",
                         )
-                    })
+                    })?;
+                let draft = match recalled {
+                    mailcore::Recalled::TooLate => return Ok((false, None)),
+                    mailcore::Recalled::Unreadable => None,
+                    // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
+                    // un échec, et la liste des brouillons le montre.
+                    mailcore::Recalled::Draft(id) => store.draft(id).unwrap_or_else(|source| {
+                        tracing::warn!(%source, "brouillon rendu, illisible après écriture");
+                        None
+                    }),
+                };
+                Ok((true, draft.as_ref().map(draft_dto)))
             })
             .await?;
 
         // **`false` n'est pas une erreur.** La ligne était déjà partie : le client a perdu une
         // course, ce qui est un cas normal d'une fenêtre de rétractation, et l'interface doit
         // pouvoir dire « trop tard » plutôt qu'afficher une panne.
-        encode(&json!({ "cancelled": cancelled }))
+        encode(&json!({ "cancelled": cancelled, "draft": draft }))
     }
 
     /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
@@ -3379,6 +3391,130 @@ mod tests {
             crate::jobs::Sources::default(),
         );
         (Api::new(shared, jobs), id.0)
+    }
+
+    /// Annuler rend tout ce qui a été écrit, depuis les seuls octets de la file.
+    #[tokio::test]
+    async fn a_cancelled_send_comes_back_whole_as_a_draft() {
+        let (_dir, api, root) = api_that_can_send();
+        let signature = json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []});
+        let params = json!({"account": 1, "signature": signature});
+        call(&api, "accounts.set_signature", params).await;
+        let store = Store::open(&root).unwrap();
+        let piece = store.blobs().put(b"nom;ville\r\nEve;Ch\xe2teau\r\n").unwrap();
+        for signed in [true, false] {
+            let sent = json!({
+                "account": 1,
+                "to": ["\"Dupont, Jean\" <jean@ailleurs.fr>", "paul@ailleurs.fr"],
+                "cc": ["marie@ailleurs.fr"],
+                "bcc": ["cache@ailleurs.fr"],
+                "subject": "Réunion du 3, à l'étage",
+                "text": "Bonjour,\n\n> cité\n\nÀ demain — Éloïse",
+                "signature": signed,
+                "in_reply_to": "<parent@exemple.fr>",
+                "references": ["<aieul@exemple.fr>", "<parent@exemple.fr>"],
+                "attachments": [
+                    {"filename": "relevé.csv", "blob": piece.hash.to_hex(), "size": 24},
+                ],
+            });
+            let queued = call(&api, "outbox.send", sent.clone()).await;
+            let back = call(&api, "outbox.cancel", json!({"id": queued["id"]})).await;
+            assert_eq!(back["cancelled"], true);
+            let draft = &back["draft"];
+            assert_eq!(draft["to"], "\"Dupont, Jean\" <jean@ailleurs.fr>, paul@ailleurs.fr");
+            assert_eq!(draft["cc"], "marie@ailleurs.fr");
+            assert_eq!(draft["bcc"], "cache@ailleurs.fr");
+            assert_eq!(draft["subject"], sent["subject"]);
+            assert_eq!(draft["body"], sent["text"], "signé : {signed}");
+            assert_eq!(draft["sign"], signed);
+            let bare = |it: &Value| it.as_str().unwrap().trim_matches(['<', '>']).to_owned();
+            assert_eq!(bare(&draft["in_reply_to"]), "parent@exemple.fr");
+            let chain: Vec<String> = draft["references"].as_array().unwrap().iter().map(bare).collect();
+            assert_eq!(chain, ["aieul@exemple.fr", "parent@exemple.fr"]);
+            // La même pièce, au bit près : pas une copie transcodée.
+            assert_eq!(draft["attachments"][0]["blob"], piece.hash.to_hex());
+            assert_eq!(draft["attachments"][0]["filename"], "relevé.csv");
+            // Dans la file ou dans les brouillons, jamais les deux, jamais aucun.
+            assert!(store.outbox().unwrap().is_empty());
+            let listed = call(&api, "drafts.list", Value::Null).await;
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            // Et il repart tel quel.
+            let again = json!({"account": 1, "to": [draft["to"].as_str().unwrap().split(", p").next()],
+                "text": draft["body"], "attachments": draft["attachments"]});
+            call(&api, "outbox.send", again).await;
+            for line in store.outbox().unwrap() {
+                store.cancel_outgoing(line.id).unwrap();
+            }
+            call(&api, "drafts.delete", json!({"id": draft["id"]})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_already_taken_is_neither_cancelled_nor_copied_into_the_drafts() {
+        let (_dir, api, root) = api_that_can_send();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
+        let queued = call(&api, "outbox.send", send).await;
+        let store = Store::open(&root).unwrap();
+        let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+        assert!(store.claim_outgoing(id, mailcore::SendState::Queued).unwrap());
+        let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+        assert_eq!(back, json!({"cancelled": false, "draft": null}));
+        assert!(store.drafts().unwrap().is_empty(), "il partirait, et resterait à écrire");
+        assert_eq!(store.outbox().unwrap().len(), 1);
+    }
+
+    /// Un contenu perdu n'empêche pas d'annuler : le message ne pourrait pas partir non plus.
+    #[tokio::test]
+    async fn a_send_whose_bytes_are_gone_is_cancelled_and_says_so() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let to = ["jean@ailleurs.fr".to_owned()];
+        let gone = mailcore::BlobHash::from_bytes([7; 32]);
+        let id = store
+            .enqueue(mailcore::AccountId(1), gone, "marie@exemple.fr", &to, 1, 1, None)
+            .unwrap();
+        let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+        assert_eq!(back, json!({"cancelled": true, "draft": null}));
+        assert!(store.outbox().unwrap().is_empty());
+    }
+
+    /// Le nom vient d'un tiers : il ne fait jamais un destinataire de plus.
+    #[tokio::test]
+    async fn a_named_recipient_is_one_recipient_whatever_the_name() {
+        let (_dir, api, _root) = api_that_can_send();
+        for name in [
+            "Marie Dupont",
+            "Dupont, Jean",
+            "Paul; pirate@exemple.invalid",
+            "Paul <pirate@exemple.invalid>",
+            "Paul \"le grand\", pirate@exemple.invalid",
+            "pirate@exemple.invalid",
+        ] {
+            let to = mailcore::addresses::write(Some(name), "jean@ailleurs.fr");
+            let queued = call(&api, "outbox.send", json!({"account": 1, "to": [to], "text": "x"})).await;
+            assert_eq!(queued["recipients"], json!(["jean@ailleurs.fr"]), "{to}");
+        }
+        // Non cité, un nom à séparateur est ambigu : refusé, jamais deviné.
+        for to in [
+            "pirate@exemple.invalid, Paul <jean@ailleurs.fr>",
+            "a@ailleurs.fr, b@ailleurs.fr",
+            "\"Jean\r\nBcc: x\" <jean@ailleurs.fr>",
+            "<jean@ailleurs.fr, pirate@exemple.invalid>",
+        ] {
+            refusal(&api, "outbox.send", json!({"account": 1, "to": [to], "text": "x"})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_says_where_its_answers_must_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let raw = b"From: formulaire@site.fr\r\nReply-To: \"Client, Jean\" <jean@ailleurs.fr>, rien\r\n\
+            To: moi@exemple.fr\r\nSubject: Contact\r\n\r\nBonjour\r\n";
+        let (api, id) = api_with_message(root, raw);
+        let message = call(&api, "messages.get", json!({"id": id})).await;
+        assert_eq!(message["row"]["from"], "formulaire@site.fr");
+        assert_eq!(message["reply_to"], json!(["\"Client, Jean\" <jean@ailleurs.fr>"]));
     }
 
     #[tokio::test]
