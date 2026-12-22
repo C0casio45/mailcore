@@ -719,7 +719,8 @@ pub struct Opened {
 /// `messages.get`, sans le rendu du corps.
 ///
 /// Le rendu est ce qui coûte, et il ne demande rien à la boîte : celui qui la partage derrière un
-/// verrou le rend entre ceci et [`Opened::finish`], et un message lourd ne retarde que lui-même.
+/// verrou le rend entre ceci et [`Opened::finish`], et un message lourd ne retarde pas les autres
+/// clients.
 ///
 /// # Errors
 ///
