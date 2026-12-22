@@ -181,14 +181,16 @@ fn run(
 
     tracing::info!("facteur démarré");
     while !stop.load(Ordering::Relaxed) {
-        let sent = round(&store, stop);
+        // Une seule heure pour le passage **et** pour le sommeil qui le suit : voir [`pause`].
+        let looked = now();
+        let sent = round(&store, stop, looked);
         announce(&sent, on_sent);
         if !sent.is_empty() {
             // Quelque chose est parti : peut-être qu'il en reste. Reboucler sans dormir plutôt
             // que d'attendre trente secondes entre deux messages d'un même lot.
             continue;
         }
-        sleep_unless_woken(stop, wake, pause(&store, SystemTime::now()));
+        sleep_unless_woken(stop, wake, pause(&store, looked, SystemTime::now()));
     }
 }
 
@@ -207,10 +209,13 @@ fn announce(sent: &[AccountId], on_sent: &dyn Fn(AccountId)) {
 ///
 /// Une ligne déjà due qui n'est pas partie ne compte pas — [`Store::next_due`] ne regarde que
 /// l'avenir — donc une ligne bloquée ne fait pas tourner la boucle à vide : elle attend le tic.
-fn pause(store: &Store, at: SystemTime) -> Duration {
+///
+/// `looked` est l'heure à laquelle le passage a regardé la file, pas celle d'ici. Avec une seconde
+/// lecture de l'horloge, une ligne devenue due entre les deux n'était ni prise par le passage ni vue
+/// par le sommeil, et partait un tic plus tard.
+fn pause(store: &Store, looked: i64, at: SystemTime) -> Duration {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let now = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
-    match store.next_due(now) {
+    match store.next_due(looked) {
         Ok(Some(due)) => {
             let due = Duration::from_secs(u64::try_from(due).unwrap_or(u64::MAX));
             due.saturating_sub(since)
@@ -229,8 +234,7 @@ fn pause(store: &Store, at: SystemTime) -> Duration {
 ///
 /// Les comptes sont relus à chaque passage. C'est une lecture SQLite locale, et ça fait qu'un
 /// compte configuré pendant que le démon tourne peut envoyer sans redémarrage.
-fn round(store: &Store, stop: &AtomicBool) -> Vec<AccountId> {
-    let now = now();
+fn round(store: &Store, stop: &AtomicBool, now: i64) -> Vec<AccountId> {
     let pending = match store.deliverable(now, BATCH) {
         Ok(pending) => pending,
         Err(source) => {
@@ -562,17 +566,21 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(pause(&store, at(1_000, 0)), TICK, "file vide : le tic");
+        assert_eq!(
+            pause(&store, 1_000, at(1_000, 0)),
+            TICK,
+            "file vide : le tic"
+        );
 
         // Une ligne due qui n'est pas partie ne raccourcit rien : sinon une ligne bloquée ferait
         // tourner la boucle à vide.
         hold(Some(1_000));
-        assert_eq!(pause(&store, at(1_000, 400)), TICK);
+        assert_eq!(pause(&store, 1_000, at(1_000, 400)), TICK);
 
         // Due à 1 010 : réveil juste après 1 010,000, pas à 1 010,400 ni à 1 011.
         hold(Some(1_010));
         assert_eq!(
-            pause(&store, at(1_000, 400)),
+            pause(&store, 1_000, at(1_000, 400)),
             Duration::from_millis(9_600) + AFTER_DUE
         );
 
@@ -589,7 +597,31 @@ mod tests {
             Some(1_000 + 3_600),
         )
         .unwrap();
-        assert_eq!(pause(&far, at(1_000, 0)), TICK);
+        assert_eq!(pause(&far, 1_000, at(1_000, 0)), TICK);
+    }
+
+    #[test]
+    fn a_line_that_falls_due_during_the_round_does_not_wait_for_the_tick() {
+        // Le passage regarde à 1 002 et ne trouve rien ; la ligne devient due à 1 003, avant que
+        // le sommeil ne soit calculé. Elle est à prendre tout de suite.
+        let (_dir, _root, store, account, blob) = without_submission();
+        store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                1_000,
+                Some(1_003),
+            )
+            .unwrap();
+        assert!(store.deliverable(1_002, 10).unwrap().is_empty());
+        let after = UNIX_EPOCH + Duration::from_millis(1_003_100);
+        assert_eq!(pause(&store, 1_002, after), AFTER_DUE);
+        // Le passage suivant la voit ; si elle reste bloquée, elle attend le tic, sans boucle à vide.
+        assert_eq!(store.deliverable(1_003, 10).unwrap().len(), 1);
+        assert_eq!(pause(&store, 1_003, after), TICK);
     }
 
     #[test]
@@ -687,7 +719,7 @@ mod tests {
             .collect();
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        assert!(super::round(&store, &stop).is_empty());
+        assert!(super::round(&store, &stop, super::now()).is_empty());
 
         for id in &ids[..10] {
             let line = store.outgoing(*id).unwrap().unwrap();
