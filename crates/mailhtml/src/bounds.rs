@@ -15,6 +15,10 @@
 //! liens de parenté, et on s'arrête au premier dépassement. Le coût est ainsi borné par les bornes
 //! elles-mêmes.
 //!
+//! Relevé sur vingt-cinq messages réels très mis en page, le 2026-12-22 : 84 niveaux, 1 343
+//! éléments et 4 510 morceaux de texte au plus. Les bornes laissent six fois la profondeur, et
+//! soixante-quinze fois le reste.
+//!
 //! Au-delà, [`as_text`] rend le message en texte, avec une phrase qui le dit.
 
 use std::borrow::Cow;
@@ -36,7 +40,10 @@ const MAX_SOURCE: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 512;
 
 /// Le nombre d'éléments.
-const MAX_ELEMENTS: usize = 200_000;
+const MAX_ELEMENTS: usize = 100_000;
+
+/// Le nombre de morceaux de texte : une entité, ou un `<` isolé, en fait un à elle seule.
+const MAX_TEXTS: usize = 500_000;
 
 /// Le nombre de comparaisons que coûtent les règles quadratiques : attributs d'une même balise,
 /// frères d'un élément qu'on déplace. Atteint par dix mille attributs sur une seule balise.
@@ -60,12 +67,16 @@ pub(crate) fn within(html: &str) -> bool {
 struct Cost {
     depth: usize,
     elements: usize,
+    texts: usize,
     work: usize,
 }
 
 impl Cost {
     const fn within(self) -> bool {
-        self.depth <= MAX_DEPTH && self.elements <= MAX_ELEMENTS && self.work <= MAX_WORK
+        self.depth <= MAX_DEPTH
+            && self.elements <= MAX_ELEMENTS
+            && self.texts <= MAX_TEXTS
+            && self.work <= MAX_WORK
     }
 }
 
@@ -202,6 +213,11 @@ impl TokenSink for Watched {
         // Une erreur se signale au milieu d'une balise : elle ne dit pas que la balise est finie.
         if !matches!(token, Token::ParseError(_)) {
             self.spoke.set(true);
+        }
+        if matches!(token, Token::CharacterTokens(_) | Token::NullCharacterToken) {
+            let mut cost = self.builder.sink.cost.get();
+            cost.texts += 1;
+            self.builder.sink.cost.set(cost);
         }
         self.builder.process_token(token, line)
     }
@@ -566,6 +582,8 @@ mod tests {
                 Box::new(numbered("<p>", |i| format!("<font size={i}>x<p>"), "")),
             ),
             ("br", Box::new(many("<br>"))),
+            ("entités", Box::new(many("&eacute;&amp;"))),
+            ("chevrons", Box::new(many("<<<"))),
         ];
         for (name, shape) in shapes {
             assert!(within(&shape(20)), "{name}, ordinaire");
