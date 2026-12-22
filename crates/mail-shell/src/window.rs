@@ -17,6 +17,10 @@ use egui::{Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 /// Combien d'images une fenêtre reste cachée, au plus.
 const HIDDEN_AT_MOST: u8 = 4;
 
+/// Combien d'images suivent aussitôt son apparition. Windows jette parfois ce qui a été dessiné dans
+/// une fenêtre cachée, et montre du blanc jusqu'au dessin suivant : il ne doit pas attendre.
+const REDRAWN: u8 = 3;
+
 /// Où en est une fenêtre.
 #[derive(Debug, Clone, Copy, Default)]
 struct Opening {
@@ -26,7 +30,8 @@ struct Opening {
     drawn: u8,
     /// Dessinée à sa taille : à montrer.
     ready: bool,
-    focused: bool,
+    /// Combien d'images depuis qu'on la montre, compté jusqu'à [`REDRAWN`].
+    redrawn: u8,
 }
 
 /// Montre une fenêtre du système, et rend ce que `draw` rend.
@@ -49,10 +54,9 @@ pub fn show<T>(
         .filter(|it| now.saturating_sub(it.frame) <= 1)
         .unwrap_or_default();
     let shown = opening.ready;
-    if shown && !opening.focused {
+    if shown && opening.redrawn == 0 {
         // Elle vient d'un clic : c'est elle qu'on veut. Le système ne donne la main qu'aux fenêtres
         // créées visibles.
-        opening.focused = true;
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
     }
     let builder = ViewportBuilder::default()
@@ -72,6 +76,9 @@ pub fn show<T>(
         opening.drawn += 1;
         opening.ready = fits || opening.drawn >= HIDDEN_AT_MOST;
         // Cachée, elle ne reçoit rien du système : c'est à nous de demander la suite.
+        ctx.request_repaint();
+    } else if opening.redrawn < REDRAWN {
+        opening.redrawn += 1;
         ctx.request_repaint();
     }
     ctx.data_mut(|data| data.insert_temp(key, opening));
@@ -164,11 +171,16 @@ mod tests {
     fn a_window_is_drawn_before_it_is_shown_and_takes_the_focus_once() {
         let desk = Desk::new();
         assert!(desk.frame(true).0, "cachée, et personne ne la montrera");
-        for _ in 0..3 {
-            desk.frame(true);
+        for _ in 0..REDRAWN {
+            assert!(desk.frame(true).0, "montrée, et pas redessinée aussitôt");
         }
-        let expected = [(false, false), (true, true), (true, false), (true, false)];
-        assert_eq!(desk.take(), expected);
+        // Puis plus rien : une fenêtre ouverte ne fait pas tourner l'application. egui garde une
+        // image d'avance après chaque demande.
+        desk.frame(true);
+        assert!(!desk.frame(true).0, "l'application tourne en boucle");
+        let seen = desk.take();
+        assert_eq!(seen[..2], [(false, false), (true, true)]);
+        assert!(seen[2..].iter().all(|it| *it == (true, false)));
     }
 
     #[test]
