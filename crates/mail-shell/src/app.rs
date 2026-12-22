@@ -195,6 +195,7 @@ pub struct Shell {
     body_shown: usize,
     opening: bool,
     open_error: Option<String>,
+    /// Toujours faux aujourd'hui : aucun geste ne demande les images, faute d'un rendu qui les charge.
     images_shown: bool,
     /// Le fil du message ouvert, quand il en a un. Vide sinon.
     thread: Vec<dto::Row>,
@@ -1599,7 +1600,9 @@ impl Shell {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .desired_width(SEARCH_WIDTH)
-                    .hint_text("Rechercher — facture, from:banque, \"phrase exacte\"   ( / )"),
+                    .hint_text(
+                        "Rechercher — facture, from:banque, \"phrase exacte\"   ( / ou Ctrl+F )",
+                    ),
             );
             if std::mem::take(&mut self.focus_search) {
                 field.request_focus();
@@ -1963,6 +1966,9 @@ impl Shell {
     /// les clients depuis trente ans : elle se relit dans n'importe quel lecteur, y compris un
     /// lecteur en texte brut.
     fn start_reply(&mut self, everyone: bool) {
+        if !self.acts_on_shown() {
+            return;
+        }
         let Some(message) = self.message.as_ref() else {
             return;
         };
@@ -2034,6 +2040,9 @@ impl Shell {
     /// n'existe pas. Le dire dans le statut vaut mieux que de laisser découvrir l'absence à la
     /// réception.
     fn start_forward(&mut self) {
+        if !self.acts_on_shown() {
+            return;
+        }
         let Some(message) = self.message.as_ref() else {
             return;
         };
@@ -3539,7 +3548,13 @@ impl Shell {
     fn reader_pane(&mut self, ui: &mut egui::Ui) {
         fill_panel(ui);
         if let Some(error) = &self.open_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.colored_label(ui.visuals().error_fg_color, format!("✖ {error}"));
+            ui.add_space(8.0);
+            if let Some(id) = self.selected
+                && ui.button("Réessayer").clicked()
+            {
+                self.open_message(id, false);
+            }
             return;
         }
         if self.message.is_none() {
@@ -3559,6 +3574,9 @@ impl Shell {
         // image pour contourner l'emprunt : jusqu'à deux mégaoctets de corps HTML recopiés
         // soixante fois par seconde. Le `take` sort la valeur de `self` le temps du dessin et la
         // remet ensuite, ce qui coûte deux déplacements de pointeur.
+        // Lu avant de sortir le message : pendant qu'un autre s'ouvre, celui qu'on voit encore
+        // ne reçoit aucun geste.
+        let frozen = !self.acts_on_shown();
         let message = self.message.take();
         let body = std::mem::take(&mut self.body);
         let mut to_open = None;
@@ -3570,11 +3588,14 @@ impl Shell {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     header(ui, message);
-                    ui.separator();
+                    ui.add_space(8.0);
                     // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
                     // barre du haut : elles portent sur **ce** message, et une action
                     // contextuelle placée loin de son objet se cherche.
                     ui.horizontal_wrapped(|ui| {
+                        if frozen {
+                            ui.disable();
+                        }
                         let can_send = self.default_sender().is_some();
                         let refus = "Aucun compte n'a de serveur d'envoi configuré.";
                         if ui
@@ -3590,10 +3611,7 @@ impl Shell {
                         // que fait le précédent.
                         let others = message.to.len() > 1;
                         if ui
-                            .add_enabled(
-                                can_send && others,
-                                keyed("↩ Répondre à tous", EVERYONE_KEY),
-                            )
+                            .add_enabled(can_send && others, keyed("↩↩ À tous", EVERYONE_KEY))
                             .on_disabled_hover_text(if others {
                                 refus
                             } else {
@@ -3624,12 +3642,16 @@ impl Shell {
                         if self.markable_folder().is_some()
                             && let Some(unread) = unread
                         {
-                            let label = if unread {
-                                "Marquer lu"
+                            let (label, hint) = if unread {
+                                ("Lu", "Marquer lu")
                             } else {
-                                "Marquer non lu"
+                                ("Non lu", "Marquer non lu")
                             };
-                            if ui.add(keyed(label, UNREAD_KEY)).clicked() {
+                            if ui
+                                .add(keyed(label, UNREAD_KEY))
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
                                 reply = Some(Answer::ToggleRead);
                             }
                         }
@@ -3640,16 +3662,17 @@ impl Shell {
                         });
                     });
                     ui.separator();
-                    self.body_actions(ui, message);
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
                     // avec qui — pas « invite.ics, 4 Kio ». Le corps d'une invitation Exchange
                     // est de toute façon un doublon en texte de ce que le fichier dit mieux.
                     if let Some(invitation) = &message.invitation {
-                        ui.separator();
                         appointment(ui, invitation);
+                        ui.separator();
                     }
-                    ui.separator();
+                    if image_banner(ui, message, self.images_shown) {
+                        ui.add_space(8.0);
+                    }
                     // **La colonne de lecture.** Bornée pour le corps seul : le volet, lui,
                     // garde la largeur qu'on lui a donnée.
                     ui.scope(|ui| {
@@ -3692,12 +3715,8 @@ impl Shell {
                 });
         }
 
-        // Remis en place, sauf si le dessin a demandé autre chose entre-temps — `body_actions`
-        // peut relancer une ouverture, et c'est alors sa valeur qui doit rester.
-        if self.message.is_none() {
-            self.message = message;
-            self.body = body;
-        }
+        self.message = message;
+        self.body = body;
         if more {
             self.body_shown = self.body_shown.saturating_add(BODY_STEP);
         }
@@ -3760,46 +3779,20 @@ impl Shell {
         to_open
     }
 
-    /// Les actions et les avertissements attachés au corps.
-    fn body_actions(&mut self, ui: &mut egui::Ui, message: &dto::Message) {
-        let Some(html) = &message.html else {
-            return;
-        };
-
-        ui.horizontal_wrapped(|ui| {
-            if html.blocked_images > 0 && !self.images_shown {
-                if ui
-                    .button(format!("Afficher les {} images", html.blocked_images))
-                    .clicked()
-                {
-                    self.open_message(message.row.id, true);
-                }
-                ui.weak("elles déclencheront des requêtes vers leurs serveurs");
-            }
-        });
-
-        if !html.trackers.is_empty() {
-            ui.add_space(4.0);
-            // L'hôte, jamais l'URL — `docs/PRIVACY.md`. Ce qui compte est « qui aurait été
-            // prévenu », pas le jeton qui l'aurait identifié.
-            let hosts: Vec<&str> = html
-                .trackers
-                .iter()
-                .map(|tracker| tracker.host.as_str())
-                .collect();
-            // En gris, plus en accent : c'est un constat rassurant, pas une sélection ni une
-            // alerte — et l'accent ne veut plus dire que ce qu'on regarde.
-            ui.weak(format!(
-                "{} traceur(s) neutralisé(s) : {}",
-                html.trackers.len(),
-                hosts.join(", ")
-            ));
-        }
+    /// Vrai quand le message affiché est celui qu'on a choisi et qu'aucune ouverture n'a échoué.
+    ///
+    /// Pendant qu'un autre s'ouvre, l'ancien reste à l'écran : « R » lui aurait répondu.
+    fn acts_on_shown(&self) -> bool {
+        self.open_error.is_none()
+            && self
+                .message
+                .as_ref()
+                .is_some_and(|it| self.selected == Some(it.row.id))
     }
 
     /// Les raccourcis clavier.
     ///
-    /// `j`/`k` et les flèches pour se déplacer, `Entrée` pour ouvrir, `/` pour chercher,
+    /// `j`/`k` et les flèches pour se déplacer, `Entrée` pour ouvrir, `/` ou Ctrl+F pour chercher,
     /// `Échap` pour revenir au dossier. Les mêmes que la liste du front web.
     fn keyboard(&mut self, ctx: &egui::Context) {
         // Rien quand une saisie a le focus : sinon taper « j » dans la recherche déplacerait
@@ -3813,7 +3806,9 @@ impl Shell {
                 input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::Enter),
-                input.key_pressed(egui::Key::Slash),
+                // « / » demande Maj sur un clavier AZERTY, d'où le second chemin.
+                input.key_pressed(egui::Key::Slash)
+                    || (input.modifiers.command && input.key_pressed(egui::Key::F)),
                 input.key_pressed(egui::Key::Escape),
                 i32::from(input.key_pressed(egui::Key::PageDown))
                     - i32::from(input.key_pressed(egui::Key::PageUp)),
@@ -3867,7 +3862,10 @@ impl Shell {
         }
         // `u` retourne le drapeau lu du message choisi, comme le bouton du survol. Seulement
         // dans la liste, pour la même raison que les flèches.
-        if toggle_read && let Some(id) = self.selected {
+        if toggle_read
+            && self.acts_on_shown()
+            && let Some(id) = self.selected
+        {
             self.toggle_read(id);
         }
 
@@ -4660,14 +4658,19 @@ fn semantic_banner(
 /// L'en-tête d'un message ouvert.
 fn header(ui: &mut egui::Ui, message: &dto::Message) {
     ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(&message.row.subject)
-                .strong()
-                .size(16.0),
-        )
-        .wrap(),
-    );
+    // Deux lignes au plus, puis élidé : egui met alors le sujet entier en infobulle.
+    let mut subject = egui::text::LayoutJob::default();
+    egui::RichText::new(&message.row.subject)
+        .strong()
+        .size(SUBJECT_TEXT)
+        .append_to(
+            &mut subject,
+            ui.style(),
+            egui::FontSelection::Default,
+            egui::Align::BOTTOM,
+        );
+    subject.wrap.max_rows = 2;
+    ui.add(egui::Label::new(subject).wrap());
     ui.add_space(4.0);
     // Le nom en clair, l'adresse en gris, la date à droite : on lit d'abord **qui**, et
     // l'adresse sert à vérifier — c'est elle qu'un hameçonnage imite mal.
@@ -4677,7 +4680,16 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
     // était étroit.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(long_date(message.row.date));
+            let date = ui.label(
+                egui::RichText::new(long_date(message.row.date))
+                    .size(SECONDARY_TEXT)
+                    .weak(),
+            );
+            // Le dossier se vérifie, il ne se lit pas à chaque message : au survol de la date.
+            if !message.folders.is_empty() {
+                let paths: Vec<&str> = message.folders.iter().map(|it| it.path.as_str()).collect();
+                date.on_hover_text(format!("dans {}", paths.join(", ")));
+            }
             ui.with_layout(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| match message
@@ -4689,8 +4701,12 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
                     Some(name) if name != message.row.from => {
                         ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
                         ui.add(
-                            egui::Label::new(egui::RichText::new(&message.row.from).weak())
-                                .truncate(),
+                            egui::Label::new(
+                                egui::RichText::new(&message.row.from)
+                                    .size(SECONDARY_TEXT)
+                                    .weak(),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&message.row.from);
                     }
@@ -4706,14 +4722,8 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
         });
     });
     if !message.to.is_empty() {
-        ui.add(
-            egui::Label::new(egui::RichText::new(format!("à {}", message.to.join(", "))).weak())
-                .wrap(),
-        );
-    }
-    if !message.folders.is_empty() {
-        let paths: Vec<&str> = message.folders.iter().map(|it| it.path.as_str()).collect();
-        ui.weak(format!("dans {}", paths.join(", ")));
+        ui.add_space(4.0);
+        recipients(ui, message);
     }
     if !message.attachments.is_empty() {
         ui.add_space(4.0);
@@ -4734,6 +4744,101 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
             }
         });
     }
+}
+
+/// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
+/// ça, un envoi groupé repoussait le corps hors de l'écran.
+fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
+    // Le dépliage vit dans la mémoire d'egui, par message : il ne décide de rien d'autre.
+    let key = egui::Id::new(("destinataires", message.row.id));
+    let hidden = message.to.len().saturating_sub(RECIPIENTS_SHOWN);
+    let open = hidden > 0 && ui.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+    let grey = |text: String| egui::RichText::new(text).size(SECONDARY_TEXT).weak();
+    let toggle = |ui: &mut egui::Ui, label: String| {
+        if ui
+            .add(egui::Button::new(egui::RichText::new(label).size(SECONDARY_TEXT)).frame(false))
+            .clicked()
+        {
+            ui.data_mut(|data| data.insert_temp(key, !open));
+        }
+    };
+    if open {
+        egui::ScrollArea::vertical()
+            .id_salt(key)
+            .max_height(RECIPIENTS_HEIGHT)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(grey(format!("à {}", message.to.join(", ")))).wrap());
+            });
+        toggle(ui, "replier ▾".to_owned());
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let (line, full) = recipients_line(&message.to);
+            ui.add(egui::Label::new(grey(line)).wrap())
+                .on_hover_text(full);
+            if hidden > 0 {
+                toggle(ui, format!("+{} ▸", plural(hidden, "autre", "autres")));
+            }
+        });
+    }
+}
+
+/// La ligne repliée, et ce que son survol montre : les mêmes adresses, entières. Une adresse
+/// démesurée est coupée à l'écran, jamais au survol.
+fn recipients_line(to: &[String]) -> (String, String) {
+    let shown = &to[..to.len().min(RECIPIENTS_SHOWN)];
+    let line: Vec<String> = shown.iter().map(|it| elide(it, ADDRESS_MAX)).collect();
+    (format!("à {}", line.join(", ")), shown.join("\n"))
+}
+
+/// Ce que le bandeau des images dit : ce qui n'a pas été chargé, et rien qui le promette.
+fn banner_sentence(images: usize, trackers: usize) -> String {
+    let mut parts = Vec::new();
+    if images > 0 {
+        parts.push(plural(
+            images,
+            "image distante non chargée",
+            "images distantes non chargées",
+        ));
+    }
+    if trackers > 0 {
+        parts.push(plural(trackers, "traceur bloqué", "traceurs bloqués"));
+    }
+    parts.join(" · ")
+}
+
+/// Le bandeau des images distantes et des traceurs. Rend faux quand il n'a rien dessiné.
+///
+/// **Pas de bouton** : le rendu en blocs ne sait charger aucune image, et celui qui existait
+/// annonçait des requêtes qui ne partaient pas.
+fn image_banner(ui: &mut egui::Ui, message: &dto::Message, images_shown: bool) -> bool {
+    let Some(html) = &message.html else {
+        return false;
+    };
+    let images = if images_shown { 0 } else { html.blocked_images };
+    let sentence = banner_sentence(images, html.trackers.len());
+    if sentence.is_empty() {
+        return false;
+    }
+    egui::Frame::new()
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let text = egui::RichText::new(sentence).size(SECONDARY_TEXT).weak();
+            if html.trackers.is_empty() {
+                ui.label(text);
+                return;
+            }
+            // L'hôte, jamais l'URL — `docs/PRIVACY.md`. Ce qui compte est « qui aurait été
+            // prévenu », pas le jeton qui l'aurait identifié.
+            let hosts: Vec<&str> = html.trackers.iter().map(|it| it.host.as_str()).collect();
+            egui::CollapsingHeader::new(text)
+                .id_salt(("traceurs", message.row.id))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(hosts.join(", ")).wrap());
+                });
+        });
+    true
 }
 
 /// Le bouton qui ouvre la source, avec la même étiquette partout.
@@ -5689,6 +5794,114 @@ mod tests {
     }
 
     #[test]
+    fn a_crowd_of_recipients_stays_on_a_short_line() {
+        let to: Vec<String> = (0..15).map(|it| format!("a{it}@exemple.fr")).collect();
+        let (line, full) = recipients_line(&to);
+        assert_eq!(line, "à a0@exemple.fr, a1@exemple.fr, a2@exemple.fr");
+        assert_eq!(full.lines().count(), 3);
+        let long = vec!["x".repeat(5_000)];
+        let (line, full) = recipients_line(&long);
+        assert!(line.chars().count() <= ADDRESS_MAX + 2);
+        assert_eq!(full, long[0]);
+        let mut message = opened("a@exemple.fr", Some("Quelqu'un"), &[], "corps");
+        message.row.subject = "Un sujet qui n'en finit pas ".repeat(40);
+        message.to = to;
+        egui::__run_test_ui(|ui| {
+            header(ui, &message);
+            let key = egui::Id::new(("destinataires", message.row.id));
+            ui.data_mut(|data| data.insert_temp(key, true));
+            header(ui, &message);
+        });
+    }
+
+    #[test]
+    fn the_banner_promises_nothing_it_cannot_do() {
+        assert_eq!(banner_sentence(0, 0), "");
+        assert_eq!(banner_sentence(1, 0), "1 image distante non chargée");
+        assert_eq!(
+            banner_sentence(3, 2),
+            "3 images distantes non chargées · 2 traceurs bloqués"
+        );
+        assert!(!banner_sentence(3, 2).contains("Afficher"));
+    }
+
+    /// Une coquille sans fil ni fenêtre, un compte qui peut envoyer, et le message 1 à l'écran.
+    fn reading() -> Shell {
+        let mut shell = Shell::new(Setup {
+            worker: Worker::idle(),
+            started: Instant::now(),
+            bench: Bench::None,
+            cache_host: None,
+            seed: None,
+            local: None,
+            journal: None,
+        });
+        shell.accounts = vec![dto::Account {
+            id: 1,
+            name: "compte-a".to_owned(),
+            address: Some("moi@exemple.fr".to_owned()),
+            can_send: true,
+            enabled: true,
+        }];
+        shell.message = Some(Box::new(opened(
+            "a@exemple.fr",
+            None,
+            &["moi@exemple.fr", "b@exemple.fr"],
+            "corps",
+        )));
+        shell.selected = Some(1);
+        shell
+    }
+
+    /// Frappe une touche et laisse le clavier de la coquille la lire.
+    fn press(shell: &mut Shell, key: egui::Key) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        ctx.run_ui(input, |ui| shell.keyboard(ui.ctx()))
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn reply_never_aims_at_the_message_left_on_screen() {
+        for key in [REPLY_KEY, EVERYONE_KEY, FORWARD_KEY] {
+            // Le témoin : la même frappe écrit bien quand le message affiché est le choisi.
+            let mut shell = reading();
+            press(&mut shell, key);
+            assert!(shell.compose.is_some(), "{key:?} ne fait rien du tout");
+
+            // Un autre s'ouvre : l'ancien est encore là.
+            let mut shell = reading();
+            shell.selected = Some(2);
+            shell.opening = true;
+            press(&mut shell, key);
+            assert!(shell.compose.is_none(), "{key:?} pendant l'ouverture");
+
+            // L'ouverture a échoué : l'ancien n'est même plus dessiné.
+            let mut shell = reading();
+            shell.selected = Some(2);
+            shell.open_error = Some("le service n'a pas répondu".to_owned());
+            press(&mut shell, key);
+            assert!(shell.compose.is_none(), "{key:?} après un échec");
+        }
+        // Les boutons passent par les mêmes fonctions.
+        let mut shell = reading();
+        shell.selected = Some(2);
+        shell.start_reply(false);
+        shell.start_forward();
+        assert!(shell.compose.is_none());
+    }
+
+    #[test]
     fn a_quote_carries_an_attribution_line_and_prefixes_every_line() {
         // Sans citation, le destinataire d'une réponse ne sait pas à quoi elle répond — surtout
         // si elle arrive trois jours plus tard.
@@ -6033,6 +6246,11 @@ const DATE_COLUMN: f32 = 56.0;
 const READ_MEASURE: f32 = 640.0;
 const BODY_TEXT: f32 = 14.0;
 const READER_MARGIN: i8 = 12;
+const SUBJECT_TEXT: f32 = 17.0;
+const SECONDARY_TEXT: f32 = 12.0;
+const RECIPIENTS_SHOWN: usize = 3;
+const RECIPIENTS_HEIGHT: f32 = 120.0;
+const ADDRESS_MAX: usize = 120;
 const SENDER_MIN: f32 = 100.0;
 const SENDER_MAX: f32 = 200.0;
 const SENDER_SHARE: f32 = 0.28;
