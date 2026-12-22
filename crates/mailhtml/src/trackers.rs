@@ -313,7 +313,9 @@ fn split_srcset(value: &str, attribute: &str) -> Vec<String> {
 /// Les URL référencées par du CSS : `url(...)` et `@import "..."`.
 fn css_urls(css: &str) -> Vec<String> {
     let mut found = Vec::new();
-    let lower = css.to_lowercase();
+    // En ASCII, et pas `to_lowercase` : « İ » s'allonge d'un octet en minuscules, et les positions
+    // trouvées dans la copie ne vaudraient plus dans l'original.
+    let lower = css.to_ascii_lowercase();
 
     let mut cursor = 0usize;
     while let Some(offset) = lower[cursor..].find("url(") {
@@ -333,24 +335,19 @@ fn css_urls(css: &str) -> Vec<String> {
     let mut cursor = 0usize;
     while let Some(offset) = lower[cursor..].find("@import") {
         let start = cursor + offset + 7;
-        // La règle s'arrête au `;` ou à l'accolade : sans cette borne, on irait chercher un
-        // guillemet dans la règle suivante et on compterait une URL qui n'est pas là.
-        let rule_end = css[start..]
-            .find([';', '{'])
-            .map_or(css.len(), |end| start + end);
-        let rest = css[start..rule_end].trim_start();
+        cursor = start;
 
         // `@import url(...)` a déjà été compté par le passage sur `url(` ; le recompter ici
-        // doublerait le chiffre. Seule la forme `@import "…"` reste à traiter.
-        if !rest.to_lowercase().starts_with("url(")
-            && let Some(quote_start) = rest.find(['"', '\''])
-        {
-            let quote = rest.as_bytes()[quote_start] as char;
-            if let Some(quote_end) = rest[quote_start + 1..].find(quote) {
-                found.push(rest[quote_start + 1..quote_start + 1 + quote_end].to_owned());
-            }
+        // doublerait le chiffre. Seule la forme `@import "…"` reste à traiter, et son guillemet
+        // suit immédiatement : aller le chercher plus loin compterait celui de la règle suivante,
+        // et relirait toute la feuille à chaque `@import`.
+        let rest = css[start..].trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        if let Some(end) = rest[1..].find(quote) {
+            found.push(rest[1..=end].to_owned());
         }
-        cursor = start;
     }
 
     found
@@ -403,6 +400,10 @@ impl<'a> Element<'a> {
 /// Lecteur délibérément simple : voir le module pour pourquoi c'est acceptable ici et
 /// nulle part ailleurs. Il saute les commentaires, tolère les guillemets manquants, et ne
 /// remonte jamais en arrière — donc il termine toujours, quelle que soit l'entrée.
+///
+/// **Il avance par octet, donc il ne s'arrête que sur de l'ASCII.** `octet as char` lit du
+/// Latin-1 : le second octet de « à » y est une espace insécable, et la coupe tombait au milieu
+/// du caractère. `<img alt=voilà>` suffisait à faire paniquer l'ouverture du message.
 fn elements(html: &str) -> Vec<Element<'_>> {
     let bytes = html.as_bytes();
     let mut found = Vec::new();
@@ -447,7 +448,7 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
     let bytes = html.as_bytes();
 
     loop {
-        while index < bytes.len() && (bytes[index] as char).is_whitespace() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index >= bytes.len() {
@@ -464,7 +465,7 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
         let name_start = index;
         while index < bytes.len()
             && !matches!(bytes[index], b'=' | b'>' | b'/')
-            && !(bytes[index] as char).is_whitespace()
+            && !bytes[index].is_ascii_whitespace()
         {
             index += 1;
         }
@@ -475,7 +476,7 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
         }
         let name = html[name_start..index].to_lowercase();
 
-        while index < bytes.len() && (bytes[index] as char).is_whitespace() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index >= bytes.len() || bytes[index] != b'=' {
@@ -484,7 +485,7 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
             continue;
         }
         index += 1;
-        while index < bytes.len() && (bytes[index] as char).is_whitespace() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index >= bytes.len() {
@@ -507,7 +508,7 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
                 value_start = index;
                 while index < bytes.len()
                     && bytes[index] != b'>'
-                    && !(bytes[index] as char).is_whitespace()
+                    && !bytes[index].is_ascii_whitespace()
                 {
                     index += 1;
                 }
@@ -522,7 +523,8 @@ fn parse_attributes<'a>(html: &'a str, mut index: usize, element: &mut Element<'
 
 /// Le contenu de chaque bloc `<style>`.
 fn style_blocks(html: &str) -> Vec<&str> {
-    let lower = html.to_lowercase();
+    // En ASCII : les positions doivent valoir dans l'original, voir `css_urls`.
+    let lower = html.to_ascii_lowercase();
     let mut blocks = Vec::new();
     let mut cursor = 0usize;
 
@@ -548,6 +550,38 @@ fn style_blocks(html: &str) -> Vec<&str> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Deux paniques trouvées par mutation le 2026-12-22. La première en une ligne de HTML :
+    /// l'octet `A0` de « à », et `85` de « Å », sont des espaces en Latin-1.
+    #[test]
+    fn an_accent_in_a_bare_attribute_does_not_panic_and_hides_nothing() {
+        for html in [
+            "<img alt=voilà src=http://pisteur.fr/a.png>",
+            "<img à src=http://pisteur.fr/a.png>",
+            "<img alt=Å\u{a0}à… src=http://pisteur.fr/a.png>",
+        ] {
+            assert_eq!(scan(html).remote_resources, 1, "{html}");
+        }
+        assert_eq!(scan("<img src=à").remote_resources, 0);
+    }
+
+    /// « İ » prend un octet de plus en minuscules : les positions d'une copie abaissée ne valent
+    /// pas dans l'original.
+    #[test]
+    fn a_letter_that_grows_in_lowercase_does_not_shift_the_cuts() {
+        let html = "<style>/* İİİ */p{background:url(http://pisteur.fr/é.png)}</style>é<style>é";
+        assert_eq!(scan(html).remote_resources, 1);
+        assert_eq!(css_urls("İİ url(é) @import 'à'"), ["é", "à"]);
+    }
+
+    /// Chaque `@import` relisait la feuille jusqu'au bout.
+    #[test]
+    fn a_sheet_made_of_imports_is_read_once() {
+        let html = format!("<style>{}</style>", "@import ".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert_eq!(scan(&html).remote_resources, 0);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
 
     fn hosts(report: &Report, kind: Kind) -> Vec<String> {
         report
