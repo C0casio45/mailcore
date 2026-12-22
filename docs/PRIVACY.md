@@ -101,6 +101,12 @@ et il n'y a rien à contourner par un encodage. `position`, `top`, `left`, `z-in
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
 ce qui est affiché.
 
+Une exception de lecture, pas de permission, depuis le 2026-12-22 : un `background` dont la valeur
+**entière** est une couleur (`#rrggbb`, `rgb()`, un nom d'une liste close) est réécrit en
+`background-color` avant ce filtre (`mailhtml::background`). La couleur est recomposée depuis ce qui a
+été compris, jamais recopiée, et un attribut au découpage discutable — échappement, commentaire,
+chaîne mal fermée — n'est pas touché. `background` reste hors de la liste blanche, qui passe après.
+
 **Les blocs `<style>` partent entièrement**, contenu compris. `ammonia` n'assainit pas une
 feuille de style : autoriser la balise laisserait passer `@import url(…)` intact, et écrire
 un demi-analyseur CSS produirait exactement la barrière approximative contre laquelle ce
