@@ -708,6 +708,7 @@ mod tests {
             last_error: None,
             witness: None,
             copied: None,
+            filter: None,
         }];
 
         let (done, pending) = tally(&staged, &left);

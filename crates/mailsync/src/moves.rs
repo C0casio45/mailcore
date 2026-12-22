@@ -46,6 +46,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
+use mailcore::store::filters::emptied_by_the_provider;
 use mailcore::store::moves::{CopiedAs, Move, MoveState, MoveTarget, Witness};
 use mailcore::{AccountId, BlobHash, FolderId, Store};
 
@@ -451,6 +452,14 @@ fn refusal_without_command(
     folders: &[Discovered],
 ) -> Option<&'static str> {
     if let Some(reason) = no_path(can) {
+        return Some(reason);
+    }
+    // Le rôle de la cible a pu changer depuis la mise en file, et la découverte de ce passage
+    // vient de le relire : un filtre ne range pas dans ce que le fournisseur vide.
+    if let (Some(_), MoveTarget::Folder(id)) = (row.filter, &row.target)
+        && let Some(target) = folders.iter().find(|it| it.folder == *id)
+        && let Some(reason) = emptied_by_the_provider(target.kind)
+    {
         return Some(reason);
     }
     if can.gmail {
@@ -1601,6 +1610,7 @@ mod purge_guard {
             last_error: None,
             witness: None,
             copied: None,
+            filter: None,
         };
         let can = Can {
             move_ext: false,
