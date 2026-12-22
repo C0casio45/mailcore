@@ -3851,7 +3851,9 @@ impl Shell {
                     // garde la largeur qu'on lui a donnée.
                     self.body_notes(ui, message);
                     if self.page.is_shown() {
-                        followed = self.page.show(ui);
+                        followed = self
+                            .page
+                            .show(ui, |links| reading::spoken_links(links, &body));
                     } else {
                         ui.scope(|ui| {
                             ui.set_max_width(ui.available_width().min(READ_MEASURE));

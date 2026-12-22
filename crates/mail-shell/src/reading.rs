@@ -335,6 +335,43 @@ fn texts_of(url: &str, body: &[Block]) -> Vec<String> {
     texts
 }
 
+/// Le nom de chaque lien de la mise en page, pour qui ne la voit pas.
+///
+/// Les textes viennent des blocs, dans l'ordre du message : le énième lien vers une adresse porte
+/// le énième de ses textes. **En un seul passage** — chercher les textes lien par lien relirait le
+/// message quatre mille fois.
+pub(super) fn spoken_links(links: &[mailview::Link], body: &[Block]) -> Vec<String> {
+    use std::collections::{HashMap, VecDeque};
+    let mut texts: HashMap<String, VecDeque<String>> = HashMap::new();
+    for block in body {
+        let mut open: Option<(&std::sync::Arc<str>, String)> = None;
+        // Un fragment sans lien après le dernier : il ferme celui qui court.
+        for run in block.runs.iter().map(Some).chain([None]) {
+            let link = run.and_then(|it| it.style.link.as_ref());
+            if let (Some((address, text)), Some(link), Some(run)) = (&mut open, link, run)
+                && std::sync::Arc::ptr_eq(address, link)
+            {
+                text.push_str(&run.text);
+                continue;
+            }
+            if let Some((address, text)) = open.take()
+                && address.len() <= crate::links::MAX_ADDRESS
+                && let Ok(url) = url::Url::parse(address.trim())
+            {
+                texts.entry(url.into()).or_default().push_back(text);
+            }
+            open = link.zip(run).map(|(link, run)| (link, run.text.clone()));
+        }
+    }
+    links
+        .iter()
+        .map(|link| {
+            let text = texts.get_mut(&link.url).and_then(VecDeque::pop_front);
+            crate::links::spoken(text.as_deref(), &link.url)
+        })
+        .collect()
+}
+
 /// Le lien d'un bloc de texte sous la souris, et s'il est cliqué.
 ///
 /// `response` est celle du `Label` déjà dessiné, `width` la largeur qu'il avait : la même mise en
@@ -600,6 +637,36 @@ mod tests {
         assert_eq!(reads(&endless, true), 0);
         // Le contrôle : le survol est bien simulé, et le compteur compte.
         assert!(reads("https://exemple.fr/", true) > 0);
+    }
+
+    #[test]
+    fn every_link_of_the_page_has_a_name() {
+        let body = mailhtml::blocks::blocks(
+            "<p><a href=\"https://a.example\">Voir <b>ici</b></a> et \
+             <a href=\"https://b.example/x\">banque.example</a></p>\
+             <p><a href=\"https://a.example/\">Encore</a></p>",
+        );
+        let links: Vec<mailview::Link> = [
+            "https://a.example/",
+            "https://b.example/x",
+            "https://a.example/",
+            "https://image.example/",
+        ]
+        .into_iter()
+        .map(|url| mailview::Link {
+            url: url.to_owned(),
+            rects: Vec::new(),
+        })
+        .collect();
+        assert_eq!(
+            spoken_links(&links, &body),
+            [
+                "Voir ici, lien vers a.example",
+                "banque.example, lien vers b.example",
+                "Encore, lien vers a.example",
+                "Lien vers image.example",
+            ]
+        );
     }
 
     #[test]

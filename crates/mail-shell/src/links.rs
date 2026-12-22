@@ -377,6 +377,21 @@ fn shortened(url: &str) -> String {
     }
 }
 
+/// Ce qu'un lecteur d'écran dit d'un lien : son texte, puis où il va. Le texte vient de
+/// l'expéditeur ; l'hôte, non.
+pub fn spoken(text: Option<&str>, url: &str) -> String {
+    let place = match Target::judge(url, &[]) {
+        Ok(target) => shortened(&target.place),
+        Err(refusal) => refusal.text().to_owned(),
+    };
+    let text = text.unwrap_or_default();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match shortened(&words.join(" ")) {
+        text if text.is_empty() => format!("Lien vers {place}"),
+        text => format!("{text}, lien vers {place}"),
+    }
+}
+
 /// Ce que la fenêtre de confirmation a décidé.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {

@@ -105,6 +105,8 @@ impl Pace {
 struct Sheet {
     laid: Laid,
     textures: Vec<Option<egui::TextureHandle>>,
+    /// Le nom de chaque lien, trouvé au premier dessin.
+    names: Option<Vec<String>>,
 }
 
 /// La mise en page du message ouvert.
@@ -158,7 +160,11 @@ impl Page {
         match laid {
             Ok(laid) => {
                 let textures = laid.tiles.iter().map(|_| None).collect();
-                self.sheet = Some(Sheet { laid, textures });
+                self.sheet = Some(Sheet {
+                    laid,
+                    textures,
+                    names: None,
+                });
                 self.failure = None;
             }
             // Une feuille déjà affichée reste : elle est juste à une autre largeur.
@@ -228,9 +234,18 @@ impl Page {
         }
     }
 
-    /// Dessine la feuille. Rend le lien cliqué.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+    /// Dessine la feuille. Rend le lien cliqué, ou choisi au clavier.
+    ///
+    /// `names` nomme ses liens ; appelé une fois par feuille.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        names: impl FnOnce(&[Link]) -> Vec<String>,
+    ) -> Option<String> {
         let sheet = self.sheet.as_mut()?;
+        if sheet.names.is_none() {
+            sheet.names = Some(names(&sheet.laid.links));
+        }
         let available = ui.available_width();
         let size = sheet.size();
         if size.x <= available + 1.0 {
@@ -308,6 +323,9 @@ impl Sheet {
             egui::StrokeKind::Outside,
         );
 
+        if let Some(url) = self.keyboard_links(ui, response.id, origin) {
+            return Some(Clicked { url });
+        }
         let pointer = response.hover_pos()?;
         let at = (pointer - origin) * self.laid.density;
         let link = link_at(&self.laid.links, at.x, at.y)?;
@@ -317,6 +335,79 @@ impl Sheet {
         clicked.then(|| Clicked {
             url: link.url.clone(),
         })
+    }
+}
+
+impl Sheet {
+    /// Les liens, pour Tab et pour un lecteur d'écran. Rend celui qu'on a choisi.
+    ///
+    /// Ils ne prennent **que le focus**, jamais la souris : le rectangle qui entoure un lien de deux
+    /// lignes couvre aussi ses voisins, et c'est [`link_at`] qui sait lequel est sous le pointeur.
+    #[allow(clippy::cast_precision_loss)]
+    fn keyboard_links(&self, ui: &egui::Ui, sheet: egui::Id, origin: egui::Pos2) -> Option<String> {
+        let mut chosen = None;
+        let names = self.names.as_deref().unwrap_or_default();
+        for (rank, link) in self.laid.links.iter().enumerate() {
+            let lines = link.rects.iter().map(|it| {
+                egui::Rect::from_min_size(
+                    origin + egui::vec2(it.x as f32, it.y as f32) / self.laid.density,
+                    egui::vec2(it.width as f32, it.height as f32) / self.laid.density,
+                )
+            });
+            let Some(around) = lines.clone().reduce(egui::Rect::union) else {
+                continue;
+            };
+            let response = ui.interact(
+                around,
+                sheet.with(("lien", rank)),
+                egui::Sense::focusable_noninteractive(),
+            );
+            response.widget_info(|| {
+                let name = names.get(rank).map_or("Lien", String::as_str);
+                egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), name)
+            });
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.add_action(egui::accesskit::Action::Click);
+            });
+            if !ui.is_enabled() {
+                continue;
+            }
+            if response.gained_focus() {
+                response.scroll_to_me(None);
+            }
+            // Lu avant `input` : les deux prennent le même verrou.
+            let focused = response.has_focus();
+            if focused {
+                for line in lines {
+                    ui.painter().rect_stroke(
+                        line.expand(2.0),
+                        0,
+                        egui::Stroke::new(2.0, theme::accent(ui.ctx())),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+            let asked = ui.input(|input| {
+                let fresh = |event: &egui::Event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                };
+                (focused && input.events.iter().any(fresh))
+                    || input
+                        .has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+            });
+            if asked {
+                chosen = Some(link.url.clone());
+            }
+        }
+        chosen
     }
 }
 
@@ -392,6 +483,112 @@ mod tests {
             links: Vec::new(),
             truncated: false,
         }
+    }
+
+    /// Une feuille à deux liens, dont un sur deux lignes.
+    fn a_page_with_links() -> Page {
+        let line = |x, y| mailview::Rect {
+            x,
+            y,
+            width: 30,
+            height: 10,
+        };
+        let mut laid = a_page(100);
+        laid.links = vec![
+            Link {
+                url: "https://a.example/".to_owned(),
+                rects: vec![line(10, 10), line(10, 30)],
+            },
+            Link {
+                url: "https://b.example/".to_owned(),
+                rects: vec![line(60, 10)],
+            },
+        ];
+        let mut page = Page::default();
+        page.arrived(page.ticket, Ok(laid));
+        page
+    }
+
+    #[test]
+    fn a_link_is_reached_and_chosen_without_the_mouse() {
+        use crate::settle::tests::{Screen, key};
+        let mut page = a_page_with_links();
+        let screen = Screen::new();
+        screen.ctx.enable_accesskit();
+        let mut step = |events| {
+            let mut followed = None;
+            let mut rings = 0;
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let output = screen.ctx.run_ui(input, |ui| {
+                followed = page.show(ui, |links| {
+                    links.iter().map(|it| format!("vers {}", it.url)).collect()
+                });
+            });
+            let accent = theme::accent(&screen.ctx);
+            for shape in &output.shapes {
+                if let egui::Shape::Rect(it) = &shape.shape
+                    && it.stroke.color == accent
+                {
+                    rings += 1;
+                }
+            }
+            let nodes: Vec<(egui::accesskit::NodeId, String)> = output
+                .platform_output
+                .accesskit_update
+                .iter()
+                .flat_map(|it| &it.nodes)
+                .filter(|it| it.1.role() == egui::accesskit::Role::Link)
+                .filter_map(|it| Some((it.0, it.1.label()?.to_owned())))
+                .collect();
+            output.drop_without_applying_deltas();
+            (followed, rings, nodes)
+        };
+        let tab = || vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)];
+        let enter = |down| vec![key(egui::Key::Enter, down)];
+
+        let (_, rings, nodes) = step(Vec::new());
+        assert_eq!(rings, 0);
+        let names: Vec<&str> = nodes.iter().map(|it| it.1.as_str()).collect();
+        assert_eq!(
+            names,
+            ["vers https://a.example/", "vers https://b.example/"]
+        );
+        // Sans focus, Entrée n'ouvre rien.
+        assert_eq!(step(enter(true)).0, None);
+        step(enter(false));
+
+        // La feuille prend le focus d'abord : elle est cliquable.
+        let mut found = Vec::new();
+        for _ in 0..4 {
+            step(tab());
+            let rings = step(Vec::new()).1;
+            let url = step(enter(true)).0;
+            // Tenue, la touche répète ; elle ne redemande pas.
+            assert_eq!(step(enter(true)).0, None);
+            step(enter(false));
+            found.extend(url.map(|it| (it, rings)));
+        }
+        // L'anneau suit chaque ligne du lien.
+        assert_eq!(
+            found[..2],
+            [
+                ("https://a.example/".to_owned(), 2),
+                ("https://b.example/".to_owned(), 1)
+            ]
+        );
+
+        // Et un lecteur d'écran choisit par le nœud.
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: nodes[1].0,
+            data: None,
+        };
+        let followed = step(vec![egui::Event::AccessKitActionRequest(request)]).0;
+        assert_eq!(followed.as_deref(), Some("https://b.example/"));
     }
 
     #[test]
@@ -516,7 +713,7 @@ mod tests {
         egui::__run_test_ui(|ui| {
             let mut page = Page::default();
             page.arrived(0, Ok(a_page(100_000)));
-            assert_eq!(page.show(ui), None);
+            assert_eq!(page.show(ui, |_| Vec::new()), None);
             let held = page
                 .sheet
                 .as_ref()
