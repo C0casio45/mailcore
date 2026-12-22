@@ -55,6 +55,7 @@ fn main() {
         ("enfant_congedie", an_idle_child_is_dismissed_and_replaced),
         ("programme_absent", a_missing_program_is_a_failure),
         ("menteurs", lying_children_are_failures),
+        ("reponse_d_avance", an_answer_in_advance_is_never_shown),
         ("sans_descendance", a_child_launches_nothing),
         ("trop_long", a_child_that_never_answers_is_killed),
         ("jeton", the_environment_is_not_inherited),
@@ -487,6 +488,22 @@ fn lie_as(lie: &str) {
                 r#"{{"Refused":{{"seq":{seq},"failure":"{failure}"}}}}"#
             ))
         }
+        // Une réponse juste et blanche, puis, aussitôt ou plus tard, celle du message d'après, noire.
+        "prevoyant" | "differe" => {
+            let mut answer = rendered(seq, 400, 1, "");
+            answer.extend([255; 1600]);
+            let mut next = rendered(seq.wrapping_add(1), 400, 1, "");
+            next.extend([0; 1600]);
+            if lie == "differe" {
+                let mut out = std::io::stdout();
+                out.write_all(&answer).unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                answer.clear();
+            }
+            answer.extend(next);
+            answer
+        }
         _ => return,
     };
     let mut out = std::io::stdout();
@@ -514,6 +531,23 @@ fn lying_children_are_failures() {
         let failure = viewer.render_html(&request("<p>x")).unwrap_err();
         assert_eq!(failure, expected, "{lie}");
     }
+}
+
+/// Un enfant abîmé par un message ne choisit pas ce que montre le suivant.
+fn an_answer_in_advance_is_never_shown() {
+    let white = |page: &Rendered| count(page, [255; 3]) == 400;
+    // Les octets en trop sont là : l'enfant est remplacé, et le suivant répond pour lui-même.
+    let viewer = Viewer::new(liar("prevoyant"));
+    assert!(white(&viewer.render_html(&request("<p>un")).unwrap()));
+    assert!(white(&viewer.render_html(&request("<p>deux")).unwrap()));
+    // Ils arrivent plus tard : le numéro, qu'il n'a pas pu deviner, les fait refuser.
+    let viewer = Viewer::new(liar("differe"));
+    assert!(white(&viewer.render_html(&request("<p>un")).unwrap()));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        viewer.render_html(&request("<p>deux")).unwrap_err(),
+        Failure::Protocol
+    );
 }
 
 /// L'enfant ne lance aucun processus.
