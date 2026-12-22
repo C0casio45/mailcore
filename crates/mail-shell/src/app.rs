@@ -3317,7 +3317,15 @@ impl Shell {
                         // Sélectionné seulement quand c'est lui qu'on regarde : la file ouverte, le
                         // dossier d'où l'on vient n'est plus la vue.
                         let current = in_messages && self.results.is_none() && self.current == Some(folder.id);
-                        if ui.selectable_label(current, label).clicked() {
+                        if ui
+                            .selectable_label(current, label)
+                            .on_hover_text(plural(
+                                usize::try_from(folder.total).unwrap_or(usize::MAX),
+                                "message",
+                                "messages",
+                            ))
+                            .clicked()
+                        {
                             to_open = Some(folder.id);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3326,8 +3334,6 @@ impl Shell {
                                     theme::accent(ui.ctx()),
                                     egui::RichText::new(folder.unread.to_string()).strong(),
                                 );
-                            } else {
-                                ui.weak(folder.total.to_string());
                             }
                         });
                     });
@@ -4449,7 +4455,10 @@ fn row_widget(
             ui,
             rect,
             right,
-            egui::RichText::new("≈ sens").small().weak(),
+            {
+                let mark = egui::RichText::new("≈ sens").small();
+                if selected { mark } else { mark.weak() }
+            },
             Some("Trouvé par le sens, pas par les mots cherchés."),
         );
     }
@@ -4468,14 +4477,16 @@ fn row_widget(
         rect,
         left,
         DATE_COLUMN,
-        styled(list_date(row.date), true),
+        // Rien de faible sur la ligne choisie : son fond mange le contraste.
+        styled(list_date(row.date), !selected),
     );
     let who = row
         .from_name
         .as_deref()
         .filter(|it| !it.trim().is_empty())
         .unwrap_or(&row.from);
-    left = cell(ui, rect, left, SENDER_COLUMN, styled(who.to_owned(), false));
+    let sender = sender_column(rect.width());
+    left = cell(ui, rect, left, sender, styled(who.to_owned(), false));
     cell(
         ui,
         rect,
@@ -4497,6 +4508,12 @@ fn row_widget(
             background,
             egui::Shape::rect_filled(rect, egui::CornerRadius::ZERO, fill),
         );
+    }
+    // Le fond de sélection se distingue peu du panneau : la barre d'accent le dit.
+    if selected {
+        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::ZERO, theme::accent(ui.ctx()));
     }
     if let Some(action) = action
         && read_toggle(ui, id.with("lu"), action, row.unread).clicked()
@@ -4526,7 +4543,7 @@ fn read_toggle(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, unread: bool) -> e
     let visuals = ui.style().interact(&response);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(2),
+        egui::CornerRadius::ZERO,
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
     );
@@ -5207,17 +5224,11 @@ fn fill_panel(ui: &mut egui::Ui) {
 /// écran — « Écrire », « Envoyer » —, sinon il ne désigne plus rien.
 fn primary(ui: &egui::Ui, text: &str, key: &str) -> egui::Button<'static> {
     let accent = theme::accent(ui.ctx());
-    // Le texte sur l'accent : blanc sur le bleu du thème clair, sombre sur le bleu clair du
-    // thème sombre, pour garder le contraste dans les deux.
-    let on_accent = if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(0x10, 0x15, 0x1C)
-    } else {
-        egui::Color32::WHITE
-    };
+    let on_accent = theme::on_accent(ui.visuals().dark_mode);
     // `right_text` et pas `shortcut_text` : ce dernier passe le texte en faible, c'est-à-dire
     // en gris — illisible sur l'accent. La touche prend la couleur du libellé, adoucie.
     egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent))
-        .right_text(key_hint(key).color(on_accent.gamma_multiply(0.7)))
+        .right_text(key_hint(key).color(on_accent.gamma_multiply(theme::KEY_OPACITY)))
         .fill(accent)
 }
 
@@ -5286,6 +5297,12 @@ fn fatal(ui: &mut egui::Ui, message: &str) {
             ui.weak("Rien n'a été lu ni écrit.");
         });
     });
+}
+
+/// La colonne de l'expéditeur suit la largeur de la liste : fixe, elle ne laissait presque rien
+/// au sujet dans la fenêtre la plus étroite.
+fn sender_column(width: f32) -> f32 {
+    (width * SENDER_SHARE).clamp(SENDER_MIN, SENDER_MAX)
 }
 
 /// Coupe une chaîne à `max` caractères, sur une frontière de caractère.
@@ -5878,7 +5895,10 @@ const ROW_PAD: f32 = 8.0;
 const COLUMN_GAP: f32 = 8.0;
 const UNREAD_DOT: f32 = 6.0;
 const DATE_COLUMN: f32 = 56.0;
-const SENDER_COLUMN: f32 = 180.0;
+const SENDER_MIN: f32 = 100.0;
+const SENDER_MAX: f32 = 200.0;
+const SENDER_SHARE: f32 = 0.28;
+const SELECTION_BAR: f32 = 2.0;
 const MARK_GAP: f32 = 6.0;
 
 /// Les gestes à une touche. Une seule définition, lue par le clavier et écrite sur les boutons.
