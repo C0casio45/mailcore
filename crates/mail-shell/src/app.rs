@@ -441,12 +441,8 @@ pub struct Shell {
     outbox: Vec<dto::Outgoing>,
     /// Le brouillon en cours, quand la fenêtre de rédaction est ouverte.
     ///
-    /// ## Pourquoi un `Option` et pas un `bool` plus un brouillon permanent
-    ///
-    /// Fermer la fenêtre jette le brouillon, et c'est assumé pour l'instant : les brouillons
-    /// persistés sont une fonction en soi — un dossier `Drafts` côté serveur, une
-    /// synchronisation, une reprise. Un `Option` dit la vérité sur ce que le programme fait ;
-    /// un brouillon gardé en mémoire ferait croire à une persistance qui n'existe pas.
+    /// Fermer sa fenêtre, ou l'application, le range dans les brouillons du service. Il n'est
+    /// écrit nulle part avant.
     compose: Option<Compose>,
     /// Un envoi est en vol. Le bouton est désactivé pendant ce temps.
     ///
@@ -1328,6 +1324,8 @@ impl Shell {
                 Reply::Outbox(outbox) => self.outbox = outbox,
                 Reply::Drafts(drafts) => self.drafts = drafts,
                 Reply::Saved { window, id } => {
+                    self.flight.saved(window);
+                    self.closing.stored(window);
                     if self.flight.was_sent(window) {
                         // Rangé pendant que l'envoi voyageait, et l'envoi est passé : le laisser
                         // ferait réapparaître dans les brouillons un message qui est parti.
@@ -1349,8 +1347,18 @@ impl Shell {
                     message,
                     transport,
                 } => {
+                    self.flight.saved(draft.window);
+                    self.closing.not_stored(&draft, &message);
                     if transport {
                         self.offline = Some(message.clone());
+                    }
+                    if crate::drafting::addressed(&mut self.compose, draft.window).is_some() {
+                        // Il est encore à l'écran : c'est lui, le message, pas cette copie.
+                        self.say(
+                            theme::Tone::Failed,
+                            format!("Brouillon non enregistré — {message}"),
+                        );
+                    } else if transport {
                         self.unsaved.push(*draft);
                         self.say(
                             theme::Tone::Failed,
@@ -1408,22 +1416,17 @@ impl Shell {
                     // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
                     // maintien change, et un client distant peut parler à un démon d'une autre
                     // version que la sienne.
-                    let said = if queued.hold > 0 {
-                        format!(
-                            "Message en file d'envoi ({} destinataire(s), {}). Il partira \
-                             dans {} s, même si vous fermez la fenêtre.",
-                            queued.recipients.len(),
-                            human::bytes(queued.size),
-                            queued.hold
-                        )
+                    let when = if queued.hold > 0 {
+                        format!(" dans {} s", queued.hold)
                     } else {
-                        format!(
-                            "Message en file d'envoi ({} destinataire(s), {}). Il partira \
-                             même si vous fermez la fenêtre.",
-                            queued.recipients.len(),
-                            human::bytes(queued.size)
-                        )
+                        String::new()
                     };
+                    let said = format!(
+                        "Message en file d'envoi ({} destinataire(s), {}). Il partira{when}, {}.",
+                        queued.recipients.len(),
+                        human::bytes(queued.size),
+                        self.sent_while(),
+                    );
                     self.say(theme::Tone::Done, said);
                     self.cancellable = (queued.hold > 0).then_some(queued.id);
                     self.last_sent = self.sending.take().map(|it| (queued.id, it));
@@ -1489,9 +1492,7 @@ impl Shell {
                 Reply::Online => {
                     self.offline = None;
                     // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
-                    for draft in std::mem::take(&mut self.unsaved) {
-                        self.worker.ask(Request::SaveDraft(Box::new(draft)));
-                    }
+                    self.save_the_unsaved();
                     self.worker.ask(Request::Outbox);
                 }
                 Reply::Failed {
@@ -1580,6 +1581,7 @@ impl Shell {
                     }
                     if what == "envoi" {
                         self.sending = None;
+                        self.closing.not_sent(&message, transport);
                         // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
                         // n'est pas en file — une adresse mal écrite, un compte sans serveur
                         // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
@@ -1610,6 +1612,15 @@ impl Shell {
                     }
                 }
             }
+        }
+    }
+
+    /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.
+    fn sent_while(&self) -> &'static str {
+        if self.worker.is_remote() {
+            "même si vous fermez mailcore"
+        } else {
+            "tant que mailcore est ouvert"
         }
     }
 
@@ -1653,7 +1664,7 @@ impl Shell {
             return;
         }
         if !known {
-            self.worker.ask(Request::SaveDraft(Box::new(back)));
+            self.save_draft(back);
         }
         self.say(
             theme::Tone::Done,
@@ -1822,8 +1833,9 @@ impl eframe::App for Shell {
             self.keyboard(&ctx);
             // Après le clavier : la confirmation vient de prendre la touche qui la ferme.
             self.link_window(&ctx);
-            self.closing_window(&ctx);
         }
+        // Même quand plus rien d'autre ne se dessine : sans la question, la croix ne ferait rien.
+        self.closing_window(&ctx);
         self.guard_closing(&ctx);
 
         // **Deux jalons, et il faut les deux.** La première image est le moment où la fenêtre
@@ -2300,7 +2312,7 @@ impl Shell {
         if let Some(draft) = to_open {
             // Ce qui est en cours d'écriture est enregistré avant d'être remplacé.
             if let Some(current) = self.compose.clone() {
-                self.worker.ask(Request::SaveDraft(Box::new(current)));
+                self.save_draft(current);
             }
             self.compose = Some(Compose {
                 account: draft.account,
@@ -2415,9 +2427,24 @@ impl Shell {
     /// nouvelle fenêtre est déjà en place.
     fn park_compose(&mut self) {
         if let Some(current) = self.compose.take() {
-            self.worker.ask(Request::SaveDraft(Box::new(current)));
+            self.save_draft(current);
         }
     }
+
+    /// Demande au service de ranger ce message. **Le seul endroit qui le demande** : la fermeture de
+    /// l'application attend tout ce qui passe par ici.
+    fn save_draft(&mut self, draft: Compose) {
+        self.flight.save(draft.window);
+        self.worker.ask(Request::SaveDraft(Box::new(draft)));
+    }
+
+    /// Redonne au service ce qu'il n'avait pas pu prendre.
+    fn save_the_unsaved(&mut self) {
+        for draft in std::mem::take(&mut self.unsaved) {
+            self.save_draft(draft);
+        }
+    }
+
     /// Ouvre une réponse au message ouvert, à l'expéditeur seul ou à tout le monde.
     ///
     /// ## Le fil est repris depuis les en-têtes du message, pas reconstruit
@@ -3022,9 +3049,10 @@ impl Shell {
             //
             // Rien n'est attendu : la fenêtre se ferme tout de suite, et l'écriture arrive
             // par `Reply::Saved`. Règle 3 du `CLAUDE.md`.
-            if !sending {
-                self.worker.ask(Request::SaveDraft(Box::new(draft.clone())));
-            }
+            //
+            // Même dans l'image du clic « Envoyer » : si l'envoi est refusé, c'est ce brouillon qui
+            // reste ; s'il passe, `Reply::Saved` l'efface.
+            self.save_draft(draft);
             self.compose = None;
         }
     }
@@ -3318,7 +3346,10 @@ impl Shell {
             } else {
                 // Dire ce qui va se passer, parce que ce n'est pas ce qu'un client mail
                 // fait d'habitude : le message part du démon, pas de cette fenêtre.
-                ui.weak("Le message est mis en file ; il partira même fenêtre fermée.");
+                ui.weak(format!(
+                    "Le message est mis en file ; il partira {}.",
+                    self.sent_while()
+                ));
             }
         });
     }

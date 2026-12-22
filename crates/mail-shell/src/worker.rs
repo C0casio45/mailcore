@@ -383,6 +383,27 @@ impl Compose {
     /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
     /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
     /// connaît déjà l'issue.
+    /// Rien n'a été écrit ici, et rien n'en est rangé : la fermer ne perd rien.
+    #[must_use]
+    pub fn is_untouched(&self) -> bool {
+        self.draft.is_none()
+            && self.attachments.is_empty()
+            && [&self.to, &self.cc, &self.bcc, &self.subject, &self.text]
+                .iter()
+                .all(|it| it.trim().is_empty())
+    }
+
+    /// Le même message, à ce que la coquille en retient près.
+    #[must_use]
+    pub fn says_the_same(&self, other: &Self) -> bool {
+        let of = |it: &Self| {
+            let files: Vec<String> = it.attachments.iter().map(|it| it.blob.clone()).collect();
+            let fields = [&it.to, &it.cc, &it.bcc, &it.subject, &it.text].map(Clone::clone);
+            (it.account, it.window, it.sign, fields, files)
+        };
+        of(self) == of(other)
+    }
+
     #[must_use]
     pub fn is_sendable(&self) -> bool {
         !Self::recipients(&self.to).is_empty()

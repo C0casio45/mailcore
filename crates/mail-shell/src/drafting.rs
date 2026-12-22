@@ -32,6 +32,8 @@ pub struct InFlight {
     queued: Vec<u64>,
     /// Les annulations d'envoi demandées et pas encore tranchées.
     cancelling: usize,
+    /// La fenêtre de chaque enregistrement demandé et pas encore confirmé.
+    saving: Vec<u64>,
 }
 
 impl InFlight {
@@ -80,6 +82,24 @@ impl InFlight {
     /// L'envoi en vol n'a pas abouti.
     pub fn refused(&mut self) {
         self.sending = None;
+    }
+
+    /// Le message de cette fenêtre part se ranger dans les brouillons.
+    pub fn save(&mut self, window: u64) {
+        self.saving.push(window);
+    }
+
+    /// Il est rangé, ou refusé.
+    pub fn saved(&mut self, window: u64) {
+        if let Some(index) = self.saving.iter().position(|it| *it == window) {
+            self.saving.swap_remove(index);
+        }
+    }
+
+    /// Combien de messages se rangent encore. **Tant qu'il y en a, l'application ne se ferme pas.**
+    #[must_use]
+    pub fn saving(&self) -> usize {
+        self.saving.len()
     }
 
     /// Une annulation est demandée.
