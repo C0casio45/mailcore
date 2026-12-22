@@ -2,14 +2,17 @@
 //!
 //! ## Le moins possible d'abord
 //!
-//! Cinq comptes font une centaine de dossiers, dont on ouvre trois. Un compte est donc replié tant
-//! qu'il y en a plusieurs — son nom ouvre sa boîte de réception —, et un dossier qui en contient
-//! d'autres l'est toujours. Ce que l'utilisateur déplie le reste d'un lancement à l'autre.
+//! Cinq comptes font une centaine de dossiers, dont on ouvre trois. Un compte est donc replié —
+//! son nom ouvre sa boîte de réception —, et un dossier qui en contient d'autres l'est aussi. Un
+//! compte seul n'a pas de ligne à son nom : il n'y a rien à distinguer. Ce que l'utilisateur
+//! déplie le reste d'un lancement à l'autre.
 
 use std::collections::BTreeSet;
 
 use camino::Utf8PathBuf;
 use mailapi::dto;
+
+use crate::names::Names;
 
 /// Une ligne de la colonne.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +24,7 @@ pub struct Line {
     pub folder: Option<i64>,
     pub unread: u64,
     pub total: u64,
+    /// 0 pour un compte, ou pour un dossier quand il n'y a qu'un compte.
     pub depth: usize,
     /// `Some(vrai)` : dépliée. `None` : rien à déplier.
     pub open: Option<bool>,
@@ -114,7 +118,7 @@ fn owner(folder: &dto::Folder) -> (Option<i64>, &str) {
 }
 
 /// Les lignes à dessiner, de haut en bas.
-pub fn lines(folders: &[dto::Folder], folds: &Folds) -> Vec<Line> {
+pub fn lines(folders: &[dto::Folder], folds: &Folds, names: &Names) -> Vec<Line> {
     let mut accounts: Vec<(Option<i64>, &str)> = Vec::new();
     for folder in folders {
         if !accounts.contains(&owner(folder)) {
@@ -124,12 +128,16 @@ pub fn lines(folders: &[dto::Folder], folds: &Folds) -> Vec<Line> {
     let mut out = Vec::new();
     for (index, account) in accounts.iter().enumerate() {
         let mine: Vec<&dto::Folder> = folders.iter().filter(|it| owner(it) == *account).collect();
+        if accounts.len() == 1 {
+            children(folders, &mine, None, 0, folds, &mut out);
+            break;
+        }
         let inbox = mine.iter().find(|it| it.kind == "inbox");
         let key = format!("compte-{}", account.0.unwrap_or(-1 - index as i64));
-        let open = folds.is_open(&key, accounts.len() == 1);
+        let open = folds.is_open(&key, false);
         out.push(Line {
             key,
-            label: account.1.to_owned(),
+            label: names.short(account.0, account.1).to_owned(),
             folder: inbox.map(|it| it.id),
             unread: inbox.map_or(0, |it| it.unread),
             total: inbox.map_or(0, |it| it.total),
@@ -138,7 +146,7 @@ pub fn lines(folders: &[dto::Folder], folds: &Folds) -> Vec<Line> {
             account: true,
         });
         if open {
-            children(folders, &mine, None, 0, folds, &mut out);
+            children(folders, &mine, None, 1, folds, &mut out);
         }
     }
     out
@@ -225,7 +233,7 @@ mod tests {
     }
 
     fn shown(folders: &[dto::Folder], folds: &Folds) -> Vec<String> {
-        lines(folders, folds)
+        lines(folders, folds, &Names::default())
             .iter()
             .map(|it| {
                 let sign = it.open.map_or("", |it| if it { "- " } else { "+ " });
@@ -248,12 +256,11 @@ mod tests {
     }
 
     #[test]
-    fn one_account_is_open_and_its_subfolders_are_folded() {
+    fn one_account_shows_its_folders_and_the_nested_ones_are_folded() {
         let mut folds = Folds::default();
         assert_eq!(
             shown(&one_account(), &folds),
             [
-                "- compte 1 3",
                 "Réception 3",
                 "Envoyés 0",
                 "+ Projets 3",
@@ -263,10 +270,10 @@ mod tests {
         );
         folds.toggle("dossier-3");
         let open = shown(&one_account(), &folds);
-        assert_eq!(open[3..5], ["- Projets 0", "  + Bois 3"]);
-        folds.toggle("dossier-3");
+        assert_eq!(open[2..4], ["- Projets 0", "  + Bois 3"]);
+        // Un réglage d'avant, quand le compte seul se repliait, ne cache plus rien.
         folds.toggle("compte-1");
-        assert_eq!(shown(&one_account(), &folds), ["+ compte 1 3"]);
+        assert_eq!(shown(&one_account(), &folds), open);
     }
 
     #[test]
@@ -277,15 +284,18 @@ mod tests {
         folders.push(folder(10, 2, "[Gmail]/Tous les messages", "archive", 0));
         let mut folds = Folds::default();
         assert_eq!(shown(&folders, &folds), ["+ compte 1 3", "+ compte 2 7"]);
-        assert_eq!(lines(&folders, &folds)[1].folder, Some(8));
+        assert_eq!(
+            lines(&folders, &folds, &Names::default())[1].folder,
+            Some(8)
+        );
         folds.toggle("compte-2");
         assert_eq!(
             shown(&folders, &folds)[1..],
             [
                 "- compte 2 7",
-                "Réception 7",
-                "Tous les messages 0",
-                "Corbeille 0"
+                "  Réception 7",
+                "  Tous les messages 0",
+                "  Corbeille 0"
             ]
         );
         // Deux corbeilles dans un compte : chacune garde son nom.
@@ -300,9 +310,8 @@ mod tests {
         let mut folds = Folds::default();
         folds.toggle("dossier-3");
         folds.toggle("dossier-4");
-        let mut ids: Vec<i64> = lines(&folders, &folds)
+        let mut ids: Vec<i64> = lines(&folders, &folds, &Names::default())
             .iter()
-            .filter(|it| !it.account)
             .filter_map(|it| it.folder)
             .collect();
         ids.sort_unstable();

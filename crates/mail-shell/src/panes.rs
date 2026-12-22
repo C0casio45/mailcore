@@ -1,0 +1,1029 @@
+//! La disposition : la barre du haut, les trois zones, la ligne de problème et le bas de fenêtre.
+//!
+//! ## Une seule grille
+//!
+//! La barre reprend les zones d'en dessous : « Écrire » est au-dessus de la colonne, la recherche
+//! au-dessus de la liste, les gestes au-dessus du message. Sans message ouvert, la liste a toute
+//! la largeur : un volet qui dit « aucun message ouvert » prend la place de la liste pour rien.
+//!
+//! Sous [`NARROW`], il n'y a de la place que pour une zone : la colonne s'ouvre d'un bouton, et le
+//! message prend la place de la liste.
+
+use super::column::drop_button;
+use super::dates::list_date;
+use super::{
+    Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
+    fill_panel, job_label, kept_panel, keyed, primary, with_key,
+};
+use crate::problem::{Fix, Problem};
+use crate::theme;
+use crate::worker::Request;
+
+/// La barre du haut.
+const BAR: f32 = 48.0;
+/// Un bouton de la barre, un champ : la même hauteur partout.
+pub(super) const CONTROL: f32 = 30.0;
+/// La largeur des gestes d'un message, la même pour tous : ils ne bougent pas d'un message à
+/// l'autre.
+const ACTION: f32 = 92.0;
+const GAP: f32 = 8.0;
+const EDGE: f32 = 12.0;
+
+/// En dessous, la liste et le message ne tiennent pas côte à côte. En points : une grande taille
+/// de texte y mène aussi.
+const NARROW: f32 = 1_060.0;
+pub(super) const SIDE_DEFAULT: f32 = 188.0;
+const SIDE_MIN: f32 = 160.0;
+const SIDE_MAX: f32 = 360.0;
+/// La liste à côté d'un message : assez pour l'expéditeur, un sujet court, le compte et la date.
+pub(super) const LIST_MIN: f32 = 440.0;
+const LIST_DEFAULT: f32 = 524.0;
+/// Le message : ce qu'il faut pour ses gestes, et pour soixante signes par ligne.
+const READER_MIN: f32 = 400.0;
+/// Ce que la liste lui laisse tant que personne n'a tiré le bord.
+const READER_ROOM: f32 = 424.0;
+/// Le champ de recherche quand rien n'est ouvert.
+const SEARCH: f32 = 500.0;
+/// La marge du message, qui est aussi celle de ses gestes.
+const READER_EDGE: f32 = 20.0;
+
+/// Ce que dure une phrase qui ne demande rien. Un échec, lui, reste.
+const FADE: std::time::Duration = std::time::Duration::from_secs(12);
+/// Le temps qu'un essai a pour répondre avant qu'on puisse en refaire un.
+const RETRY: f64 = 3.0;
+
+/// Les largeurs d'une fenêtre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Zones {
+    /// Une seule zone à la fois.
+    pub narrow: bool,
+    pub side: f32,
+    /// La liste, quand un message est ouvert à côté.
+    pub list: f32,
+}
+
+impl Zones {
+    /// Ce que l'utilisateur a choisi, borné à la place réelle.
+    pub(super) fn of(width: f32, side: f32, list: Option<f32>) -> Self {
+        let narrow = width < NARROW;
+        let side = side.clamp(
+            SIDE_MIN,
+            (width - LIST_MIN - READER_MIN).clamp(SIDE_MIN, SIDE_MAX),
+        );
+        let most = (width - side - READER_MIN).max(LIST_MIN);
+        let list = list
+            .unwrap_or_else(|| LIST_DEFAULT.min(width - side - READER_ROOM))
+            .clamp(LIST_MIN, most);
+        Self { narrow, side, list }
+    }
+}
+
+/// Une bande où l'on pose de gauche à droite, au milieu de la hauteur.
+fn strip(ui: &mut egui::Ui, rect: egui::Rect, contents: impl FnOnce(&mut egui::Ui)) {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let builder = egui::UiBuilder::new().max_rect(rect).layout(layout);
+    ui.scope_builder(builder, |ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.spacing_mut().button_padding = egui::vec2(14.0, 4.0);
+        ui.spacing_mut().interact_size.y = CONTROL;
+        contents(ui);
+    });
+}
+
+/// Un geste sans fond : il se lit comme un lien.
+pub(super) fn bare(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let accent = theme::accent(ui.ctx());
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(accent)).frame(false)
+}
+
+impl Shell {
+    fn zones(&self, width: f32) -> Zones {
+        Zones::of(width, self.side_width, self.list_width)
+    }
+
+    /// Un message occupe son volet, ou l'attend.
+    pub(super) fn is_reading(&self) -> bool {
+        self.view == View::Messages && self.selected.is_some()
+    }
+
+    /// Les panneaux.
+    pub(super) fn panes(&mut self, root: &mut egui::Ui) {
+        // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
+        // laisserait voir le vide de la fenêtre.
+        let fill = root.visuals().panel_fill;
+        root.painter()
+            .rect_filled(root.max_rect(), egui::CornerRadius::ZERO, fill);
+        let zones = self.zones(root.available_width());
+        // La fenêtre rétrécit pendant qu'on lit : c'est le message qu'on garde.
+        if zones.narrow && !self.narrow && self.is_reading() {
+            self.reader_front = true;
+        }
+        self.narrow = zones.narrow;
+        let none = egui::Frame::NONE;
+        egui::Panel::top("barre")
+            .frame(none)
+            .exact_size(BAR)
+            .show(root, |ui| self.top_bar(ui));
+        // Seulement quand elle a quelque chose à dire. En bas, elle raccourcit la liste sans
+        // décaler aucune ligne.
+        self.fade_status(root.ctx());
+        if self.has_status() {
+            egui::Panel::bottom("etat")
+                .frame(none)
+                .resizable(false)
+                .exact_size(40.0)
+                .show(root, |ui| self.status_bar(ui));
+        }
+        if zones.narrow {
+            let reading = self.is_reading() && self.reader_front;
+            egui::CentralPanel::default().frame(none).show(root, |ui| {
+                if reading {
+                    self.reading_zone(ui);
+                } else {
+                    self.centre(ui);
+                }
+            });
+            return;
+        }
+        let mut side = zones.side;
+        let most = (root.available_width() - LIST_MIN - READER_MIN).clamp(SIDE_MIN, SIDE_MAX);
+        if kept_panel(
+            root,
+            egui::Panel::left("dossiers").frame(none),
+            "dossiers",
+            &mut side,
+            SIDE_MIN..=most,
+            |ui| {
+                fill_panel(ui);
+                self.folders_pane(ui);
+            },
+        ) {
+            self.side_width = side;
+        }
+        if self.is_reading() {
+            let mut list = zones.list;
+            let most = (root.available_width() - READER_MIN).max(LIST_MIN);
+            if kept_panel(
+                root,
+                egui::Panel::left("liste").frame(none),
+                "liste",
+                &mut list,
+                LIST_MIN..=most,
+                |ui| {
+                    fill_panel(ui);
+                    self.centre(ui);
+                },
+            ) {
+                self.list_width = Some(list);
+            }
+            egui::CentralPanel::default()
+                .frame(none)
+                .show(root, |ui| self.reading_zone(ui));
+        } else {
+            egui::CentralPanel::default()
+                .frame(none)
+                .show(root, |ui| self.centre(ui));
+        }
+    }
+
+    fn reading_zone(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| self.reader_pane(ui));
+    }
+
+    /// La zone du milieu : la liste, ou la vue qui prend sa place.
+    ///
+    /// **Son identifiant est fixe.** Elle change de panneau quand un message s'ouvre à côté, et
+    /// egui range le défilement et le focus sous l'identifiant du panneau : sans ça, la liste
+    /// remontait en haut à chaque ouverture.
+    fn centre(&mut self, ui: &mut egui::Ui) {
+        let builder = egui::UiBuilder::new()
+            .id(egui::Id::new("centre"))
+            .max_rect(ui.available_rect_before_wrap());
+        ui.scope_builder(builder, |ui| {
+            self.problem_line(ui);
+            if self.view == View::Messages {
+                self.list_pane(ui);
+                return;
+            }
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: if self.narrow { 20 } else { 28 },
+                    right: 12,
+                    top: 8,
+                    bottom: 0,
+                })
+                .show(ui, |ui| match self.view {
+                    View::Messages => {}
+                    View::Outbox => self.outbox_view(ui),
+                    View::Drafts => self.drafts_view(ui),
+                    View::Activity => self.activity_view(ui),
+                });
+        });
+    }
+
+    /// La barre du haut : écrire, chercher, et les gestes du message ouvert.
+    pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let all = ui.available_rect_before_wrap();
+        let bar = egui::Rect::from_min_size(all.min, egui::vec2(all.width(), BAR));
+        let part = |from: f32, to: f32| {
+            egui::Rect::from_min_max(
+                egui::pos2(from, bar.top() + 9.0),
+                egui::pos2(to.max(from), bar.top() + 9.0 + CONTROL),
+            )
+        };
+        let zones = self.zones(bar.width());
+        if zones.narrow {
+            // L'aperçu d'une pièce a son propre retour, et Échap le prend d'abord.
+            let front = self.is_reading() && self.reader_front && !self.parts.is_previewing();
+            let edge = if front { READER_EDGE } else { EDGE };
+            strip(ui, part(bar.left() + edge, bar.right() - EDGE), |ui| {
+                if front {
+                    if ui.add(bare(ui, "‹ Retour à la liste")).clicked() {
+                        self.reader_front = false;
+                    }
+                    ui.add_space(4.0);
+                    self.message_actions(ui);
+                    return;
+                }
+                ui.spacing_mut().item_spacing.x = EDGE;
+                self.column_button(ui);
+                let write = 62.0;
+                let room = ui.available_width() - write - EDGE;
+                self.search_field(ui, room.max(80.0));
+                self.write_button(ui, write);
+            });
+            return;
+        }
+        let list = bar.left() + zones.side;
+        strip(ui, part(bar.left() + EDGE, list - EDGE), |ui| {
+            self.write_button(ui, ui.available_width());
+        });
+        let beside = self.is_reading();
+        let end = list + zones.list;
+        let room = zones.list - 2.0 * EDGE;
+        strip(ui, part(list + EDGE, end - EDGE), |ui| {
+            // Le même champ, message ouvert ou non : il ne saute pas quand on clique une ligne.
+            self.search_field(ui, room.min(SEARCH));
+        });
+        if beside && !self.parts.is_previewing() {
+            strip(ui, part(end + READER_EDGE, bar.right() - EDGE), |ui| {
+                self.message_actions(ui);
+            });
+        }
+    }
+
+    /// « Écrire » est le seul bouton plein : c'est l'action, le reste se consulte. Désactivé quand
+    /// aucun compte ne peut envoyer, et il dit pourquoi — critère 8.
+    fn write_button(&mut self, ui: &mut egui::Ui, width: f32) {
+        let refusal = format!(
+            "Aucun compte n'a de serveur d'envoi. {}",
+            self.where_to_set("Serveur d'envoi…")
+        );
+        let button = primary(ui, "Écrire", "");
+        let clicked = ui
+            .add_enabled_ui(self.default_sender().is_some(), |ui| {
+                ui.add_sized([width, CONTROL], button)
+            })
+            .inner
+            .on_hover_text(with_key("Nouveau message", WRITE_KEY))
+            .on_disabled_hover_text(refusal)
+            .clicked();
+        if clicked {
+            self.start_compose();
+        }
+    }
+
+    /// Le champ de recherche, et ce qui l'efface.
+    fn search_field(&mut self, ui: &mut egui::Ui, width: f32) {
+        // Seulement ce qui change ce qu'on peut faire : la recherche ne répond pas.
+        let hint = match &self.hello {
+            Some(hello) if hello.search_opening => "La recherche se prépare…",
+            Some(hello) if !hello.search_available => "Recherche indisponible",
+            _ => "Rechercher",
+        };
+        let clearing = self.results.is_some() || !self.query.is_empty();
+        let right = if clearing { 66 } else { 10 };
+        let edit = egui::TextEdit::singleline(&mut self.query)
+            .margin(egui::Margin {
+                left: 11,
+                right,
+                top: 0,
+                bottom: 0,
+            })
+            .vertical_align(egui::Align::Center)
+            .hint_text(hint);
+        let field = ui.add_sized([width, CONTROL], edit);
+        if !field.has_focus() {
+            let stroke = egui::Stroke::new(1.0, theme::border(ui.ctx()));
+            ui.painter().rect_stroke(
+                field.rect,
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let field = field.on_hover_text(
+            "Des mots, \"une phrase exacte\", ou from:nom pour un expéditeur. Touche / ou Ctrl+F.",
+        );
+        if std::mem::take(&mut self.focus_search) {
+            field.request_focus();
+        }
+        // La touche est prise ici : le clavier de la liste, lu plus loin dans la même image, y
+        // verrait sinon « ouvrir le message choisi ».
+        let enter = |input: &mut egui::InputState| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        };
+        if field.lost_focus() && ui.input_mut(enter) {
+            self.run_search();
+        }
+        if !clearing {
+            return;
+        }
+        let inside = |right: f32, width: f32| {
+            egui::Rect::from_min_max(
+                egui::pos2(right - width, field.rect.top()),
+                egui::pos2(right, field.rect.bottom()),
+            )
+        };
+        let end = field.rect.right();
+        if self.searching.is_some() {
+            // À la place du mot : la réponse d'abord, l'effacer ensuite. Échap le fait toujours.
+            ui.put(inside(end - 8.0, 16.0), egui::Spinner::new().size(14.0));
+        } else if ui
+            .put(inside(end - 6.0, 54.0), bare(ui, "Effacer"))
+            .on_hover_text("Revenir au dossier")
+            .clicked()
+        {
+            self.clear_search();
+        }
+    }
+
+    /// Les gestes du message ouvert, au-dessus de lui.
+    ///
+    /// **Archiver, Corbeille et Déplacer viendront ici, en tête.** Répondre et Transférer iront
+    /// alors au pied du message et dans « Plus ». Pas de bouton d'ici là : un geste sans effet
+    /// s'apprend pour rien.
+    pub(super) fn message_actions(&mut self, ui: &mut egui::Ui) {
+        let Some(message) = &self.message else {
+            return;
+        };
+        let frozen = !self.acts_on_shown();
+        // Rien à faire du message d'avant quand son volet est passé au suivant, ou à une erreur.
+        let gone = self
+            .behind
+            .is_some_and(|since| since.elapsed() >= super::HANDOVER);
+        if self.open_error.is_some() || (frozen && gone) {
+            return;
+        }
+        let id = message.row.id;
+        // « À tous » n'a de sens que s'il y a quelqu'un d'autre.
+        let others = message.to.len() > 1;
+        // Lu ou non lu, selon ce que la ligne affiche.
+        let unread = self
+            .visible()
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.unread)
+            .filter(|_| self.markable_folder(id).is_some());
+        let can_send = self.default_sender().is_some();
+        // Un bouton gelé ne doit pas accuser le compte d'envoi.
+        let refusal = if frozen {
+            "Un autre message est en cours d'ouverture."
+        } else {
+            "Aucun compte n'a de serveur d'envoi configuré."
+        };
+        let mut wanted = None;
+        ui.add_enabled_ui(!frozen, |ui| {
+            let mut buttons = vec![(
+                "Répondre",
+                "Répond à l'expéditeur",
+                REPLY_KEY,
+                Answer::Sender,
+            )];
+            if others {
+                buttons.push((
+                    "À tous",
+                    "Répond à l'expéditeur, avec les autres en copie",
+                    EVERYONE_KEY,
+                    Answer::Everyone,
+                ));
+            }
+            buttons.push((
+                "Transférer",
+                "Nouveau message, hors du fil, avec les pièces jointes",
+                FORWARD_KEY,
+                Answer::Forward,
+            ));
+            // Ce qui ne tient pas reste dans « Plus », qui a tout.
+            for (label, what, key, answer) in buttons {
+                if ui.available_width() < 2.0 * ACTION {
+                    break;
+                }
+                let clicked = ui
+                    .add_enabled_ui(can_send, |ui| {
+                        ui.add_sized([ACTION, CONTROL], egui::Button::new(label))
+                    })
+                    .inner
+                    .on_hover_text(with_key(what, key))
+                    .on_disabled_hover_text(refusal)
+                    .clicked();
+                if clicked {
+                    wanted = Some(answer);
+                }
+            }
+            let more = drop_button(ui, "Plus", "Plus de gestes");
+            egui::Popup::menu(&more).show(|ui| {
+                ui.set_min_width(230.0);
+                ui.spacing_mut().interact_size.y = CONTROL;
+                let mut entry = |ui: &mut egui::Ui, able: bool, label: &str, key, answer| {
+                    if ui.add_enabled(able, keyed(label, key)).clicked() {
+                        wanted = Some(answer);
+                        ui.close();
+                    }
+                };
+                entry(ui, can_send, "Répondre", REPLY_KEY, Answer::Sender);
+                if others {
+                    let label = "Répondre à tous";
+                    entry(ui, can_send, label, EVERYONE_KEY, Answer::Everyone);
+                }
+                entry(ui, can_send, "Transférer", FORWARD_KEY, Answer::Forward);
+                if let Some(unread) = unread {
+                    let label = if unread {
+                        "Marquer comme lu"
+                    } else {
+                        "Marquer comme non lu"
+                    };
+                    entry(ui, true, label, UNREAD_KEY, Answer::ToggleRead);
+                }
+                ui.separator();
+                if self.layout_choice(ui) {
+                    ui.close();
+                }
+                if ui
+                    .button("Voir la source")
+                    .on_hover_text("Les octets du message, tels qu'ils sont")
+                    .clicked()
+                {
+                    wanted = Some(Answer::Source);
+                    ui.close();
+                }
+            });
+        });
+        match wanted {
+            Some(Answer::Sender) => self.start_reply(false),
+            Some(Answer::Everyone) => self.start_reply(true),
+            Some(Answer::Forward) => self.start_forward(),
+            Some(Answer::Source) => {
+                if let Some(message) = &self.message {
+                    let title = elide(&message.row.subject, 48);
+                    self.open_source(crate::worker::SourceOf::Message(id), title);
+                }
+            }
+            Some(Answer::ToggleRead) => self.toggle_read(id),
+            None => {}
+        }
+    }
+
+    /// Ce qui empêche le courrier d'arriver, au-dessus de la liste.
+    fn problem_line(&mut self, ui: &mut egui::Ui) {
+        // L'heure de la panne se note au premier dessin qui la voit, une seule fois.
+        self.offline_since = match (&self.offline, self.offline_since) {
+            (None, _) => None,
+            (Some(_), None) => Some(crate::clock::now()),
+            (Some(_), since) => since,
+        };
+        let since = self.offline_since.map(list_date);
+        let found =
+            crate::problem::gravest(since.as_deref(), &self.details, &self.jobs, &self.names);
+        let Some(Problem { what, then, fix }) = found else {
+            return;
+        };
+        let mut clicked = false;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 28,
+                right: 12,
+                top: 5,
+                bottom: 5,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = CONTROL;
+                ui.spacing_mut().button_padding.x = 14.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.colored_label(theme::warn(ui.ctx()), format!("⚠ {what}"));
+                    let then = ui.label(then);
+                    // Le détail technique au survol : il sert à qui cherche la panne.
+                    if let Some(reason) = &self.offline {
+                        then.on_hover_text(reason);
+                    }
+                    ui.add_space(11.0);
+                    clicked = self.fix_button(ui, fix);
+                });
+            });
+        ui.add(egui::Separator::default().spacing(1.0));
+        if !clicked {
+            return;
+        }
+        match fix {
+            // Une réponse, quelle qu'elle soit, dit que le service est revenu.
+            Fix::Retry => self.worker.ask(Request::Hello),
+            Fix::Accounts => self.show_settings(ui.ctx()),
+            Fix::Activity => self.show_view(View::Activity),
+        }
+    }
+
+    /// Le bouton de la ligne. Un essai se voit : le bouton le dit tant qu'il court.
+    fn fix_button(&mut self, ui: &mut egui::Ui, fix: Fix) -> bool {
+        let now = ui.input(|input| input.time);
+        let trying = self.retried.is_some_and(|at| now - at < RETRY);
+        if fix != Fix::Retry || !trying {
+            let clicked = ui.button(fix.label()).clicked();
+            if clicked && fix == Fix::Retry {
+                self.retried = Some(now);
+            }
+            return clicked;
+        }
+        ui.add_enabled(false, egui::Button::new("Essai en cours…"));
+        let ctx = ui.ctx();
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        false
+    }
+
+    /// Une bonne nouvelle s'efface d'elle-même. Un échec attend d'avoir été lu, et « Annuler
+    /// l'envoi » d'avoir servi.
+    fn fade_status(&mut self, ctx: &egui::Context) {
+        let passing = matches!(
+            self.status,
+            Some((theme::Tone::Done | theme::Tone::Info, _))
+        );
+        if !passing || self.cancellable.is_some() {
+            return;
+        }
+        let Some(said) = self.said_at else {
+            return;
+        };
+        match FADE.checked_sub(said.elapsed()) {
+            Some(left) => ctx.request_repaint_after(left),
+            None => self.status = None,
+        }
+    }
+
+    /// Vrai si le bas de la fenêtre a quelque chose à dire. Vide, il ne se dessine pas.
+    pub(super) fn has_status(&self) -> bool {
+        self.status.is_some()
+            || self.parts.saving() > 0
+            || self.jobs.iter().any(|job| job.state == "running")
+    }
+
+    /// Le bas de la fenêtre : la dernière phrase, dans la couleur de ce qu'elle dit, et à droite
+    /// la tâche de fond en cours.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let all = ui.available_rect_before_wrap();
+        let left = if self.narrow { 20.0 } else { 28.0 };
+        let inside = egui::Rect::from_min_max(
+            egui::pos2(all.left() + left, all.top()),
+            egui::pos2(all.right() - EDGE, all.bottom()),
+        );
+        let mut to_activity = false;
+        strip(ui, inside, |ui| {
+            // La tâche d'abord, à droite : la phrase prend ce qui reste et se coupe.
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(right, |ui| {
+                to_activity = self.running_job(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.sentence(ui);
+                });
+            });
+        });
+        if to_activity {
+            self.show_view(View::Activity);
+        }
+    }
+
+    /// La tâche en cours, de droite à gauche. Vrai quand on veut la voir.
+    fn running_job(&self, ui: &mut egui::Ui) -> bool {
+        let mut clicked = false;
+        if let Some(job) = self.jobs.iter().find(|job| job.state == "running") {
+            match job.fraction {
+                Some(fraction) => {
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(super::STATUS_PROGRESS)
+                            .show_percentage(),
+                    );
+                }
+                None => {
+                    ui.spinner();
+                }
+            }
+            clicked = ui
+                .add(
+                    egui::Label::new(egui::RichText::new(job_label(job)).weak())
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Voir l'activité")
+                .clicked();
+        }
+        // Ici et pas seulement sur le bouton de la pièce : on a pu quitter son message.
+        match self.parts.saving() {
+            0 => {}
+            1 => {
+                ui.weak("Enregistrement…");
+            }
+            many => {
+                ui.weak(format!("Enregistrement de {many} pièces…"));
+            }
+        }
+        clicked
+    }
+
+    fn sentence(&mut self, ui: &mut egui::Ui) {
+        let Some((tone, text)) = self.status.clone() else {
+            return;
+        };
+        let mark = match tone {
+            theme::Tone::Failed => "✖ ",
+            theme::Tone::Attention => "⚠ ",
+            theme::Tone::Done | theme::Tone::Info => "",
+        };
+        // La place des boutons d'abord : une phrase longue les poussait hors de la fenêtre.
+        let room = if self.cancellable.is_some() {
+            180.0
+        } else {
+            40.0
+        };
+        let font = egui::FontId::proportional(theme::BODY_SIZE);
+        let said = format!("{mark}{text}");
+        let color = tone.color(ui.ctx());
+        let shown = super::rows::cut(ui, &said, font, color, ui.available_width() - room);
+        ui.add(egui::Label::new(shown)).on_hover_text(&text);
+        if let Some(id) = self.cancellable
+            && ui
+                .button("Annuler l'envoi")
+                .on_hover_text(
+                    "Retire le message de la file. Ne marche que tant que le facteur ne l'a pas \
+                     pris.",
+                )
+                .clicked()
+        {
+            // La ligne ne décide de rien : elle demande, et c'est le store qui tranche. Le bouton
+            // disparaît tout de suite pour qu'un second clic ne parte pas pendant que le premier
+            // voyage.
+            self.cancellable = None;
+            self.flight.cancel();
+            self.worker.ask(Request::Cancel { id });
+        }
+        if ui
+            .add(egui::Button::new("×").frame(false))
+            .on_hover_text("Effacer ce message")
+            .clicked()
+        {
+            self.status = None;
+            self.cancellable = None;
+        }
+    }
+
+    /// Demande une fois ce que la page des comptes sait : lequel n'a plus de quoi s'ouvrir. Après
+    /// le premier écran, et seulement là où les comptes se règlent.
+    pub(super) fn ask_details_once(&mut self) {
+        let here = !self.worker.is_remote() && self.bench == crate::Bench::None && !self.capturing;
+        if here && self.bootstrapped && !self.details_asked {
+            self.details_asked = true;
+            self.worker.ask(Request::AccountsDetail);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use mailapi::dto;
+
+    use super::super::answers::Played;
+    use super::super::tests::{press, reading};
+    use super::*;
+    use crate::settle::tests::{Screen, click, click_through, place, settled};
+    use crate::worker::{Reply, Worker};
+
+    /// Une fenêtre de cette taille, posée.
+    fn window(
+        shell: &mut Shell,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let mut texts = Vec::new();
+        let mut events = Some(events);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: events.take().unwrap_or_default(),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                shell.panes(ui);
+                shell.keyboard(ui.ctx());
+            });
+            texts = crate::settle::tests::texts_of(&output);
+            output.drop_without_applying_deltas();
+        }
+        let clash = texts.iter().find(|it| it.0.contains(" use of "));
+        assert!(clash.is_none(), "identifiant en double : {clash:?}");
+        texts
+    }
+
+    /// Les panneaux n'ont pas de cadre : sans fond commun, la fenêtre est transparente.
+    #[test]
+    fn the_whole_window_has_a_background() {
+        let mut shell = reading();
+        let ctx = egui::Context::default();
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_280.0, 800.0));
+        let input = egui::RawInput {
+            screen_rect: Some(whole),
+            ..egui::RawInput::default()
+        };
+        let output = ctx.run_ui(input, |ui| shell.panes(ui));
+        let fill = ctx.global_style().visuals.panel_fill;
+        let painted = output.shapes.iter().any(|it| {
+            matches!(&it.shape, egui::Shape::Rect(it) if it.fill == fill && it.rect.contains_rect(whole))
+        });
+        output.drop_without_applying_deltas();
+        assert!(painted);
+    }
+
+    fn says(texts: &[(String, egui::Pos2)], label: &str) -> bool {
+        texts.iter().any(|it| it.0 == label)
+    }
+
+    fn many_rows(shell: &mut Shell, count: i64) {
+        let row = shell.message.as_ref().unwrap().row.clone();
+        shell.rows = (1..=count)
+            .map(|id| dto::Row {
+                id,
+                subject: format!("Sujet {id}"),
+                ..row.clone()
+            })
+            .collect();
+        shell.folders = vec![dto::Folder {
+            id: 4,
+            account: "compte-a".to_owned(),
+            account_id: Some(1),
+            path: "INBOX".to_owned(),
+            kind: "inbox".to_owned(),
+            total: count as u64,
+            unread: 0,
+        }];
+        shell.current = Some(4);
+        shell.exhausted = true;
+    }
+
+    const WIDE: egui::Vec2 = egui::vec2(1280.0, 800.0);
+    const SMALL: egui::Vec2 = egui::vec2(800.0, 500.0);
+
+    /// À toute largeur, chaque zone a sa place, et les gestes du message la leur.
+    #[test]
+    fn the_zones_never_overlap() {
+        for width in [1060.0_f32, 1100.0, 1280.0, 1600.0, 2400.0] {
+            for side in [0.0, 188.0, 900.0] {
+                for list in [None, Some(100.0), Some(524.0), Some(3000.0)] {
+                    let it = Zones::of(width, side, list);
+                    assert!(!it.narrow);
+                    assert!(it.side >= SIDE_MIN && it.list >= LIST_MIN, "{it:?}");
+                    let reader = width - it.side - it.list;
+                    assert!(reader >= READER_MIN - 0.5, "{width} : {it:?}");
+                }
+            }
+        }
+        assert!(Zones::of(1059.0, 188.0, None).narrow);
+        let usual = Zones::of(1280.0, SIDE_DEFAULT, None);
+        assert_eq!((usual.side, usual.list), (188.0, 524.0));
+        let needs = |buttons: f32| buttons * (ACTION + GAP) + 72.0 + READER_EDGE + EDGE;
+        assert!(needs(3.0) <= READER_ROOM && needs(2.0) <= READER_MIN);
+    }
+
+    /// L'accueil n'a pas de volet vide ; ouvrir en ajoute un sans bouger la liste.
+    #[test]
+    fn opening_a_message_adds_a_pane_and_moves_no_row() {
+        let ctx = egui::Context::default();
+        let mut shell = reading();
+        many_rows(&mut shell, 8);
+        let (message, selected) = (shell.message.take(), shell.selected.take());
+        let home = window(&mut shell, &ctx, WIDE, Vec::new());
+        assert!(!says(&home, "Répondre") && !says(&home, "Aucun message ouvert."));
+        shell.message = message;
+        shell.selected = selected;
+        let open = window(&mut shell, &ctx, WIDE, Vec::new());
+        assert!(says(&open, "Répondre"));
+        for label in ["Sujet 1", "Sujet 8", "Écrire"] {
+            assert_eq!(place(&home, label), place(&open, label), "{label}");
+        }
+        // Le message est à droite de la liste.
+        assert!(place(&open, "Répondre").x > SIDE_DEFAULT + LIST_DEFAULT);
+        // Et Échap rend la largeur.
+        press(&mut shell, egui::Key::Escape);
+        assert!(shell.selected.is_none() && shell.message.is_none());
+        let closed = window(&mut shell, &ctx, WIDE, Vec::new());
+        assert!(!says(&closed, "Répondre"));
+    }
+
+    /// Le défilement est retenu sous un identifiant : changer de panneau le perdait.
+    #[test]
+    fn opening_a_message_keeps_the_scroll() {
+        let ctx = egui::Context::default();
+        let mut shell = reading();
+        many_rows(&mut shell, 300);
+        let (message, selected) = (shell.message.take(), shell.selected.take());
+        shell.reveal = Some(150);
+        let before = window(&mut shell, &ctx, WIDE, Vec::new());
+        assert!(says(&before, "Sujet 150") && !says(&before, "Sujet 1"));
+        shell.message = message;
+        shell.selected = selected;
+        let after = window(&mut shell, &ctx, WIDE, Vec::new());
+        assert_eq!(place(&before, "Sujet 150"), place(&after, "Sujet 150"));
+    }
+
+    #[test]
+    fn a_small_window_shows_one_zone_at_a_time() {
+        let ctx = egui::Context::default();
+        let mut shell = reading();
+        many_rows(&mut shell, 3);
+        // Elle rétrécit pendant qu'on lit : le message reste.
+        window(&mut shell, &ctx, WIDE, Vec::new());
+        let texts = window(&mut shell, &ctx, SMALL, Vec::new());
+        assert!(says(&texts, "Répondre") && !says(&texts, "Sujet 2"));
+        let back = place(&texts, "‹ Retour à la liste");
+        let texts = window(&mut shell, &ctx, SMALL, click(back));
+        assert!(says(&texts, "Sujet 2") && !says(&texts, "Répondre"));
+        assert!(says(&texts, "Écrire") && !says(&texts, "Envoyés"));
+        // La colonne s'ouvre de son bouton, avec « Paramètres ».
+        let at = texts
+            .iter()
+            .find(|it| it.0.trim_end() == "Réception")
+            .unwrap()
+            .1;
+        let texts = window(&mut shell, &ctx, SMALL, click(at));
+        let menu = place(&texts, "Paramètres");
+        let texts = window(&mut shell, &ctx, SMALL, click(menu));
+        // Le sien s'ouvre à côté, sans fermer la colonne.
+        assert!(says(&texts, "Taille du texte") && says(&texts, "Paramètres"));
+        assert!(shell.settings.is_none());
+        let at = place(&texts, "Comptes");
+        window(&mut shell, &ctx, SMALL, click(at));
+        assert!(shell.settings.is_some());
+    }
+
+    #[test]
+    fn the_message_keeps_every_gesture_and_a_frozen_one_does_nothing() {
+        let mut it = Played::new();
+        let mut screen = Screen::new();
+        let texts = settled(&mut screen, |ui| it.shell.message_actions(ui));
+        for label in ["Répondre", "À tous", "Transférer", "Plus"] {
+            assert!(
+                texts.iter().any(|it| it.0.trim_end() == label),
+                "{label} : {texts:?}"
+            );
+        }
+        let more = texts.iter().find(|it| it.0.trim_end() == "Plus").unwrap();
+        screen.frame(0.1, click(more.1), |ui| it.shell.message_actions(ui));
+        let texts = settled(&mut screen, |ui| it.shell.message_actions(ui));
+        for label in ["Répondre à tous", "Transférer", "Voir la source"] {
+            assert!(says(&texts, label), "{label} : {texts:?}");
+        }
+        assert!(it.take().is_empty() && it.shell.compose.is_none());
+        // Un autre s'ouvre : un clic sur l'ancien ne répond pas.
+        it.shell.selected = Some(2);
+        click_through(&mut Screen::new(), &["Répondre"], |ui| {
+            it.shell.message_actions(ui)
+        });
+        assert!(it.shell.compose.is_none());
+        it.shell.selected = Some(1);
+        click_through(&mut Screen::new(), &["Répondre"], |ui| {
+            it.shell.message_actions(ui)
+        });
+        assert!(it.shell.compose.is_some(), "le contrôle");
+    }
+
+    #[test]
+    fn an_outage_is_said_above_the_list_and_retried_on_a_click() {
+        let mut it = Played::new();
+        let ctx = egui::Context::default();
+        let texts = window(&mut it.shell, &ctx, WIDE, Vec::new());
+        assert!(!says(&texts, "Réessayer"));
+        it.shell.offline = Some("connexion refusée".to_owned());
+        let texts = window(&mut it.shell, &ctx, WIDE, Vec::new());
+        assert!(
+            texts
+                .iter()
+                .any(|it| it.0.starts_with("⚠ Hors ligne depuis"))
+        );
+        assert!(it.take().is_empty(), "rien ne part sans clic");
+        let at = place(&texts, "Réessayer");
+        window(&mut it.shell, &ctx, WIDE, click(at));
+        let asked = it.take();
+        assert!(matches!(asked.as_slice(), [Request::Hello]), "{asked:?}");
+        // Il répond : la ligne s'en va.
+        it.say(Reply::Hello(hello()));
+        let texts = window(&mut it.shell, &ctx, WIDE, Vec::new());
+        assert!(!texts.iter().any(|it| it.0.contains("Hors ligne")));
+        assert!(it.shell.offline_since.is_none());
+    }
+
+    fn hello() -> dto::Hello {
+        dto::Hello {
+            server: "mailcore".to_owned(),
+            version: String::new(),
+            protocol: mailapi::PROTOCOL,
+            search_available: true,
+            search_opening: false,
+            revision: String::new(),
+            messages: 0,
+            semantic: None,
+        }
+    }
+
+    #[test]
+    fn an_account_without_its_password_leads_to_the_accounts() {
+        let mut it = Played::new();
+        it.say(Reply::AccountsDetail(vec![
+            crate::settings::AccountDetail {
+                id: 1,
+                name: "compte-a".to_owned(),
+                server: String::new(),
+                username: String::new(),
+                security: String::new(),
+                auth: "password".to_owned(),
+                secret: false,
+                submission: None,
+                enabled: true,
+            },
+        ]));
+        let ctx = egui::Context::default();
+        let texts = window(&mut it.shell, &ctx, WIDE, Vec::new());
+        assert!(says(&texts, "⚠ compte-a : mot de passe manquant."));
+        assert!(it.shell.settings.is_none(), "ouverts sans clic");
+        let at = place(&texts, "Corriger");
+        window(&mut it.shell, &ctx, WIDE, click(at));
+        assert!(it.shell.settings.is_some());
+    }
+
+    /// Une fois, après le premier écran, et jamais à distance.
+    #[test]
+    fn the_accounts_are_asked_about_once_and_only_here() {
+        let mut it = Played::new();
+        let count = |it: &Played| {
+            let asked = it.take();
+            asked
+                .iter()
+                .filter(|it| matches!(it, Request::AccountsDetail))
+                .count()
+        };
+        it.shell.ask_details_once();
+        assert_eq!(count(&it), 0, "avant le premier écran");
+        it.shell.bootstrapped = true;
+        for _ in 0..3 {
+            it.shell.ask_details_once();
+        }
+        assert_eq!(count(&it), 1);
+        let mut far = reading();
+        far.worker = Worker::far();
+        far.bootstrapped = true;
+        far.ask_details_once();
+        assert!(!far.details_asked);
+    }
+
+    #[test]
+    fn the_bottom_is_empty_until_there_is_something_to_say() {
+        let mut shell = reading();
+        let ctx = egui::Context::default();
+        assert!(!shell.has_status());
+        let long_ago = std::time::Instant::now().checked_sub(FADE * 2).unwrap();
+        for (tone, stays) in [
+            (theme::Tone::Done, false),
+            (theme::Tone::Info, false),
+            (theme::Tone::Attention, true),
+            (theme::Tone::Failed, true),
+        ] {
+            shell.say(tone, "Une phrase.");
+            shell.fade_status(&ctx);
+            assert!(shell.has_status(), "tout de suite");
+            shell.said_at = Some(long_ago);
+            shell.fade_status(&ctx);
+            assert_eq!(shell.has_status(), stays);
+        }
+        // Tant que l'envoi peut s'annuler, la phrase reste.
+        shell.say(theme::Tone::Done, "Message en file.");
+        shell.cancellable = Some(3);
+        shell.said_at = Some(long_ago);
+        shell.fade_status(&ctx);
+        let texts = window(&mut shell, &ctx, SMALL, Vec::new());
+        assert!(says(&texts, "Annuler l'envoi"));
+    }
+}

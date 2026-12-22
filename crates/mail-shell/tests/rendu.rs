@@ -30,12 +30,18 @@ mod journal;
 mod leaving;
 #[path = "../src/links.rs"]
 mod links;
+#[path = "../src/look.rs"]
+mod look;
+#[path = "../src/names.rs"]
+mod names;
 #[path = "../src/page.rs"]
 mod page;
 #[path = "../src/parts.rs"]
 mod parts;
 #[path = "../src/pieces.rs"]
 mod pieces;
+#[path = "../src/problem.rs"]
+mod problem;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/settle.rs"]
@@ -44,6 +50,8 @@ mod settle;
 mod side;
 #[path = "../src/signature.rs"]
 mod signature;
+#[path = "../src/spans.rs"]
+mod spans;
 #[path = "../src/studio.rs"]
 mod studio;
 #[path = "../src/theme.rs"]

@@ -684,70 +684,215 @@ pub(crate) fn write_inbox(profile: &Utf8Path, mbox: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Un message des comptes en plus : expéditeur, objet, non lu, heures après le plus récent.
-type Line = (&'static str, &'static str, bool, i64);
+/// Un message des comptes en plus : expéditeur, objet, combien de jours avant aujourd'hui et à
+/// quelle heure, puis `!` s'il n'est pas lu et `+` s'il porte une pièce.
+type Line = (&'static str, &'static str, i64, &'static str, &'static str);
 
-const ACCOUNTS: [(&str, &[Line]); 9] = [
+/// Ceux de la maquette choisie le 2026-12-22 : les captures se posent à côté des siennes.
+const ACCOUNTS: [(&str, &[Line]); 14] = [
     (
         "imap.atelier.invalid/INBOX",
         &[
-            ("Claire Fontaine", "Devis pour les étagères", true, 2),
-            ("Atelier Vert", "Livraison mardi matin", false, -7),
-            ("Marc Olivier", "Re: Choix du bois", true, -31),
+            (
+                "Claire Fontaine",
+                "Devis pour les étagères",
+                0,
+                "09:42",
+                "!",
+            ),
+            (
+                "Suivi de chantier",
+                "Rapport du 21 décembre : peintures finies, parquet demain",
+                0,
+                "09:12",
+                "!",
+            ),
+            (
+                "Support Technique",
+                "Installez la mise à jour",
+                0,
+                "07:12",
+                "!+",
+            ),
+            ("Marc Olivier", "Re: Choix du bois", 1, "17:20", ""),
+            ("Scierie du Val", "Tarifs 2027", 2, "11:05", "+"),
+            ("Studio Plume", "Maquette de l'enseigne", 3, "15:30", ""),
+            ("Fournitures Pro", "Facture 2026-481", 4, "16:40", "+"),
+            (
+                "Comptabilité",
+                "Pièces manquantes pour clore l'exercice",
+                4,
+                "10:00",
+                "",
+            ),
+            ("Atelier Vert", "Règlement bien reçu", 7, "09:00", ""),
+            ("Fournitures Pro", "Facture 2026-402", 40, "09:00", "+"),
         ],
     ),
     (
         "imap.atelier.invalid/Sent",
-        &[("Dominique", "Choix du bois", false, -40)],
+        &[("Dominique", "Choix du bois", 2, "18:00", "")],
     ),
     (
         "imap.atelier.invalid/Clients",
-        &[("Claire Fontaine", "Plan du salon", false, -300)],
+        &[("Claire Fontaine", "Plan du salon", 12, "10:00", "")],
     ),
     (
         "imap.atelier.invalid/Clients.sbd/Fontaine",
-        &[("Claire Fontaine", "Mesures du mur", true, -400)],
+        &[("Claire Fontaine", "Mesures du mur", 16, "10:00", "!")],
     ),
     (
         "imap.atelier.invalid/Clients.sbd/Olivier",
-        &[("Marc Olivier", "Premier contact", false, -500)],
+        &[("Marc Olivier", "Premier contact", 20, "10:00", "")],
     ),
     ("imap.atelier.invalid/Trash", &[]),
     (
-        "imap.asso.invalid/INBOX",
+        "imap.association.invalid/INBOX",
         &[
             (
-                "Bureau de l'association",
-                "Ordre du jour de janvier",
-                true,
-                1,
+                "Gazette du quartier",
+                "Les marchés de fin d'année",
+                0,
+                "08:20",
+                "!",
             ),
-            ("Trésorerie", "Cotisations reçues", false, -12),
+            ("Trésorerie", "Cotisations reçues", 0, "07:40", ""),
+            (
+                "Bureau de l'association",
+                "Ordre du jour de la réunion du 8 janvier",
+                1,
+                "08:15",
+                "!",
+            ),
+            (
+                "Gazette du quartier",
+                "Le numéro de décembre : travaux, fêtes et bénévoles",
+                3,
+                "09:00",
+                "",
+            ),
+            ("Paul Renard", "Adhésion 2027", 5, "19:10", ""),
+            (
+                "Location de salles",
+                "Facture de la salle, 12 décembre",
+                7,
+                "14:00",
+                "+",
+            ),
         ],
     ),
-    ("imap.asso.invalid/Sent", &[]),
-    ("imap.asso.invalid/Trash", &[]),
+    ("imap.association.invalid/Sent", &[]),
+    ("imap.association.invalid/Trash", &[]),
+    (
+        "imap.perso.invalid/INBOX",
+        &[
+            ("Boutique Lin", "Dernière chance : -40 %", 0, "09:30", "!"),
+            (
+                "Julien Petit",
+                "Les photos de la randonnée",
+                0,
+                "09:05",
+                "!+",
+            ),
+            ("Camille Martin", "Re: Week-end à Annecy", 0, "08:41", "!"),
+            (
+                "Papeterie des Lilas",
+                "Votre commande est partie, livraison prévue le 23 décembre",
+                1,
+                "16:02",
+                "",
+            ),
+            ("Sophie Bernard", "Déjeuner dimanche ?", 1, "12:30", "!"),
+            (
+                "Mairie de Saint-Exemple",
+                "Votre attestation",
+                1,
+                "11:00",
+                "+",
+            ),
+            ("Service Clients", "Vérifiez votre compte", 1, "10:10", ""),
+            (
+                "Le Potager du mois",
+                "Ce qui pousse en hiver",
+                2,
+                "18:00",
+                "",
+            ),
+            ("Boutique Lin", "Livraison offerte", 2, "12:00", ""),
+            (
+                "Syndic de la résidence",
+                "Convocation à l'assemblée générale",
+                2,
+                "09:00",
+                "",
+            ),
+            (
+                "Yuki 田中",
+                "Joyeux anniversaire ! お誕生日",
+                3,
+                "20:00",
+                "",
+            ),
+            ("Boutique Lin", "Nouvelle collection", 4, "08:00", ""),
+            (
+                "Énergie du Port",
+                "Votre facture de décembre",
+                6,
+                "08:00",
+                "+",
+            ),
+            ("Garage des Quais", "Devis de réparation", 7, "15:00", ""),
+        ],
+    ),
+    ("imap.perso.invalid/Sent", &[]),
+    ("imap.perso.invalid/Familles", &[]),
+    ("imap.perso.invalid/Trash", &[]),
+    ("imap.perso.invalid/Junk", &[]),
 ];
 
-/// Ajoute au profil factice deux comptes, avec des dossiers et des sous-dossiers.
+/// Ajoute au profil factice trois comptes, avec des dossiers et des sous-dossiers. Les dates
+/// partent d'aujourd'hui : « hier » et « dim. 20 » ne se verraient pas sur des dates fixes.
 pub(crate) fn write_accounts(profile: &Utf8Path) -> Result<()> {
+    let today = jiff::Zoned::now().start_of_day()?;
     let mut rank = 0;
     for (folder, lines) in ACCOUNTS {
         let file = profile.join("ImapMail").join(folder);
         std::fs::create_dir_all(file.parent().context("dossier")?)?;
+        let account = folder.split('.').nth(1).context("compte")?;
         let mut mbox = Vec::new();
-        for (from, subject, unread, hours) in lines {
+        for (from, subject, days, hour, marks) in lines {
             rank += 1;
-            let date = jiff::Timestamp::from_second(NEWEST + hours * 3600)?
-                .strftime("%a, %d %b %Y %H:%M:%S +0000");
+            let (hour, minute) = hour.split_once(':').context("heure")?;
+            let date = today
+                .checked_sub(jiff::Span::new().days(*days))?
+                .with()
+                .hour(hour.parse()?)
+                .minute(minute.parse()?)
+                .build()?
+                .strftime("%a, %d %b %Y %H:%M:%S %z");
+            let text = "Bonjour Dominique,\r\n\r\nLe devis me convient. Pouvez-vous commencer la \
+                        semaine du 12 janvier ? Il me faudrait aussi une cinquième étagère, même \
+                        bois, même profondeur.\r\n\r\nJe vous règle l'acompte dès que vous me \
+                        confirmez la date.\r\n\r\nBonne journée,\r\nClaire\r\n";
+            let plain =
+                "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit";
+            let body = if marks.contains('+') {
+                format!(
+                    "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\n{plain}\r\n\r\n\
+                     {text}\r\n--b\r\nContent-Type: text/csv; name=\"liste.csv\"\r\n\
+                     Content-Disposition: attachment; filename=\"liste.csv\"\r\n\r\n\
+                     article;prix\r\nplanche;12\r\n--b--\r\n"
+                )
+            } else {
+                format!("{plain}\r\n\r\n{text}")
+            };
             let raw = format!(
                 "From: {from} <contact{rank}@exemple.invalid>\r\n\
-                 To: Dominique <dominique@exemple.invalid>\r\nSubject: {subject}\r\n\
-                 Message-ID: <compte{rank}@exemple.invalid>\r\nDate: {date}\r\n\
-                 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
-                 Content-Transfer-Encoding: 8bit\r\n\r\nBonjour,\r\n\r\nUn message d'essai.\r\n"
+                 To: Dominique <dominique@{account}.invalid>, Marc Olivier <marc@olivier.invalid>\r\n\
+                 Subject: {subject}\r\nMessage-ID: <compte{rank}@exemple.invalid>\r\n\
+                 Date: {date}\r\nMIME-Version: 1.0\r\n{body}"
             );
-            append(&mut mbox, raw.as_bytes(), *unread);
+            append(&mut mbox, raw.as_bytes(), marks.contains('!'));
         }
         std::fs::write(&file, mbox)?;
     }

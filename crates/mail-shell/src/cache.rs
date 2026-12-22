@@ -108,6 +108,11 @@ pub fn folds(of: &str) -> Option<Utf8PathBuf> {
     named("plis", of)
 }
 
+/// Où retenir la taille du texte et les couleurs, les mêmes pour toutes les boîtes.
+pub fn look() -> Option<Utf8PathBuf> {
+    named("aspect", "coquille")
+}
+
 fn named(prefix: &str, host: &str) -> Option<Utf8PathBuf> {
     let dirs = directories::BaseDirs::new()?;
     // **`data_local_dir` et non `data_dir`.** Sur Windows, `data_dir` est `%APPDATA%`, le profil

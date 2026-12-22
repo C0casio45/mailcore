@@ -17,6 +17,12 @@ fn weekday(days: i64) -> usize {
     usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)
 }
 
+/// Le jour local d'un instant, compté depuis l'époque : deux lignes du même jour ont le même.
+pub(super) fn day_of(unix: i64) -> i64 {
+    unix.saturating_add(crate::clock::offset(unix))
+        .div_euclid(86_400)
+}
+
 /// La date d'une ligne de liste, en heure locale.
 pub(super) fn list_date(unix: i64) -> String {
     list_date_at(unix, crate::clock::now(), crate::clock::offset)
@@ -25,8 +31,8 @@ pub(super) fn list_date(unix: i64) -> String {
 /// [`list_date`], avec l'instant présent et le fuseau donnés — pour les tests, qui ne peuvent
 /// dépendre ni de l'heure qu'il est ni du fuseau de la machine qui les lance.
 ///
-/// Du plus proche au plus loin : l'heure pour aujourd'hui, « hier », le jour de la semaine pour
-/// les six jours d'avant, puis la date — sans l'année quand c'est celle en cours. Une liste se
+/// Du plus proche au plus loin : l'heure pour aujourd'hui, « hier », le jour nommé pour les
+/// cinq jours d'avant, puis la date — sans l'année quand c'est celle en cours. Une liste se
 /// lit par proximité : « 09:42 » dit plus vite que « 09/10 » qu'un message vient d'arriver.
 pub(super) fn list_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> String {
     if unix <= 0 {
@@ -42,33 +48,47 @@ pub(super) fn list_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> 
     match today - day {
         0 => format!("{hour:02}:{minute:02}"),
         1 => "hier".to_owned(),
-        // Six jours et pas sept : « lun. » le lundi suivant désignerait deux jours à la fois.
-        2..=6 => JOURS[weekday(day)].to_owned(),
+        // Le quantième lève le doute : « mar. 15 », un mardi, est celui de la semaine d'avant.
+        2..=7 => format!("{} {date}", JOURS[weekday(day)]),
         _ if year == civil(here).0 => format!("{date:02}/{month:02}"),
         _ => format!("{date:02}/{month:02}/{:02}", year.rem_euclid(100)),
     }
 }
 
-/// Une date complète pour l'en-tête d'un message, en heure locale : « mer. 8 oct. 2026, 09:42 ».
-pub(super) fn long_date(unix: i64) -> String {
-    long_date_at(unix, crate::clock::offset(unix))
+/// La date d'un message ouvert : « aujourd'hui, 09:42 », « hier, 14:05 », « ven. 18 déc., 14:05 ».
+pub(super) fn header_date(unix: i64) -> String {
+    header_date_at(unix, crate::clock::now(), crate::clock::offset)
 }
 
-/// [`long_date`], avec le décalage donné.
-pub(super) fn long_date_at(unix: i64, offset: i64) -> String {
+/// [`header_date`], avec l'instant présent et le fuseau donnés. L'année ne s'écrit que si ce n'est
+/// pas celle en cours.
+pub(super) fn header_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> String {
     if unix <= 0 {
         return "date inconnue".to_owned();
     }
-    let local = unix + offset;
+    let local = unix + offset(unix);
+    let here = now + offset(now);
     let (year, month, day, hour, minute) = civil(local);
-    let mois = MOIS_COURTS
-        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
-        .copied()
-        .unwrap_or("");
-    format!(
-        "{} {day} {mois} {year}, {hour:02}:{minute:02}",
-        JOURS[weekday(local.div_euclid(86_400))]
-    )
+    let date = match here.div_euclid(86_400) - local.div_euclid(86_400) {
+        0 => "aujourd'hui".to_owned(),
+        1 => "hier".to_owned(),
+        _ => {
+            let mois = MOIS_COURTS
+                .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
+                .copied()
+                .unwrap_or("");
+            let year = if year == civil(here).0 {
+                String::new()
+            } else {
+                format!(" {year}")
+            };
+            format!(
+                "{} {day} {mois}{year}",
+                JOURS[weekday(local.div_euclid(86_400))]
+            )
+        }
+    };
+    format!("{date}, {hour:02}:{minute:02}")
 }
 
 /// Une date lisible pour une ligne d'attribution : « 10 septembre 2026 à 14:05 ».
@@ -170,7 +190,7 @@ mod tests {
     #[test]
     fn a_missing_date_is_a_dash() {
         assert_eq!(list_date_at(0, 1_789_041_600, |_| 0), "—");
-        assert_eq!(long_date_at(0, 0), "date inconnue");
+        assert_eq!(header_date_at(0, NOW, |_| 0), "date inconnue");
     }
 
     /// Jeudi 10 septembre 2026, 12:00 UTC : l'instant « présent » des tests de date.
@@ -183,11 +203,29 @@ mod tests {
         assert_eq!(list_date_at(NOW - 8_280, NOW, utc), "09:42");
         assert_eq!(list_date_at(NOW - 86_400, NOW, utc), "hier");
         // Trois jours avant un jeudi : lundi.
-        assert_eq!(list_date_at(NOW - 3 * 86_400, NOW, utc), "lun.");
-        // Sept jours : plus le jour de la semaine, qui désignerait aussi aujourd'hui.
-        assert_eq!(list_date_at(NOW - 7 * 86_400, NOW, utc), "03/09");
+        assert_eq!(list_date_at(NOW - 3 * 86_400, NOW, utc), "lun. 7");
+        // Le même jour de la semaine d'avant : le quantième les sépare. Au-delà, la date.
+        assert_eq!(list_date_at(NOW - 7 * 86_400, NOW, utc), "jeu. 3");
+        assert_eq!(list_date_at(NOW - 8 * 86_400, NOW, utc), "02/09");
         // Une autre année porte la sienne.
         assert_eq!(list_date_at(NOW - 400 * 86_400, NOW, utc), "06/08/25");
+    }
+
+    #[test]
+    fn an_open_message_says_its_day_and_its_hour() {
+        let paris = |_: i64| 7_200;
+        for (unix, said) in [
+            (NOW, "aujourd'hui, 14:00"),
+            // 23:00 UTC la veille : déjà aujourd'hui à Paris.
+            (NOW - 13 * 3_600, "aujourd'hui, 01:00"),
+            (NOW - 86_400, "hier, 14:00"),
+            (NOW - 3 * 86_400, "lun. 7 sept., 14:00"),
+            (NOW - 400 * 86_400, "mer. 6 août 2025, 14:00"),
+            // Une horloge en avance ne fait pas dire « hier ».
+            (NOW + 86_400, "ven. 11 sept., 14:00"),
+        ] {
+            assert_eq!(header_date_at(unix, NOW, paris), said);
+        }
     }
 
     #[test]
@@ -197,8 +235,6 @@ mod tests {
         let late = NOW - 45_000;
         assert_eq!(list_date_at(late, NOW, |_| 0), "hier");
         assert_eq!(list_date_at(late, NOW, |_| 7_200), "01:30");
-        assert_eq!(long_date_at(NOW, 7_200), "jeu. 10 sept. 2026, 14:00");
-        assert_eq!(long_date_at(NOW, 0), "jeu. 10 sept. 2026, 12:00");
     }
 
     #[test]

@@ -304,7 +304,7 @@ recommande déjà : un tunnel chiffré, et le client vise `127.0.0.1`.
 
 ### Un secret ne traverse pas l'API, même pour aller se ranger — 2026-09-11
 
-La coquille sait maintenant déclarer un compte (`⚙ Paramètres`). Le champ de mot de passe écrit
+La coquille sait maintenant déclarer un compte (« Paramètres », au bas de la colonne de gauche). Le champ de mot de passe écrit
 dans le trousseau du système **depuis le processus de l'interface**, sans méthode d'API.
 
 Une méthode `accounts.add` aurait deux conséquences, et aucune n'est acceptable :

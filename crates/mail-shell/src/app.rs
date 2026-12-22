@@ -31,9 +31,9 @@ use mailhtml::blocks::{Block, Kind, Source, Style};
 use crate::theme::{self, ROW_HEIGHT};
 use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
-use dates::{full_date, list_date, long_date};
+use dates::{full_date, header_date, list_date};
+use egui::gui_zoom::kb_shortcuts as zooms;
 use mailapi::human;
-use rows::{RowAction, row_widget};
 
 /// Les dates écrites à l'écran et dans les citations.
 #[path = "dates.rs"]
@@ -43,9 +43,17 @@ mod dates;
 #[path = "rows.rs"]
 mod rows;
 
+/// La liste.
+#[path = "list.rs"]
+mod list;
+
 /// La colonne de gauche.
 #[path = "column.rs"]
 mod column;
+
+/// La disposition des zones, la barre du haut et le bas de fenêtre.
+#[path = "panes.rs"]
+mod panes;
 
 /// Le mode capture, enfant de ce module pour lire l'état de la coquille sans l'exposer.
 #[path = "capture.rs"]
@@ -291,7 +299,8 @@ pub struct Shell {
     /// Les largeurs voulues des volets : ce que l'utilisateur a tiré, pas ce que la fenêtre du
     /// moment permet. `None` tant que le lecteur n'a pas été tiré.
     side_width: f32,
-    reader_width: Option<f32>,
+    /// La largeur de la liste à côté d'un message, quand on l'a tirée.
+    list_width: Option<f32>,
     /// Le fil du message ouvert, quand il en a un. Vide sinon.
     thread: Vec<dto::Row>,
     /// La mise en page du message ouvert. Voir [`crate::page`].
@@ -462,6 +471,34 @@ pub struct Shell {
     settings: Option<crate::settings::Page>,
     /// L'écran des filtres, quand sa fenêtre est ouverte.
     filters: Option<crate::filters::Page>,
+
+    /// Le nom court de chaque compte.
+    names: crate::names::Names,
+    /// La taille du texte et les couleurs.
+    look: crate::look::Look,
+    /// Où se trouve chaque ligne du dossier ouvert.
+    spans: crate::spans::Spans,
+    /// Ce qui se déduit des résultats affichés.
+    found: list::Found,
+    /// Une ligne à ramener dans la partie visible de la liste.
+    reveal: Option<i64>,
+    /// La liste vient de changer d'objet : elle repart du haut.
+    to_top: bool,
+    /// Le dernier message refermé : le clavier repart de là.
+    left_at: Option<i64>,
+    /// Le focus est sur une ligne : les flèches parcourent la liste, pas les boutons.
+    row_focused: bool,
+    /// La ligne choisie doit prendre le focus.
+    follow_focus: bool,
+    /// Quand [`Self::status`] a été dit.
+    said_at: Option<Instant>,
+    /// Depuis quand le service ne répond plus.
+    offline_since: Option<i64>,
+    /// Le dernier « Réessayer », à l'heure d'egui.
+    retried: Option<f64>,
+    /// Les comptes vus d'ici : lequel n'a plus de quoi s'ouvrir.
+    details: Vec<crate::settings::AccountDetail>,
+    details_asked: bool,
 
     /// Ce qui est déplié dans la colonne de gauche.
     folds: crate::side::Folds,
@@ -649,8 +686,32 @@ impl Shell {
                 .and_then(crate::cache::folds),
         );
 
+        // Une par machine : la taille du texte ne dépend pas de la boîte.
+        // Sans boîte — un test —, rien ne se lit ni ne s'écrit.
+        let remembers = cache_host.is_some() || local.is_some();
+        let look = crate::look::Look::load(
+            (remembers && capture.is_none() && bench == Bench::None)
+                .then(crate::cache::look)
+                .flatten(),
+        );
+        let names = crate::names::Names::of(&folders, &[]);
+
         Self {
-            side: crate::side::lines(&folders, &folds),
+            side: crate::side::lines(&folders, &folds, &names),
+            names,
+            look,
+            spans: crate::spans::Spans::default(),
+            found: list::Found::default(),
+            reveal: None,
+            to_top: false,
+            left_at: None,
+            row_focused: false,
+            follow_focus: false,
+            said_at: None,
+            offline_since: None,
+            retried: None,
+            details: Vec::new(),
+            details_asked: false,
             counted: 0,
             folds,
             home: home_of(&folders),
@@ -691,8 +752,8 @@ impl Shell {
             images_shown: false,
             narrow: false,
             reader_front: false,
-            side_width: SIDE_DEFAULT,
-            reader_width: None,
+            side_width: panes::SIDE_DEFAULT,
+            list_width: None,
             thread: Vec::new(),
             page: crate::page::Page::default(),
             studio: crate::studio::Studio::new(),
@@ -747,6 +808,11 @@ impl Shell {
         }
     }
 
+    /// Pose la taille du texte et les couleurs choisies, avant la première image.
+    pub fn dress(&self, ctx: &egui::Context) {
+        self.look.apply(ctx);
+    }
+
     /// Met une phrase dans la barre d'état, avec ce qu'elle veut dire.
     ///
     /// Une nouvelle phrase retire le bouton « Annuler l'envoi » de la précédente : il portait
@@ -754,6 +820,7 @@ impl Shell {
     /// parle plus.
     fn say(&mut self, tone: theme::Tone, text: impl Into<String>) {
         self.status = Some((tone, text.into()));
+        self.said_at = Some(Instant::now());
         self.cancellable = None;
     }
 
@@ -790,8 +857,14 @@ impl Shell {
     /// Retient la liste des dossiers, et ce qui s'en déduit.
     fn know_folders(&mut self, folders: Vec<dto::Folder>) {
         self.home = home_of(&folders).filter(|_| !self.home_unknown);
-        self.side = crate::side::lines(&folders, &self.folds);
         self.folders = folders;
+        self.lay_the_column();
+    }
+
+    /// Refait la colonne : les dossiers, les comptes ou les plis ont changé.
+    fn lay_the_column(&mut self) {
+        self.names = crate::names::Names::of(&self.folders, &self.accounts);
+        self.side = crate::side::lines(&self.folders, &self.folds, &self.names);
     }
 
     /// Les lignes affichées : les résultats de recherche, ou le dossier.
@@ -832,12 +905,9 @@ impl Shell {
         self.rows.clear();
         self.cursor = None;
         self.exhausted = false;
-        self.selected = None;
-        self.message = None;
-        self.reading_closed();
-        self.body.clear();
-        self.thread.clear();
-        self.open_error = None;
+        self.close_message();
+        self.left_at = None;
+        self.to_top = true;
         self.request_page();
     }
 
@@ -909,6 +979,7 @@ impl Shell {
     /// Ce que ça ne rattrape pas : un message parti, ou arrivé, plus bas que cette page. Il se
     /// corrige au prochain vrai rechargement.
     fn merge_head(&mut self, rows: Vec<dto::Row>, next: Option<String>) {
+        self.spans.forget();
         let known: std::collections::HashSet<i64> = self.rows.iter().map(|it| it.id).collect();
         let arrived = rows.iter().filter(|it| !known.contains(&it.id)).count() as u64;
         let mut kept = std::mem::take(&mut self.rows);
@@ -1010,6 +1081,7 @@ impl Shell {
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
         self.reader_front = false;
+        self.to_top = true;
         self.ask_search(query);
     }
 
@@ -1049,6 +1121,7 @@ impl Shell {
                     self.refreshing_head = false;
                     // Aucun dossier : `Reply::Folders` ouvrira le premier qui viendra.
                     self.current = (!empty).then_some(folder);
+                    self.spans.forget();
                     self.rows = page.rows;
                     self.cursor = page.next.clone();
                     self.exhausted = page.next.is_none();
@@ -1064,6 +1137,10 @@ impl Shell {
                     if hello.protocol == mailapi::PROTOCOL {
                         self.background.clone_from(&hello.semantic);
                         self.hello = Some(hello);
+                        // Il répond : la panne est finie, même si l'abonnement ne l'a pas encore vu.
+                        if self.offline.is_some() {
+                            self.back_online();
+                        }
                     } else {
                         self.fatal = Some(format!(
                             "cette coquille parle le protocole {}, le service parle {}. \
@@ -1106,6 +1183,7 @@ impl Shell {
                     if self.current == Some(folder) && self.cursor == after {
                         // Une première page est le haut de la liste, jamais sa suite.
                         if after.is_none() {
+                            self.spans.forget();
                             self.rows.clear();
                         }
                         self.rows.extend(page.rows);
@@ -1168,6 +1246,7 @@ impl Shell {
                     }
                 }
                 Reply::AccountsDetail(found) => {
+                    self.details.clone_from(&found);
                     if let Some(page) = &mut self.settings {
                         page.accounts = found;
                     }
@@ -1229,9 +1308,9 @@ impl Shell {
                     self.searched = query;
                     self.semantic = results.semantic;
                     if results.search_available {
-                        self.results = Some(results.rows);
+                        self.show_results(results.rows);
                     } else {
-                        self.results = Some(Vec::new());
+                        self.show_results(Vec::new());
                         self.say(
                             theme::Tone::Attention,
                             "L'index plein texte est absent ou illisible : « Reconstruire \
@@ -1254,6 +1333,7 @@ impl Shell {
                 Reply::SemanticStatus(said) => self.background = said.map(|said| *said),
                 Reply::Accounts(accounts) => {
                     self.accounts = accounts;
+                    self.lay_the_column();
                     // L'écran des filtres ouvert avant que les comptes soient connus attend
                     // celui-ci pour savoir quoi montrer : sa lecture fait partie du clic qui l'a
                     // ouvert.
@@ -1498,13 +1578,7 @@ impl Shell {
                     }
                 }
                 Reply::Online => {
-                    self.offline = None;
-                    self.page_retry = None;
-                    self.ask_what_never_came();
-                    // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
-                    self.save_the_unsaved();
-                    self.signatures_asked.clear();
-                    self.worker.ask(Request::Outbox);
+                    self.back_online();
                 }
                 Reply::Failed {
                     what,
@@ -1623,7 +1697,7 @@ impl Shell {
                             self.say(
                                 theme::Tone::Failed,
                                 "Le service s'est coupé pendant l'annulation : le message part \
-                                 peut-être quand même. Regardez « File d'envoi ».",
+                                 peut-être quand même. Regardez « Boîte d'envoi ».",
                             );
                         }
                     }
@@ -1642,7 +1716,7 @@ impl Shell {
                             self.say(
                                 theme::Tone::Failed,
                                 "Le service s'est coupé pendant « Envoyer » : ce message est \
-                                 peut-être déjà en file. Regardez « File d'envoi » avant de le \
+                                 peut-être déjà en file. Regardez « Boîte d'envoi » avant de le \
                                  renvoyer.",
                             );
                             self.worker.ask(Request::Outbox);
@@ -1799,6 +1873,17 @@ impl Shell {
         self.worker.ask(Request::Drafts { opening: None });
     }
 
+    /// Le service est revenu.
+    fn back_online(&mut self) {
+        self.offline = None;
+        self.page_retry = None;
+        self.ask_what_never_came();
+        // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
+        self.save_the_unsaved();
+        self.signatures_asked.clear();
+        self.worker.ask(Request::Outbox);
+    }
+
     /// Écrit le cache de lecture, si le mode le demande et si l'écriture précédente est loin.
     ///
     /// **Bornée dans le temps**, pas à chaque page : charger un dossier de 20 000 messages
@@ -1935,6 +2020,7 @@ impl eframe::App for Shell {
         self.absorb_reading(&ctx);
         self.poll_jobs(&ctx);
         self.retry_semantic(&ctx);
+        self.ask_details_once();
 
         if let Some(message) = self.fatal.clone() {
             fatal(root, &message);
@@ -2015,83 +2101,6 @@ impl eframe::App for Shell {
 }
 
 impl Shell {
-    /// Les panneaux : la barre, la ligne d'état, les dossiers, la vue centrale et le lecteur.
-    ///
-    /// **Les colonnes se redimensionnent**, depuis la refonte du 2026-10-09 : elles étaient fixes
-    /// — 260 points et 45 % —, et un écran étroit coupait les sujets pendant qu'un écran large
-    /// laissait un lecteur de 900 points pour des lignes de 70 caractères.
-    fn panes(&mut self, root: &mut egui::Ui) {
-        egui::Panel::top("barre").show(root, |ui| self.top_bar(ui));
-        // **La ligne d'état est en bas, toujours là, et d'une ligne.** Elle était sous la barre
-        // du haut, n'apparaissait qu'avec un message et poussait les trois colonnes vers le bas
-        // à chaque fois : la liste sautait de vingt points sous la souris au moment précis où
-        // l'utilisateur venait d'agir.
-        // Seulement quand elle a quelque chose à dire. En bas, elle raccourcit la liste sans décaler
-        // aucune ligne.
-        if self.has_status() {
-            egui::Panel::bottom("etat")
-                .resizable(false)
-                .show(root, |ui| self.status_bar(ui));
-        }
-        // **Les largeurs se bornent à la place réelle.** Sous la somme des trois minima, la
-        // liste et le lecteur ne tiennent pas côte à côte : un seul des deux est dessiné.
-        let width = root.available_width();
-        self.narrow = width < SIDE_MIN + LIST_MIN + READER_MIN;
-        let reader_beside = self.view == View::Messages && !self.narrow;
-        let beside = LIST_MIN + if reader_beside { READER_MIN } else { 0.0 };
-        let side_max = (width - beside).clamp(SIDE_MIN, SIDE_MAX);
-        let mut side = self.side_width;
-        kept_panel(
-            root,
-            egui::Panel::left("dossiers"),
-            "dossiers",
-            &mut side,
-            SIDE_MIN..=side_max,
-            |ui| self.folders_pane(ui),
-        );
-        self.side_width = side;
-        // Le lecteur n'a de sens qu'à côté d'une liste de messages : la file, les brouillons et
-        // l'activité prennent toute la largeur.
-        if reader_beside {
-            let room = root.available_width();
-            let mut reader = self
-                .reader_width
-                .unwrap_or((width * 0.45).min(READER_DEFAULT));
-            let frame = egui::Frame::side_top_panel(root.style()).inner_margin(READER_MARGIN);
-            let dragged = kept_panel(
-                root,
-                egui::Panel::right("lecture").frame(frame),
-                "lecture",
-                &mut reader,
-                READER_MIN..=(room - LIST_MIN).clamp(READER_MIN, READER_MAX),
-                |ui| self.reader_pane(ui),
-            );
-            if dragged {
-                self.reader_width = Some(reader);
-            }
-        }
-        if self.view == View::Messages && self.narrow && self.reader_front {
-            let frame = egui::Frame::central_panel(root.style()).inner_margin(READER_MARGIN);
-            egui::CentralPanel::default().frame(frame).show(root, |ui| {
-                // L'aperçu d'une pièce a son propre retour, et Échap le prend d'abord.
-                if !self.parts.is_previewing() {
-                    if ui.add(egui::Button::new("← Liste")).clicked() {
-                        self.reader_front = false;
-                    }
-                    ui.add_space(8.0);
-                }
-                self.reader_pane(ui);
-            });
-            return;
-        }
-        egui::CentralPanel::default().show(root, |ui| match self.view {
-            View::Messages => self.list_pane(ui),
-            View::Outbox => self.outbox_view(ui),
-            View::Drafts => self.drafts_view(ui),
-            View::Activity => self.activity_view(ui),
-        });
-    }
-
     /// Le message ouvert est à l'écran : à côté de la liste, ou à sa place dans une petite
     /// fenêtre.
     fn reader_visible(&self) -> bool {
@@ -2116,137 +2125,6 @@ impl Shell {
         }
     }
 
-    /// La barre du haut : chercher, écrire, les paramètres. Rien d'autre.
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.set_height(30.0);
-
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .desired_width(SEARCH_WIDTH)
-                    .hint_text("Rechercher"),
-            );
-            let field = field.on_hover_text(
-                "Des mots, \"une phrase exacte\", ou from:nom pour un expéditeur. Touche / ou Ctrl+F.",
-            );
-            if std::mem::take(&mut self.focus_search) {
-                field.request_focus();
-            }
-            // La touche est prise ici : le clavier de la liste, lu plus loin dans la même image, y
-            // verrait sinon « ouvrir le message choisi ».
-            let enter = |input: &mut egui::InputState| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            };
-            if field.lost_focus() && ui.input_mut(enter) {
-                self.run_search();
-            }
-            if self.results.is_some()
-                && ui
-                    .add(egui::Button::new("Effacer"))
-                    .on_hover_text("Revenir au dossier")
-                    .clicked()
-            {
-                self.clear_search();
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.main_menu(ui);
-                // « Écrire » est le seul bouton plein de l'interface : c'est l'action, le reste
-                // se consulte. Désactivé quand aucun compte ne peut envoyer, plutôt qu'ouvrant
-                // un formulaire dont le bouton refuserait sans dire pourquoi — critère 8.
-                let can_send = self.default_sender().is_some();
-                if ui
-                    .add_enabled(
-                        can_send,
-                        primary(ui, "✉ Écrire", ""),
-                    )
-                    .on_hover_text(with_key("Nouveau message", WRITE_KEY))
-                    .on_disabled_hover_text(
-                        format!(
-                            "Aucun compte n'a de serveur d'envoi. {}",
-                            self.where_to_set("Serveur d'envoi…")
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.start_compose();
-                }
-                // Seulement ce qui change ce qu'on peut faire : la recherche ne répond pas.
-                if let Some(hello) = &self.hello {
-                    if hello.search_opening {
-                        ui.weak("La recherche se prépare…");
-                    } else if !hello.search_available {
-                        ui.weak("Recherche indisponible");
-                    }
-                }
-                if self.searching.is_some() || self.loading_page || self.opening {
-                    ui.spinner();
-                }
-            });
-        });
-
-        // **Le bandeau du critère 9.** Il dit ce qui marche encore et ce qui ne marche plus :
-        // « rien ne gèle et rien ne ment ». Il ne propose pas de réessayer, parce que
-        // l'abonnement le fait déjà tout seul, toutes les deux secondes. Il reste en haut, et
-        // c'est le seul : une panne de service change ce que tout l'écran veut dire.
-        if let Some(reason) = self.offline.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::warn(ui.ctx()), "⚠ Service injoignable.");
-                ui.label(
-                    "La liste déjà chargée reste consultable ; ouvrir un message et chercher \
-                     ne fonctionneront pas.",
-                );
-                ui.weak(reason);
-            });
-        }
-    }
-
-    /// Ce qu'on règle ou qu'on consulte rarement, derrière un seul bouton.
-    fn main_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("⚙", |ui| {
-            ui.set_min_width(180.0);
-            if ui.button("Paramètres").clicked() {
-                self.show_settings(ui.ctx());
-                ui.close();
-            }
-            if ui
-                .button("Filtres")
-                .on_hover_text("Ranger le courrier qui arrive dans des dossiers")
-                .clicked()
-            {
-                if self.filters.is_some() {
-                    crate::window::raise(ui.ctx(), FILTERS_WINDOW);
-                } else {
-                    self.open_filters();
-                }
-                ui.close();
-            }
-            ui.separator();
-            for (view, name) in [
-                (View::Outbox, "File d'envoi"),
-                (View::Drafts, "Brouillons de cet ordinateur"),
-                (View::Activity, "Activité"),
-            ] {
-                if ui.button(name).clicked() {
-                    self.show_view(view);
-                    ui.close();
-                }
-            }
-            ui.separator();
-            ui.menu_button("Raccourcis clavier", |ui| {
-                egui::Grid::new("raccourcis").num_columns(2).show(ui, |ui| {
-                    for (key, what) in SHORTCUTS {
-                        ui.label(key_hint(key));
-                        ui.label(what);
-                        ui.end_row();
-                    }
-                });
-            });
-        })
-        .response
-        .on_hover_text("Paramètres, filtres, envois, activité");
-    }
-
     /// Quitte la recherche et revient au dossier.
     fn clear_search(&mut self) {
         self.results = None;
@@ -2254,102 +2132,6 @@ impl Shell {
         self.semantic = None;
         self.semantic_retry = None;
         self.query.clear();
-    }
-
-    /// La ligne d'état : la dernière phrase, dans la couleur de ce qu'elle dit, et à droite la
-    /// tâche de fond en cours.
-    /// Vrai si la barre du bas a quelque chose à dire. Vide, elle ne se dessine pas.
-    fn has_status(&self) -> bool {
-        self.status.is_some()
-            || self.parts.saving() > 0
-            || self.jobs.iter().any(|job| job.state == "running")
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.set_height(ROW_HEIGHT);
-            if let Some((tone, text)) = self.status.clone() {
-                let mark = match tone {
-                    theme::Tone::Done => "✔ ",
-                    theme::Tone::Failed => "✖ ",
-                    theme::Tone::Attention => "⚠ ",
-                    theme::Tone::Info => "",
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{mark}{text}")).color(tone.color(ui.ctx())),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&text);
-                if let Some(id) = self.cancellable
-                    && ui
-                        .small_button("Annuler l'envoi")
-                        .on_hover_text(
-                            "Retire le message de la file. Ne marche que tant que le facteur \
-                             ne l'a pas pris.",
-                        )
-                        .clicked()
-                {
-                    // La ligne ne décide de rien : elle demande, et c'est le store qui tranche.
-                    // Le bouton disparaît tout de suite pour qu'un second clic ne parte pas
-                    // pendant que le premier voyage.
-                    self.cancellable = None;
-                    self.flight.cancel();
-                    self.worker.ask(Request::Cancel { id });
-                }
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Effacer ce message")
-                    .clicked()
-                {
-                    self.status = None;
-                    self.cancellable = None;
-                }
-            }
-
-            let mut to_activity = false;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // La tâche en cours, en une ligne : de quoi savoir qu'une synchronisation
-                // avance sans ouvrir l'activité. Un clic l'ouvre.
-                let running = self.jobs.iter().find(|job| job.state == "running");
-                if let Some(job) = running {
-                    // De droite à gauche : la barre d'abord, donc à droite, puis le nom.
-                    match job.fraction {
-                        Some(fraction) => {
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .desired_width(STATUS_PROGRESS)
-                                    .show_percentage(),
-                            );
-                        }
-                        None => {
-                            ui.spinner();
-                        }
-                    }
-                    to_activity = ui
-                        .add(
-                            egui::Label::new(egui::RichText::new(job_label(job)).weak())
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text("Voir l'activité")
-                        .clicked();
-                }
-                // Ici et pas seulement sur le bouton de la pièce : on a pu quitter son message.
-                match self.parts.saving() {
-                    0 => {}
-                    1 => {
-                        ui.weak("Enregistrement…");
-                    }
-                    many => {
-                        ui.weak(format!("Enregistrement de {many} pièces…"));
-                    }
-                }
-            });
-            if to_activity {
-                self.show_view(View::Activity);
-            }
-        });
     }
 
     /// Le panneau des brouillons : ce qui n'est pas encore parti et qu'on n'a pas fini.
@@ -2557,7 +2339,7 @@ impl Shell {
         if self.worker.is_remote() {
             "À régler sur l'ordinateur qui relève le courrier.".to_owned()
         } else {
-            format!("⚙ → Paramètres → « {button} ».")
+            format!("Paramètres → Comptes → « {button} ».")
         }
     }
 
@@ -3647,7 +3429,7 @@ impl Shell {
         let open_count = self.outbox.iter().filter(|it| it.state != "sent").count();
         view_header(
             ui,
-            "File d'envoi",
+            "Boîte d'envoi",
             &match open_count {
                 0 => String::new(),
                 1 => "1 envoi en cours".to_owned(),
@@ -3708,7 +3490,12 @@ impl Shell {
                         other => (other, ui.visuals().weak_text_color()),
                     }
                 };
-                ui.label(egui::RichText::new(state).color(color).strong().size(11.0));
+                ui.label(
+                    egui::RichText::new(state)
+                        .color(color)
+                        .strong()
+                        .size(theme::SMALL_SIZE),
+                );
                 // L'objet d'abord : c'est par lui qu'on reconnaît un message, pas par ses
                 // destinataires — trois envois au même correspondant se lisaient pareil.
                 outgoing_subject(ui, line);
@@ -3816,7 +3603,7 @@ impl Shell {
                 egui::RichText::new("Envoyés récemment")
                     .weak()
                     .strong()
-                    .size(11.0),
+                    .size(theme::SMALL_SIZE),
             );
             // Les derniers envoyés seulement, et le total dit ce qui n'est pas montré. Une
             // liste tronquée sans son compte laisserait croire que c'est tout.
@@ -4061,105 +3848,6 @@ impl Shell {
         }
     }
 
-    /// La liste, virtualisée par le toolkit.
-    fn list_pane(&mut self, ui: &mut egui::Ui) {
-        let total = self.total();
-        let loaded = self.visible().len();
-        // Le compteur est écrit en clair : « 100 / 9702 » ne dit pas de quoi on parle.
-        let count = if loaded < total {
-            format!("{loaded} chargés sur {total}")
-        } else {
-            plural(total, "message", "messages")
-        };
-        if self.results.is_some() {
-            // Classés par pertinence, et le titre le dit : une liste de résultats ressemble à
-            // un dossier, et sans ça on y cherche un ordre de dates qui n'existe pas.
-            view_header(ui, "Résultats", &format!("{count} · par pertinence"));
-            ui.weak(format!("« {} »", self.searched));
-        } else {
-            let (title, account) = self.folder().map_or_else(
-                || ("—".to_owned(), String::new()),
-                |it| (crate::side::label(it, &self.folders), it.account.clone()),
-            );
-            let unread = self.folder().map_or(0, |it| it.unread);
-            let meta = match unread {
-                0 => String::new(),
-                n => plural(
-                    usize::try_from(n).unwrap_or(usize::MAX),
-                    "non lu",
-                    "non lus",
-                ),
-            };
-            view_header(ui, &title, &meta);
-            if !account.is_empty() {
-                ui.weak(account);
-            }
-        }
-        if self.results.is_some()
-            && let Some(semantic) = &self.semantic
-        {
-            semantic_banner(ui, semantic, self.local.as_ref(), self.cache_host.is_some());
-        }
-        ui.separator();
-
-        // **Un état vide qui dit quelque chose.** Une recherche sans résultat laissait une zone
-        // blanche et « 0 messages » en gris dans un coin : impossible de distinguer « rien
-        // trouvé » de « pas encore répondu ».
-        if total == 0 && self.searching.is_none() && !self.loading_page {
-            if self.results.is_some() {
-                empty_state(
-                    ui,
-                    &format!("Aucun message ne correspond à « {} ».", self.searched),
-                    "Moins de mots, ou from: pour un expéditeur. Échap revient au dossier.",
-                );
-            } else if self.current.is_some() {
-                empty_state(ui, "Ce dossier est vide.", "");
-            }
-            return;
-        }
-
-        let mut to_open = None;
-        let mut to_toggle = None;
-        let mut need_more = false;
-        let can_mark = self.results.is_none() && self.current.is_some();
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if self.bench_state.phase == Phase::Scrolling {
-            area = area.vertical_scroll_offset(self.bench_state.offset);
-        }
-        area.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
-            if range.end > self.visible().len() {
-                need_more = true;
-            }
-            for index in range {
-                let Some(row) = self.visible().get(index) else {
-                    // Ligne pas encore chargée : un vide de la bonne hauteur, pour que la
-                    // barre de défilement reste juste.
-                    ui.allocate_space(egui::vec2(ui.available_width(), ROW_HEIGHT));
-                    continue;
-                };
-                match row_widget(ui, row, self.selected == Some(row.id), can_mark) {
-                    Some(RowAction::Open) => to_open = Some(row.id),
-                    Some(RowAction::ToggleRead) => to_toggle = Some(row.id),
-                    None => {}
-                }
-            }
-        });
-
-        if need_more {
-            self.request_page();
-            if let Some(at) = self.page_retry {
-                let wait = at.saturating_duration_since(Instant::now());
-                ui.ctx().request_repaint_after(wait);
-            }
-        }
-        if let Some(id) = to_open {
-            self.open_message(id, false);
-        }
-        if let Some(id) = to_toggle {
-            self.toggle_read(id);
-        }
-    }
-
     /// Marque lu dans le dossier ouvert.
     ///
     /// Depuis l'accueil, dans **toutes** les boîtes de réception : le même message peut y être deux
@@ -4255,8 +3943,6 @@ impl Shell {
         if self.message.is_none() {
             if self.opening {
                 ui.weak("Ouverture…");
-            } else {
-                empty_state(ui, "Aucun message ouvert.", "");
             }
             return;
         }
@@ -4282,7 +3968,6 @@ impl Shell {
         let body = std::mem::take(&mut self.body);
         let mut to_open = None;
         let mut more = false;
-        let mut reply: Option<Answer> = None;
         let mut followed = None;
 
         if let Some(message) = &message {
@@ -4296,96 +3981,11 @@ impl Shell {
                         let height = ui.clip_rect().height() * 0.9;
                         ui.scroll_with_delta(egui::vec2(0.0, -pages * height));
                     }
-                    header(ui, &message.row, Some(message));
-                    ui.add_space(8.0);
-                    // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
-                    // barre du haut : elles portent sur **ce** message, et une action
-                    // contextuelle placée loin de son objet se cherche.
-                    ui.horizontal_wrapped(|ui| {
-                        if frozen {
-                            ui.disable();
-                        }
-                        let can_send = self.default_sender().is_some();
-                        // Un bouton gelé ne doit pas accuser le compte d'envoi.
-                        let refus = if frozen {
-                            "Un autre message est en cours d'ouverture."
-                        } else {
-                            "Aucun compte n'a de serveur d'envoi configuré."
-                        };
-                        if ui
-                            .add_enabled(can_send, egui::Button::new("↩ Répondre"))
-                            .on_hover_text(with_key("Répond à l'expéditeur", REPLY_KEY))
-                            .on_disabled_hover_text(refus)
-                            .clicked()
-                        {
-                            reply = Some(Answer::Sender);
-                        }
-                        // « À tous » n'a de sens que s'il y a quelqu'un d'autre : sur un
-                        // message qui n'a qu'un destinataire, le bouton ferait exactement ce
-                        // que fait le précédent.
-                        let others = message.to.len() > 1;
-                        if others
-                            && ui
-                                .add_enabled(can_send, egui::Button::new("↩↩ À tous"))
-                                .on_disabled_hover_text(refus)
-                                .on_hover_text(with_key(
-                                    "Répond à l'expéditeur, avec les autres en copie",
-                                    EVERYONE_KEY,
-                                ))
-                                .clicked()
-                        {
-                            reply = Some(Answer::Everyone);
-                        }
-                        // L'infobulle disait « les pièces jointes ne suivent pas » : elles
-                        // suivent depuis `start_forward`, qui les reprend une à une.
-                        if ui
-                            .add_enabled(can_send, egui::Button::new("→ Transférer"))
-                            .on_disabled_hover_text(refus)
-                            .on_hover_text(with_key(
-                                "Nouveau message, hors du fil, avec les pièces jointes",
-                                FORWARD_KEY,
-                            ))
-                            .clicked()
-                        {
-                            reply = Some(Answer::Forward);
-                        }
-                        // Lu ou non lu, selon ce que la ligne affiche. Le message ouvert vient
-                        // d'être marqué lu : le cas courant est « le garder pour plus tard ».
-                        let unread = self
-                            .visible()
-                            .iter()
-                            .find(|row| row.id == message.row.id)
-                            .map(|row| row.unread);
-                        let unread =
-                            unread.filter(|_| self.markable_folder(message.row.id).is_some());
-                        // Le reste derrière un seul mot : on s'en sert un message sur cent.
-                        ui.menu_button("Plus", |ui| {
-                            ui.set_min_width(180.0);
-                            if let Some(unread) = unread {
-                                let label = if unread {
-                                    "Marquer comme lu"
-                                } else {
-                                    "Marquer comme non lu"
-                                };
-                                if ui.add(keyed(label, UNREAD_KEY)).clicked() {
-                                    reply = Some(Answer::ToggleRead);
-                                    ui.close();
-                                }
-                            }
-                            if self.layout_choice(ui) {
-                                ui.close();
-                            }
-                            if ui
-                                .button("Voir la source")
-                                .on_hover_text("Les octets du message, tels qu'ils sont")
-                                .clicked()
-                            {
-                                reply = Some(Answer::Source);
-                                ui.close();
-                            }
-                        });
+                    ui.scope(|ui| {
+                        ui.set_max_width(ui.available_width().min(READ_MEASURE));
+                        header(ui, &message.row, Some(message), &self.names);
                     });
-                    ui.separator();
+                    ui.add_space(6.0);
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
                     // avec qui — pas « invite.ics, 4 Kio ». Le corps d'une invitation Exchange
@@ -4414,7 +4014,11 @@ impl Shell {
                             ui.set_max_width(ui.available_width().min(READ_MEASURE));
                             if body.is_empty() {
                                 // Pas de partie HTML : le texte tel que le service l'a extrait.
-                                ui.label(egui::RichText::new(&message.body).size(BODY_TEXT));
+                                ui.label(
+                                    egui::RichText::new(&message.body)
+                                        .size(BODY_TEXT)
+                                        .line_height(Some(line_height(BODY_TEXT))),
+                                );
                             } else {
                                 // **Le corps est borné, contrairement à la liste qui est virtualisée.**
                                 // Un bloc n'a pas de hauteur fixe, donc `show_rows` ne s'applique pas :
@@ -4460,25 +4064,6 @@ impl Shell {
             self.body_shown = self.body_shown.saturating_add(BODY_STEP);
         }
 
-        // Après avoir remis le message en place : les trois fonctions le lisent.
-        match reply {
-            Some(Answer::Sender) => self.start_reply(false),
-            Some(Answer::Everyone) => self.start_reply(true),
-            Some(Answer::Forward) => self.start_forward(),
-            Some(Answer::Source) => {
-                if let Some(message) = &self.message {
-                    let id = message.row.id;
-                    let title = elide(&message.row.subject, 48);
-                    self.open_source(crate::worker::SourceOf::Message(id), title);
-                }
-            }
-            Some(Answer::ToggleRead) => {
-                if let Some(id) = self.message.as_ref().map(|it| it.row.id) {
-                    self.toggle_read(id);
-                }
-            }
-            None => {}
-        }
         if let Some(id) = to_open {
             self.open_message(id, false);
         }
@@ -4541,7 +4126,7 @@ impl Shell {
         }
         let mut rows = self.visible().iter().chain(&self.thread);
         if let Some(row) = rows.find(|row| row.id == wanted) {
-            header(ui, row, None);
+            header(ui, row, None, &self.names);
             ui.add_space(8.0);
         }
         ui.weak("Ouverture…");
@@ -4564,6 +4149,22 @@ impl Shell {
     /// `j`/`k` et les flèches pour se déplacer, `Entrée` pour ouvrir, `/` ou Ctrl+F pour chercher,
     /// `Échap` pour revenir au dossier. Les mêmes que la liste du front web.
     fn keyboard(&mut self, ctx: &egui::Context) {
+        // La taille du texte, d'où qu'on soit : trois crans, et « Ctrl 0 » pour revenir.
+        let pressed = |it| ctx.input_mut(|input| input.consume_shortcut(it));
+        let text = self.look.text();
+        let wanted = if pressed(&zooms::ZOOM_RESET) {
+            crate::look::Text::Normal
+        } else if pressed(&zooms::ZOOM_IN) || pressed(&zooms::ZOOM_IN_SECONDARY) {
+            text.step(1)
+        } else if pressed(&zooms::ZOOM_OUT) {
+            text.step(-1)
+        } else {
+            text
+        };
+        if wanted != text {
+            self.look.choose_text(wanted, ctx);
+        }
+
         // Rien quand une **saisie** a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection. Un bouton atteint par Tab, lui, ne prend que ses touches (`on_widget`).
         // Un menu ouvert prend les touches : Échap le ferme, lui et rien d'autre.
@@ -4575,13 +4176,15 @@ impl Shell {
             return;
         }
         let on_widget = on_widget(ctx);
+        // Une ligne de la liste a beau avoir le focus, les flèches changent de ligne.
+        let arrows = !on_widget || self.row_focused;
 
         let (down, up, open, search, escape, page) = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::J)
-                    || (!on_widget && input.key_pressed(egui::Key::ArrowDown)),
+                    || (arrows && input.key_pressed(egui::Key::ArrowDown)),
                 input.key_pressed(egui::Key::K)
-                    || (!on_widget && input.key_pressed(egui::Key::ArrowUp)),
+                    || (arrows && input.key_pressed(egui::Key::ArrowUp)),
                 !on_widget && input.key_pressed(egui::Key::Enter),
                 // « / » demande Maj sur un clavier AZERTY, d'où le second chemin.
                 input.key_pressed(egui::Key::Slash)
@@ -4608,12 +4211,14 @@ impl Shell {
             self.focus_search = true;
         }
         if escape {
-            // Échap remonte d'un cran : d'une vue de la colonne de gauche vers la liste, de la
+            // Échap remonte d'un cran : d'une vue vers la liste, du message vers la liste, de la
             // recherche vers le dossier.
             if self.view != View::Messages {
                 self.view = View::Messages;
             } else if self.narrow && self.reader_front {
                 self.reader_front = false;
+            } else if !self.narrow && self.selected.is_some() {
+                self.close_message();
             } else if self.results.is_some() {
                 self.clear_search();
             }
@@ -4661,9 +4266,7 @@ impl Shell {
         let delta = i32::from(down) - i32::from(up);
         if delta != 0 {
             let rows = self.visible();
-            let position = self
-                .selected
-                .and_then(|id| rows.iter().position(|row| row.id == id));
+            let position = self.place_in_list();
             let next = match position {
                 Some(at) => i64::try_from(at).unwrap_or(0) + i64::from(delta),
                 // Sans sélection, une flèche vers le bas prend la première ligne.
@@ -4672,6 +4275,8 @@ impl Shell {
             let next = usize::try_from(next.max(0)).unwrap_or(0);
             if let Some(row) = rows.get(next) {
                 let id = row.id;
+                self.reveal = Some(id);
+                self.follow_focus = self.row_focused;
                 self.open_message(id, false);
             } else if next >= rows.len() {
                 // Le clavier a dépassé ce qui est chargé : demander la suite plutôt que de
@@ -4679,7 +4284,7 @@ impl Shell {
                 self.request_page();
             }
         }
-        if open && let Some(id) = self.selected {
+        if open && let Some(id) = self.selected.or(self.left_at) {
             self.open_message(id, self.images_shown);
         }
     }
@@ -4740,8 +4345,7 @@ impl Shell {
                 if let Some(sample) = sample {
                     self.bench_state.scrolling.push(sample);
                 }
-                #[allow(clippy::cast_precision_loss)]
-                let distance = self.total() as f32 * ROW_HEIGHT;
+                let distance = self.list_height();
                 #[allow(clippy::cast_precision_loss)]
                 let step = distance / SCROLL_FRAMES as f32;
                 self.bench_state.offset += step;
@@ -5092,8 +4696,7 @@ impl Shell {
                 }
                 // Le défilement porte sur ce qui est **chargé**, pas sur le total du dossier :
                 // le critère parle de ce qui est en cache.
-                #[allow(clippy::cast_precision_loss)]
-                let distance = self.rows.len() as f32 * ROW_HEIGHT;
+                let distance = self.list_height();
                 #[allow(clippy::cast_precision_loss)]
                 let step = distance / SCROLL_FRAMES as f32;
                 self.bench_state.offset += step;
@@ -5213,13 +4816,19 @@ fn semantic_banner(
 }
 
 /// L'en-tête d'un message ouvert.
-fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
+fn header(
+    ui: &mut egui::Ui,
+    row: &dto::Row,
+    message: Option<&dto::Message>,
+    names: &crate::names::Names,
+) {
     ui.add_space(4.0);
     // Deux lignes au plus, puis élidé : egui met alors le sujet entier en infobulle.
     let mut subject = egui::text::LayoutJob::default();
     egui::RichText::new(&row.subject)
         .strong()
         .size(SUBJECT_TEXT)
+        .line_height(Some(28.0))
         .append_to(
             &mut subject,
             ui.style(),
@@ -5228,7 +4837,7 @@ fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
         );
     subject.wrap.max_rows = 2;
     ui.add(egui::Label::new(subject).wrap());
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     // Le nom en clair, l'adresse en gris, la date à droite : on lit d'abord **qui**, et
     // l'adresse sert à vérifier — c'est elle qu'un hameçonnage imite mal.
     //
@@ -5238,7 +4847,7 @@ fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let date = ui.label(
-                egui::RichText::new(long_date(row.date))
+                egui::RichText::new(header_date(row.date))
                     .size(SECONDARY_TEXT)
                     .weak(),
             );
@@ -5251,28 +4860,20 @@ fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| match row.from_name.as_deref().filter(|it| !it.trim().is_empty()) {
                     Some(name) if name != row.from => {
-                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&row.from).size(SECONDARY_TEXT).weak(),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&row.from);
+                        ui.add(egui::Label::new(bold(ui, name)).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(&row.from).weak()).truncate())
+                            .on_hover_text(&row.from);
                     }
                     _ => {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&row.from).strong()).truncate(),
-                        )
-                        .on_hover_text(&row.from);
+                        ui.add(egui::Label::new(bold(ui, &row.from)).truncate())
+                            .on_hover_text(&row.from);
                     }
                 },
             );
         });
     });
     if let Some(message) = message.filter(|it| !it.to.is_empty()) {
-        ui.add_space(4.0);
-        recipients(ui, message);
+        recipients(ui, message, names);
     }
     // Un expéditeur connu et une réponse qui part ailleurs : le ressort de bien des hameçonnages,
     // et le fonctionnement ordinaire d'une liste. On le dit, sans juger.
@@ -5298,7 +4899,7 @@ fn own_address(account: &dto::Account) -> Option<String> {
 
 /// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
 /// ça, un envoi groupé repoussait le corps hors de l'écran.
-fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
+fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::Names) {
     // Le dépliage vit dans la mémoire d'egui, par message : il ne décide de rien d'autre.
     let key = egui::Id::new(("destinataires", message.row.id));
     let hidden = message.to.len().saturating_sub(RECIPIENTS_SHOWN);
@@ -5322,7 +4923,7 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
         toggle(ui, "replier".to_owned());
     } else {
         ui.horizontal_wrapped(|ui| {
-            let (line, full) = recipients_line(&message.to);
+            let (line, full) = recipients_line(&message.to, names);
             ui.add(egui::Label::new(grey(line)).wrap())
                 .on_hover_text(full);
             if hidden > 0 {
@@ -5332,12 +4933,50 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
     }
 }
 
-/// La ligne repliée, et ce que son survol montre : les mêmes adresses, entières. Une adresse
-/// démesurée est coupée à l'écran, jamais au survol.
-fn recipients_line(to: &[String]) -> (String, String) {
-    let shown = &to[..to.len().min(RECIPIENTS_SHOWN)];
-    let line: Vec<String> = shown.iter().map(|it| elide(it, ADDRESS_MAX)).collect();
-    (format!("à {}", line.join(", ")), shown.join("\n"))
+/// La ligne repliée, et ce que son survol montre : les mêmes personnes, adresses entières.
+///
+/// **« vous » d'abord**, et par quel compte quand il y en a plusieurs : c'est ce qu'on cherche,
+/// et l'adresse qu'on connaît le mieux. Une adresse démesurée est coupée à l'écran, jamais au
+/// survol.
+fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, String) {
+    let mut people: Vec<(bool, String, &str)> = to
+        .iter()
+        .map(|it| {
+            let (name, address) = addresses::one(it);
+            match names.own(&address) {
+                Some(account) if names.several() => (false, format!("vous ({account})"), &**it),
+                Some(_) => (false, "vous".to_owned(), &**it),
+                None => {
+                    // Ce nom vient du message : il ne peut pas se faire passer pour nous.
+                    let honest = |it: &String| {
+                        let it = it.trim().to_lowercase();
+                        !it.is_empty() && !it.starts_with("vous")
+                    };
+                    let shown = name.filter(honest).unwrap_or(address);
+                    (true, elide(&shown, ADDRESS_MAX), &**it)
+                }
+            }
+        })
+        .collect();
+    people.sort_by_key(|it| it.0);
+    let all = people.len() <= RECIPIENTS_SHOWN;
+    people.truncate(RECIPIENTS_SHOWN);
+    let full: Vec<&str> = people.iter().map(|it| it.2).collect();
+    let mut line: Vec<&str> = people.iter().map(|it| it.1.as_str()).collect();
+    // « a, b et c » quand tout le monde y est ; « a, b, c » quand « +N autres » suit.
+    let last = line.pop().filter(|_| all && !line.is_empty());
+    let line = match last {
+        Some(last) => format!("à {} et {last}", line.join(", ")),
+        None => format!(
+            "à {}",
+            people
+                .iter()
+                .map(|it| it.1.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    (line, full.join("\n"))
 }
 
 /// Ce que le bandeau des images dit : ce qui n'a pas été chargé, et rien qui le promette.
@@ -5500,8 +5139,8 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
             Kind::Heading(level) => {
                 ui.add_space(4.0);
                 let size = match level {
-                    1 => 17.0,
-                    2 => 15.0,
+                    1 => 19.0,
+                    2 => 17.0,
                     _ => BODY_TEXT,
                 };
                 followed = paragraph(ui, block, Some(size), true, 0.0).or(followed);
@@ -5605,6 +5244,18 @@ fn on_widget(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.focused().is_some())
 }
 
+/// Une ligne de texte courant a de l'air : 24 points pour 15.
+fn line_height(size: f32) -> f32 {
+    (size * 1.6).round()
+}
+
+/// Un nom en demi-gras.
+fn bold(ui: &egui::Ui, text: &str) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(theme::strong_font(ui.ctx(), theme::BODY_SIZE))
+        .color(ui.visuals().strong_text_color())
+}
+
 /// Applique le style d'un fragment.
 ///
 /// Un lien est souligné et coloré. Le suivre passe par [`crate::links`] : la cible se voit au
@@ -5615,7 +5266,9 @@ fn styled(
     strong: bool,
     link_color: egui::Color32,
 ) -> egui::RichText {
-    let mut text = egui::RichText::new(&run.text).size(size);
+    let mut text = egui::RichText::new(&run.text)
+        .size(size)
+        .line_height(Some(line_height(size)));
     let Style {
         bold,
         italic,
@@ -5877,13 +5530,14 @@ fn signature_preview(ui: &mut egui::Ui, signature: &mailhtml::rich::Document) {
 fn view_header(ui: &mut egui::Ui, title: &str, meta: &str) {
     ui.horizontal(|ui| {
         ui.set_height(VIEW_HEADER);
-        ui.label(egui::RichText::new(title).strong().size(14.0));
+        ui.label(egui::RichText::new(title).strong().size(SUBJECT_TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !meta.is_empty() {
                 ui.weak(meta);
             }
         });
     });
+    ui.add_space(4.0);
 }
 
 /// Ce qu'une vue dit quand elle n'a rien à montrer : ce qui se passe, puis quoi faire.
@@ -5891,12 +5545,17 @@ fn view_header(ui: &mut egui::Ui, title: &str, meta: &str) {
 /// Une zone blanche ne distingue pas « rien » de « pas encore » ni de « en panne ». La phrase
 /// le fait, et la seconde dit le geste — critère 8 de la phase 3, appliqué au vide.
 fn empty_state(ui: &mut egui::Ui, what: &str, hint: &str) {
-    ui.add_space(EMPTY_TOP);
-    ui.vertical_centered(|ui| {
-        ui.label(egui::RichText::new(what).strong());
+    let margin = egui::Margin {
+        left: 28,
+        right: 28,
+        top: 60,
+        bottom: 0,
+    };
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(what).strong().size(SUBJECT_TEXT)).wrap());
         if !hint.is_empty() {
-            ui.add_space(4.0);
-            ui.weak(hint);
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
         }
     });
 }
@@ -5911,7 +5570,12 @@ fn section(ui: &mut egui::Ui, title: &str) {
 /// L'intitulé d'un groupe : un compte dans la colonne de gauche, une section dans une vue.
 /// Petit, gris et en gras — il range, il ne se lit pas.
 fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).weak().strong().size(11.0));
+    ui.label(
+        egui::RichText::new(text)
+            .weak()
+            .strong()
+            .size(theme::SMALL_SIZE),
+    );
 }
 
 /// L'objet d'un envoi dans la file, ou ce qui en tient lieu.
@@ -5992,7 +5656,7 @@ fn primary(ui: &egui::Ui, text: &str, key: &str) -> egui::Button<'static> {
 ///
 /// **Dans les menus seulement**, depuis le 2026-12-22. Écrites sur chaque bouton, les touches
 /// s'apprenaient sans chercher — et faisaient de chaque barre une ligne de plus à déchiffrer.
-/// Ailleurs, elles sont dans l'infobulle ([`with_key`]) et dans ⚙, « Raccourcis clavier ».
+/// Ailleurs, elles sont dans l'infobulle ([`with_key`]) et dans Paramètres, « Raccourcis clavier ».
 ///
 /// Le bouton prend une [`egui::Key`] et non un texte : la même constante est lue par le clavier
 /// (`keyboard`), donc un bouton ne peut pas annoncer une touche que le clavier ne sert pas.
@@ -6262,22 +5926,67 @@ mod tests {
     #[test]
     fn a_crowd_of_recipients_stays_on_a_short_line() {
         let to: Vec<String> = (0..15).map(|it| format!("a{it}@exemple.fr")).collect();
-        let (line, full) = recipients_line(&to);
+        let (line, full) = recipients_line(&to, &crate::names::Names::default());
         assert_eq!(line, "à a0@exemple.fr, a1@exemple.fr, a2@exemple.fr");
         assert_eq!(full.lines().count(), 3);
         let long = vec!["x".repeat(5_000)];
-        let (line, full) = recipients_line(&long);
+        let (line, full) = recipients_line(&long, &crate::names::Names::default());
         assert!(line.chars().count() <= ADDRESS_MAX + 2);
         assert_eq!(full, long[0]);
         let mut message = opened("a@exemple.fr", Some("Quelqu'un"), &[], "corps");
         message.row.subject = "Un sujet qui n'en finit pas ".repeat(40);
         message.to = to;
+        let shell = reading();
         egui::__run_test_ui(|ui| {
-            header(ui, &message.row, Some(&message));
+            header(ui, &message.row, Some(&message), &shell.names);
             let key = egui::Id::new(("destinataires", message.row.id));
             ui.data_mut(|data| data.insert_temp(key, true));
-            header(ui, &message.row, Some(&message));
+            header(ui, &message.row, Some(&message), &shell.names);
         });
+    }
+
+    /// « vous » se décide sur l'adresse. Un nom écrit par l'expéditeur ne l'obtient pas.
+    #[test]
+    fn the_recipients_say_which_account_is_mine() {
+        let to =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|it| (*it).to_owned()).collect() };
+        let account = |id, address: &str| dto::Account {
+            id,
+            name: format!("compte{id}.fr"),
+            address: Some(address.to_owned()),
+            can_send: true,
+            enabled: true,
+        };
+        let accounts = [account(1, "moi@atelier.fr"), account(2, "moi@perso.fr")];
+        let folders = |count: i64| -> Vec<dto::Folder> {
+            (1..=count)
+                .map(|id| dto::Folder {
+                    account: format!("compte{id}.fr"),
+                    ..a_folder(id, id, "inbox", 1)
+                })
+                .collect()
+        };
+        let names = crate::names::Names::of(&folders(2), &accounts);
+        let line = |list: &[&str], names| recipients_line(&to(list), names).0;
+        assert_eq!(
+            line(
+                &["Marc Olivier <marc@olivier.fr>", "Moi@Atelier.fr"],
+                &names
+            ),
+            "à vous (Atelier) et Marc Olivier"
+        );
+        assert_eq!(line(&["moi@perso.fr"], &names), "à vous (Perso)");
+        assert_eq!(
+            line(&["vous (Atelier) <pirate@ailleurs.fr>"], &names),
+            "à pirate@ailleurs.fr"
+        );
+        // Un seul compte : il n'y a pas à le nommer.
+        let alone = crate::names::Names::of(&folders(1), &accounts[..1]);
+        assert_eq!(line(&["moi@atelier.fr"], &alone), "à vous");
+        assert_eq!(
+            line(&["a@b.fr", "c@d.fr", "e@f.fr", "moi@atelier.fr"], &alone),
+            "à vous, a@b.fr, c@d.fr"
+        );
     }
 
     #[test]
@@ -6325,7 +6034,10 @@ mod tests {
         let mut screen = crate::settle::tests::Screen::new();
         let mut said = String::new();
         for _ in 0..2 {
-            let texts = screen.frame(0.01, Vec::new(), |ui| shell.reader_pane(ui));
+            let texts = screen.frame(0.01, Vec::new(), |ui| {
+                shell.message_actions(ui);
+                shell.reader_pane(ui);
+            });
             said = texts.into_iter().map(|it| it.0 + "\n").collect();
         }
         said
@@ -6430,7 +6142,15 @@ mod tests {
         let said = says(&mut shell);
         assert_eq!(
             said,
-            ["2", "Toutes les boîtes", "1", "compte-1", "1", "compte-2"]
+            [
+                "2",
+                "Toutes les boîtes",
+                "1",
+                "compte-1",
+                "1",
+                "compte-2",
+                "Paramètres"
+            ]
         );
         shell.folds.toggle("compte-1");
         shell.know_folders(shell.folders.clone());
@@ -6620,8 +6340,9 @@ mod tests {
         assert!(shell.compose.is_none());
     }
 
-    /// Dessine les volets dans une fenêtre de cette largeur ; rend la largeur des deux volets.
-    fn drawn(shell: &mut Shell, ctx: &egui::Context, width: f32) -> (f32, Option<f32>) {
+    /// Dessine les volets dans une fenêtre de cette largeur ; rend celle de la colonne et de la
+    /// liste, quand elles ont leur volet.
+    fn drawn(shell: &mut Shell, width: f32) -> (Option<f32>, Option<f32>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -6629,7 +6350,9 @@ mod tests {
             )),
             ..egui::RawInput::default()
         };
-        let mut found = (0.0, None);
+        // Un contexte neuf : egui garderait l'état d'un volet qui n'est plus dessiné.
+        let ctx = egui::Context::default();
+        let mut found = (None, None);
         for _ in 0..3 {
             ctx.run_ui(input.clone(), |ui| {
                 shell.panes(ui);
@@ -6637,7 +6360,7 @@ mod tests {
                     egui::PanelState::load(ui.ctx(), egui::Id::new(name))
                         .map(|it| it.outer_rect.width())
                 };
-                found = (of("dossiers").unwrap_or(0.0), of("lecture"));
+                found = (of("dossiers"), of("liste"));
             })
             .drop_without_applying_deltas();
         }
@@ -6646,23 +6369,24 @@ mod tests {
 
     #[test]
     fn the_panes_never_overlap_and_remember_their_width() {
-        let ctx = egui::Context::default();
         let mut shell = reading();
         shell.side_width = 300.0;
-        shell.reader_width = Some(600.0);
-        for width in [720.0_f32, 800.0, 900.0, 1280.0, 2400.0] {
-            let (side, reader) = drawn(&mut shell, &ctx, width);
-            let reader = reader.unwrap_or(0.0);
-            assert!(
-                width - side - reader >= LIST_MIN - 1.0,
-                "{width}: {side} + {reader}"
-            );
-            assert_eq!(shell.narrow, width < 840.0, "{width}");
+        shell.list_width = Some(700.0);
+        for width in [720.0_f32, 1059.0] {
+            assert_eq!(drawn(&mut shell, width), (None, None), "{width}");
+            assert!(shell.narrow);
+        }
+        for width in [1060.0_f32, 1280.0, 2400.0] {
+            let (side, list) = drawn(&mut shell, width);
+            let (side, list) = (side.unwrap(), list.unwrap());
+            assert!(!shell.narrow);
+            assert!(list >= panes::LIST_MIN - 1.0, "{width} : {list}");
+            assert!(width - side - list >= 399.0, "{width} : {side} + {list}");
         }
         // La petite fenêtre n'a rien écrasé.
-        let (side, reader) = drawn(&mut shell, &ctx, 1600.0);
-        assert!((side - 300.0).abs() < 1.0, "{side}");
-        assert!((reader.unwrap() - 600.0).abs() < 1.0, "{reader:?}");
+        let (side, list) = drawn(&mut shell, 1600.0);
+        assert!((side.unwrap() - 300.0).abs() < 1.0, "{side:?}");
+        assert!((list.unwrap() - 700.0).abs() < 1.0, "{list:?}");
     }
 
     #[test]
@@ -6840,12 +6564,21 @@ mod tests {
             found_by: Some(dto::FoundBy::Meaning),
             has_attachments: false,
         };
-        egui::__run_test_ui(|ui| {
-            row_widget(ui, &row, false, true);
-        });
+        egui::__run_test_ui(|ui| draw_row(ui, &row, false, true));
         row.found_by = Some(dto::FoundBy::Both);
-        egui::__run_test_ui(|ui| {
-            row_widget(ui, &row, true, false);
+        egui::__run_test_ui(|ui| draw_row(ui, &row, true, false));
+    }
+
+    /// Une ligne dessinée, que personne n'a cliquée.
+    fn draw_row(ui: &mut egui::Ui, row: &dto::Row, selected: bool, can_mark: bool) {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 28.0));
+        let around = rows::Around {
+            selected,
+            can_mark,
+            ..rows::Around::default()
+        };
+        ui.push_id(selected, |ui| {
+            assert_eq!(rows::row_widget(ui, rect, row, around).1, None);
         });
     }
 
@@ -6869,8 +6602,8 @@ mod tests {
             has_attachments: true,
         };
         egui::__run_test_ui(|ui| {
-            assert_eq!(row_widget(ui, &row, false, true), None);
-            assert_eq!(row_widget(ui, &row, true, false), None);
+            draw_row(ui, &row, false, true);
+            draw_row(ui, &row, true, false);
         });
         for unread in [true, false] {
             egui::__run_test_ui(|ui| {
@@ -6914,55 +6647,26 @@ const OUTBOX_HISTORY: usize = 5;
 // « (sans objet) » sur des messages qui en ont un.
 const _: () = assert!(OUTBOX_HISTORY <= mailapi::dto::OUTGOING_SUBJECTS_SENT);
 
-/// La colonne de gauche : sa largeur au premier lancement, et ce qu'on peut en faire. Assez
-/// large au départ pour « Boîte de réception » et un compteur à quatre chiffres ; jamais moins
-/// qu'un nom de dossier court, jamais plus qu'un tiers d'écran ordinaire.
-const LIST_MIN: f32 = 360.0;
-const SIDE_DEFAULT: f32 = 240.0;
-const SIDE_MIN: f32 = 160.0;
-const SIDE_MAX: f32 = 480.0;
-
-/// Le lecteur : au moins de quoi lire une ligne de texte, au plus de quoi ne pas écraser la
-/// liste. Sa largeur de départ suit la fenêtre — 45 % —, bornée par ces deux valeurs.
-const READER_MIN: f32 = 320.0;
-const READER_DEFAULT: f32 = 900.0;
-const READER_MAX: f32 = 1_400.0;
-
-/// Le champ de recherche. 420 points : la requête d'exemple du texte d'aide y tient entière.
-const SEARCH_WIDTH: f32 = 420.0;
-
 /// La barre de progression de la ligne d'état : un repère, pas une mesure.
 const STATUS_PROGRESS: f32 = 120.0;
 
 /// La hauteur de l'en-tête d'une vue centrale.
 const VIEW_HEADER: f32 = 28.0;
 
-/// L'espace au-dessus d'un état vide : assez pour qu'il ne se lise pas comme un en-tête.
-const EMPTY_TOP: f32 = 48.0;
-
 /// Ce que l'ancien message reste à l'écran pendant que le suivant s'ouvre.
 const HANDOVER: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Les colonnes d'une ligne de liste. La date tient « 09/10/25 » ; l'expéditeur suit la largeur,
-/// entre deux bornes.
-const ROW_PAD: f32 = 8.0;
-const COLUMN_GAP: f32 = 8.0;
-const UNREAD_DOT: f32 = 6.0;
-const DATE_COLUMN: f32 = 56.0;
+/// La date d'un brouillon.
+const DATE_COLUMN: f32 = 60.0;
 /// La largeur de lecture, environ quatre-vingts caractères, et la taille du corps.
 const READ_MEASURE: f32 = 640.0;
-const BODY_TEXT: f32 = 14.0;
-const READER_MARGIN: i8 = 12;
-const SUBJECT_TEXT: f32 = 17.0;
-const SECONDARY_TEXT: f32 = 12.0;
+const BODY_TEXT: f32 = 15.0;
+/// L'objet d'un message, le titre d'une vue, la phrase d'un état vide.
+const SUBJECT_TEXT: f32 = 20.0;
+const SECONDARY_TEXT: f32 = theme::SMALL_SIZE;
 const RECIPIENTS_SHOWN: usize = 3;
 const RECIPIENTS_HEIGHT: f32 = 120.0;
 const ADDRESS_MAX: usize = 120;
-const SENDER_MIN: f32 = 100.0;
-const SENDER_MAX: f32 = 200.0;
-const SENDER_SHARE: f32 = 0.28;
-const SELECTION_BAR: f32 = 2.0;
-const MARK_GAP: f32 = 6.0;
 
 /// Les gestes à une touche. Une seule définition, lue par le clavier et écrite sur les boutons.
 const WRITE_KEY: egui::Key = egui::Key::C;
@@ -6971,8 +6675,6 @@ const EVERYONE_KEY: egui::Key = egui::Key::A;
 const FORWARD_KEY: egui::Key = egui::Key::F;
 /// Retourne le drapeau lu du message choisi.
 const UNREAD_KEY: egui::Key = egui::Key::U;
-/// La largeur du bouton lu / non lu d'une ligne survolée.
-const ROW_ACTION: f32 = 26.0;
 /// Écrit en français : `Context::format_shortcut` rendrait « Ctrl+Enter ».
 const SEND_KEY: &str = "Ctrl+Entrée";
 
@@ -7455,7 +7157,7 @@ mod accounts_tests {
             said.contains("Aucun dossier. À régler sur l'ordinateur"),
             "{said}"
         );
-        assert!(!said.contains("Paramètres"), "{said}");
+        assert!(!said.contains("Paramètres →"), "{said}");
     }
 
     /// La liste reste offerte pendant l'attente du navigateur : ce qu'on y tape ne se perd pas.

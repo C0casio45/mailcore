@@ -26,6 +26,12 @@ struct Shot {
     size: &'static str,
     /// Pixels par point.
     scale: &'static str,
+    /// La taille du texte : `normal`, `large` ou `larger`.
+    text: &'static str,
+    /// Ce qui ne s'obtient pas d'une boîte sans compte. Voir `Staged`, dans la coquille.
+    state: &'static str,
+    /// Les comptes importés passent pour réglés.
+    sender: bool,
 }
 
 fn shot(name: impl Into<String>, screen: impl Into<String>) -> Shot {
@@ -35,6 +41,9 @@ fn shot(name: impl Into<String>, screen: impl Into<String>) -> Shot {
         theme: "light",
         size: "1280x800",
         scale: "1",
+        text: "normal",
+        state: "",
+        sender: false,
     }
 }
 
@@ -52,6 +61,16 @@ impl Shot {
 
     fn scaled(mut self, scale: &'static str) -> Self {
         self.scale = scale;
+        self
+    }
+
+    fn text(mut self, text: &'static str) -> Self {
+        self.text = text;
+        self
+    }
+
+    fn staged(mut self, state: &'static str) -> Self {
+        self.state = state;
         self
     }
 
@@ -142,14 +161,37 @@ fn series() -> Result<Vec<Shot>> {
     Ok(shots)
 }
 
-/// La série des comptes : l'accueil et la colonne de gauche.
+/// La série des comptes : les écrans de la maquette, dans son ordre.
 fn accounts_series() -> Vec<Shot> {
-    vec![
+    let shots = vec![
         shot("90-accueil", "list"),
-        shot("91-accueil-message", "message:1"),
-        shot("92-sombre-accueil", "list").dark(),
-        shot("93-petit-accueil", "list").sized("800x500"),
-    ]
+        shot("91-lecture", "message:1"),
+        shot("92-envoi-annulable", "list").staged("sent"),
+        shot("93-recherche", "search:facture"),
+        shot("94-dossiers", "list").staged("unfolded"),
+        shot("95-reglages", "list").staged("menu"),
+        shot("96-probleme", "list").staged("secret"),
+        shot("97-hors-ligne", "message:1").staged("offline"),
+        shot("98-sombre-accueil", "list").dark(),
+        shot("99-sombre-lecture", "message:1").dark(),
+        shot("a0-petite-accueil", "list")
+            .sized("800x500")
+            .staged("secret"),
+        shot("a1-petite-lecture", "message:4").sized("800x500"),
+        shot("a2-petite-colonne", "list")
+            .sized("800x500")
+            .staged("column"),
+        shot("a3-grande", "message:1").text("large"),
+        shot("a4-tres-grande", "list").text("larger"),
+        shot("a5-tres-grande-lecture", "message:1").text("larger"),
+        shot("a6-large", "message:1").sized("1920x1000"),
+        shot("a7-large-accueil", "list").sized("1920x1000"),
+        shot("a8-boite-d-envoi", "outbox"),
+    ];
+    shots
+        .into_iter()
+        .map(|it| Shot { sender: true, ..it })
+        .collect()
 }
 
 /// Une boîte faite de `.eml` qu'on a déjà : chaque message, dans la limite de `limit`.
@@ -223,6 +265,9 @@ fn capture(
         .env("MAILCORE_UI_CAPTURE_THEME", shot.theme)
         .env("MAILCORE_UI_CAPTURE_SIZE", shot.size)
         .env("MAILCORE_UI_CAPTURE_SCALE", shot.scale)
+        .env("MAILCORE_UI_CAPTURE_TEXT", shot.text)
+        .env("MAILCORE_UI_CAPTURE_STATE", shot.state)
+        .envs(shot.sender.then_some(("MAILCORE_UI_CAPTURE_SENDER", "1")))
         // Hors de tout écran : une série en ouvre cinquante.
         .env("MAILCORE_UI_POSITION", "-20000,-20000")
         .env("RUST_LOG", "warn,html5ever=error")
@@ -305,11 +350,11 @@ pub(crate) fn run(
     let mut shots = match eml {
         Some(source) => private_box(source, &profile, 30)?,
         None => {
-            demobox::write_profile(&profile)?;
             if accounts {
                 demobox::write_accounts(&profile)?;
                 accounts_series()
             } else {
+                demobox::write_profile(&profile)?;
                 series()?
             }
         }

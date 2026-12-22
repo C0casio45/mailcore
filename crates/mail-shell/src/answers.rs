@@ -296,11 +296,16 @@ fn what_the_start_missed_is_asked_again_when_the_service_comes_back() {
     it.say(Reply::Online);
     let asked = it.take();
     for (name, there) in [
-        ("comptes", asked.iter().any(|it| matches!(it, Request::Accounts))),
+        (
+            "comptes",
+            asked.iter().any(|it| matches!(it, Request::Accounts)),
+        ),
         ("hello", asked.iter().any(|it| matches!(it, Request::Hello))),
         (
             "premier écran",
-            asked.iter().any(|it| matches!(it, Request::Bootstrap { .. })),
+            asked
+                .iter()
+                .any(|it| matches!(it, Request::Bootstrap { .. })),
         ),
         ("brouillons", asked.iter().any(is_drafts)),
     ] {
@@ -347,13 +352,17 @@ fn a_message_gone_from_the_folder_leaves_the_list() {
     it.shell.rows = (1..=6).rev().map(row).collect();
     it.shell.cursor = Some("sous 1".to_owned());
     it.shell.exhausted = false;
-    it.shell
-        .merge_head(page(&[6, 4, 3], Some("sous 3")).rows, Some("sous 3".to_owned()));
+    it.shell.merge_head(
+        page(&[6, 4, 3], Some("sous 3")).rows,
+        Some("sous 3".to_owned()),
+    );
     assert_eq!(ids(&it.shell), [6, 4, 3, 2, 1]);
     assert_eq!(it.shell.cursor.as_deref(), Some("sous 1"));
     // Rien de commun : il est venu plus que la page n'en montre. On repart d'elle.
-    it.shell
-        .merge_head(page(&[20, 19], Some("sous 19")).rows, Some("sous 19".to_owned()));
+    it.shell.merge_head(
+        page(&[20, 19], Some("sous 19")).rows,
+        Some("sous 19".to_owned()),
+    );
     assert_eq!(ids(&it.shell), [20, 19]);
     assert_eq!(it.shell.cursor.as_deref(), Some("sous 19"));
 }
@@ -558,17 +567,28 @@ fn a_signature_that_could_not_be_read_is_not_said_absent() {
     says(&mut it);
     assert_eq!(it.take().len(), 1, "le contrôle : elle est demandée");
     let text = says(&mut it);
-    assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
+    assert!(
+        !text.contains("aucune") && !text.contains("Ajouter"),
+        "{text}"
+    );
     it.say(failed("signature", false));
     let text = says(&mut it);
     assert!(text.contains("pas encore lue"), "{text}");
-    assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
+    assert!(
+        !text.contains("aucune") && !text.contains("Ajouter"),
+        "{text}"
+    );
     it.take();
     // Elle est redemandée au retour du service, et l'absence se dit quand on la sait.
     it.say(Reply::Online);
     says(&mut it);
     let asked = it.take();
-    assert!(asked.iter().any(|it| matches!(it, Request::Signature { .. })), "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .any(|it| matches!(it, Request::Signature { .. })),
+        "{asked:?}"
+    );
     it.say(Reply::Signature {
         account: 1,
         found: None,
@@ -592,8 +612,17 @@ fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {
     let mut it = Played::new();
     let drawn = |shell: &Shell| {
         let message = shell.message.as_ref().unwrap();
-        let texts = Screen::new().frame(0.1, Vec::new(), |ui| header(ui, &message.row, Some(message)));
-        texts.into_iter().any(|it| it.0.contains("Les réponses iront à"))
+        let texts = Screen::new().frame(0.1, Vec::new(), |ui| {
+            header(
+                ui,
+                &message.row,
+                Some(message),
+                &crate::names::Names::default(),
+            );
+        });
+        texts
+            .into_iter()
+            .any(|it| it.0.contains("Les réponses iront à"))
     };
     let answered = |shell: &mut Shell, to: &[&str]| {
         let message = shell.message.as_mut().unwrap();
@@ -606,7 +635,10 @@ fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {
     // Rien à dire : pas de `Reply-To`, ou l'expéditeur lui-même.
     for same in [&[][..], &["A <A@exemple.fr>"][..]] {
         let (to, said, notice) = answered(&mut it.shell, same);
-        assert_eq!((to, said, notice), (vec!["a@exemple.fr".to_owned()], false, None));
+        assert_eq!(
+            (to, said, notice),
+            (vec!["a@exemple.fr".to_owned()], false, None)
+        );
     }
     let (to, said, notice) = answered(&mut it.shell, &["a@exemple.fr <pirate@z.invalid>"]);
     assert_eq!(to, ["pirate@z.invalid"]);
@@ -642,14 +674,21 @@ fn a_cancelled_send_comes_back_to_the_screen() {
     sent(&mut it);
     it.say(cancelled(true, Some(listed(8, "à relire"))));
     let compose = it.shell.compose.clone().unwrap();
-    assert_eq!((compose.text.as_str(), compose.draft), ("à relire", Some(8)));
+    assert_eq!(
+        (compose.text.as_str(), compose.draft),
+        ("à relire", Some(8))
+    );
     // Rangé de nouveau, il ne passe pas pour un message parti.
     it.take();
     it.say(Reply::Saved {
         window: compose.window,
         id: Some(8),
     });
-    assert!(!it.take().iter().any(|it| matches!(it, Request::DeleteDraft { .. })));
+    assert!(
+        !it.take()
+            .iter()
+            .any(|it| matches!(it, Request::DeleteDraft { .. }))
+    );
 
     // Une autre rédaction est ouverte : elle reste, et rien n'est rangé deux fois.
     let mut it = Played::new();

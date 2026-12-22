@@ -2,157 +2,47 @@
 
 use mailapi::dto;
 
+use super::UNREAD_KEY;
 use super::dates::list_date;
-use super::{
-    COLUMN_GAP, DATE_COLUMN, MARK_GAP, ROW_ACTION, ROW_PAD, SELECTION_BAR, SENDER_MAX, SENDER_MIN,
-    SENDER_SHARE, UNREAD_DOT, UNREAD_KEY,
-};
-use crate::theme::{self, ROW_HEIGHT};
+use crate::theme;
 
-/// Une ligne de liste. Rend vrai si elle vient d'être activée.
-///
-/// ## Des colonnes posées à la main, et le fond peint après
-///
-/// La version précédente était une rangée de widgets : la date en `selectable_label`, le reste en
-/// étiquettes. Deux défauts en sortaient. **Seule la date se surlignait** quand la ligne était
-/// choisie — un rectangle d'accent de quarante points au bout d'une ligne de huit cents. Et le
-/// sujet, coupé à la largeur disponible, prenait toute la place : les marques de droite étaient
-/// dessinées au-delà, par-dessus rien.
-///
-/// Les colonnes sont maintenant des rectangles calculés, de droite à gauche pour les marques et
-/// de gauche à droite pour le reste, et le sujet prend **ce qui reste entre les deux**. Le fond
-/// est réservé d'abord et peint ensuite (`Shape::Noop` puis `set`), parce qu'il dépend du survol,
-/// qui ne se sait qu'une fois la ligne enregistrée — et qu'il doit être dessiné sous le texte.
-///
-/// ## La ligne entière est cliquable
-///
-/// Signalé le 2026-09-08 à la première utilisation réelle : seule la date recevait les clics.
-/// `interact` sur le rectangle entier, **après** les cellules, le met au-dessus d'elles ; les
-/// étiquettes ne sont pas sélectionnables et ne prennent pas le clic.
-///
-/// ## Un geste au survol, et un seul
-///
-/// Quand la ligne est survolée, un bouton apparaît à droite : marquer lu ou non lu, sans ouvrir.
-/// Seulement des gestes qui ne touchent que le drapeau `\Seen` — rien d'autre ne s'écrit côté
-/// serveur. Et seulement quand la liste est un dossier (`can_mark`) : un résultat de recherche
-/// n'a pas de dossier, et deviner lequel serait choisir à la place de l'utilisateur, la règle
-/// de `open_message`.
-///
-/// Le bouton est enregistré **après** la ligne, donc au-dessus d'elle pour les clics ; sa place
-/// est réservée **avant** les cellules, pour que le sujet ne passe pas dessous. Le survol se lit
-/// sur le rectangle et pas sur la réponse de la ligne : quand le pointeur est sur le bouton, la
-/// ligne n'est plus « survolée » au sens d'egui, et le bouton disparaîtrait sous la souris.
-pub(super) fn row_widget(
-    ui: &mut egui::Ui,
-    row: &dto::Row,
-    selected: bool,
-    can_mark: bool,
-) -> Option<RowAction> {
-    let (id, rect) = ui.allocate_space(egui::vec2(ui.available_width(), ROW_HEIGHT));
-    if !ui.is_rect_visible(rect) {
-        return None;
-    }
-    let background = ui.painter().add(egui::Shape::Noop);
-    let hovered = ui.rect_contains_pointer(rect);
-    let strong = row.unread;
-    let styled = |text: String, weak: bool| {
-        let text = egui::RichText::new(text);
-        match (strong, weak) {
-            (true, _) => text.strong(),
-            (false, true) => text.weak(),
-            (false, false) => text,
-        }
-    };
+/// Les colonnes, en points, de gauche à droite : la marque du non-lu, l'expéditeur, le sujet qui
+/// prend le reste, le trombone, le compte, la date. **Fixes** : quand un message s'ouvre, seul le
+/// bord droit de la liste recule, et l'œil retrouve chaque nom à sa place.
+pub(super) const MARK: f32 = 28.0;
+const SENDER: f32 = 164.0;
+const ACCOUNT: f32 = 78.0;
+const DATE: f32 = 52.0;
+/// Le blanc entre deux colonnes, et au bout de la ligne.
+const GAP: f32 = 12.0;
+/// Au-delà, le sujet s'éloigne trop de sa date pour qu'on suive la ligne des yeux.
+pub(super) const WIDEST: f32 = 900.0;
 
-    // Les marques, de droite à gauche : elles décident de la place qui reste au sujet.
-    let mut right = rect.right() - ROW_PAD;
-    let action = (can_mark && hovered).then(|| {
-        let action = egui::Rect::from_min_max(
-            egui::pos2(right - ROW_ACTION, rect.top() + 3.0),
-            egui::pos2(right, rect.bottom() - 3.0),
-        );
-        right = action.left() - MARK_GAP;
-        action
-    });
-    // La date au bout, là où on la cherche. Le geste du survol prend sa place.
-    if action.is_none() {
-        let date = styled(list_date(row.date), !selected);
-        right = cell_from_right(ui, rect, right, date, None).min(rect.right() - DATE_COLUMN);
-    }
-    if row.flagged {
-        right = cell_from_right(ui, rect, right, egui::RichText::new("★"), None);
-    }
-    if row.has_attachments {
-        right = cell_from_right(ui, rect, right, egui::RichText::new("📎"), None);
-    }
-    // Un résultat que les mots n'ont pas trouvé se signale : sans la marque, il ressemble à une
-    // erreur du moteur — « pourquoi celui-là ? ».
-    if row.found_by == Some(dto::FoundBy::Meaning) {
-        right = cell_from_right(
-            ui,
-            rect,
-            right,
-            {
-                let mark = egui::RichText::new("≈ sens").small();
-                if selected { mark } else { mark.weak() }
-            },
-            Some("Trouvé par le sens, pas par les mots cherchés."),
-        );
-    }
+/// La ligne de base du texte, sous le milieu d'une ligne : la moitié d'une capitale, ce qui centre
+/// à l'œil le texte de 12 comme celui de 14.
+const BASELINE: f32 = 5.0;
 
-    let mut left = rect.left() + ROW_PAD;
-    // Le point du non-lu : le gras seul se lit mal sur une liste dense, et c'est ce que le thème
-    // promettait à l'accent depuis la phase 1.
-    if row.unread {
-        let center = egui::pos2(left + UNREAD_DOT / 2.0, rect.center().y);
-        ui.painter()
-            .circle_filled(center, 3.0, theme::accent(ui.ctx()));
-    }
-    left += UNREAD_DOT + COLUMN_GAP;
-    let who = row
-        .from_name
-        .as_deref()
-        .filter(|it| !it.trim().is_empty())
-        .unwrap_or(&row.from);
-    let sender = sender_column(rect.width());
-    left = cell(ui, rect, left, sender, styled(who.to_owned(), false));
-    cell(
-        ui,
-        rect,
-        left,
-        (right - COLUMN_GAP - left).max(0.0),
-        styled(row.subject.clone(), false),
-    );
+/// La barre d'accent d'une ligne choisie : son fond se distingue peu du panneau.
+pub(super) const SELECTION_BAR: f32 = 2.0;
+/// Le bouton lu / non lu d'une ligne survolée.
+const ACTION: f32 = 26.0;
+const CLIP: f32 = 14.0;
 
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let fill = if selected {
-        Some(ui.visuals().selection.bg_fill)
-    } else if hovered {
-        Some(ui.visuals().widgets.hovered.weak_bg_fill)
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        ui.painter().set(
-            background,
-            egui::Shape::rect_filled(rect, egui::CornerRadius::ZERO, fill),
-        );
-    }
-    // Le fond de sélection se distingue peu du panneau : la barre d'accent le dit.
-    if selected {
-        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
-        ui.painter()
-            .rect_filled(bar, egui::CornerRadius::ZERO, theme::accent(ui.ctx()));
-    }
-    if let Some(action) = action
-        && read_toggle(ui, id.with("lu"), action, row.unread).clicked()
-    {
-        return Some(RowAction::ToggleRead);
-    }
-    response.clicked().then_some(RowAction::Open)
+/// Ce que la liste sait d'une ligne, et que la ligne ne sait pas.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Around<'a> {
+    pub selected: bool,
+    /// Le dossier est connu : le drapeau lu peut se retourner d'ici.
+    pub can_mark: bool,
+    /// Le compte. `Some("")` garde la colonne quand il n'est pas connu ; `None` la retire.
+    pub account: Option<&'a str>,
+    /// La ligne se prend avec Tab.
+    pub reachable: bool,
+    /// Les mots cherchés, en minuscules : ils se voient dans l'objet.
+    pub words: &'a [String],
 }
 
-/// Ce qu'une ligne de liste demande quand on clique dessus.
+/// Ce qu'une ligne demande quand on clique dessus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowAction {
     /// La ligne : ouvrir le message.
@@ -161,12 +51,301 @@ pub(super) enum RowAction {
     ToggleRead,
 }
 
+/// L'expéditeur tel qu'on le lit : son nom, ou son adresse à défaut.
+fn sender(row: &dto::Row) -> &str {
+    row.from_name
+        .as_deref()
+        .filter(|it| !it.trim().is_empty())
+        .unwrap_or(&row.from)
+}
+
+/// La ligne telle qu'un lecteur d'écran la dit : ce qui la distingue d'abord.
+pub(super) fn spoken(row: &dto::Row, account: Option<&str>, date: &str) -> String {
+    let mut out = String::new();
+    if row.unread {
+        out.push_str("Non lu, ");
+    }
+    out.push_str(sender(row));
+    out.push_str(", ");
+    out.push_str(if row.subject.trim().is_empty() {
+        "sans objet"
+    } else {
+        &row.subject
+    });
+    out.push_str(", ");
+    out.push_str(date);
+    if row.has_attachments {
+        out.push_str(", pièce jointe");
+    }
+    if row.flagged {
+        out.push_str(", suivi");
+    }
+    if let Some(account) = account.filter(|it| !it.is_empty()) {
+        out.push_str(", ");
+        out.push_str(account);
+    }
+    out
+}
+
+/// Une ligne de liste, dans la place que la liste lui donne.
+///
+/// ## Peinte, et pas composée
+///
+/// Une ligne n'est qu'un seul élément : cliquable partout, et annoncé d'un bloc par un lecteur
+/// d'écran. Une étiquette par colonne en faisait cinq, dont aucun ne disait la phrase entière.
+///
+/// ## Un geste au survol, et un seul
+///
+/// Marquer lu ou non lu, sans ouvrir, à la place de la date. Seulement quand la liste est un
+/// dossier (`can_mark`) : un résultat de recherche n'a pas de dossier, et deviner lequel serait
+/// choisir à la place de l'utilisateur. Le bouton est enregistré **après** la ligne, donc
+/// au-dessus d'elle pour les clics, et le survol se lit sur le rectangle : la ligne n'est plus
+/// « survolée » au sens d'egui quand le pointeur est sur le bouton, qui disparaîtrait sous la
+/// souris.
+///
+/// La place des gestes à venir — choisir, déplacer — est la même : à gauche dans la marque, à
+/// droite au survol.
+pub(super) fn row_widget(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    row: &dto::Row,
+    around: Around<'_>,
+) -> (egui::Response, Option<RowAction>) {
+    let id = ui.id().with(("ligne", row.id));
+    let sense = if around.reachable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::CLICK
+    };
+    let response = ui.interact(rect, id, sense);
+    let date = list_date(row.date);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            around.selected,
+            spoken(row, around.account, &date),
+        )
+    });
+
+    let hovered = ui.rect_contains_pointer(rect);
+    let visuals = ui.visuals();
+    let (text, weak, strong) = (
+        visuals.widgets.noninteractive.fg_stroke.color,
+        visuals.weak_text_color(),
+        visuals.strong_text_color(),
+    );
+    let accent = theme::accent(ui.ctx());
+    if around.selected {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, visuals.selection.bg_fill);
+        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::ZERO, accent);
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, theme::row_hover(ui.ctx()));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // Le gris sur le fond de sélection se lit moins bien : les détails y passent en texte.
+    let aside = if around.selected { text } else { weak };
+    let main = if row.unread { strong } else { text };
+    let small = egui::FontId::proportional(theme::SMALL_SIZE);
+    let body = egui::FontId::proportional(theme::BODY_SIZE);
+
+    // De droite à gauche : ces colonnes décident de la place qui reste au sujet.
+    let mut right = rect.right() - GAP;
+    let action = (around.can_mark && hovered).then(|| {
+        egui::Rect::from_min_max(
+            egui::pos2(right - ACTION, rect.top() + 4.0),
+            egui::pos2(right, rect.bottom() - 4.0),
+        )
+    });
+    if action.is_none() {
+        let date = ui.painter().layout_no_wrap(date, small.clone(), aside);
+        put(ui, rect, right - date.size().x, date, aside);
+    }
+    right -= DATE;
+    if let Some(account) = around.account {
+        right -= ACCOUNT - GAP;
+        let shown = cut(ui, account, small, aside, ACCOUNT - GAP - 4.0);
+        put(ui, rect, right, shown, aside);
+        right -= GAP;
+    } else {
+        right -= GAP;
+    }
+    if row.has_attachments {
+        right -= CLIP;
+        paper_clip(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(right + CLIP / 2.0, rect.center().y),
+                egui::Vec2::splat(CLIP),
+            ),
+            aside,
+        );
+        right -= 8.0;
+    }
+    if row.flagged {
+        let star = ui
+            .painter()
+            .layout_no_wrap("★".to_owned(), body.clone(), main);
+        right -= star.size().x;
+        put(ui, rect, right, star, main);
+        right -= 8.0;
+    }
+
+    // Le point du non-lu : le demi-gras seul se lit mal sur une liste dense.
+    if row.unread {
+        let center = egui::pos2(rect.left() + MARK / 2.0, rect.center().y);
+        ui.painter().circle_filled(center, 3.5, accent);
+    }
+    let left = rect.left() + MARK;
+    let who = if row.unread {
+        theme::strong_font(ui.ctx(), theme::BODY_SIZE)
+    } else {
+        body.clone()
+    };
+    let who = cut(ui, sender(row), who, main, SENDER - GAP);
+    let subject_left = left + SENDER;
+    let mut subject =
+        egui::text::LayoutJob::simple_singleline(row.subject.clone(), body.clone(), main);
+    let found = around
+        .words
+        .iter()
+        .filter_map(|word| whereabouts(&row.subject, word))
+        .min_by_key(|it| it.start);
+    if let Some(found) = found {
+        let bold = theme::strong_font(ui.ctx(), theme::BODY_SIZE);
+        subject = marked(&row.subject, found, (body, main), (bold, accent));
+    }
+    subject.wrap = egui::text::TextWrapping::truncate_at_width((right - subject_left).max(0.0));
+    let subject = ui.painter().layout_job(subject);
+    let elided = who.elided || subject.elided;
+    put(ui, rect, left, who, main);
+    put(ui, rect, subject_left, subject, main);
+
+    if let Some(action) = action
+        && read_toggle(ui, id.with("lu"), action, row.unread).clicked()
+    {
+        return (response, Some(RowAction::ToggleRead));
+    }
+    let clicked = response.clicked().then_some(RowAction::Open);
+    // Seulement quand il manque quelque chose à l'écran.
+    let response = if elided {
+        response.on_hover_text(format!("{}\n{}", sender(row), row.subject))
+    } else {
+        response
+    };
+    (response, clicked)
+}
+
+/// Où ce mot commence et finit dans un texte, sans égard à la casse. En octets du texte
+/// d'origine : une minuscule n'a pas toujours la longueur de sa majuscule.
+fn whereabouts(text: &str, word: &str) -> Option<std::ops::Range<usize>> {
+    if word.is_empty() {
+        return None;
+    }
+    text.char_indices().find_map(|(start, _)| {
+        let mut left = word;
+        for (at, char) in text[start..].char_indices() {
+            for lower in char.to_lowercase() {
+                left = left.strip_prefix(lower)?;
+            }
+            if left.is_empty() {
+                return Some(start..start + at + char.len_utf8());
+            }
+        }
+        None
+    })
+}
+
+type Look = (egui::FontId, egui::Color32);
+
+fn marked(
+    text: &str,
+    found: std::ops::Range<usize>,
+    plain: Look,
+    strong: Look,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let format = |(font, color): &Look| egui::TextFormat::simple(font.clone(), *color);
+    job.append(&text[..found.start], 0.0, format(&plain));
+    job.append(&text[found.clone()], 0.0, format(&strong));
+    job.append(&text[found.end..], 0.0, format(&plain));
+    job.break_on_newline = false;
+    job
+}
+
+/// Un texte sur une ligne, coupé à `width`.
+pub(super) fn cut(
+    ui: &egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    ui.painter().layout_job(job)
+}
+
+/// Pose un texte à `left`, au milieu de la hauteur de la ligne.
+pub(super) fn put(
+    ui: &egui::Ui,
+    row: egui::Rect,
+    left: f32,
+    text: std::sync::Arc<egui::Galley>,
+    color: egui::Color32,
+) {
+    // **Une seule ligne de base**, quelle que soit la taille : centrés chacun pour soi, le sujet
+    // et la date ne se posaient pas à la même hauteur.
+    let base = text
+        .rows
+        .first()
+        .and_then(|it| Some(it.pos.y + it.glyphs.first()?.pos.y));
+    let top = base.map_or(row.center().y - text.size().y / 2.0, |base| {
+        row.center().y + BASELINE - base
+    });
+    ui.painter().galley(egui::pos2(left, top), text, color);
+}
+
+/// Le trombone, tracé : un signe de police le montrait en couleur ici et en carré là.
+fn paper_clip(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    // Sur une grille de 15 : trois boucles d'un demi-tour chacune, reliées par des droites.
+    let mut points = vec![egui::pos2(12.5, 7.0)];
+    for (x, y, radius, from) in [
+        (5.35, 9.85, 3.04, 45.0_f32),
+        (10.25, 3.65, 2.05, 225.0),
+        (5.55, 9.75, 1.06, 45.0),
+    ] {
+        points.extend((0_u8..=8).map(|step| {
+            let angle = (from + 22.5 * f32::from(step)).to_radians();
+            egui::pos2(x + radius * angle.cos(), y + radius * angle.sin())
+        }));
+    }
+    points.push(egui::pos2(9.5, 4.4));
+    let scale = rect.width() / 15.0;
+    let points = points
+        .into_iter()
+        .map(|it| rect.min + it.to_vec2() * scale)
+        .collect();
+    painter.line(points, egui::Stroke::new(1.2, color));
+}
+
 /// Le bouton lu / non lu d'une ligne survolée.
 ///
 /// **Dessiné, pas écrit.** Il montre ce que la ligne deviendra : le point plein du non-lu pour
 /// une ligne lue, un cercle vide pour une ligne non lue. C'est le même point que la colonne de
-/// gauche, donc on comprend le geste sans lire l'infobulle. Un glyphe de police aurait dépendu
-/// de ce que la police embarquée contient.
+/// gauche, donc on comprend le geste sans lire l'infobulle.
 pub(super) fn read_toggle(
     ui: &egui::Ui,
     id: egui::Id,
@@ -174,80 +353,170 @@ pub(super) fn read_toggle(
     unread: bool,
 ) -> egui::Response {
     let response = ui.interact(rect, id, egui::Sense::click());
-    let visuals = ui.style().interact(&response);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::ZERO,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let accent = theme::accent(ui.ctx());
+    let what = if unread {
+        "Marquer lu"
+    } else {
+        "Marquer non lu"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, what));
+    let fill = ui.style().interact(&response).weak_bg_fill;
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     if unread {
-        ui.painter().circle_stroke(
-            rect.center(),
-            3.0,
-            egui::Stroke::new(1.0, visuals.fg_stroke.color),
+        let stroke = egui::Stroke::new(1.0, ui.visuals().strong_text_color());
+        ui.painter().circle_stroke(rect.center(), 3.5, stroke);
+    } else {
+        ui.painter()
+            .circle_filled(rect.center(), 3.5, theme::accent(ui.ctx()));
+    }
+    response.on_hover_text(super::with_key(what, UNREAD_KEY))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    /// Le sujet de 14 et la date de 12 se posent sur la même ligne.
+    #[test]
+    fn every_size_shares_one_baseline() {
+        let ctx = egui::Context::default();
+        let mut bases = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 28.0));
+            for size in [12.0, 14.0] {
+                let font = egui::FontId::proportional(size);
+                let text = super::cut(ui, "Ligne", font, egui::Color32::BLACK, 200.0);
+                super::put(ui, row, 0.0, text, egui::Color32::BLACK);
+            }
+        });
+        for it in &output.shapes {
+            if let egui::Shape::Text(text) = &it.shape {
+                let line = &text.galley.rows[0];
+                bases.push(text.pos.y + line.pos.y + line.glyphs[0].pos.y);
+            }
+        }
+        output.drop_without_applying_deltas();
+        assert_eq!(bases.len(), 2);
+        assert!((bases[0] - bases[1]).abs() < 0.01, "{bases:?}");
+    }
+
+    use super::*;
+    use crate::settle::tests::{Screen, place};
+
+    fn row() -> dto::Row {
+        dto::Row {
+            id: 1,
+            date: 0,
+            from: "claire@exemple.fr".to_owned(),
+            from_name: Some("Claire Fontaine".to_owned()),
+            subject: "Devis pour les étagères".to_owned(),
+            unread: true,
+            flagged: false,
+            folder: None,
+            score: None,
+            found_by: None,
+            has_attachments: true,
+        }
+    }
+
+    fn drawn(width: f32, row: &dto::Row, around: Around<'_>) -> Vec<(String, egui::Pos2)> {
+        Screen::new().frame(0.0, Vec::new(), |ui| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 28.0));
+            let (_, action) = row_widget(ui, rect, row, around);
+            assert_eq!(action, None, "personne n'a cliqué");
+        })
+    }
+
+    #[test]
+    fn a_row_is_said_in_one_sentence() {
+        let mut it = row();
+        assert_eq!(
+            spoken(&it, Some("Atelier"), "09:42"),
+            "Non lu, Claire Fontaine, Devis pour les étagères, 09:42, pièce jointe, Atelier"
         );
-    } else {
-        ui.painter().circle_filled(rect.center(), 3.0, accent);
+        it.unread = false;
+        it.has_attachments = false;
+        it.from_name = Some("  ".to_owned());
+        it.subject = " ".to_owned();
+        assert_eq!(
+            spoken(&it, Some(""), "hier"),
+            "claire@exemple.fr, sans objet, hier"
+        );
     }
-    response.on_hover_text(if unread {
-        format!("Marquer lu — {}", UNREAD_KEY.symbol_or_name())
-    } else {
-        format!("Marquer non lu — {}", UNREAD_KEY.symbol_or_name())
-    })
-}
 
-/// Une cellule de ligne, posée à `left` sur `width` points, texte coupé à sa largeur. Rend
-/// l'abscisse de la cellule suivante.
-pub(super) fn cell(
-    ui: &mut egui::Ui,
-    row: egui::Rect,
-    left: f32,
-    width: f32,
-    text: egui::RichText,
-) -> f32 {
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(left, row.top()),
-        egui::vec2(width.max(0.0), row.height()),
-    );
-    // Un enfant **qui n'avance pas le curseur** du parent : la ligne a déjà réservé sa place,
-    // et `put` ou `scope_builder` la réserveraient une seconde fois.
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.add(egui::Label::new(text).truncate().selectable(false));
-    left + width + COLUMN_GAP
-}
-
-/// Une marque posée contre `right`, à sa largeur naturelle. Rend le bord droit de la suivante.
-pub(super) fn cell_from_right(
-    ui: &mut egui::Ui,
-    row: egui::Rect,
-    right: f32,
-    text: egui::RichText,
-    hover: Option<&str>,
-) -> f32 {
-    let rect = egui::Rect::from_min_max(
-        egui::pos2(row.left(), row.top()),
-        egui::pos2(right, row.bottom()),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    let response = child.add(egui::Label::new(text).selectable(false));
-    if let Some(hover) = hover {
-        response.on_hover_text(hover);
+    #[test]
+    fn a_found_word_is_shown_whatever_its_case_and_its_letters() {
+        for (text, word, found) in [
+            ("Votre FACTURE", "facture", Some("FACTURE")),
+            ("L'Été à Évian", "évian", Some("Évian")),
+            ("Istanbul İzmir", "zmir", Some("zmir")),
+            ("fact facture", "facture", Some("facture")),
+            ("rien", "facture", None),
+            ("", "a", None),
+            ("a", "", None),
+        ] {
+            assert_eq!(whereabouts(text, word).map(|it| &text[it]), found, "{text}");
+        }
+        let job = marked(
+            "Votre facture",
+            6..13,
+            (egui::FontId::default(), egui::Color32::BLACK),
+            (egui::FontId::default(), egui::Color32::RED),
+        );
+        assert_eq!(job.text, "Votre facture");
+        // Un mot qui n'est pas dans l'objet n'en change rien.
+        let words = ["devis".to_owned(), "absent".to_owned()];
+        let around = Around {
+            words: &words,
+            ..Around::default()
+        };
+        assert!(
+            drawn(900.0, &row(), around)
+                .iter()
+                .any(|it| it.0 == row().subject)
+        );
     }
-    child.min_rect().left() - MARK_GAP
-}
 
-/// La colonne de l'expéditeur suit la largeur de la liste : fixe, elle ne laissait presque rien
-/// au sujet dans la fenêtre la plus étroite.
-fn sender_column(width: f32) -> f32 {
-    (width * SENDER_SHARE).clamp(SENDER_MIN, SENDER_MAX)
+    /// Ouvrir un message rétrécit la liste : les colonnes de gauche ne bougent pas.
+    #[test]
+    fn the_columns_keep_their_place_when_the_list_shrinks() {
+        let around = Around {
+            account: Some("Atelier"),
+            ..Around::default()
+        };
+        let mut it = row();
+        // Assez court pour ne pas être coupé : le milieu d'un texte coupé bouge, pas son début.
+        it.subject = "Devis".to_owned();
+        let (wide, narrow) = (drawn(900.0, &it, around), drawn(524.0, &it, around));
+        for label in ["Claire Fontaine", "Devis"] {
+            assert_eq!(place(&wide, label), place(&narrow, label), "{label}");
+        }
+        for label in ["Atelier", "—"] {
+            let moved = place(&wide, label).x - place(&narrow, label).x;
+            assert!((moved - 376.0).abs() < 1.0, "{label} : {moved}");
+        }
+        // Un seul compte : son nom n'est pas écrit.
+        let alone = drawn(900.0, &it, Around::default());
+        assert!(!alone.iter().any(|it| it.0 == "Atelier"));
+    }
+
+    #[test]
+    fn a_long_subject_never_reaches_the_next_column() {
+        let mut it = row();
+        it.subject = "Un sujet qui n'en finit pas ".repeat(20);
+        it.from_name = Some("Une expéditrice au nom interminable ".repeat(4));
+        let output = drawn(524.0, &it, Around::default());
+        // Coupés : le texte dessiné garde tout, mais sa boîte tient dans sa colonne. Le centre
+        // du sujet est donc à gauche de la date.
+        let subject = output
+            .iter()
+            .find(|it| it.0.starts_with("Un sujet"))
+            .unwrap();
+        let sender = output
+            .iter()
+            .find(|it| it.0.starts_with("Une exp"))
+            .unwrap();
+        assert!(sender.1.x < MARK + SENDER / 2.0 + 1.0);
+        let end = 524.0 - GAP - DATE - GAP;
+        assert!(subject.1.x <= (MARK + SENDER + end) / 2.0 + 1.0);
+    }
 }

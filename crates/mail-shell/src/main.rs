@@ -62,13 +62,17 @@ mod gesture;
 mod journal;
 mod leaving;
 mod links;
+mod look;
+mod names;
 mod page;
 mod parts;
 mod pieces;
+mod problem;
 mod settings;
 mod settle;
 mod side;
 mod signature;
+mod spans;
 mod studio;
 mod theme;
 mod window;
@@ -422,7 +426,7 @@ fn main() -> Result<()> {
             };
             theme::install(&cx.egui_ctx);
             worker.attach(&cx.egui_ctx);
-            Ok(Box::new(app::Shell::new(app::Setup {
+            let shell = app::Shell::new(app::Setup {
                 worker,
                 started,
                 bench,
@@ -431,7 +435,9 @@ fn main() -> Result<()> {
                 local,
                 journal: journal.filter(|_| !capturing),
                 capture,
-            })))
+            });
+            shell.dress(&cx.egui_ctx);
+            Ok(Box::new(shell))
         }),
     );
     // Avant toute erreur : la fenêtre n'est plus là, et le processus va finir.

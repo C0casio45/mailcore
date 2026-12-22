@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use super::Shell;
+use crate::look::Text;
 use crate::worker::Compose;
 
 /// Le PNG à écrire. Sa présence active le mode.
@@ -27,6 +28,14 @@ const THEME_ENV: &str = "MAILCORE_UI_CAPTURE_THEME";
 const SIZE_ENV: &str = "MAILCORE_UI_CAPTURE_SIZE";
 /// Pixels par point : 1 par défaut, 1.5 pour un écran dense.
 const SCALE_ENV: &str = "MAILCORE_UI_CAPTURE_SCALE";
+
+/// La taille du texte : `normal`, `large`, `larger`.
+const TEXT_ENV: &str = "MAILCORE_UI_CAPTURE_TEXT";
+/// Un état que la boîte jetable ne produit pas : voir [`Staged`].
+const STATE_ENV: &str = "MAILCORE_UI_CAPTURE_STATE";
+/// Posée, les comptes importés passent pour réglés : la boîte jetable n'en a aucun qui envoie, et
+/// ses boutons grisés ne montreraient pas l'écran de tous les jours. En mémoire seulement.
+const SENDER_ENV: &str = "MAILCORE_UI_CAPTURE_SENDER";
 
 /// Au-delà, le processus sort en erreur, quoi qu'il fasse.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -59,6 +68,37 @@ pub enum Screen {
     Outbox,
     /// La vue des tâches.
     Activity,
+}
+
+/// Un état joué : la boîte jetable n'a ni compte, ni démon, ni file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staged {
+    /// Le service ne répond plus.
+    Offline,
+    /// Le deuxième compte n'a pas de mot de passe.
+    Secret,
+    /// Le compte « atelier » est déplié.
+    Unfolded,
+    /// La colonne d'une petite fenêtre est ouverte.
+    Column,
+    /// Le menu « Paramètres » est ouvert.
+    Menu,
+    /// Un message vient d'être mis en file.
+    Sent,
+}
+
+impl Staged {
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "offline" => Self::Offline,
+            "secret" => Self::Secret,
+            "unfolded" => Self::Unfolded,
+            "column" => Self::Column,
+            "menu" => Self::Menu,
+            "sent" => Self::Sent,
+            _ => return None,
+        })
+    }
 }
 
 /// Un geste dans un message ouvert. **Aucun n'écrit ni n'ouvre rien** : la capture montre la
@@ -121,8 +161,19 @@ pub struct Plan {
     out: PathBuf,
     screen: Screen,
     theme: egui::Theme,
+    /// En points sans agrandissement : la taille de la fenêtre, telle que le système la donne.
     size: egui::Vec2,
     scale: f32,
+    text: Text,
+    staged: Option<Staged>,
+    sender: bool,
+}
+
+impl Plan {
+    /// Ce que la fenêtre mesure pour egui, dont les points grandissent avec le texte.
+    fn points(&self) -> egui::Vec2 {
+        self.size / self.text.zoom()
+    }
 }
 
 /// `1280x800`.
@@ -150,6 +201,8 @@ impl Plan {
         let theme = read(THEME_ENV, "light");
         let size = read(SIZE_ENV, "1280x800");
         let scale = read(SCALE_ENV, "1");
+        let text = read(TEXT_ENV, "normal");
+        let state = read(STATE_ENV, "");
         Ok(Some(Self {
             out: out.into(),
             screen: Screen::parse(&screen)
@@ -166,6 +219,20 @@ impl Plan {
                 .ok()
                 .filter(|it| (0.5..=4.0).contains(it))
                 .ok_or_else(|| anyhow::anyhow!("{SCALE_ENV} : échelle illisible « {scale} »"))?,
+            text: match text.as_str() {
+                "normal" => Text::Normal,
+                "large" => Text::Large,
+                "larger" => Text::Larger,
+                _ => anyhow::bail!("{TEXT_ENV} : taille inconnue « {text} »"),
+            },
+            sender: std::env::var_os(SENDER_ENV).is_some(),
+            staged: match state.as_str() {
+                "" => None,
+                other => Some(
+                    Staged::parse(other)
+                        .ok_or_else(|| anyhow::anyhow!("{STATE_ENV} : état inconnu « {other} »"))?,
+                ),
+            },
         }))
     }
 }
@@ -281,14 +348,15 @@ impl Shell {
                 // Les fenêtres secondaires dessinées dans la principale : eframe ne capture pas
                 // une fenêtre immédiate du système.
                 ctx.set_embed_viewports(true);
+                self.look.choose_text(capture.plan.text, ctx);
                 ctx.set_theme(capture.plan.theme);
-                ctx.set_pixels_per_point(capture.plan.scale);
+                ctx.set_pixels_per_point(capture.plan.scale * capture.plan.text.zoom());
                 Step::Prepare(1)
             }
             // La taille se donne en points : l'échelle doit déjà être la bonne.
             Step::Prepare(1) => Step::Prepare(2),
             Step::Prepare(_) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(capture.plan.size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(capture.plan.points()));
                 capture.sized_at = Some(Instant::now());
                 Step::Load
             }
@@ -300,7 +368,13 @@ impl Shell {
                     }
                     Step::Wait
                 }
-                _ => Step::Settle(Instant::now()),
+                _ => {
+                    // Le service a pu rendre ses vrais comptes entre-temps.
+                    if capture.plan.sender {
+                        self.pretend_accounts();
+                    }
+                    Step::Settle(Instant::now())
+                }
             },
             Step::Settle(since) if since.elapsed() >= SETTLE => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -334,15 +408,43 @@ impl Shell {
         self.capture = Some(capture);
     }
 
+    /// `imap.atelier.invalid` devient le compte de `dominique@atelier.invalid`, prêt à envoyer.
+    fn pretend_accounts(&mut self) {
+        let known: std::collections::BTreeMap<i64, String> = self
+            .folders
+            .iter()
+            .filter_map(|it| Some((it.account_id?, it.account.clone())))
+            .collect();
+        self.accounts = known
+            .into_iter()
+            .map(|(id, name)| mailapi::dto::Account {
+                id,
+                address: name
+                    .strip_prefix("imap.")
+                    .map(|it| format!("dominique@{it}")),
+                name,
+                can_send: true,
+                enabled: true,
+            })
+            .collect();
+        self.lay_the_column();
+    }
+
     /// Le premier écran est là : faire le geste demandé.
     fn capture_load(&mut self, ctx: &egui::Context, capture: &Capture) -> Step {
-        let sized = (ctx.content_rect().size() - capture.plan.size).length() < 2.0
+        let sized = (ctx.content_rect().size() - capture.plan.points()).length() < 2.0
             || capture
                 .sized_at
                 .is_some_and(|at| at.elapsed() > SIZE_PATIENCE);
         let font = capture.fallback.as_ref().is_none_or(|it| it.is_finished());
         if !sized || !font || self.hello.is_none() || self.rows.is_empty() {
             return Step::Load;
+        }
+        if capture.plan.sender {
+            self.pretend_accounts();
+        }
+        if let Some(staged) = capture.plan.staged {
+            self.stage(staged, ctx);
         }
         match &capture.plan.screen {
             Screen::List => {}
@@ -381,6 +483,48 @@ impl Shell {
             Screen::Activity => self.show_view(super::View::Activity),
         }
         Step::Wait
+    }
+
+    /// Joue un état. Rien n'est demandé ni écrit.
+    fn stage(&mut self, staged: Staged, ctx: &egui::Context) {
+        match staged {
+            Staged::Offline => self.offline = Some("connexion refusée".to_owned()),
+            Staged::Secret => {
+                self.details = self
+                    .folders
+                    .iter()
+                    .filter_map(|it| Some((it.account_id?, it.account.clone())))
+                    .find(|(_, name)| name.contains("association"))
+                    .map(|(id, name)| crate::settings::AccountDetail {
+                        id,
+                        name,
+                        server: String::new(),
+                        username: String::new(),
+                        security: String::new(),
+                        auth: "password".to_owned(),
+                        secret: false,
+                        submission: None,
+                        enabled: true,
+                    })
+                    .into_iter()
+                    .collect();
+            }
+            Staged::Unfolded => {
+                if let Some(first) = self.side.iter().find(|it| it.label == "Atelier") {
+                    self.folds.toggle(&first.key);
+                    self.lay_the_column();
+                }
+            }
+            Staged::Column => egui::Popup::open_id(ctx, super::column::floating()),
+            Staged::Menu => egui::Popup::open_id(ctx, super::column::settings_menu()),
+            Staged::Sent => {
+                self.say(
+                    crate::theme::Tone::Done,
+                    "Message pour Claire Fontaine mis en file.",
+                );
+                self.cancellable = Some(0);
+            }
+        }
     }
 
     /// Ce qui a été demandé au service est arrivé.

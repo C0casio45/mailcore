@@ -30,33 +30,63 @@
 
 use std::sync::Arc;
 
-/// Hauteur d'une ligne de liste, en points. Le thème la fixe, la virtualisation en dépend.
+/// Hauteur d'une ligne de la file, des brouillons et de l'activité. La liste des messages a la
+/// sienne : [`crate::spans::ROW`].
 pub const ROW_HEIGHT: f32 = 22.0;
 
 /// Le nom sous lequel la police d'interface est enregistrée.
 const UI_FONT: &str = "systeme";
 
+/// Le demi-gras : l'expéditeur d'un message non lu, un nom dans un en-tête. egui ne sait pas
+/// graisser une police, il lui en faut une seconde ; sa couleur « forte » ne se voyait pas.
+const STRONG_FONT: &str = "systeme-demi-gras";
+
+/// La famille du demi-gras. Elle existe dès que [`install`] a tourné, même sans police pour elle.
+const STRONG_FAMILY: &str = "demi-gras";
+
 /// Le nom de la police de repli.
 const FALLBACK_FONT: &str = "repli";
 
 /// Les polices d'interface du système, par ordre de préférence.
+/// Chacune avec sa graisse, qui peut manquer.
 ///
 /// Des chemins et non une énumération par une bibliothèque : `font-kit` et ses semblables
 /// interrogent le catalogue du système, ce qui coûte 50 à 150 ms sur un Windows chargé en
 /// polices — un tiers du budget du critère 1 pour trouver un fichier dont on connaît le nom.
-const UI_CANDIDATES: &[&str] = &[
+const UI_CANDIDATES: &[(&str, &str)] = &[
     // Windows.
-    "C:/Windows/Fonts/segoeui.ttf",
+    (
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/seguisb.ttf",
+    ),
     // macOS. `.ttc` en premier n'aurait pas de sens : les collections ne se chargent pas
     // toutes, d'où le repli sur un `.ttf` simple juste après.
-    "/System/Library/Fonts/SFNS.ttf",
-    "/Library/Fonts/Arial.ttf",
+    (
+        "/System/Library/Fonts/SFNS.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
+    ),
+    ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf"),
     // Linux, dans l'ordre de ce qu'on trouve le plus souvent installé.
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ),
+    (
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    ),
+    (
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    ),
+    (
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ),
+    (
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    ),
 ];
 
 /// Les polices de repli couvrant le CJK, par ordre de préférence.
@@ -98,29 +128,76 @@ fn first_readable(candidates: &[&str]) -> Option<(String, Vec<u8>)> {
     })
 }
 
-/// Installe le thème et la police d'interface. À appeler avant la première image.
-pub fn install(ctx: &egui::Context) {
-    if let Some((path, bytes)) = first_readable(UI_CANDIDATES) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            UI_FONT.to_owned(),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        // En tête des proportionnelles : la police du système décide, les polices embarquées
-        // d'egui restent derrière et servent de repli pour ce qu'elle ne couvre pas — les
-        // émoji, notamment.
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, UI_FONT.to_owned());
-        }
-        ctx.set_fonts(fonts);
-        tracing::debug!(police = %path, "police d'interface");
-    } else {
+/// La police d'interface et son demi-gras, lus sur le disque.
+type Pair = (Vec<u8>, Option<Vec<u8>>);
+
+fn read_interface() -> Option<Pair> {
+    let found = UI_CANDIDATES.iter().find_map(|(regular, strong)| {
+        let bytes = std::fs::read(regular).ok()?;
+        Some((*regular, bytes, std::fs::read(strong).ok()))
+    });
+    let Some((path, regular, strong)) = found else {
         // Aucune police du système trouvée : egui a les siennes, l'interface est lisible.
         // Ce n'est pas une panne, c'est un thème moins fidèle.
         tracing::debug!("aucune police système trouvée, polices d'egui conservées");
-    }
+        return None;
+    };
+    tracing::debug!(police = %path, demi_gras = strong.is_some(), "police d'interface");
+    Some((regular, strong))
+}
 
+/// Toutes les polices de la coquille. **Un seul endroit les assemble** : egui remplace le jeu
+/// entier quand le repli arrive, et une famille oubliée là ferait paniquer le texte suivant.
+fn definitions(interface: Option<Pair>, fallbacks: Vec<(&str, Vec<u8>)>) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, bytes: Vec<u8>| {
+        let data = Arc::new(egui::FontData::from_owned(bytes));
+        fonts.font_data.insert(name.to_owned(), data);
+        name.to_owned()
+    };
+    let (regular, strong) = interface.map_or((None, None), |(regular, strong)| {
+        (
+            Some(add(UI_FONT, regular)),
+            strong.map(|it| add(STRONG_FONT, it)),
+        )
+    });
+    let fallbacks: Vec<String> = fallbacks
+        .into_iter()
+        .map(|(name, bytes)| add(name, bytes))
+        .collect();
+    let family = fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default();
+    // En tête : la police du système décide, les polices embarquées d'egui restent derrière et
+    // servent de repli pour ce qu'elle ne couvre pas — les émoji, notamment. Le CJK en
+    // **dernier** : c'est un repli, il ne doit pas décider du dessin du latin.
+    family.splice(0..0, regular);
+    family.extend(fallbacks);
+    let strong: Vec<String> = strong.into_iter().chain(family.iter().cloned()).collect();
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(STRONG_FAMILY.into()), strong);
+    fonts
+}
+
+/// Installe le thème et la police d'interface. À appeler avant la première image.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(definitions(read_interface(), Vec::new()));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(STRONG_FAMILY), true));
     dense(ctx);
+}
+
+/// Le demi-gras. Une famille inconnue fait paniquer egui : un contexte que [`install`] n'a pas
+/// préparé — celui d'un test — garde la police ordinaire.
+pub fn strong_font(ctx: &egui::Context, size: f32) -> egui::FontId {
+    let known = ctx.data(|data| data.get_temp::<bool>(egui::Id::new(STRONG_FAMILY)));
+    let family = if known == Some(true) {
+        egui::FontFamily::Name(STRONG_FAMILY.into())
+    } else {
+        egui::FontFamily::Proportional
+    };
+    egui::FontId::new(size, family)
 }
 
 /// Charge la police de repli sur un fil, puis réveille l'interface.
@@ -143,31 +220,15 @@ pub fn spawn_fallback(ctx: &egui::Context) -> Option<std::thread::JoinHandle<()>
                 return;
             }
 
-            // `FontDefinitions::default()` puis les deux ajouts : reconstruire la définition
-            // complète est le seul moyen d'ajouter une famille après coup, egui ne sachant pas
-            // fusionner.
-            let mut fonts = egui::FontDefinitions::default();
-            if let Some((_, ui)) = first_readable(UI_CANDIDATES) {
-                fonts
-                    .font_data
-                    .insert(UI_FONT.to_owned(), Arc::new(egui::FontData::from_owned(ui)));
-            }
-            if fonts.font_data.contains_key(UI_FONT)
-                && let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional)
-            {
-                family.insert(0, UI_FONT.to_owned());
-            }
-            for (name, (path, bytes)) in fallbacks {
-                fonts
-                    .font_data
-                    .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-                // En **dernier** : c'est un repli, il ne doit pas décider du dessin du latin.
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    family.push(name.to_owned());
-                }
-                tracing::debug!(police = %path, "police de repli chargée");
-            }
-            ctx.set_fonts(fonts);
+            let fallbacks = fallbacks
+                .into_iter()
+                .map(|(name, (path, bytes))| {
+                    tracing::debug!(police = %path, "police de repli chargée");
+                    (name, bytes)
+                })
+                .collect();
+            // Tout le jeu, et pas les seuls ajouts : egui ne sait pas fusionner.
+            ctx.set_fonts(definitions(read_interface(), fallbacks));
             ctx.request_repaint();
         });
     spawned
@@ -207,7 +268,13 @@ const OK_DARK: egui::Color32 = egui::Color32::from_rgb(0x81, 0xC9, 0x95);
 struct Greys {
     panel: egui::Color32,
     field: egui::Color32,
+    button: egui::Color32,
+    /// Un bouton survolé. Une ligne survolée a le sien, plus discret : [`row_hover`].
     hover: egui::Color32,
+    /// Les traits entre les zones.
+    rule: egui::Color32,
+    /// Le bord d'un champ : il doit se voir, contrairement à un trait.
+    border: egui::Color32,
     text: egui::Color32,
     weak: egui::Color32,
     /// Opaque : un fond translucide rendait le contraste dépendant de ce qu'il couvre.
@@ -217,7 +284,10 @@ struct Greys {
 const GREYS_LIGHT: Greys = Greys {
     panel: egui::Color32::from_rgb(0xF8, 0xF8, 0xF8),
     field: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    hover: egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
+    button: egui::Color32::from_rgb(0xE4, 0xE4, 0xE4),
+    hover: egui::Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    rule: egui::Color32::from_rgb(0xCF, 0xCF, 0xCF),
+    border: egui::Color32::from_rgb(0x8A, 0x8A, 0x8A),
     text: egui::Color32::from_rgb(0x28, 0x28, 0x28),
     weak: egui::Color32::from_rgb(0x5A, 0x5A, 0x5A),
     selection: egui::Color32::from_rgb(0xD9, 0xE2, 0xEF),
@@ -225,15 +295,26 @@ const GREYS_LIGHT: Greys = Greys {
 const GREYS_DARK: Greys = Greys {
     panel: egui::Color32::from_rgb(0x1B, 0x1B, 0x1B),
     field: egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
-    hover: egui::Color32::from_rgb(0x30, 0x30, 0x30),
+    button: egui::Color32::from_rgb(0x33, 0x33, 0x33),
+    // Et non #44, où le texte faible tombait à 4,1.
+    hover: egui::Color32::from_rgb(0x3C, 0x3C, 0x3C),
+    rule: egui::Color32::from_rgb(0x3A, 0x3A, 0x3A),
+    border: egui::Color32::from_rgb(0x75, 0x75, 0x75),
     text: egui::Color32::from_rgb(0xC8, 0xC8, 0xC8),
     // Et non #A0 : la touche d'un bouton est en faible sur #3C, où #A0 donnait 4,22.
     weak: egui::Color32::from_rgb(0xA8, 0xA8, 0xA8),
     selection: egui::Color32::from_rgb(0x27, 0x32, 0x3F),
 };
 
-/// Le plus petit texte de l'interface, en points.
-const SMALL_SIZE: f32 = 11.0;
+/// La ligne de liste ou de colonne sous la souris.
+const ROW_HOVER_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xEC);
+const ROW_HOVER_DARK: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
+
+/// Le texte de l'interface, en points.
+pub const BODY_SIZE: f32 = 14.0;
+
+/// Le plus petit : une date, un compte, une adresse.
+pub const SMALL_SIZE: f32 = 12.0;
 
 /// L'opacité de la touche écrite sur le bouton principal. À 0,7 elle restait sous AA.
 pub const KEY_OPACITY: f32 = 0.85;
@@ -266,14 +347,21 @@ fn dense(ctx: &egui::Context) {
             style.visuals.panel_fill = greys.panel;
             style.visuals.window_fill = greys.panel;
             style.visuals.extreme_bg_color = greys.field;
+            style.visuals.widgets.inactive.weak_bg_fill = greys.button;
             style.visuals.widgets.hovered.weak_bg_fill = greys.hover;
+            style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, greys.rule);
             style.visuals.widgets.noninteractive.fg_stroke.color = greys.text;
             style.visuals.weak_text_color = Some(greys.weak);
             style.visuals.selection.bg_fill = greys.selection;
-            style.text_styles.insert(
-                egui::TextStyle::Small,
-                egui::FontId::proportional(SMALL_SIZE),
-            );
+            for (style_of, size) in [
+                (egui::TextStyle::Small, SMALL_SIZE),
+                (egui::TextStyle::Body, BODY_SIZE),
+                (egui::TextStyle::Button, BODY_SIZE),
+            ] {
+                style
+                    .text_styles
+                    .insert(style_of, egui::FontId::proportional(size));
+            }
             style.visuals.selection.stroke = egui::Stroke::new(1.0, accent);
             style.visuals.hyperlink_color = accent;
             // Les couleurs d'egui pour l'erreur et l'avertissement sont **les nôtres** : une
@@ -315,6 +403,16 @@ fn pick(ctx: &egui::Context, light: egui::Color32, dark: egui::Color32) -> egui:
 /// La couleur d'accent du thème courant : sélection, non-lu, focus, action principale.
 pub fn accent(ctx: &egui::Context) -> egui::Color32 {
     pick(ctx, ACCENT_LIGHT, ACCENT_DARK)
+}
+
+/// La ligne sous la souris.
+pub fn row_hover(ctx: &egui::Context) -> egui::Color32 {
+    pick(ctx, ROW_HOVER_LIGHT, ROW_HOVER_DARK)
+}
+
+/// Le bord d'un champ de saisie.
+pub fn border(ctx: &egui::Context) -> egui::Color32 {
+    pick(ctx, GREYS_LIGHT.border, GREYS_DARK.border)
 }
 
 /// Ce qui a échoué.
@@ -408,7 +506,7 @@ mod tests {
                 ("panneau", visuals.panel_fill),
                 ("fenêtre", visuals.window_fill),
                 ("champ", visuals.extreme_bg_color),
-                ("survol", visuals.widgets.hovered.weak_bg_fill),
+                ("survol", row_hover(&ctx)),
                 ("sélection", visuals.selection.bg_fill),
             ];
             let texts = [
@@ -431,13 +529,64 @@ mod tests {
                     );
                 }
             }
+            // Un bouton survolé ne porte que son libellé et sa touche.
+            for text in [
+                visuals.widgets.hovered.fg_stroke.color,
+                visuals.weak_text_color(),
+                visuals.strong_text_color(),
+            ] {
+                let found = ratio(text, visuals.widgets.hovered.weak_bg_fill);
+                assert!(found >= 4.5, "{theme:?} : bouton survolé = {found:.2}");
+            }
             // Le bouton principal : son libellé, et la touche adoucie.
             let label = on_accent(theme == egui::Theme::Dark);
             for text in [label, label.gamma_multiply(KEY_OPACITY)] {
                 let found = ratio(text, accent(&ctx));
                 assert!(found >= 4.5, "{theme:?} : bouton principal = {found:.2}");
             }
-            assert!(style.text_styles[&egui::TextStyle::Small].size >= 11.0);
+            assert!(style.text_styles[&egui::TextStyle::Small].size >= 12.0);
+        }
+    }
+
+    /// La famille du demi-gras survit à l'arrivée des polices de repli, et existe sans police :
+    /// une famille inconnue fait paniquer egui au texte suivant.
+    #[test]
+    fn the_strong_family_is_always_there() {
+        let strong = egui::FontFamily::Name(STRONG_FAMILY.into());
+        let regular = || (vec![1], Some(vec![2]));
+        for (interface, first) in [
+            (Some(regular()), Some(STRONG_FONT)),
+            (Some((vec![1], None)), Some(UI_FONT)),
+            (None, None),
+        ] {
+            for fallbacks in [Vec::new(), vec![(FALLBACK_FONT, vec![3])]] {
+                let more = fallbacks.len();
+                let fonts = definitions(interface.clone(), fallbacks);
+                let family = &fonts.families[&strong];
+                assert!(!family.is_empty());
+                if let Some(first) = first {
+                    assert_eq!(family[0], first);
+                }
+                let last = family.last().map(String::as_str);
+                assert_eq!(last == Some(FALLBACK_FONT), more == 1);
+                assert!(family.iter().all(|it| fonts.font_data.contains_key(it)));
+            }
+        }
+        // Installé, le demi-gras est une autre police ; sans installation, rien ne panique.
+        let bare = egui::Context::default();
+        assert_eq!(
+            strong_font(&bare, 14.0).family,
+            egui::FontFamily::Proportional
+        );
+        install(&bare);
+        assert_eq!(strong_font(&bare, 14.0).family, strong);
+        let input = egui::RawInput::default;
+        for _ in 0..2 {
+            bare.run_ui(input(), |ui| {
+                let font = strong_font(ui.ctx(), 14.0);
+                ui.label(egui::RichText::new("Claire").font(font));
+            })
+            .drop_without_applying_deltas();
         }
     }
 
