@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mailview::{Failure, Link};
 
-use crate::studio::{Embedded, Laid, PageJob};
+use crate::studio::{self, Embedded, Laid, PageJob};
 use crate::theme;
 
 /// Ce que dure un redimensionnement avant qu'on demande une nouvelle mise en page.
@@ -109,9 +109,10 @@ struct Sheet {
     names: Option<Vec<String>>,
 }
 
-/// La mise en page du message ouvert.
-#[derive(Default)]
+/// La mise en page du message ouvert, ou de la pièce en aperçu.
 pub struct Page {
+    /// Ce qu'on met en page. Ne change que les mots, et la place dans la file.
+    of: studio::Sheet,
     pub mode: Mode,
     /// Avance à chaque message **et** à chaque demande : seule la dernière réponse compte.
     ticket: u64,
@@ -131,13 +132,33 @@ pub struct Clicked {
     pub url: String,
 }
 
+impl Default for Page {
+    fn default() -> Self {
+        Self::of(studio::Sheet::Message)
+    }
+}
+
 impl Page {
+    pub fn of(of: studio::Sheet) -> Self {
+        Self {
+            of,
+            mode: Mode::Layout,
+            ticket: 0,
+            pace: Pace::default(),
+            sheet: None,
+            failure: None,
+            embedded: Vec::new(),
+            hold: None,
+            waiting: false,
+        }
+    }
+
     /// Un autre message, ou plus aucun. `expects_images` : des images embarquées vont arriver.
     pub fn reset(&mut self, expects_images: bool) {
         *self = Self {
             ticket: self.ticket + 1,
             hold: expects_images.then(|| Instant::now() + PATIENCE),
-            ..Self::default()
+            ..Self::of(self.of)
         };
     }
 
@@ -223,6 +244,7 @@ impl Page {
                 self.ticket += 1;
                 self.waiting = true;
                 Some(PageJob {
+                    sheet: self.of,
                     ticket: self.ticket,
                     html: html.to_owned(),
                     parts: self.embedded.clone(),
@@ -246,20 +268,30 @@ impl Page {
         if sheet.names.is_none() {
             sheet.names = Some(names(&sheet.laid.links));
         }
+        let (label, wide) = match self.of {
+            studio::Sheet::Message => (
+                "Mise en page du message. M affiche le texte.",
+                "Message plus large que le volet : Maj + molette pour le faire défiler.",
+            ),
+            studio::Sheet::Piece => (
+                "Mise en page de la pièce jointe. M affiche la source.",
+                "Page plus large que le volet : Maj + molette pour la faire défiler.",
+            ),
+        };
         let available = ui.available_width();
         let size = sheet.size();
         if size.x <= available + 1.0 {
-            return sheet.draw(ui).map(|it| it.url);
+            return sheet.draw(ui, label).map(|it| it.url);
         }
         // La fenêtre se rétrécit, et la nouvelle mise en page n'est pas arrivée ; ou le message ne
         // peut pas être réduit. Dans les deux cas la feuille défile, pas le lecteur.
         if !self.waiting && self.pace.changing.is_none() {
-            ui.weak("Message plus large que le volet : Maj + molette pour le faire défiler.");
+            ui.weak(wide);
             ui.add_space(4.0);
         }
         egui::ScrollArea::horizontal()
             .id_salt("feuille")
-            .show(ui, |ui| sheet.draw(ui))
+            .show(ui, |ui| sheet.draw(ui, label))
             .inner
             .map(|it| it.url)
     }
@@ -272,17 +304,11 @@ impl Sheet {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn draw(&mut self, ui: &mut egui::Ui) -> Option<Clicked> {
+    fn draw(&mut self, ui: &mut egui::Ui, label: &str) -> Option<Clicked> {
         use egui::emath::GuiRounding as _;
 
         let (rect, response) = ui.allocate_exact_size(self.size(), egui::Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Image,
-                true,
-                "Mise en page du message. M affiche le texte.",
-            )
-        });
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, label));
         // Sur un pixel de l'écran : un demi-pixel de décalage rend tout le texte flou.
         let origin = rect.min.round_to_pixels(ui.pixels_per_point());
         let place = |x: u32, y: u32, size: egui::Vec2| {
@@ -427,11 +453,24 @@ fn link_at(links: &[Link], x: f32, y: f32) -> Option<&Link> {
 /// Les deux choix de la bascule.
 pub const CHOICES: [(Mode, &str); 2] = [(Mode::Layout, "Mise en page"), (Mode::Text, "Texte")];
 
-/// La bascule « Mise en page | Texte », avec sa touche.
-pub fn switch(ui: &mut egui::Ui, mode: &mut Mode, key: &str) {
+/// Les mêmes, pour une pièce jointe : son texte est sa source.
+pub const PIECE_CHOICES: [(Mode, &str); 2] =
+    [(Mode::Layout, "Mise en page"), (Mode::Text, "Source")];
+
+impl Mode {
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Layout => Self::Text,
+            Self::Text => Self::Layout,
+        }
+    }
+}
+
+/// La bascule entre deux choix, avec sa touche.
+pub fn switch(ui: &mut egui::Ui, mode: &mut Mode, choices: [(Mode, &str); 2], key: &str) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut choices = CHOICES;
+        let mut choices = choices;
         // Posée par la droite, la première dessinée est la dernière lue.
         if ui.layout().prefer_right_to_left() {
             choices.reverse();
@@ -755,7 +794,7 @@ mod tests {
         egui::__run_test_ui(|ui| {
             for start in [Mode::Layout, Mode::Text] {
                 let mut mode = start;
-                switch(ui, &mut mode, "M");
+                switch(ui, &mut mode, CHOICES, "M");
                 assert_eq!(mode, start);
             }
         });

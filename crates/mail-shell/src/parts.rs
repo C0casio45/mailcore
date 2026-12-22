@@ -20,10 +20,13 @@
 use std::time::{Duration, Instant};
 
 use mailapi::{dto, human};
+use mailhtml::blocks::Block;
+use mailview::Link;
 
 use crate::fetching::{Order, Outcome, PartBytes, Piece, Reason};
-use crate::pieces::{self, Class, Danger, Kind, TextPreview};
-use crate::studio::Decoded;
+use crate::page::{Mode, Page};
+use crate::pieces::{self, Class, Danger, Kind, TextPreview, WebPage};
+use crate::studio::{Decoded, Laid, PageJob, Sheet};
 use crate::theme::{self, Tone};
 
 /// La vignette, en points.
@@ -43,6 +46,8 @@ const ROWS_SHOWN: usize = 6;
 
 pub const PREVIEW_KEY: egui::Key = egui::Key::V;
 pub const SAVE_KEY: egui::Key = egui::Key::S;
+/// Bascule entre la mise en page et le texte, ici et dans le lecteur.
+pub const LAYOUT_KEY: egui::Key = egui::Key::M;
 
 /// Où va une image décodée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +68,6 @@ pub struct Picture {
 }
 
 /// Ce que le panneau demande.
-#[derive(Debug)]
 pub enum Ask {
     Fetch(Order),
     Cancel {
@@ -75,6 +79,10 @@ pub enum Ask {
         bytes: PartBytes,
         max_side: u32,
     },
+    /// Mettre en page la pièce en aperçu.
+    LayOut(PageJob),
+    /// Elle n'est plus en aperçu.
+    ForgetPage,
     Say(Tone, String),
 }
 
@@ -139,6 +147,8 @@ struct Item {
     feared: Option<Danger>,
     /// Le verdict sur les octets, une fois lus.
     class: Option<Class>,
+    /// Une page web qui se met en page, une fois lue.
+    web: bool,
     /// Montrée dans le corps du message.
     embedded: bool,
     thumb: Thumb,
@@ -171,6 +181,7 @@ impl Item {
             guess,
             feared,
             class: None,
+            web: false,
             embedded,
             thumb,
             reading: false,
@@ -187,7 +198,8 @@ impl Item {
     /// Pourquoi cette pièce ne s'aperçoit pas ; `None` si on peut essayer.
     fn closed(&self) -> Option<String> {
         if let Some(danger) = self.danger()
-            // La source d'une page web se lit sans risque : rien ne l'interprète.
+            // Une page web passe par le chemin des mails : assainie, puis rendue par l'enfant
+            // borné. Un SVG ne se montre qu'en source.
             && danger != Danger::WebPage
         {
             return Some(format!("{}.", danger.reason()));
@@ -208,6 +220,7 @@ impl Item {
     /// Le type, en un mot : celui des octets s'ils sont lus, sinon celui que le nom laisse croire.
     fn label(&self) -> &'static str {
         match (self.class.map(|it| it.kind), self.guess) {
+            _ if self.web => "Page web",
             (Some(Kind::Image(_)), _) | (None, Guess::Image) => "Image",
             (Some(Kind::Text { markup: true }), _) => "Source",
             (Some(Kind::Text { markup: false }), _) | (None, Guess::Text) => "Texte",
@@ -228,6 +241,11 @@ enum Shown {
 enum Content {
     Reading,
     Text(TextPreview),
+    /// Une page web. Sa mise en page est dans [`Parts::page`].
+    Page {
+        web: Box<WebPage>,
+        source: TextPreview,
+    },
     Image {
         fit: Shown,
         full: Shown,
@@ -319,12 +337,24 @@ struct Orphan {
     raw: Option<String>,
 }
 
+struct PiecePage(Page);
+
+impl Default for PiecePage {
+    fn default() -> Self {
+        Self(Page::of(Sheet::Piece))
+    }
+}
+
 /// Les pièces du message ouvert.
 #[derive(Default)]
 pub struct Parts {
     id: i64,
     items: Vec<Item>,
     preview: Option<Preview>,
+    /// La mise en page de la pièce en aperçu. **Une seule pour toutes** : son billet ne fait
+    /// qu'avancer, donc la réponse d'une pièce quittée n'est jamais prise pour celle de la
+    /// suivante.
+    page: PiecePage,
     /// Le démon ne sait pas rendre d'octets. Vaut pour toute la session : c'est lui qui est
     /// ancien, pas la pièce.
     outdated: bool,
@@ -377,6 +407,7 @@ impl Parts {
                 }
             }
         }
+        self.drop_page();
         self.preview = None;
         self.show_embedded = false;
         self.thumbs_from = Some(Instant::now() + THUMB_DELAY);
@@ -409,6 +440,9 @@ impl Parts {
             Some(preview) => match &preview.content {
                 Content::Reading => false,
                 Content::Image { fit, .. } => matches!(fit, Shown::Ready(_)),
+                Content::Page { web, .. } => {
+                    web.refused.is_some() || self.page.0.mode == Mode::Text || self.page.0.settled()
+                }
                 Content::Text(_) | Content::Trouble(_) => true,
             },
         };
@@ -472,8 +506,38 @@ impl Parts {
         self.read(part);
     }
 
+    /// Lâche la mise en page de la pièce en aperçu, faite ou à venir.
+    fn drop_page(&mut self) {
+        let content = self.preview.as_ref().map(|it| &it.content);
+        if matches!(content, Some(Content::Page { .. })) {
+            self.page.0.reset(false);
+            self.asks.push(Ask::ForgetPage);
+        }
+    }
+
+    /// La mise en page demandée, ou son échec.
+    pub fn laid(&mut self, ticket: u64, laid: Result<Laid, mailview::Failure>) {
+        self.page.0.arrived(ticket, laid);
+    }
+
+    /// Passe de la mise en page à la source, si la pièce en aperçu est une page.
+    pub fn switch_page(&mut self) {
+        if !self.page_body().is_empty() {
+            self.page.0.mode = self.page.0.mode.other();
+        }
+    }
+
+    /// La page en aperçu, en blocs : ce que ses liens affichent.
+    pub fn page_body(&self) -> &[Block] {
+        match self.preview.as_ref().map(|it| &it.content) {
+            Some(Content::Page { web, .. }) => &web.body,
+            _ => &[],
+        }
+    }
+
     /// Ferme l'aperçu. Une lecture que plus rien n'attend est arrêtée.
     pub fn close(&mut self) {
+        self.drop_page();
         let Some(preview) = self.preview.take() else {
             return;
         };
@@ -742,11 +806,17 @@ impl Parts {
     }
 
     fn was_read(&mut self, part: usize, piece: Piece) {
-        let Piece { bytes, class, text } = piece;
+        let Piece {
+            bytes,
+            class,
+            text,
+            page,
+        } = piece;
         let id = self.id;
         let item = &mut self.items[part];
         item.reading = false;
         item.class = Some(class);
+        item.web = page.is_some();
         if matches!(item.thumb, Thumb::Reading) {
             if matches!(class.kind, Kind::Image(_)) {
                 item.thumb = Thumb::Decoding;
@@ -782,7 +852,10 @@ impl Parts {
             let closed = self.items[part].closed();
             preview.content = match (closed, class.kind, text) {
                 (Some(why), ..) => Content::Trouble(why),
-                (None, Kind::Text { .. }, Some(text)) => Content::Text(text),
+                (None, Kind::Text { .. }, Some(source)) => match page {
+                    Some(web) => Content::Page { web, source },
+                    None => Content::Text(source),
+                },
                 (None, Kind::Image(_), _) => Content::Image {
                     fit: Shown::Idle,
                     full: Shown::Idle,
@@ -1112,15 +1185,20 @@ impl Parts {
         .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
     }
 
-    /// L'aperçu, à la place du message.
-    pub fn preview(&mut self, ui: &mut egui::Ui) {
-        let Some(mut preview) = self.preview.take() else {
-            return;
-        };
+    /// L'aperçu, à la place du message. Rend le lien choisi dans une page, qui ne s'ouvre pas ici.
+    ///
+    /// `names` nomme les liens d'une page, d'après ses blocs.
+    pub fn preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        names: impl FnOnce(&[Link], &[Block]) -> Vec<String>,
+    ) -> Option<String> {
+        let mut preview = self.preview.take()?;
         let part = preview.part;
         let mut gesture = None;
         let mut close = false;
         let mut step = None;
+        let mut followed = None;
         self.preview_bar(ui, &mut preview, &mut gesture, &mut close, &mut step);
         ui.separator();
         if let Some(item) = self.items.get(part)
@@ -1132,6 +1210,18 @@ impl Parts {
                 caution(ui, danger.reason());
             }
             ui.add_space(4.0);
+        }
+        // L'avertissement est au-dessus, hors de ce qui défile : la page ne peut ni le couvrir ni
+        // le pousser.
+        if let Content::Page { web, source } = &preview.content {
+            let page = &mut self.page.0;
+            let (job, link) = web_page(ui, (self.id, part), web, source, page, names);
+            followed = link;
+            if let Some(job) = job {
+                self.asks.push(Ask::LayOut(job));
+                // Les demandes sont servies à l'image suivante.
+                ui.ctx().request_repaint();
+            }
         }
         let wanted = content(ui, &mut preview);
         if let Some((usage, max_side)) = wanted
@@ -1159,10 +1249,11 @@ impl Parts {
         } else if let Some(forward) = step {
             self.step(forward);
         }
+        followed
     }
 
     fn preview_bar(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         preview: &mut Preview,
         gesture: &mut Option<Gesture>,
@@ -1170,9 +1261,9 @@ impl Parts {
         step: &mut Option<bool>,
     ) {
         let part = preview.part;
-        let Some(item) = self.items.get(part) else {
+        if self.items.get(part).is_none() {
             return;
-        };
+        }
         ui.horizontal(|ui| {
             ui.set_height(ROW);
             let back = egui::Button::new("← Message").shortcut_text(hint("Échap"));
@@ -1201,6 +1292,10 @@ impl Parts {
                         *step = Some(false);
                     }
                 }
+                if matches!(&preview.content, Content::Page { web, .. } if web.refused.is_none()) {
+                    let choices = crate::page::PIECE_CHOICES;
+                    crate::page::switch(ui, &mut self.page.0.mode, choices, LAYOUT_KEY.name());
+                }
                 if let Content::Image {
                     original: Some([width, height]),
                     ..
@@ -1221,7 +1316,7 @@ impl Parts {
                 }
             });
         });
-        ui.horizontal(|ui| named(ui, item, true));
+        ui.horizontal(|ui| named(ui, &self.items[part], true));
     }
 }
 
@@ -1399,7 +1494,64 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item) -> egui::Response {
         .on_hover_text(&item.name)
 }
 
-/// Le contenu de l'aperçu. Rend l'image qu'il faudrait décoder, et à quelle taille.
+/// Une page web jointe, ou sa source. Rend la mise en page à demander et le lien choisi.
+fn web_page(
+    ui: &mut egui::Ui,
+    key: (i64, usize),
+    web: &WebPage,
+    source: &TextPreview,
+    page: &mut Page,
+    names: impl FnOnce(&[Link], &[Block]) -> Vec<String>,
+) -> (Option<PageJob>, Option<String>) {
+    if page.mode == Mode::Text {
+        show_text(ui, source);
+        return (None, None);
+    }
+    let refused = web.refused.map(str::to_owned);
+    if let Some(why) = refused.or_else(|| page.trouble().map(|it| it.to_string())) {
+        let text = format!("Mise en page impossible, source affichée. {why}");
+        ui.colored_label(theme::warn(ui.ctx()), text);
+        show_text(ui, source);
+        return (None, None);
+    }
+    // Mesuré hors de ce qui défile, comme dans le lecteur.
+    let available = ui.available_width() - ui.spacing().scroll.allocated_width();
+    let job = page.request(ui.ctx(), &web.html, available);
+    if !page.is_shown() {
+        ui.weak("Mise en page…");
+        return (job, None);
+    }
+    if web.truncated || page.is_truncated() {
+        ui.colored_label(
+            theme::warn(ui.ctx()),
+            "Page tronquée : sa fin n'est pas affichée.",
+        );
+    }
+    let mut missing = match web.blocked_images {
+        0 => String::new(),
+        1 => "Une image distante n'est pas chargée. ".to_owned(),
+        many => format!("{many} images distantes ne sont pas chargées. "),
+    };
+    if web.unstyled {
+        missing.push_str("Les feuilles de style ne sont pas appliquées.");
+    }
+    if !missing.is_empty() {
+        ui.weak(missing.trim_end());
+    }
+    ui.add_space(4.0);
+    let link = egui::ScrollArea::vertical()
+        .id_salt(("page", key))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // La place du trait du haut, que le défilement couperait.
+            ui.add_space(1.0);
+            page.show(ui, |links| names(links, &web.body))
+        })
+        .inner;
+    (job, link)
+}
+
+/// Le contenu de l'aperçu, hors page web. Rend l'image qu'il faudrait décoder, et à quelle taille.
 fn content(ui: &mut egui::Ui, preview: &mut Preview) -> Option<(Use, u32)> {
     match &mut preview.content {
         Content::Reading => {
@@ -1414,6 +1566,7 @@ fn content(ui: &mut egui::Ui, preview: &mut Preview) -> Option<(Use, u32)> {
             show_text(ui, text);
             None
         }
+        Content::Page { .. } => None,
         Content::Image {
             fit,
             full,
@@ -1545,7 +1698,14 @@ pub(crate) mod tests {
             bytes: PartBytes(Arc::new(bytes.to_vec())),
             class: pieces::classify(Some(name), bytes),
             text: pieces::text_preview(Some(name), bytes),
+            page: pieces::web_page(Some(name), bytes).map(Box::new),
         }
+    }
+
+    fn draw(parts: &mut Parts, ui: &mut egui::Ui) -> Option<String> {
+        parts.preview(ui, |links, _| {
+            links.iter().map(|it| it.url.clone()).collect()
+        })
     }
 
     fn read(name: &str, bytes: &[u8]) -> Outcome {
@@ -1788,7 +1948,7 @@ pub(crate) mod tests {
         parts.arrived(1, 2, read("maquette.html", b"<script>alert(1)</script>"));
         assert!(matches!(
             &parts.preview.as_ref().unwrap().content,
-            Content::Text(text) if text.text.contains("<script>")
+            Content::Page { source, .. } if source.text.contains("<script>")
         ));
         // Une « image » qui est un programme : lue, et refusée.
         let mut parts = opened(&[("photo.png", "image/png", 100)]);
@@ -2060,6 +2220,222 @@ pub(crate) mod tests {
         assert_eq!(elided("é", |_| false).chars().count(), 2);
     }
 
+    const PAGE: &[u8] = b"<html><body><h1>Maquette</h1><script>alert('jamais')</script>\
+        <img src=\"https://loin.example/p.png\"><img src=\"cid:photo@exemple\">\
+        <a href=\"https://a.example/\">ici</a></body></html>";
+
+    /// Une page de 100 points de large, haute de `height`, avec un lien en haut.
+    fn a_sheet(height: u32) -> Laid {
+        Laid {
+            width: 100,
+            height,
+            density: 1.0,
+            tiles: vec![crate::studio::Tile {
+                x: 0,
+                y: 0,
+                image: Arc::new(egui::ColorImage::filled([100, 100], egui::Color32::RED)),
+            }],
+            links: vec![Link {
+                url: "https://a.example/".to_owned(),
+                rects: vec![mailview::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 50,
+                }],
+            }],
+            truncated: false,
+        }
+    }
+
+    fn page_jobs(parts: &mut Parts) -> Vec<PageJob> {
+        let asks = parts.take_asks().into_iter();
+        asks.filter_map(|it| match it {
+            Ask::LayOut(job) => Some(job),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Ouvre la pièce, donne ses octets, dessine, et rend sa demande de mise en page.
+    fn ask_for(parts: &mut Parts, ui: &mut egui::Ui, part: usize, bytes: &[u8]) -> PageJob {
+        parts.open(part);
+        let name = parts.items[part].name.clone();
+        parts.arrived(1, part, read(&name, bytes));
+        draw(parts, ui);
+        draw(parts, ui);
+        let mut jobs = page_jobs(parts);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "une demande, quel que soit le nombre d'images"
+        );
+        jobs.swap_remove(0)
+    }
+
+    const TWO_PAGES: &[(&str, &str, u64)] = &[
+        ("un.html", "text/html", 100),
+        ("deux.html", "text/html", 100),
+        ("trois.svg", "image/svg+xml", 100),
+    ];
+
+    #[test]
+    fn a_web_page_opens_laid_out_and_gets_nothing_of_the_message() {
+        let mut parts = opened(TWO_PAGES);
+        egui::__run_test_ui(|ui| {
+            let job = ask_for(&mut parts, ui, 0, PAGE);
+            assert_eq!(job.sheet, Sheet::Piece);
+            assert!(job.parts.is_empty(), "une image du message");
+            assert!(job.html.contains("<h1>Maquette</h1>"));
+            for gone in ["script", "loin.example", "cid:"] {
+                assert!(!job.html.contains(gone), "{gone}");
+            }
+            assert!(!parts.settled());
+            parts.laid(job.ticket, Ok(a_sheet(100)));
+            assert!(parts.settled() && parts.page.0.is_shown());
+            assert_eq!(parts.items[0].label(), "Page web");
+            // La source, puis la page, sans la redemander.
+            parts.switch_page();
+            assert!(!parts.page.0.is_shown());
+            draw(&mut parts, ui);
+            parts.switch_page();
+            draw(&mut parts, ui);
+            assert!(parts.page.0.is_shown() && page_jobs(&mut parts).is_empty());
+            // Un SVG n'est jamais demandé.
+            parts.open(2);
+            parts.arrived(1, 2, read("trois.svg", b"<svg><text>a</text></svg>"));
+            draw(&mut parts, ui);
+            assert!(page_jobs(&mut parts).is_empty() && parts.settled());
+            parts.switch_page();
+            assert!(matches!(
+                parts.preview.as_ref().unwrap().content,
+                Content::Text(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn the_page_of_another_piece_is_never_shown() {
+        let mut parts = opened(TWO_PAGES);
+        egui::__run_test_ui(|ui| {
+            let first = ask_for(&mut parts, ui, 0, PAGE);
+            parts.page.0.mode = Mode::Text;
+            parts.step(true);
+            let asks = parts.take_asks();
+            assert!(asks.iter().any(|it| matches!(it, Ask::ForgetPage)));
+            // Avant même que la suivante soit lue.
+            parts.laid(first.ticket, Ok(a_sheet(100)));
+            assert!(!parts.page.0.is_shown());
+            let second = ask_for(&mut parts, ui, 1, PAGE);
+            parts.laid(first.ticket, Ok(a_sheet(100)));
+            assert!(!parts.page.0.is_shown(), "la page de la pièce précédente");
+            // Le contrôle : la sienne s'affiche.
+            parts.laid(second.ticket, Ok(a_sheet(100)));
+            assert!(parts.page.0.is_shown());
+            // Rien n'en reste en revenant, ni au message suivant.
+            parts.step(false);
+            assert!(!parts.page.0.is_shown());
+            let again = ask_for(&mut parts, ui, 0, PAGE);
+            parts.reset(2, &[attachment("un.html", "text/html", 100)], &[]);
+            parts.open(0);
+            parts.laid(again.ticket, Ok(a_sheet(100)));
+            assert!(!parts.page.0.is_shown());
+        });
+    }
+
+    #[test]
+    fn a_page_that_does_not_come_leaves_its_source_and_says_why() {
+        use crate::settle::tests::Screen;
+        let mut parts = opened(TWO_PAGES);
+        let mut screen = Screen::new();
+        let mut shown = |parts: &mut Parts| -> Vec<String> {
+            let drawn = screen.frame(0.016, Vec::new(), |ui| _ = draw(parts, ui));
+            drawn.into_iter().map(|it| it.0).collect()
+        };
+        parts.open(0);
+        parts.arrived(1, 0, read("un.html", PAGE));
+        let says = |texts: &[String], what: &str| texts.iter().any(|it| it.contains(what));
+        let texts = shown(&mut parts);
+        assert!(says(&texts, "Mise en page…") && !says(&texts, "alert('jamais')"));
+        let job = page_jobs(&mut parts).swap_remove(0);
+        parts.laid(job.ticket, Err(mailview::Failure::Timeout));
+        let texts = shown(&mut parts);
+        assert!(says(&texts, "source affichée") && says(&texts, "trop de temps"));
+        assert!(says(&texts, "alert('jamais')") && parts.settled());
+        // Une page qui n'est faite que de scripts.
+        parts.step(true);
+        parts.arrived(
+            1,
+            1,
+            read("deux.html", b"<html><script>alert(2)</script></html>"),
+        );
+        let texts = shown(&mut parts);
+        assert!(says(&texts, "vide sans ses scripts") && says(&texts, "alert(2)"));
+        assert!(page_jobs(&mut parts).is_empty() && parts.settled());
+    }
+
+    /// L'avertissement est hors de la page : la faire défiler ne le déplace pas.
+    #[test]
+    fn the_warning_stays_above_the_page_and_a_link_only_asks() {
+        use crate::settle::tests::{Screen, click};
+        let mut parts = opened(TWO_PAGES);
+        let mut screen = Screen::new();
+        let mut link = None;
+        let mut frame = |parts: &mut Parts, events: Vec<egui::Event>| {
+            screen.frame(0.1, events, |ui| link = draw(parts, ui).or(link.take()))
+        };
+        parts.open(0);
+        parts.arrived(1, 0, read("un.html", PAGE));
+        frame(&mut parts, Vec::new());
+        let job = page_jobs(&mut parts).swap_remove(0);
+        parts.laid(job.ticket, Ok(a_sheet(5_000)));
+        frame(&mut parts, Vec::new());
+        let warning = |texts: &[(String, egui::Pos2)]| {
+            let found = texts.iter().find(|it| it.0.contains("écran de connexion"));
+            found.unwrap_or_else(|| panic!("pas d'avertissement")).1
+        };
+        let before = warning(&frame(&mut parts, Vec::new()));
+        let inside = egui::pos2(40.0, before.y + 60.0);
+        frame(&mut parts, click(inside));
+        frame(&mut parts, Vec::new());
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -900.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut parts, vec![egui::Event::PointerMoved(inside), wheel]);
+        for _ in 0..10 {
+            frame(&mut parts, Vec::new());
+        }
+        let after = warning(&frame(&mut parts, Vec::new()));
+        assert_eq!(before, after);
+        // Le contrôle : la page, elle, a défilé — le lien n'est plus sous le pointeur.
+        assert_eq!(link.take().as_deref(), Some("https://a.example/"));
+        screen.frame(0.1, click(inside), |ui| {
+            link = draw(&mut parts, ui).or(link.take())
+        });
+        screen.frame(0.1, Vec::new(), |ui| {
+            link = draw(&mut parts, ui).or(link.take())
+        });
+        assert_eq!(link, None);
+        // Et rien ne s'est ouvert : le lien est rendu, pas suivi.
+        assert!(parts.is_previewing());
+    }
+
+    impl Parts {
+        /// Une page web en aperçu, lue.
+        pub(crate) fn pretend_page(&mut self, id: i64, html: &str) {
+            self.reset(id, &[attachment("page.html", "text/html", 100)], &[]);
+            self.open(0);
+            self.arrived(id, 0, read("page.html", html.as_bytes()));
+        }
+
+        pub(crate) fn page_mode(&self) -> Mode {
+            self.page.0.mode
+        }
+    }
+
     #[test]
     fn every_state_draws() {
         let list = [
@@ -2082,24 +2458,24 @@ pub(crate) mod tests {
             parts.save(2);
             parts.panel(ui);
             parts.open(0);
-            parts.preview(ui);
+            draw(&mut parts, ui);
             parts.arrived(1, 0, read("photo.png", PNG));
             parts.take_asks();
-            parts.preview(ui);
+            draw(&mut parts, ui);
             // Une demande de décodage, une seule, quel que soit le nombre d'images dessinées.
-            parts.preview(ui);
+            draw(&mut parts, ui);
             let asks = parts.take_asks();
-            assert_eq!(asks.len(), 1, "{asks:?}");
+            assert_eq!(asks.len(), 1);
             parts.decoded(ui.ctx(), key(Use::Fit), Ok(a_picture()));
-            parts.preview(ui);
+            draw(&mut parts, ui);
             assert!(parts.settled());
             parts.preview.as_mut().unwrap().actual_size = true;
-            parts.preview(ui);
+            draw(&mut parts, ui);
             parts.decoded(ui.ctx(), key(Use::Full), Err(mailview::Failure::Corrupt));
-            parts.preview(ui);
+            draw(&mut parts, ui);
             parts.step(true);
             parts.arrived(1, 1, read("notes.txt", b"bonjour"));
-            parts.preview(ui);
+            draw(&mut parts, ui);
             assert!(parts.is_previewing());
         });
     }

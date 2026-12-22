@@ -892,6 +892,142 @@ pub fn text_preview(name: Option<&str>, bytes: &[u8]) -> Option<TextPreview> {
     Some(preview)
 }
 
+/// Combien d'octets d'une page sont lus. L'UTF-16 en prend deux par caractère, et l'assainisseur
+/// s'arrête à 8 Mio de texte.
+const MAX_PAGE: usize = 16 * 1024 * 1024;
+
+/// Une page web jointe, assainie comme le corps d'un message et par la même fonction.
+///
+/// Aucune image du message ne lui est jamais donnée : ses `cid:` partent ici, et la demande de
+/// rendu ne porte aucune pièce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPage {
+    /// Le HTML assaini. L'enfant de rendu l'assainit encore.
+    pub html: String,
+    /// La même page en blocs : ce que ses liens affichent.
+    pub body: Vec<mailhtml::blocks::Block>,
+    /// Images distantes retirées.
+    pub blocked_images: usize,
+    /// Vrai si elle avait une feuille de style : l'assainisseur les retire toutes, comme dans un
+    /// message. Seuls les styles écrits sur les éléments restent.
+    pub unstyled: bool,
+    /// Vrai si la fin manque.
+    pub truncated: bool,
+    /// Pourquoi elle ne se met pas en page. Sa source se lit quand même.
+    pub refused: Option<&'static str>,
+}
+
+impl WebPage {
+    fn refused(why: &'static str) -> Self {
+        Self {
+            html: String::new(),
+            body: Vec::new(),
+            blocked_images: 0,
+            unstyled: false,
+            truncated: false,
+            refused: Some(why),
+        }
+    }
+}
+
+/// Prépare la mise en page d'une pièce HTML. `None` si ce n'en est pas une : un SVG, une archive
+/// MHTML et un texte qui cite des balises restent en source.
+#[must_use]
+pub fn web_page(name: Option<&str>, bytes: &[u8]) -> Option<WebPage> {
+    let extension = extension(&clean(name.unwrap_or_default()));
+    if danger_of(&extension, kind_of(&extension, bytes), bytes) != Some(Danger::WebPage) {
+        return None;
+    }
+    // Le même encodage que la source, jugé sur le même début.
+    let encoding = encoding_of(&extension, bytes)?;
+    let (start, _) = decode(encoding, &bytes[..bytes.len().min(MAX_BYTES)], true);
+    if !is_page(&extension, &start) {
+        return None;
+    }
+    const HEAVY: &str = "Cette page est trop lourde ou trop complexe.";
+    if bytes.len() > MAX_PAGE {
+        return Some(WebPage::refused(HEAVY));
+    }
+    let (raw, _) = decode(encoding, bytes, false);
+    if !mailhtml::is_bounded(&raw) {
+        return Some(WebPage::refused(HEAVY));
+    }
+    let cleaned = mailhtml::clean(&raw, mailhtml::Policy::default());
+    let lower = raw.to_ascii_lowercase();
+    let unstyled = lower.contains("<style") || lower.contains("stylesheet");
+    drop((raw, lower));
+    // La borne d'un corps de message, et la même coupe.
+    let mut html = cleaned.html;
+    let truncated = html.len() > mailcore::query::MAX_BODY_HTML;
+    if truncated {
+        html.truncate(html.floor_char_boundary(mailcore::query::MAX_BODY_HTML));
+    }
+    let body = mailhtml::blocks::blocks(&html);
+    if body.is_empty() && !html.contains("<img") {
+        return Some(WebPage::refused(
+            "Cette page est vide sans ses scripts, qui ne sont jamais exécutés.",
+        ));
+    }
+    Some(WebPage {
+        html,
+        body,
+        blocked_images: cleaned.blocked_images,
+        unstyled,
+        truncated,
+        refused: None,
+    })
+}
+
+/// Vrai si le document **est** une page HTML : son nom le dit, ou il commence par une balise qui n'a
+/// de sens que là. Dans les deux cas, un premier élément `<svg>` dit le contraire.
+fn is_page(extension: &str, text: &str) -> bool {
+    let first = first_element(text);
+    if first.as_deref() == Some("svg") {
+        return false;
+    }
+    match extension {
+        "htm" | "html" | "shtml" | "xht" | "xhtml" => true,
+        "svg" | "svgz" | "mht" | "mhtml" => false,
+        _ => matches!(
+            first.as_deref(),
+            Some("html" | "head" | "title" | "meta" | "style" | "body" | "script")
+        ),
+    }
+}
+
+/// Le premier élément d'un document, passé ce qui peut le précéder ; `None` si du texte vient avant.
+fn first_element(text: &str) -> Option<String> {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        rest = if let Some(comment) = rest.strip_prefix("<!--") {
+            comment.split_once("-->")?.1
+        } else if let Some(doctype) = rest.strip_prefix("<!") {
+            // Le sous-ensemble interne d'un doctype porte lui-même des `>`.
+            let end = doctype.find('>')?;
+            match doctype.find('[') {
+                Some(open) if open < end => {
+                    let inside = &doctype[open..];
+                    inside[inside.find(']')?..].split_once('>')?.1
+                }
+                _ => &doctype[end + 1..],
+            }
+        } else if let Some(instruction) = rest.strip_prefix("<?") {
+            instruction.split_once('>')?.1
+        } else {
+            let name: String = rest
+                .strip_prefix('<')?
+                .chars()
+                .take_while(|it| it.is_ascii_alphanumeric() || *it == ':')
+                .take(32)
+                .collect();
+            let name = name.to_ascii_lowercase();
+            // `<svg:svg>` est du SVG sous un préfixe.
+            return Some(name.rsplit(':').next().unwrap_or_default().to_owned());
+        };
+    }
+}
+
 /// Recopie le texte ligne à ligne, borné et neutralisé.
 ///
 /// `mailcore::source` fait le même travail pour les octets d'un message, et s'arrête aux contrôles
@@ -1487,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn html_and_svg_are_only_ever_a_source() {
+    fn html_and_svg_never_open_from_here() {
         for (name, bytes) in [
             ("a.html", &b"<p>bonjour"[..]),
             (
@@ -1551,6 +1687,138 @@ mod tests {
             assert_eq!(class.can_open, expected, "{name}");
             assert_eq!(class.danger, None, "{name}");
         }
+    }
+
+    #[test]
+    fn only_a_web_page_is_laid_out() {
+        const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>a</text></svg>";
+        let page = |name: &str, text: &str| web_page(Some(name), text.as_bytes()).is_some();
+        for (name, text) in [
+            ("a.html", "<h1>a</h1>"),
+            ("a.htm", "bonjour, sans une balise"),
+            (
+                "a.xhtml",
+                "<?xml version=\"1.0\"?><html><body>a</body></html>",
+            ),
+            (
+                "a.txt",
+                "\n<!-- b --><!DOCTYPE html><title>a</title><html><p>a</p>",
+            ),
+            (
+                "a.html",
+                "<!DOCTYPE html [<!ENTITY a \">\">]><html><p>a</p></html>",
+            ),
+            // Un dessin dans une page n'en fait pas un dessin.
+            (
+                "a.html",
+                &format!("<html><body><p>a</p>{SVG}</body></html>"),
+            ),
+        ] {
+            assert!(page(name, text), "{name} : {text}");
+        }
+        for (name, text) in [
+            ("a.svg", SVG),
+            ("a.svg", "<html><p>a</p></html>"),
+            // Un SVG qui se dit page.
+            ("a.html", SVG),
+            (
+                "a.html",
+                &format!(
+                    "\u{feff} <?xml version=\"1.0\"?><!-- c -->\n<!DOCTYPE svg PUBLIC \"a\" \"b\">{SVG}"
+                ),
+            ),
+            (
+                "a.html",
+                "<!DOCTYPE svg [<!ENTITY a \"<html>\">]><svg><p>a</p></svg>",
+            ),
+            ("a.html", "<S:SVG><p>a</p></S:SVG>"),
+            (
+                "a.mht",
+                "From: a\nContent-Type: text/html\n\n<html><p>a</p></html>",
+            ),
+            ("a.eml", "Subject: a\n\n<html><p>a</p></html>"),
+            ("a.txt", "Écrire <html> puis <body>."),
+            ("a.txt", "rien"),
+        ] {
+            assert!(!page(name, text), "{name} : {text}");
+        }
+        assert_eq!(web_page(Some("a.html"), b"MZ\x90\0"), None);
+    }
+
+    #[test]
+    fn a_web_page_loses_its_scripts_its_forms_and_everything_remote() {
+        let raw = "<html><head><base href=\"https://loin.example/\">\
+                   <link rel=stylesheet href=\"https://loin.example/a.css\">\
+                   <meta http-equiv=refresh content=\"0;url=https://loin.example/\"></head>\
+                   <body onload=\"alert(1)\"><script>alert('jamais')</script><h1>Maquette</h1>\
+                   <form action=\"https://loin.example/vol\"><input name=mdp type=password>\
+                   <button>Entrer</button></form><iframe src=\"https://loin.example/f\"></iframe>\
+                   <img src=\"https://loin.example/p.png\" alt=photo><img src=\"cid:photo@exemple\">\
+                   <div style=\"background:url(https://loin.example/b.png);color:red\">fin</div></body></html>";
+        let page = web_page(Some("maquette.html"), raw.as_bytes()).unwrap();
+        for gone in [
+            "script",
+            "alert",
+            "onload",
+            "loin.example",
+            "<form",
+            "<input",
+            "password",
+            "iframe",
+            "http-equiv",
+            "cid:",
+            "url(",
+        ] {
+            // Le contrôle : c'était dans la pièce.
+            assert!(raw.contains(gone), "{gone}");
+            assert!(!page.html.contains(gone), "{gone} : {}", page.html);
+        }
+        assert!(page.html.contains("<h1>Maquette</h1>") && page.html.contains("fin"));
+        assert_eq!((page.blocked_images, page.refused), (1, None));
+        assert!(page.unstyled);
+        let plain = web_page(Some("a.html"), b"<p style=\"color:red\">a</p>").unwrap();
+        assert!(!plain.unstyled && plain.html.contains("color:red"));
+    }
+
+    #[test]
+    fn a_web_page_is_read_in_the_encoding_of_its_source() {
+        let utf16 = |text: &str| -> Vec<u8> {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            [0xff, 0xfe].into_iter().chain(units).collect()
+        };
+        let text = "<html><p>\u{e9}t\u{e9}</p></html>";
+        for bytes in [
+            text.as_bytes().to_vec(),
+            text.chars().map(|it| it as u8).collect(),
+            utf16(text),
+        ] {
+            let page = web_page(Some("a.html"), &bytes).unwrap();
+            assert!(page.html.contains("\u{e9}t\u{e9}"), "{}", page.html);
+            let source = text_preview(Some("a.html"), &bytes).unwrap();
+            assert!(source.text.contains("\u{e9}t\u{e9}"));
+        }
+        // Loin du début aussi : la source s'arrête à un mégaoctet, pas la page.
+        let long = format!("<p>{}</p><p>fin</p>", "mot ".repeat(MAX_BYTES / 3));
+        let page = web_page(Some("a.html"), long.as_bytes()).unwrap();
+        assert!(page.html.contains("fin") && !page.truncated);
+    }
+
+    #[test]
+    fn a_page_too_heavy_or_empty_says_why() {
+        let deep = "<div>".repeat(5_000) + "a";
+        let heavy = "a".repeat(MAX_PAGE + 1);
+        let empty = "<html><body><div id=app></div><script>go()</script></body></html>";
+        for raw in [deep.as_str(), &heavy, empty] {
+            let page = web_page(Some("a.html"), raw.as_bytes()).unwrap();
+            assert!(page.refused.is_some() && page.html.is_empty());
+        }
+        let long = format!(
+            "<p>{}</p>",
+            "é".repeat(mailcore::query::MAX_BODY_HTML / 2 + 9)
+        );
+        let page = web_page(Some("a.html"), long.as_bytes()).unwrap();
+        assert!(page.truncated && page.refused.is_none());
+        assert!(page.html.len() <= mailcore::query::MAX_BODY_HTML);
     }
 
     fn preview(bytes: &[u8]) -> TextPreview {

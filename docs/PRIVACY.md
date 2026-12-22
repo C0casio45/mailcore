@@ -452,8 +452,14 @@ coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il 
   sans cache ; ni le type déclaré ni le nom choisi par l'expéditeur ne sont recopiés dans un en-tête.
 - **Le démon n'est pas cru sur parole.** La coquille refuse une taille absente ou au-delà de 100 Mio,
   et ne rend pas une pièce plus courte ou plus longue qu'annoncé.
-- **Le type vient des octets.** HTML et SVG se montrent en source, sans rien interpréter : aucune
-  requête ne peut donc en partir. Un programme, un script ou un raccourci ne s'ouvre pas d'ici.
+- **Le type vient des octets.** Un SVG se montre en source, sans rien interpréter. Une page HTML
+  s'ouvre mise en page depuis le 2026-12-22, par **le même chemin qu'un message** : `mailhtml::clean`
+  dans la coquille, puis encore dans l'enfant borné (§5). Ni script, ni formulaire, ni chargement
+  distant n'y survit, ni feuille de style — l'aperçu le dit —, et ses liens passent par la même
+  confirmation. Rien du message ne lui est donné : un `cid:` y est retiré, et la demande de rendu ne porte aucune image. L'avertissement « elle peut
+  imiter un écran de connexion » est dessiné par la coquille, au-dessus de la page et hors de ce qui
+  défile. Trop lourde, trop complexe ou vide sans ses scripts, elle reste en source, avec la raison.
+  Un programme, un script ou un raccourci ne s'ouvre pas d'ici.
 - **Une image embarquée (`cid:`) désigne une pièce du même message.** Le HTML ne la garde que pour un
   client qui la demande (`Policy::keep_cid`, faux par défaut), sur `src` d'une image et nulle part
   ailleurs. La coquille la lit par son rang : 40 images et 32 Mio au plus par message, et seulement ce

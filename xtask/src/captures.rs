@@ -110,7 +110,9 @@ fn series() -> Result<Vec<Shot>> {
         message("53-newsletter-grande", "newsletter")?.sized("1800x900"),
         message("60-apercu-photo", "photos")?.then("preview:1"),
         message("61-apercu-texte", "textes")?.then("preview:1"),
-        message("62-apercu-source", "html-svg")?.then("preview:0"),
+        message("62-apercu-source", "html-svg")?.then("preview:1"),
+        message("66-apercu-page", "html-svg")?.then("preview:0"),
+        message("67-apercu-page-refusee", "html-svg")?.then("preview:2"),
         message("63-apercu-abime", "corrompue")?.then("preview:0"),
         message("64-danger", "exe")?.then("danger:0"),
         message("65-lien", "liens")?.then("link"),
@@ -123,6 +125,12 @@ fn series() -> Result<Vec<Shot>> {
         message("72-sombre-danger", "noms")?.then("danger:1").dark(),
         message("73-sombre-lien", "liens")?.then("link").dark(),
         message("74-sombre-photos", "photos")?.dark(),
+        message("75-sombre-apercu-page", "html-svg")?
+            .then("preview:0")
+            .dark(),
+        message("83-petite-apercu-page", "html-svg")?
+            .then("preview:0")
+            .sized("800x500"),
         message("80-petite-photos", "photos")?.sized("800x500"),
         message("81-petite-apercu", "photos")?
             .then("preview:1")

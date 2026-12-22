@@ -41,7 +41,17 @@ pub struct Embedded {
 }
 
 /// Une mise en page demandée.
+/// À qui sert une mise en page. Chacun a sa place : l'une n'efface jamais l'autre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    /// Le corps du message ouvert.
+    Message,
+    /// La pièce jointe en aperçu.
+    Piece,
+}
+
 pub struct PageJob {
+    pub sheet: Sheet,
     /// Ce qui distingue cette demande des précédentes ; rendu tel quel.
     pub ticket: u64,
     pub html: String,
@@ -87,6 +97,7 @@ pub struct Decoded {
 /// Ce qui revient du fil.
 pub enum Done<K> {
     Page {
+        sheet: Sheet,
         ticket: u64,
         laid: Result<Laid, Failure>,
     },
@@ -98,11 +109,15 @@ pub enum Done<K> {
 
 struct Slots<K> {
     page: Option<PageJob>,
+    /// Celle de la pièce en aperçu : c'est elle qu'on regarde, elle passe devant.
+    piece: Option<PageJob>,
     pictures: VecDeque<PictureJob<K>>,
     warm: bool,
     closing: bool,
     /// Depuis quand le fil travaille.
     busy: Option<Instant>,
+    /// La page qu'il fait, si c'en est une.
+    laying: Option<Sheet>,
     /// Vrai si ce travail est pour un message qu'on a quitté.
     unwanted: bool,
 }
@@ -129,8 +144,10 @@ impl<K> Slots<K> {
     fn next(&mut self) -> Option<Job<K>> {
         self.busy = None;
         self.unwanted = false;
-        if let Some(page) = self.page.take() {
+        self.laying = None;
+        if let Some(page) = self.piece.take().or_else(|| self.page.take()) {
             self.warm = false;
+            self.laying = Some(page.sheet);
             self.busy = Some(Instant::now());
             return Some(Job::Page(page));
         }
@@ -159,10 +176,12 @@ impl<K> Shared<K> {
         Arc::new(Self {
             slots: Mutex::new(Slots {
                 page: None,
+                piece: None,
                 pictures: VecDeque::new(),
                 warm: false,
                 closing: false,
                 busy: None,
+                laying: None,
                 unwanted: false,
             }),
             changed: Condvar::new(),
@@ -188,9 +207,15 @@ impl<K: Send + 'static> Studio<K> {
         self.wake(ctx);
     }
 
-    /// Demande une mise en page. Celle qui attendait est oubliée.
+    /// Demande une mise en page. Celle qui attendait **à la même place** est oubliée.
     pub fn lay_out(&mut self, ctx: &egui::Context, job: PageJob) {
-        self.shared.slots().page = Some(job);
+        {
+            let mut slots = self.shared.slots();
+            match job.sheet {
+                Sheet::Message => slots.page = Some(job),
+                Sheet::Piece => slots.piece = Some(job),
+            }
+        }
         self.wake(ctx);
     }
 
@@ -204,8 +229,16 @@ impl<K: Send + 'static> Studio<K> {
     pub fn forget(&self) {
         let mut slots = self.shared.slots();
         slots.page = None;
+        slots.piece = None;
         slots.pictures.clear();
         slots.unwanted = slots.busy.is_some();
+    }
+
+    /// L'aperçu a changé : la page de sa pièce n'est plus attendue. Le message garde la sienne.
+    pub fn forget_piece(&self) {
+        let mut slots = self.shared.slots();
+        slots.piece = None;
+        slots.unwanted |= slots.laying == Some(Sheet::Piece);
     }
 
     /// Ne laisse pas un travail dont plus personne ne veut retenir ce qu'on attend. À chaque image.
@@ -221,7 +254,7 @@ impl<K: Send + 'static> Studio<K> {
     /// zéro quand c'est fait.
     fn hand_over(&mut self) -> Option<Duration> {
         let mut slots = self.shared.slots();
-        let waiting = slots.page.is_some() || !slots.pictures.is_empty();
+        let waiting = slots.page.is_some() || slots.piece.is_some() || !slots.pictures.is_empty();
         let since = slots.busy.filter(|_| slots.unwanted && waiting)?;
         let left = HOLDS_UP.saturating_sub(since.elapsed());
         if !left.is_zero() {
@@ -236,6 +269,7 @@ impl<K: Send + 'static> Studio<K> {
         {
             let mut taken = next.slots();
             taken.page = slots.page.take();
+            taken.piece = slots.piece.take();
             taken.pictures = std::mem::take(&mut slots.pictures);
         }
         // Ce fil-là s'arrête à la fin de son travail, et son enfant avec lui.
@@ -266,8 +300,10 @@ impl<K: Send + 'static> Studio<K> {
                     tracing::error!(%source, "fil de rendu non démarré");
                     let mut slots = self.shared.slots();
                     slots.warm = false;
-                    if let Some(page) = slots.page.take() {
+                    let pages = [slots.page.take(), slots.piece.take()];
+                    for page in pages.into_iter().flatten() {
                         let _ = self.outbox.send(Done::Page {
+                            sheet: page.sheet,
                             ticket: page.ticket,
                             laid: Err(Failure::Spawn),
                         });
@@ -292,6 +328,7 @@ impl<K> Drop for Studio<K> {
         let mut slots = self.shared.slots();
         slots.closing = true;
         slots.page = None;
+        slots.piece = None;
         slots.pictures.clear();
         drop(slots);
         self.shared.changed.notify_all();
@@ -329,6 +366,7 @@ fn run<K>(shared: &Shared<K>, outbox: &Sender<Done<K>>, ctx: &egui::Context) {
                 continue;
             }
             Job::Page(job) => Done::Page {
+                sheet: job.sheet,
                 ticket: job.ticket,
                 laid: viewer
                     .as_ref()
@@ -470,6 +508,7 @@ mod tests {
 
     fn job(ticket: u64) -> PageJob {
         PageJob {
+            sheet: Sheet::Message,
             ticket,
             html: String::new(),
             parts: Vec::new(),
@@ -499,6 +538,36 @@ mod tests {
         }
         studio.forget();
         assert!(studio.shared.slots().next().is_none());
+    }
+
+    /// La page du message, demandée avant l'aperçu, est encore là quand on en revient.
+    #[test]
+    fn a_piece_goes_first_and_never_takes_the_place_of_the_message() {
+        let mut studio = Studio::<u8>::new();
+        // Aucun fil n'est lancé : la file se lit à la main.
+        studio.running = true;
+        let ctx = egui::Context::default();
+        let piece = |ticket| PageJob {
+            sheet: Sheet::Piece,
+            ..job(ticket)
+        };
+        studio.lay_out(&ctx, job(1));
+        studio.lay_out(&ctx, piece(1));
+        studio.lay_out(&ctx, piece(2));
+        let taken = |studio: &Studio<u8>| match studio.shared.slots().next() {
+            Some(Job::Page(it)) => Some((it.sheet, it.ticket)),
+            _ => None,
+        };
+        assert_eq!(taken(&studio), Some((Sheet::Piece, 2)));
+        // Quitter la pièce : son travail en cours ne retient plus rien, le message attend encore.
+        studio.lay_out(&ctx, piece(3));
+        studio.forget_piece();
+        assert!(studio.shared.slots().unwanted);
+        assert_eq!(taken(&studio), Some((Sheet::Message, 1)));
+        // Le contrôle : le travail du message, lui, reste voulu.
+        studio.forget_piece();
+        assert!(!studio.shared.slots().unwanted);
+        assert_eq!(taken(&studio), None);
     }
 
     #[test]

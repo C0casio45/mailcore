@@ -209,7 +209,7 @@ pub enum Failure {
     #[error("Ce contenu est trop volumineux pour être affiché.")]
     TooLarge,
     /// Le HTML est imbriqué au-delà de ce qu'un mail demande.
-    #[error("La mise en page de ce message est trop complexe.")]
+    #[error("Cette mise en page est trop complexe.")]
     TooComplex,
     /// Les octets ne sont pas une image d'un format lu.
     #[error("Ce format d'image n'est pas pris en charge.")]

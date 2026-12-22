@@ -139,6 +139,8 @@ pub struct Piece {
     pub class: Class,
     /// Posé quand [`Class::kind`] est du texte.
     pub text: Option<TextPreview>,
+    /// Posé quand la pièce est une page web qui se met en page.
+    pub page: Option<Box<pieces::WebPage>>,
 }
 
 /// Une image embarquée, prête pour le rendu.
@@ -417,7 +419,13 @@ impl Shared {
                 let text = matches!(class.kind, Kind::Text { .. })
                     .then(|| pieces::text_preview(name, &bytes.0))
                     .flatten();
-                Ok(Outcome::Read(Box::new(Piece { bytes, class, text })))
+                let page = pieces::web_page(name, &bytes.0).map(Box::new);
+                Ok(Outcome::Read(Box::new(Piece {
+                    bytes,
+                    class,
+                    text,
+                    page,
+                })))
             }
             Order::Save {
                 id,

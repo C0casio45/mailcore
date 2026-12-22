@@ -56,8 +56,10 @@ const PIECE: usize = 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_LINES: usize = 20_000;
 
-/// Vrai si le document peut être assaini en un temps borné.
-pub(crate) fn within(html: &str) -> bool {
+/// Vrai si le document peut être assaini en un temps borné. Sinon [`crate::clean`] n'en garde que le
+/// texte.
+#[must_use]
+pub fn within(html: &str) -> bool {
     html.len() <= MAX_SOURCE && measure(html).within()
 }
 

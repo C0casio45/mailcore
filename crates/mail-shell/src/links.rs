@@ -411,6 +411,12 @@ pub struct Asking {
 }
 
 impl Asking {
+    /// Combien de raisons de se méfier sont montrées.
+    #[cfg(test)]
+    pub fn doubts(&self) -> usize {
+        self.target.warnings.len()
+    }
+
     pub fn new(target: Target) -> Self {
         Self {
             target,

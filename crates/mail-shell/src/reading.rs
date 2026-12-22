@@ -10,13 +10,10 @@ use super::Shell;
 use crate::fetching::{Order, Outcome, Reason};
 use crate::links::{Answer, Asking, Target};
 use crate::page::Mode;
-use crate::parts::{Ask, PREVIEW_KEY, SAVE_KEY};
-use crate::studio::{Done, Embedded, PictureJob};
+use crate::parts::{Ask, LAYOUT_KEY, PREVIEW_KEY, SAVE_KEY};
+use crate::studio::{Done, Embedded, PictureJob, Sheet};
 use crate::worker::{Opened, Request};
 use crate::{Bench, theme};
-
-/// Bascule entre la mise en page et le texte.
-pub(super) const LAYOUT_KEY: egui::Key = egui::Key::M;
 
 impl Shell {
     /// Relève les pièces lues et ce que le fil de rendu a rendu. À chaque image, après `absorb`.
@@ -38,7 +35,16 @@ impl Shell {
         }
         for done in self.studio.done() {
             match done {
-                Done::Page { ticket, laid } => self.page.arrived(ticket, laid),
+                Done::Page {
+                    sheet: Sheet::Message,
+                    ticket,
+                    laid,
+                } => self.page.arrived(ticket, laid),
+                Done::Page {
+                    sheet: Sheet::Piece,
+                    ticket,
+                    laid,
+                } => self.parts.laid(ticket, laid),
                 Done::Picture { key, decoded } => self.parts.decoded(ctx, key, decoded),
             }
         }
@@ -96,6 +102,8 @@ impl Shell {
                         max_side,
                     },
                 ),
+                Ask::LayOut(job) => self.studio.lay_out(ctx, job),
+                Ask::ForgetPage => self.studio.forget_piece(),
                 Ask::Say(tone, text) => self.say(tone, text),
             }
         }
@@ -195,7 +203,8 @@ impl Shell {
     /// La bascule, quand le message a du HTML.
     pub(super) fn layout_switch(&mut self, ui: &mut egui::Ui) {
         if self.has_layout {
-            crate::page::switch(ui, &mut self.page.mode, LAYOUT_KEY.name());
+            let choices = crate::page::CHOICES;
+            crate::page::switch(ui, &mut self.page.mode, choices, LAYOUT_KEY.name());
         }
     }
 
@@ -220,10 +229,20 @@ impl Shell {
 
     /// Un lien a été cliqué : demander, jamais ouvrir.
     pub(super) fn follow(&mut self, url: &str, body: &[Block]) {
-        match Target::judge(url, &texts_of(url, body)) {
+        self.ask_about(url, &texts_of(url, body));
+    }
+
+    fn ask_about(&mut self, url: &str, texts: &[String]) {
+        match Target::judge(url, texts) {
             Ok(target) => self.following = Some(Asking::new(target)),
             Err(refusal) => self.say(theme::Tone::Attention, refusal.text()),
         }
+    }
+
+    /// Le même geste dans une page jointe : ses liens se comparent à **son** texte.
+    pub(super) fn follow_in_piece(&mut self, url: &str) {
+        let texts = texts_of(url, self.parts.page_body());
+        self.ask_about(url, &texts);
     }
 
     /// La confirmation d'un lien, quand il y en a une.
@@ -257,6 +276,8 @@ impl Shell {
                 self.parts.close();
             } else if pressed(SAVE_KEY) && self.acts_on_shown() {
                 self.parts.save_previewed();
+            } else if pressed(LAYOUT_KEY) && self.acts_on_shown() {
+                self.parts.switch_page();
             } else if !super::on_widget(ctx)
                 && (pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft))
             {
@@ -275,10 +296,7 @@ impl Shell {
             self.parts.open_first();
         }
         if pressed(LAYOUT_KEY) && self.has_layout {
-            self.page.mode = match self.page.mode {
-                Mode::Layout => Mode::Text,
-                Mode::Text => Mode::Layout,
-            };
+            self.page.mode = self.page.mode.other();
         }
         false
     }
@@ -526,6 +544,39 @@ mod tests {
         press(&mut shell, Key::V);
         press(&mut shell, Key::M);
         assert!(!shell.parts.is_previewing() && shell.page.mode == Mode::Layout);
+    }
+
+    #[test]
+    fn a_page_in_a_piece_has_the_same_key_and_its_own_link_texts() {
+        use super::super::tests::press;
+        use egui::Key;
+        let mut shell = super::super::tests::reading();
+        // Le message montre l'adresse telle quelle ; la pièce la fait passer pour une autre.
+        let honest = "<h1>un</h1><a href=\"https://voleur.example/\">https://voleur.example/</a>";
+        show(&mut shell, arrived(1, honest, "page.html"));
+        shell.parts.pretend_page(
+            1,
+            "<html><a href=\"https://voleur.example/\">https://banque.example/</a></html>",
+        );
+        press(&mut shell, Key::M);
+        assert_eq!(shell.parts.page_mode(), Mode::Text);
+        assert_eq!(
+            shell.page.mode,
+            Mode::Layout,
+            "la touche a touché le message"
+        );
+        press(&mut shell, Key::M);
+        assert_eq!(shell.parts.page_mode(), Mode::Layout);
+        let doubts = |shell: &mut Shell| shell.following.take().unwrap().doubts();
+        shell.follow_in_piece("https://voleur.example/");
+        assert_eq!(doubts(&mut shell), 1);
+        // Le contrôle : le même lien, jugé sur les textes du message.
+        let body = std::mem::take(&mut shell.body);
+        shell.follow("https://voleur.example/", &body);
+        assert_eq!(doubts(&mut shell), 0);
+        // Et ce qui ne s'ouvre d'aucun message ne s'ouvre pas non plus d'une pièce.
+        shell.follow_in_piece("file:///c:/windows");
+        assert!(shell.following.is_none());
     }
 
     #[test]

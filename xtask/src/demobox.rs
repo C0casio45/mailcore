@@ -91,6 +91,26 @@ impl Mail {
     }
 }
 
+/// Une page jointe : des couleurs, un lien, et ce qui ne doit pas paraître — un script, un
+/// formulaire, une image distante.
+const PAGE: &str = r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Maquette</title></head>
+<body style="margin:0;font-family:Arial,sans-serif">
+<table width="100%" cellpadding="24" cellspacing="0" bgcolor="#2f5d50"><tr><td>
+<h1 style="color:#ffffff;margin:0">Maquette d'accueil</h1>
+<p style="color:#cfe3da">Troisième version, décembre</p></td></tr></table>
+<table width="100%" cellpadding="18" cellspacing="0"><tr>
+<td width="50%" bgcolor="#f2efe8" valign="top"><h2 style="color:#8a4b2a">Atelier</h2>
+<p>Les horaires, le plan et la prise de rendez-vous.</p></td>
+<td width="50%" bgcolor="#e3ecf4" valign="top"><h2 style="color:#2a4f8a">Galerie</h2>
+<p>Douze images, puis <a href="https://plume.invalid/galerie">toute la galerie</a>.</p></td>
+</tr></table>
+<p style="padding:0 18px"><img src="https://plume.invalid/photo.jpg" width="220" height="60" alt="Photo de l'atelier"></p>
+<form action="https://plume.invalid/connexion"><input name="mdp" type="password"><button>Entrer</button></form>
+<script>alert('jamais')</script>
+</body></html>
+"##;
+
 /// Une image de synthèse : un dégradé et un disque, pour voir l'échelle et le cadrage.
 fn picture(width: u32, height: u32, hue: [u8; 3], format: ImageFormat) -> Result<Vec<u8>> {
     let radius = i64::from(height / 3);
@@ -368,13 +388,18 @@ fn mails() -> Result<Vec<Mail>> {
         .with(Part::file(
             "text/html",
             "maquette.html",
-            "<html><body><h1>Maquette</h1><script>alert('jamais')</script></body></html>",
+            PAGE,
         ))
         .with(Part::file(
             "image/svg+xml",
             "pictogramme.svg",
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><circle cx=\"32\" \
              cy=\"32\" r=\"28\" fill=\"#2f5d50\"/><script>alert('jamais')</script></svg>",
+        ))
+        .with(Part::file(
+            "text/html",
+            "application.html",
+            "<html><body><div id=\"app\"></div>\n<script>demarrer()</script></body></html>\n",
         )),
         Mail::new(
             "exe",

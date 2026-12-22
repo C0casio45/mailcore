@@ -3704,7 +3704,12 @@ impl Shell {
         }
 
         if self.parts.is_previewing() {
-            ui.add_enabled_ui(self.acts_on_shown(), |ui| self.parts.preview(ui));
+            let enabled = self.acts_on_shown();
+            let drawn =
+                ui.add_enabled_ui(enabled, |ui| self.parts.preview(ui, reading::spoken_links));
+            if let Some(url) = drawn.inner {
+                self.follow_in_piece(&url);
+            }
             return;
         }
 
