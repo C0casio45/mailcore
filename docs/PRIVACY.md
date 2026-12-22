@@ -159,10 +159,9 @@ Trois conséquences, dont deux sont des reculs à nommer :
    décodeur d'images sur une entrée hostile — un `image` de plus dans l'arbre de dépendances, et
    une surface d'attaque nouvelle sur des octets écrits par un inconnu. Phase 2, avec des tests
    sur des fichiers malformés.
-2. **Les liens ne sont pas cliquables** dans le volet de lecture — ils le sont depuis le
-   2026-12-22, avec une confirmation : §6. Ils sont soulignés, leur cible
-   est connue, et rien ne s'ouvre. Un clic ouvrirait une URL écrite par l'expéditeur, ce qui est
-   exactement la classe d'action qui doit rester explicite (§6).
+2. **Les liens n'étaient pas cliquables** dans le volet de lecture : un clic ouvrirait une URL
+   écrite par l'expéditeur, ce qui est exactement la classe d'action qui doit rester explicite.
+   Depuis le 2026-12-22 ils le sont, et un clic demande avant d'ouvrir (§6).
 3. **La fidélité baisse sur le mail très mis en page.** Une newsletter à tables imbriquées se
    lit en « mode lecture » : les tables deviennent des lignes, le CSS disparaît. Pour la
    correspondance et les listes de diffusion, c'est fidèle.

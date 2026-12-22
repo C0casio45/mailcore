@@ -5352,8 +5352,8 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
         ui.add_space(2.0);
         ui.weak("Liens de l'invitation (non suivis) :");
         for url in &invitation.urls {
-            // Soulignés et **pas cliquables**, comme les liens du corps : la même règle, pour
-            // la même raison. Voir `styled`.
+            // Soulignés et **pas cliquables** : contrairement à ceux du corps, ils ne passent pas
+            // encore par la confirmation de `crate::links`.
             ui.label(
                 egui::RichText::new(elide(url, 110))
                     .underline()

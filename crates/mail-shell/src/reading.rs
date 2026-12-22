@@ -7,7 +7,7 @@ use mailapi::dto;
 use mailhtml::blocks::Block;
 
 use super::Shell;
-use crate::fetching::{Order, Outcome};
+use crate::fetching::{Order, Outcome, Reason};
 use crate::links::{Answer, Asking, Target};
 use crate::page::Mode;
 use crate::parts::{Ask, PREVIEW_KEY, SAVE_KEY};
@@ -31,17 +31,7 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|it| it.row.id == fetched.id) =>
                 {
-                    self.inline_of = None;
-                    let (images, missing) = match fetched.outcome {
-                        Outcome::Inline { images, missing } => (images, missing > 0),
-                        _ => (Vec::new(), true),
-                    };
-                    self.inline_missing = missing;
-                    let embedded = images.into_iter().map(|it| Embedded {
-                        cid: it.cid,
-                        bytes: it.bytes,
-                    });
-                    self.page.embed(embedded.collect());
+                    self.inline_arrived(fetched.outcome);
                 }
                 None => {}
             }
@@ -64,6 +54,25 @@ impl Shell {
             self.studio_warmed = true;
             self.studio.warm_up(ctx);
         }
+    }
+
+    fn inline_arrived(&mut self, outcome: Outcome) {
+        let (images, missing) = match outcome {
+            Outcome::Inline { images, missing } => (images, missing > 0),
+            // Un renoncement vient de nous : le même message rouvert attend la réponse suivante.
+            Outcome::Failed {
+                reason: Reason::Cancelled,
+                ..
+            } => return,
+            _ => (Vec::new(), true),
+        };
+        self.inline_of = None;
+        self.inline_missing = missing;
+        let embedded = images.into_iter().map(|it| Embedded {
+            cid: it.cid,
+            bytes: it.bytes,
+        });
+        self.page.embed(embedded.collect());
     }
 
     /// Fait ce que le panneau des pièces a demandé.
@@ -491,6 +500,21 @@ mod tests {
         ] {
             assert!(laid(more), "{more}");
         }
+    }
+
+    #[test]
+    fn giving_up_on_the_images_is_not_their_answer() {
+        let mut shell = super::super::tests::reading();
+        shell.inline_of = Some(1);
+        let failed = |reason| Outcome::Failed {
+            reason,
+            saving: false,
+            message: String::new(),
+        };
+        shell.inline_arrived(failed(Reason::Cancelled));
+        assert!(shell.inline_of.is_some() && !shell.inline_missing);
+        shell.inline_arrived(failed(Reason::Outdated));
+        assert!(shell.inline_of.is_none() && shell.inline_missing);
     }
 
     #[test]
