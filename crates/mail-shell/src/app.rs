@@ -3550,7 +3550,7 @@ impl Shell {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     header(ui, message);
-                    ui.separator();
+                    ui.add_space(8.0);
                     // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
                     // barre du haut : elles portent sur **ce** message, et une action
                     // contextuelle placée loin de son objet se cherche.
@@ -3570,10 +3570,7 @@ impl Shell {
                         // que fait le précédent.
                         let others = message.to.len() > 1;
                         if ui
-                            .add_enabled(
-                                can_send && others,
-                                keyed("↩ Répondre à tous", EVERYONE_KEY),
-                            )
+                            .add_enabled(can_send && others, keyed("↩↩ À tous", EVERYONE_KEY))
                             .on_disabled_hover_text(if others {
                                 refus
                             } else {
@@ -3604,12 +3601,16 @@ impl Shell {
                         if self.markable_folder().is_some()
                             && let Some(unread) = unread
                         {
-                            let label = if unread {
-                                "Marquer lu"
+                            let (label, hint) = if unread {
+                                ("Lu", "Marquer lu")
                             } else {
-                                "Marquer non lu"
+                                ("Non lu", "Marquer non lu")
                             };
-                            if ui.add(keyed(label, UNREAD_KEY)).clicked() {
+                            if ui
+                                .add(keyed(label, UNREAD_KEY))
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
                                 reply = Some(Answer::ToggleRead);
                             }
                         }
@@ -3620,16 +3621,15 @@ impl Shell {
                         });
                     });
                     ui.separator();
-                    self.body_actions(ui, message);
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
                     // avec qui — pas « invite.ics, 4 Kio ». Le corps d'une invitation Exchange
                     // est de toute façon un doublon en texte de ce que le fichier dit mieux.
                     if let Some(invitation) = &message.invitation {
-                        ui.separator();
                         appointment(ui, invitation);
+                        ui.separator();
                     }
-                    ui.separator();
+                    self.body_actions(ui, message);
                     // **La colonne de lecture.** Bornée pour le corps seul : le volet, lui,
                     // garde la largeur qu'on lui a donnée.
                     ui.scope(|ui| {
@@ -4640,14 +4640,19 @@ fn semantic_banner(
 /// L'en-tête d'un message ouvert.
 fn header(ui: &mut egui::Ui, message: &dto::Message) {
     ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(&message.row.subject)
-                .strong()
-                .size(16.0),
-        )
-        .wrap(),
-    );
+    // Deux lignes au plus, puis élidé : egui met alors le sujet entier en infobulle.
+    let mut subject = egui::text::LayoutJob::default();
+    egui::RichText::new(&message.row.subject)
+        .strong()
+        .size(SUBJECT_TEXT)
+        .append_to(
+            &mut subject,
+            ui.style(),
+            egui::FontSelection::Default,
+            egui::Align::BOTTOM,
+        );
+    subject.wrap.max_rows = 2;
+    ui.add(egui::Label::new(subject).wrap());
     ui.add_space(4.0);
     // Le nom en clair, l'adresse en gris, la date à droite : on lit d'abord **qui**, et
     // l'adresse sert à vérifier — c'est elle qu'un hameçonnage imite mal.
@@ -4657,7 +4662,16 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
     // était étroit.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(long_date(message.row.date));
+            let date = ui.label(
+                egui::RichText::new(long_date(message.row.date))
+                    .size(SECONDARY_TEXT)
+                    .weak(),
+            );
+            // Le dossier se vérifie, il ne se lit pas à chaque message : au survol de la date.
+            if !message.folders.is_empty() {
+                let paths: Vec<&str> = message.folders.iter().map(|it| it.path.as_str()).collect();
+                date.on_hover_text(format!("dans {}", paths.join(", ")));
+            }
             ui.with_layout(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| match message
@@ -4669,8 +4683,12 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
                     Some(name) if name != message.row.from => {
                         ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
                         ui.add(
-                            egui::Label::new(egui::RichText::new(&message.row.from).weak())
-                                .truncate(),
+                            egui::Label::new(
+                                egui::RichText::new(&message.row.from)
+                                    .size(SECONDARY_TEXT)
+                                    .weak(),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&message.row.from);
                     }
@@ -4686,14 +4704,8 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
         });
     });
     if !message.to.is_empty() {
-        ui.add(
-            egui::Label::new(egui::RichText::new(format!("à {}", message.to.join(", "))).weak())
-                .wrap(),
-        );
-    }
-    if !message.folders.is_empty() {
-        let paths: Vec<&str> = message.folders.iter().map(|it| it.path.as_str()).collect();
-        ui.weak(format!("dans {}", paths.join(", ")));
+        ui.add_space(4.0);
+        recipients(ui, message);
     }
     if !message.attachments.is_empty() {
         ui.add_space(4.0);
@@ -4714,6 +4726,50 @@ fn header(ui: &mut egui::Ui, message: &dto::Message) {
             }
         });
     }
+}
+
+/// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
+/// ça, un envoi groupé repoussait le corps hors de l'écran.
+fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
+    // Le dépliage vit dans la mémoire d'egui, par message : il ne décide de rien d'autre.
+    let key = egui::Id::new(("destinataires", message.row.id));
+    let hidden = message.to.len().saturating_sub(RECIPIENTS_SHOWN);
+    let open = hidden > 0 && ui.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+    let grey = |text: String| egui::RichText::new(text).size(SECONDARY_TEXT).weak();
+    let toggle = |ui: &mut egui::Ui, label: String| {
+        if ui
+            .add(egui::Button::new(egui::RichText::new(label).size(SECONDARY_TEXT)).frame(false))
+            .clicked()
+        {
+            ui.data_mut(|data| data.insert_temp(key, !open));
+        }
+    };
+    if open {
+        egui::ScrollArea::vertical()
+            .id_salt(key)
+            .max_height(RECIPIENTS_HEIGHT)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(grey(format!("à {}", message.to.join(", ")))).wrap());
+            });
+        toggle(ui, "replier ▾".to_owned());
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let (line, full) = recipients_line(&message.to);
+            ui.add(egui::Label::new(grey(line)).wrap())
+                .on_hover_text(full);
+            if hidden > 0 {
+                toggle(ui, format!("+{} ▸", plural(hidden, "autre", "autres")));
+            }
+        });
+    }
+}
+
+/// La ligne repliée, et ce que son survol montre : les mêmes adresses, entières. Une adresse
+/// démesurée est coupée à l'écran, jamais au survol.
+fn recipients_line(to: &[String]) -> (String, String) {
+    let shown = &to[..to.len().min(RECIPIENTS_SHOWN)];
+    let line: Vec<String> = shown.iter().map(|it| elide(it, ADDRESS_MAX)).collect();
+    (format!("à {}", line.join(", ")), shown.join("\n"))
 }
 
 /// Le bouton qui ouvre la source, avec la même étiquette partout.
@@ -5669,6 +5725,27 @@ mod tests {
     }
 
     #[test]
+    fn a_crowd_of_recipients_stays_on_a_short_line() {
+        let to: Vec<String> = (0..15).map(|it| format!("a{it}@exemple.fr")).collect();
+        let (line, full) = recipients_line(&to);
+        assert_eq!(line, "à a0@exemple.fr, a1@exemple.fr, a2@exemple.fr");
+        assert_eq!(full.lines().count(), 3);
+        let long = vec!["x".repeat(5_000)];
+        let (line, full) = recipients_line(&long);
+        assert!(line.chars().count() <= ADDRESS_MAX + 2);
+        assert_eq!(full, long[0]);
+        let mut message = opened("a@exemple.fr", Some("Quelqu'un"), &[], "corps");
+        message.row.subject = "Un sujet qui n'en finit pas ".repeat(40);
+        message.to = to;
+        egui::__run_test_ui(|ui| {
+            header(ui, &message);
+            let key = egui::Id::new(("destinataires", message.row.id));
+            ui.data_mut(|data| data.insert_temp(key, true));
+            header(ui, &message);
+        });
+    }
+
+    #[test]
     fn a_quote_carries_an_attribution_line_and_prefixes_every_line() {
         // Sans citation, le destinataire d'une réponse ne sait pas à quoi elle répond — surtout
         // si elle arrive trois jours plus tard.
@@ -6013,6 +6090,11 @@ const DATE_COLUMN: f32 = 56.0;
 const READ_MEASURE: f32 = 640.0;
 const BODY_TEXT: f32 = 14.0;
 const READER_MARGIN: i8 = 12;
+const SUBJECT_TEXT: f32 = 17.0;
+const SECONDARY_TEXT: f32 = 12.0;
+const RECIPIENTS_SHOWN: usize = 3;
+const RECIPIENTS_HEIGHT: f32 = 120.0;
+const ADDRESS_MAX: usize = 120;
 const SENDER_MIN: f32 = 100.0;
 const SENDER_MAX: f32 = 200.0;
 const SENDER_SHARE: f32 = 0.28;
