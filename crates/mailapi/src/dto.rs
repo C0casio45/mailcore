@@ -257,7 +257,10 @@ pub struct Page {
     pub revision: String,
 }
 
-/// Une pièce jointe : décrite, jamais rendue.
+/// Une pièce jointe, décrite. Ses octets se demandent à part : voir [`crate::part_path`].
+///
+/// **Son rang est sa position dans la liste**, et rien d'autre ne la désigne : ni le nom ni le
+/// `Content-ID` ne sont uniques.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     /// Le nom de fichier déclaré, s'il y en a un.
@@ -266,6 +269,10 @@ pub struct Attachment {
     pub mime: String,
     /// La taille en octets, après décodage.
     pub size: u64,
+    /// Le `Content-ID`, sans ses chevrons : ce que le corps désigne par `cid:`. Absent d'un démon
+    /// plus ancien, et d'une pièce qui n'en a pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
 }
 
 /// La source d'un message : les octets tels qu'ils sont, rendus lisibles.

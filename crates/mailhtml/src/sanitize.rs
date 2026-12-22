@@ -42,7 +42,8 @@
 //! `background`, `background-image`, `list-style-image`, `content`, `cursor`, `filter` sont
 //! absentes — donc aucune URL ne peut entrer par le CSS, sans avoir à inspecter les valeurs.
 //! Couleurs, polices, espacements, bordures et alignements de tableau survivent, ce qui
-//! couvre l'essentiel de la mise en forme d'un mail.
+//! couvre l'essentiel de la mise en forme d'un mail. Une seule valeur est lue avant ce filtre :
+//! un `background` qui n'est qu'une couleur devient un `background-color` (`background.rs`).
 //!
 //! Le coût est réel sur les mails très mis en page. Un véritable assainisseur CSS est
 //! l'amélioration de phase 2 ; d'ici là, la version conservatrice est la bonne pour une
@@ -63,6 +64,12 @@ pub struct Policy {
     /// pas cliqué. Vrai correspond à « Afficher les images » sur **ce** message : le mode
     /// ne se mémorise pas, il se redemande.
     pub allow_remote_images: bool,
+    /// Garder `src="cid:…"` sur les images.
+    ///
+    /// Un `cid:` désigne une autre partie **du même message** : il ne provoque aucune requête, et
+    /// aucun moteur ne sait le résoudre seul. Faux par défaut : la source est retirée. Seul un
+    /// client qui va chercher la pièce lui-même le demande.
+    pub keep_cid: bool,
 }
 
 /// Le résultat d'un assainissement.
@@ -87,12 +94,15 @@ pub fn clean(html: &str, policy: Policy) -> Cleaned {
     // `ammonia` ne rend pas le nombre d'attributs retirés : on le compte dans le filtre.
     let blocked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&blocked);
-    let allow_remote = policy.allow_remote_images;
-
     let mut builder = Builder::default();
     configure(&mut builder);
+    if policy.keep_cid {
+        // Le schéma passe alors la liste blanche partout ; `filter_attribute` le refuse hors de
+        // `src` sur une image.
+        builder.add_url_schemes(["cid"]);
+    }
     builder.attribute_filter(move |element, attribute, value| {
-        filter_attribute(element, attribute, value, allow_remote, &counter)
+        filter_attribute(element, attribute, value, policy, &counter)
     });
 
     Cleaned {
@@ -133,7 +143,7 @@ fn filter_attribute<'v>(
     element: &str,
     attribute: &str,
     value: &'v str,
-    allow_remote: bool,
+    policy: Policy,
     blocked: &std::sync::atomic::AtomicUsize,
 ) -> Option<Cow<'v, str>> {
     let scheme = scheme_of(value);
@@ -153,11 +163,12 @@ fn filter_attribute<'v>(
             // de `data:` que `docs/PRIVACY.md` accepte.
             Some("data") if is_image_data_url(value) => Some(Cow::Borrowed(value)),
             Some("data") => None,
-            // `cid:` désigne une pièce jointe du message lui-même. Elle n'est pas encore
-            // servie — la phase 1 liste les pièces jointes sans les ouvrir — donc la source
-            // part, et l'image se rendra vide plutôt que cassée à moitié.
+            // `cid:` désigne une pièce jointe du message lui-même. Recomposé, jamais recopié.
+            Some("cid") if policy.keep_cid => {
+                content_id(value).map(|id| Cow::Owned(format!("cid:{id}")))
+            }
             Some("cid") => None,
-            Some(_) if allow_remote => Some(Cow::Borrowed(value)),
+            Some(_) if policy.allow_remote_images => Some(Cow::Borrowed(value)),
             Some(_) => {
                 blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 None
@@ -166,9 +177,21 @@ fn filter_attribute<'v>(
         };
     }
 
+    // Hors image, un `cid:` ne désigne rien qu'on sache montrer. Seulement sur un attribut qui
+    // porte une URL : un `title` qui commence par « cid: » est du texte.
+    if scheme.as_deref() == Some("cid") && attribute == "href" {
+        return None;
+    }
+
     // Hors image, `data:` est refusé : c'est un document arbitraire déguisé en lien.
     if scheme.as_deref() == Some("data") {
         return None;
+    }
+
+    // Une réécriture, pas une permission : `ammonia` applique la liste blanche des propriétés
+    // après ce filtre, sur ce que nous rendons.
+    if attribute == "style" {
+        return Some(crate::background::as_colour(value));
     }
 
     Some(Cow::Borrowed(value))
@@ -202,6 +225,28 @@ pub(crate) fn scheme_of(value: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// La longueur maximale d'une référence `cid:`, échappements `%XX` compris.
+const MAX_CID: usize = 1024;
+
+/// L'identifiant d'une URL `cid:`, s'il a la forme d'un identifiant et de rien d'autre.
+///
+/// Plus étroit que la RFC 2392, à dessein : une valeur qui ressemblerait à une adresse — `//hôte`,
+/// un second schéma — n'est pas gardée, même si rien ne la résoudrait. Et le schéma doit être écrit
+/// tel quel : `scheme_of` reconnaît `c\tid:` pour le **refuser**, pas pour l'accepter.
+fn content_id(value: &str) -> Option<&str> {
+    let (scheme, id) = value.trim().split_once(':')?;
+    let plain = scheme.eq_ignore_ascii_case("cid")
+        && !id.is_empty()
+        && id.len() <= MAX_CID
+        && !id.starts_with('/')
+        && !id.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ':' | '\\' | '"' | '\'' | '`' | '<' | '>' | '(' | ')')
+        });
+    plain.then_some(id)
 }
 
 /// Vrai si une URL `data:` porte une image.
@@ -633,6 +678,7 @@ mod tests {
             html,
             Policy {
                 allow_remote_images: true,
+                ..Policy::default()
             },
         );
         assert!(allowed.html.contains("https://exemple.fr/photo.jpg"));
@@ -829,5 +875,125 @@ mod tests {
                 "{tag} est à la fois autorisée et supprimée avec son contenu"
             );
         }
+    }
+
+    // --- `cid:` : gardé sur demande, sur une image, et nulle part ailleurs ---
+
+    fn with_cid(html: &str) -> Cleaned {
+        clean(
+            html,
+            Policy {
+                keep_cid: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_cid_source_is_removed_unless_asked_for() {
+        let html = r#"<img src="cid:logo@exemple.fr" alt="logo">"#;
+        let default = clean(html, Policy::default());
+        assert!(!default.html.contains("cid:"), "{}", default.html);
+        // Pas « bloquée » : rien n'aurait été demandé à personne.
+        assert_eq!(default.blocked_images, 0);
+
+        let kept = with_cid(html);
+        assert!(
+            kept.html.contains(r#"src="cid:logo@exemple.fr""#),
+            "{}",
+            kept.html
+        );
+        // Les formes légitimes : casse du schéma, échappement, identifiants d'Outlook.
+        for (id, expected) in [
+            ("CID:a", "cid:a"),
+            ("cid:a%40b", "cid:a%40b"),
+            ("cid:image001.png@01D9.AB12", "cid:image001.png@01D9.AB12"),
+        ] {
+            let out = with_cid(&format!(r#"<img src="{id}">"#)).html;
+            assert!(out.contains(&format!(r#"src="{expected}""#)), "{out}");
+        }
+    }
+
+    #[test]
+    fn keeping_cid_opens_nothing_else() {
+        // L'identique du défaut sur tout ce qui n'est pas `src="cid:"` d'une image.
+        for html in [
+            r#"<a href="cid:x">lien</a>"#,
+            r#"<a href="CID:x">lien</a>"#,
+            r#"<img src="https://pisteur.fr/p.gif">"#,
+            r#"<img src="//pisteur.fr/p.gif">"#,
+            r#"<img src="/p.gif">"#,
+            r#"<img src="data:image/svg+xml,<svg/>">"#,
+            r#"<img src="javascript:x">"#,
+            r#"<div style="background-image:url(cid:x);background:url(cid:x)">x</div>"#,
+            r#"<table background="cid:x"><tr><td background="cid:x">x</td></tr></table>"#,
+            r#"<img srcset="cid:x 2x" lowsrc="cid:x">"#,
+            r#"<link href="cid:x"><iframe src="cid:x"></iframe><object data="cid:x"></object>"#,
+            r#"<blockquote cite="cid:x">x</blockquote>"#,
+            r#"<p title="cid: une note">x</p>"#,
+        ] {
+            assert_eq!(with_cid(html), clean(html, Policy::default()), "{html}");
+        }
+        // Et le texte d'une infobulle n'a pas été pris pour une URL.
+        assert!(
+            with_cid(r#"<p title="cid: une note">x</p>"#)
+                .html
+                .contains("une note")
+        );
+    }
+
+    #[test]
+    fn a_disguised_or_oversized_cid_is_refused() {
+        for src in [
+            "c\tid:x",
+            "c&#10;id:x",
+            "&#1;cid:x",
+            "cid:",
+            "cid: x",
+            "cid://pisteur.fr/p.gif",
+            "cid:/p.gif",
+            "cid:https://pisteur.fr/p.gif",
+            "cid:x&#10;https://pisteur.fr",
+            "cid:\\\\pisteur.fr\\p.gif",
+            "cid:javascript:alert(1)",
+            "cid:&quot; onerror=&quot;x",
+            "cid:&lt;x&gt;",
+            "xcid:x",
+        ] {
+            let out = with_cid(&format!(r#"<img src="{src}">"#)).html;
+            assert!(!out.contains("src="), "{src:?} → {out}");
+        }
+        let at = |len: usize| with_cid(&format!(r#"<img src="cid:{}">"#, "a".repeat(len))).html;
+        assert!(at(MAX_CID).contains("src="));
+        assert!(!at(MAX_CID + 1).contains("src="));
+    }
+
+    #[test]
+    fn a_kept_cid_never_lets_a_remote_host_through() {
+        // Tous les schémas, avec les images distantes refusées : un hôte ne sort que par un lien.
+        let html = r#"<img src="cid:a"><img src="http://pisteur.fr/1"><img src="ftp://pisteur.fr/2">
+            <img src=" https://pisteur.fr/3"><img src="cid:a" srcset="https://pisteur.fr/4">"#;
+        let out = with_cid(html);
+        assert!(!out.html.contains("pisteur.fr"), "{}", out.html);
+        assert_eq!(out.html.matches("cid:a").count(), 2);
+        // Idempotent : ressortir ce qui est sorti ne change rien.
+        assert_eq!(with_cid(&out.html).html, out.html);
+    }
+
+    #[test]
+    fn a_kept_cid_is_announced_as_embedded_and_not_as_blocked() {
+        use crate::blocks::{Kind, Source, blocks};
+        let html = r#"<p>avant</p><img src="cid:logo" alt="logo"><p>après</p>"#;
+        let source = |html: &str| {
+            blocks(html)
+                .into_iter()
+                .find_map(|it| match it.kind {
+                    Kind::Image { source, .. } => Some(source),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(source(&with_cid(html).html), Some(Source::Embedded));
+        assert_eq!(source(&clean(html, Policy::default()).html), None);
     }
 }

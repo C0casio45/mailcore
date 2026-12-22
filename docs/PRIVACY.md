@@ -101,6 +101,12 @@ et il n'y a rien à contourner par un encodage. `position`, `top`, `left`, `z-in
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
 ce qui est affiché.
 
+Une exception de lecture, pas de permission, depuis le 2026-12-22 : un `background` dont la valeur
+**entière** est une couleur (`#rrggbb`, `rgb()`, un nom d'une liste close) est réécrit en
+`background-color` avant ce filtre (`mailhtml::background`). La couleur est recomposée depuis ce qui a
+été compris, jamais recopiée, et un attribut au découpage discutable — échappement, commentaire,
+chaîne mal fermée — n'est pas touché. `background` reste hors de la liste blanche, qui passe après.
+
 **Les blocs `<style>` partent entièrement**, contenu compris. `ammonia` n'assainit pas une
 feuille de style : autoriser la balise laisserait passer `@import url(…)` intact, et écrire
 un demi-analyseur CSS produirait exactement la barrière approximative contre laquelle ce
@@ -401,6 +407,26 @@ lecture est donc faite à part, et voici ce qui la tient.
 Ce qui est **écrit pour ne pas le croire absent** : un texte invisible dans un PDF — blanc sur
 blanc, hors de la page — peut faire remonter un message dans une recherche, comme un texte caché
 dans un HTML aujourd'hui. Il ne montre rien à personne, mais il classe.
+
+### Les octets d'une pièce, eux, sortent sur demande — 2026-12-22
+
+L'utilisateur ouvre et enregistre les pièces de son courrier : leurs **octets** sont donc rendus à la
+coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il est.
+
+- **Une route HTTP, derrière le jeton, et aucun outil MCP.** Un modèle ne peut pas demander une pièce.
+- **Un fichier inerte.** Le démon répond toujours `application/octet-stream`, `nosniff`, `attachment`,
+  sans cache ; ni le type déclaré ni le nom choisi par l'expéditeur ne sont recopiés dans un en-tête.
+- **Le démon n'est pas cru sur parole.** La coquille refuse une taille absente ou au-delà de 100 Mio,
+  et ne rend pas une pièce plus courte ou plus longue qu'annoncé.
+- **Le type vient des octets.** HTML et SVG se montrent en source, sans rien interpréter : aucune
+  requête ne peut donc en partir. Un programme, un script ou un raccourci ne s'ouvre pas d'ici.
+- **Une image embarquée (`cid:`) désigne une pièce du même message.** Le HTML ne la garde que pour un
+  client qui la demande (`Policy::keep_cid`, faux par défaut), sur `src` d'une image et nulle part
+  ailleurs. La coquille la lit par son rang : 40 images et 32 Mio au plus par message, et seulement ce
+  qui commence comme une image matricielle.
+- **Rien sur le disque sans un clic.** Un enregistrement va dans Téléchargements, sous un nom assaini,
+  sans rien écraser, avec la marque de provenance « Internet » de Windows — sans adresse ni message.
+- **Le journal** porte l'identifiant interne, le rang et la taille, jamais le nom.
 
 ## 8 ter. La copie de ce qui part — 2026-12-09
 

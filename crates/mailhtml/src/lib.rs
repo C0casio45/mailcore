@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod background;
 pub mod blocks;
 pub mod csp;
 pub mod plain;

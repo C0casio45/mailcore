@@ -21,7 +21,7 @@
 //! client qui la surveille voit un import extérieur, ce qu'aucun `broadcast` interne ne
 //! saurait faire.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,36 @@ pub enum DepositError {
 impl DepositError {
     fn store(source: impl std::fmt::Display) -> Self {
         tracing::warn!(%source, "pièce déposée non rangée");
+        Self::Store
+    }
+}
+
+/// Le plus gros message relu pour en sortir une pièce, en octets.
+///
+/// Deux fois [`mailapi::MAX_ATTACHMENT`] : le base64 en ajoute un tiers, et les autres pièces du
+/// message comptent aussi.
+const MAX_PART_SOURCE: u64 = 2 * mailapi::MAX_ATTACHMENT;
+
+/// Pourquoi une pièce n'a pas été rendue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PartError {
+    /// Pas de message, pas de contenu, ou pas de pièce à ce rang.
+    #[error("cette pièce jointe n'existe pas")]
+    Missing,
+    /// La pièce, ou le message qui la porte, dépasse la borne.
+    #[error(
+        "cette pièce jointe dépasse {} Mo, la limite",
+        mailapi::MAX_ATTACHMENT / 1_048_576
+    )]
+    TooLarge,
+    /// Le store n'a pas pu être lu. La cause est au journal.
+    #[error("cette pièce jointe n'a pas pu être lue dans le store")]
+    Store,
+}
+
+impl PartError {
+    fn store(source: impl std::fmt::Display) -> Self {
+        tracing::warn!(%source, "pièce jointe illisible");
         Self::Store
     }
 }
@@ -759,6 +789,80 @@ impl Api {
         })
         .await
     }
+
+    /// Les octets d'une pièce jointe d'un message reçu, par son rang dans `messages.get`.
+    ///
+    /// Le démon la sert sur [`mailapi::part_path`] ; la coquille embarquée l'appelle directement.
+    /// **Bloquante** : à appeler sur un fil qui peut attendre.
+    ///
+    /// **La boîte n'est verrouillée que le temps de trouver le message et d'ouvrir son fichier.**
+    /// Décompresser et analyser un message de 100 Mo prend des centaines de millisecondes, que
+    /// toutes les autres lectures attendraient.
+    ///
+    /// Aucune méthode JSON-RPC ni aucun outil MCP n'y mène : un modèle ne demande pas ces octets.
+    ///
+    /// # Errors
+    ///
+    /// [`PartError`].
+    pub fn read_part(&self, message: i64, part: usize) -> Result<Vec<u8>, PartError> {
+        let raw = self.read_raw(message)?;
+        let (_, bytes) = mailcore::attachment_bytes(&raw, part).ok_or(PartError::Missing)?;
+        if bytes.len() as u64 > mailapi::MAX_ATTACHMENT {
+            return Err(PartError::TooLarge);
+        }
+        // Ni le nom ni le type : le premier est choisi par l'expéditeur.
+        tracing::info!(message, part, size = bytes.len(), "pièce jointe lue");
+        Ok(bytes)
+    }
+
+    /// Plusieurs pièces d'un même message, en une seule lecture : ses images embarquées.
+    ///
+    /// `None` à la place d'une pièce absente, ou qui ferait dépasser `budget` octets au total.
+    /// **Bloquante**, comme [`Api::read_part`], et réservée comme elle à la coquille embarquée.
+    ///
+    /// # Errors
+    ///
+    /// [`PartError`], si c'est le message lui-même qui ne se lit pas.
+    pub fn read_parts(
+        &self,
+        message: i64,
+        parts: &[usize],
+        budget: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, PartError> {
+        let raw = self.read_raw(message)?;
+        Ok(mailcore::attachments_bytes(&raw, parts, budget))
+    }
+
+    /// Les octets d'un message, pour en sortir des pièces.
+    fn read_raw(&self, message: i64) -> Result<Vec<u8>, PartError> {
+        let source = {
+            let mailbox = self
+                .mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let item = mailbox
+                .store()
+                .message(mailcore::MessageId(message))
+                .map_err(PartError::store)?
+                .ok_or(PartError::Missing)?;
+            match mailbox.store().blobs().open(item.blob) {
+                Ok(source) => source,
+                Err(mailcore::Error::BlobNotFound(_)) => return Err(PartError::Missing),
+                Err(source) => return Err(PartError::store(source)),
+            }
+        };
+
+        let mut raw = Vec::new();
+        source
+            .take(MAX_PART_SOURCE + 1)
+            .read_to_end(&mut raw)
+            .map_err(PartError::store)?;
+        if raw.len() as u64 > MAX_PART_SOURCE {
+            return Err(PartError::TooLarge);
+        }
+        Ok(raw)
+    }
+
     /// Range les octets qu'un client distant dépose, au fil de leur arrivée.
     ///
     /// `size` est la taille annoncée. **Un contenu incomplet n'existe pas** : le blob n'apparaît

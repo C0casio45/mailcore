@@ -157,11 +157,11 @@ pub struct SearchResult {
     pub score: f32,
 }
 
-/// Une pièce jointe, décrite mais jamais rendue.
+/// Une pièce jointe, décrite. **Ses octets n'accompagnent jamais la description.**
 ///
-/// La phase 1 les liste, ne les ouvre pas (`docs/PHASE-1.md`). Rendre le contenu d'une pièce
-/// jointe à un client — un modèle, par exemple — sortirait des octets écrits par un inconnu
-/// hors de leur bac à sable.
+/// Ils se demandent à part, par [`attachment_bytes`] et un rang : l'utilisateur les demande d'un
+/// geste, et aucun outil MCP ne les rend — donner à un modèle des octets écrits par un inconnu les
+/// sortirait de leur bac à sable.
 #[derive(Debug, Clone)]
 pub struct Attachment {
     /// Le nom déclaré, s'il y en a un.
@@ -169,7 +169,28 @@ pub struct Attachment {
     /// Le type MIME déclaré.
     pub mime: String,
     /// La taille en octets, après décodage.
+    ///
+    /// Une indication : celle d'une pièce texte est comptée après conversion en UTF-8, et
+    /// [`attachment_bytes`] rend les octets d'origine.
     pub size: usize,
+    /// Le `Content-ID`, sans ses chevrons : ce que le corps désigne par `cid:`.
+    ///
+    /// Une valeur de l'expéditeur : deux pièces peuvent porter la même. **C'est le rang dans la
+    /// liste qui désigne une pièce**, jamais ceci.
+    pub content_id: Option<String>,
+}
+
+/// La longueur maximale d'un `Content-ID` rendu. Plus long, il est omis et non coupé : un
+/// identifiant coupé en désignerait un autre.
+const MAX_CONTENT_ID: usize = 256;
+
+/// Le `Content-ID` d'une partie, sans chevrons, ou rien s'il n'est pas utilisable.
+fn content_id(part: &mail_parser::MessagePart<'_>) -> Option<String> {
+    let id = part.content_id()?.trim();
+    let id = id.strip_prefix('<').unwrap_or(id);
+    let id = id.strip_suffix('>').unwrap_or(id).trim();
+    let usable = !id.is_empty() && id.len() <= MAX_CONTENT_ID && !id.contains(char::is_control);
+    usable.then(|| id.to_owned())
 }
 
 /// Le corps HTML d'un message, assaini et accompagné de ce qui en a été retiré.
@@ -866,6 +887,7 @@ impl Mailbox {
                         },
                     ),
                     size: part.contents().len(),
+                    content_id: content_id(part),
                 });
             }
         }
@@ -1270,6 +1292,13 @@ fn parts_of(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 /// Rend le nom déclaré et les octets **décodés** — base64, quoted-printable — ou `None` si le
 /// rang n'existe pas.
 ///
+/// ## Une pièce texte revient à l'octet près
+///
+/// `mail-parser` convertit en UTF-8 toute partie `text/*`. C'est bon pour lire, et c'est une
+/// perte pour un fichier : un CSV en Windows-1252 sans jeu de caractères déclaré revenait avec un
+/// `U+FFFD` à la place de chaque accent. Les octets sont donc repris du message lui-même — voir
+/// [`original_text`].
+///
 /// ## Ce que ça coûte
 ///
 /// Le message entier est analysé, et la pièce sort en mémoire. Pour une pièce de 25 Mo, c'est
@@ -1280,11 +1309,62 @@ fn parts_of(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
     let parsed = MessageParser::default().parse(raw)?;
     let part = parsed.attachments().nth(rank)?;
-    let name = part
-        .attachment_name()
+    Some((attachment_name(part, rank), decoded(raw, part)))
+}
+
+/// Le contenu décodé de plusieurs pièces, **en une seule analyse du message**.
+///
+/// Même numérotation qu'[`attachment_bytes`]. `None` pour un rang qui n'existe pas, et pour une
+/// pièce qui ferait dépasser `budget` octets au total : les suivantes, plus petites, sont encore
+/// essayées.
+#[must_use]
+pub fn attachments_bytes(raw: &[u8], ranks: &[usize], budget: usize) -> Vec<Option<Vec<u8>>> {
+    let Some(parsed) = MessageParser::default().parse(raw) else {
+        return vec![None; ranks.len()];
+    };
+    let mut left = budget;
+    ranks
+        .iter()
+        .map(|rank| {
+            let part = parsed.attachments().nth(*rank)?;
+            // La taille avant la copie : c'est elle que la borne évite.
+            if part.contents().len() > left {
+                return None;
+            }
+            let bytes = decoded(raw, part);
+            left = left.checked_sub(bytes.len())?;
+            Some(bytes)
+        })
+        .collect()
+}
+
+fn attachment_name(part: &mail_parser::MessagePart<'_>, rank: usize) -> String {
+    part.attachment_name()
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("piece-{}", rank + 1));
-    Some((name, part.contents().to_vec()))
+        .unwrap_or_else(|| format!("piece-{}", rank + 1))
+}
+
+fn decoded(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Vec<u8> {
+    original_text(raw, part).unwrap_or_else(|| part.contents().to_vec())
+}
+
+/// Les octets d'origine d'une partie `text/*`, décodés de leur encodage de transfert et de rien
+/// d'autre. `None` quand la partie n'est pas du texte, ou que son encodage ment : le contenu que
+/// l'analyseur a récupéré est alors ce qu'il y a de mieux.
+fn original_text(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Option<Vec<u8>> {
+    use mail_parser::{Encoding, PartType, decoders};
+
+    if part.is_encoding_problem || !matches!(part.body, PartType::Text(_) | PartType::Html(_)) {
+        return None;
+    }
+    let start = usize::try_from(part.offset_body).ok()?;
+    let end = usize::try_from(part.offset_end).ok()?;
+    let encoded = raw.get(start..end)?;
+    match part.encoding {
+        Encoding::None => Some(encoded.to_vec()),
+        Encoding::Base64 => decoders::base64::base64_decode(encoded),
+        Encoding::QuotedPrintable => decoders::quoted_printable::quoted_printable_decode(encoded),
+    }
 }
 
 /// L'invitation d'un message **déjà analysé**, s'il en porte une.
@@ -2558,5 +2638,125 @@ mod tests {
         let (_dir, mailbox) = mailbox();
         let absent = crate::BlobHash::of(b"jamais range");
         assert_eq!(mailbox.outgoing_subject(absent).unwrap(), None);
+    }
+
+    #[test]
+    fn a_text_attachment_comes_back_byte_for_byte() {
+        // `é` en Windows-1252, sans jeu de caractères déclaré : le cas d'un export de tableur.
+        // `mail-parser` en fait un U+FFFD, et enregistrer ça abîmerait le fichier.
+        let mut raw = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+            --f\r\nContent-Type: text/plain\r\n\r\nLe corps.\r\n"
+            .to_vec();
+        for (encoding, body) in [
+            ("base64", &b"Y2Fm6TsxDQo="[..]),
+            ("quoted-printable", &b"caf=E9;1=0D=0A"[..]),
+            ("8bit", &b"caf\xe9;1\r\n"[..]),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--f\r\nContent-Type: text/csv; name=\"a.csv\"\r\n\
+                     Content-Disposition: attachment; filename=\"a.csv\"\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            raw.extend_from_slice(body);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"--f--\r\n");
+
+        for rank in 0..3 {
+            let (name, bytes) = attachment_bytes(&raw, rank).unwrap();
+            assert_eq!(name, "a.csv");
+            assert_eq!(bytes, b"caf\xe9;1\r\n", "rang {rank}");
+        }
+        assert!(attachment_bytes(&raw, 3).is_none());
+    }
+
+    #[test]
+    fn a_text_attachment_whose_encoding_lies_is_still_returned() {
+        // Annoncée en base64, elle n'en est pas : le contenu récupéré, pas rien ni une panique.
+        let raw = b"From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+            --f\r\nContent-Type: text/plain; name=\"a.txt\"\r\n\
+            Content-Disposition: attachment; filename=\"a.txt\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n!!! pas du base64 !!!\r\n--f--\r\n";
+        let (_, bytes) = attachment_bytes(raw, 0).unwrap();
+        assert!(bytes.starts_with(b"!!! pas du base64 !!!"), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_content_id_loses_its_brackets_and_the_rank_stays_the_position() {
+        // La même valeur deux fois, une démesurée, une absente : la liste ne bouge pas, et c'est
+        // elle qui désigne une pièce.
+        let long = "x".repeat(MAX_CONTENT_ID + 1);
+        let mut raw = String::from(
+            "From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"f\"\r\n\r\n\
+             --f\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@x\">\r\n",
+        );
+        for (header, body) in [
+            ("Content-ID: <logo@x>\r\n".to_owned(), "QQ=="),
+            ("Content-ID: <logo@x>\r\n".to_owned(), "QkI="),
+            (format!("Content-ID: <{long}>\r\n"), "Q0ND"),
+            (String::new(), "RERERA=="),
+            ("Content-ID: sans-chevrons\r\n".to_owned(), "RUVFRUU="),
+        ] {
+            raw.push_str(&format!(
+                "--f\r\nContent-Type: image/png\r\n{header}\
+                 Content-Transfer-Encoding: base64\r\n\r\n{body}\r\n"
+            ));
+        }
+        raw.push_str("--f--\r\n");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
+        let writer = store.writer().unwrap();
+        let (id, _) = writer
+            .insert_message(&NewMessage {
+                blob,
+                rfc822_id: None,
+                date: 1,
+                from_addr: "a@exemple.invalid",
+                from_name: None,
+                subject: "",
+                size: raw.len() as u64,
+                has_attachments: true,
+            })
+            .unwrap();
+        writer.commit().unwrap();
+        drop(store);
+
+        let listed = Mailbox::open(root).unwrap().message(id).unwrap().unwrap();
+        let ids: Vec<Option<&str>> = listed
+            .attachments
+            .iter()
+            .map(|it| it.content_id.as_deref())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                Some("logo@x"),
+                Some("logo@x"),
+                None,
+                None,
+                Some("sans-chevrons")
+            ]
+        );
+        for (rank, expected) in ["A", "BB", "CCC", "DDDD", "EEEEE"].iter().enumerate() {
+            let (_, bytes) = attachment_bytes(raw.as_bytes(), rank).unwrap();
+            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(listed.attachments[rank].size, bytes.len());
+        }
+        // Plusieurs d'un coup, dans l'ordre demandé, et sous un budget : « CCC » n'y tient plus,
+        // « A » si.
+        let some = attachments_bytes(raw.as_bytes(), &[3, 2, 0, 9], 6);
+        assert_eq!(
+            some,
+            [Some(b"DDDD".to_vec()), None, Some(b"A".to_vec()), None]
+        );
     }
 }

@@ -70,6 +70,8 @@ use std::sync::{Arc, OnceLock};
 use mailapi::dto;
 use serde_json::{Value, json};
 
+use crate::fetching::{Fetched, Fetcher, Order, Origin, downloads_dir};
+
 /// Ce que l'interface sait demander.
 ///
 /// Un cas par méthode utilisée, et pas de variante fourre-tout : le compilateur doit pouvoir
@@ -173,6 +175,22 @@ pub enum Request {
     /// permet de transférer un message avec ses pièces sans donner à personne la lecture d'un
     /// fichier arbitraire.
     StagePart { id: i64, part: usize, window: u64 },
+    /// Lire une pièce jointe reçue, pour la montrer ou l'enregistrer.
+    ///
+    /// **Servie à part**, dans les deux modes : ni les ouvertures ni les recherches ne l'attendent.
+    /// La réponse arrive par [`Worker::fetched`], jamais par [`Worker::drain`].
+    #[allow(
+        dead_code,
+        reason = "construite par `app.rs` une fois les pièces branchées"
+    )]
+    FetchPart(Order),
+    /// Renoncer à une pièce en route, ou — `None` — à tout ce qu'un message quitté attendait
+    /// encore, sauf ses enregistrements.
+    #[allow(
+        dead_code,
+        reason = "construite par `app.rs` une fois les pièces branchées"
+    )]
+    CancelPart { id: i64, part: Option<usize> },
     /// Les brouillons connus.
     Drafts,
     /// Enregistrer un brouillon, ou mettre à jour celui qu'il porte.
@@ -534,6 +552,10 @@ pub struct Opened {
     pub message: dto::Message,
     /// Le corps en blocs affichables. Vide quand le message n'a pas de partie HTML.
     pub body: Vec<mailhtml::blocks::Block>,
+    /// Les pièces que le corps montre en image, à demander par `Order::Inline`. Vide le plus
+    /// souvent, et toujours avec un démon plus ancien.
+    #[allow(dead_code, reason = "lue par `app.rs` une fois les images branchées")]
+    pub inline: Vec<crate::pieces::InlineWanted>,
     /// Ce que le service a coûté, mesuré **sur ce fil** : appel, transport, décodage,
     /// découpage du corps.
     ///
@@ -563,6 +585,8 @@ pub enum Backend {
 pub struct Worker {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
+    /// Les pièces jointes lues, sur leur propre canal : voir `crate::fetching`.
+    fetched: Receiver<Fetched>,
     /// Posée une fois l'interface créée : c'est par là que les fils la réveillent.
     context: Arc<OnceLock<egui::Context>>,
     /// Vrai quand le dos est un démon distant. Ne change jamais.
@@ -583,6 +607,11 @@ impl Worker {
         let (requests, inbox) = channel::<Request>();
         let (outbox, replies) = channel::<Reply>();
         let context: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+        let (parts, fetched) = channel::<Fetched>();
+        let fetcher = Fetcher::new(origin(&backend), parts, downloads_dir, {
+            let context = Arc::clone(&context);
+            move || wake(&context)
+        });
 
         // Deux liens indépendants, un par fil. En embarqué c'est la même boîte derrière le même
         // verrou ; en distant ce sont deux connexions TCP, ce qui est exactement ce qu'il faut :
@@ -592,7 +621,7 @@ impl Worker {
         spawn_named("mailcore-shell-api", {
             let context = Arc::clone(&context);
             let outbox = outbox.clone();
-            move || interactive(first, &inbox, &outbox, &context)
+            move || interactive(first, &fetcher, &inbox, &outbox, &context)
         });
         spawn_named("mailcore-shell-abonnement", {
             let context = Arc::clone(&context);
@@ -602,6 +631,7 @@ impl Worker {
         Self {
             requests,
             replies,
+            fetched,
             context,
             remote,
         }
@@ -641,6 +671,27 @@ impl Worker {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return out,
             }
         }
+    }
+
+    /// Récupère les pièces jointes arrivées depuis la dernière image. À appeler à côté de
+    /// [`Worker::drain`] ; sans attendre non plus.
+    #[allow(
+        dead_code,
+        reason = "appelée par l'interface une fois les pièces branchées dans `app.rs`"
+    )]
+    pub fn fetched(&self) -> Vec<Fetched> {
+        self.fetched.try_iter().collect()
+    }
+}
+
+/// D'où viennent les octets des pièces, pour ce dos.
+fn origin(backend: &Backend) -> Origin {
+    match backend {
+        Backend::Embedded(service) => Origin::Embedded(service.api.clone()),
+        Backend::Remote { host, token } => Origin::Remote {
+            host: host.clone(),
+            token: token.clone(),
+        },
     }
 }
 
@@ -1185,6 +1236,7 @@ async fn embedded_call(api: &maild::api::jsonrpc::Api, method: &str, params: Val
 /// La boucle du fil interactif : une demande, une réponse, un réveil.
 fn interactive(
     mut link: Link,
+    fetcher: &Fetcher,
     inbox: &Receiver<Request>,
     outbox: &Sender<Reply>,
     context: &Arc<OnceLock<egui::Context>>,
@@ -1210,6 +1262,19 @@ fn interactive(
             spawn_consent(*form, outbox.clone(), Arc::clone(context));
             continue;
         }
+
+        // **Une pièce à lire non plus**, dans aucun des deux modes : voir `crate::fetching`.
+        let request = match request {
+            Request::FetchPart(order) => {
+                fetcher.ask(order);
+                continue;
+            }
+            Request::CancelPart { id, part } => {
+                fetcher.cancel(id, part);
+                continue;
+            }
+            other => other,
+        };
 
         // **Un dépôt chez un démon distant non plus**, et pour la même raison : 25 Mo sur une liaison
         // lente dureraient une minute, pendant laquelle aucun message ne s'ouvrirait.
@@ -1671,6 +1736,10 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         // `Attach` n'en appelle aucune. Les décrire serait mentir sur ce qu'elles font.
         Request::Bootstrap { .. } => ("premier écran", m::FOLDERS_LIST, Value::Null),
         Request::Attach { .. } => ("pièce jointe", m::SERVER_HELLO, Value::Null),
+        // Servies par `interactive`, sur leurs propres fils.
+        Request::FetchPart(_) | Request::CancelPart { .. } => {
+            ("pièce jointe", m::SERVER_HELLO, Value::Null)
+        }
         // Les quatre demandes de la page de paramètres sont servies par `local_account_work`,
         // avant d'arriver ici : aucune n'a de méthode, et il n'y en aura pas. Leur en donner une
         // voudrait dire faire traverser un secret par l'API — voir `crate::settings`.
@@ -1696,7 +1765,14 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         Request::Open { id, remote_images } => (
             "message",
             m::MESSAGES_GET,
-            json!({"id": id, "body": "html", "remote_images": remote_images}),
+            json!({
+                "id": id,
+                "body": "html",
+                "remote_images": remote_images,
+                // Les `cid:` sont résolus ici, par rang : voir `Opened::inline`. Un démon plus
+                // ancien ignore ce champ et les retire.
+                "inline_images": true,
+            }),
         ),
         Request::Thread { id } => ("fil", m::MESSAGES_THREAD, json!({"id": id})),
         Request::Source { of } => match of {
@@ -1894,9 +1970,13 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                     .html
                     .as_ref()
                     .map_or_else(Vec::new, |html| mailhtml::blocks::blocks(&html.html));
+                let inline = message.html.as_ref().map_or_else(Vec::new, |html| {
+                    crate::pieces::inline_wanted(&html.html, &message.attachments)
+                });
                 Opened {
                     message,
                     body,
+                    inline,
                     // Rempli par `interactive`, qui seul voit le début de l'appel.
                     served_ms: 0.0,
                 }
@@ -1922,6 +2002,10 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         // Servie par `Link::stage`, jamais par un appel : elle ne passe pas ici.
         Request::Attach { .. } => {
             return Err("une pièce jointe ne se décode pas ici".to_owned());
+        }
+        // Servies par `crate::fetching`, sur leur propre canal.
+        Request::FetchPart(_) | Request::CancelPart { .. } => {
+            return Err("une pièce lue ne se décode pas ici".to_owned());
         }
         // **Un accusé, pas une valeur.** Le nombre de copies marquées n'intéresse pas
         // l'interface : ce qui l'intéresse est que la liste a changé, et c'est `Changed` qui le
@@ -2005,7 +2089,8 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{Compose, Link, Reply, Request, serve};
+    use super::{Compose, Link, Reply, Request, Worker, serve};
+    use crate::fetching::{Fetched, Fetcher, Order, Origin, Outcome, Reason};
     use crate::settings::{AccountForm, SubmissionForm};
 
     /// Un lien vers un démon qui n'existe pas : aucune de ces demandes n'est censée
@@ -2288,5 +2373,382 @@ mod tests {
             ..Compose::default()
         };
         assert!(!whitespace.is_sendable());
+    }
+
+    /// Un message à trois pièces, rangé dans un store neuf. La deuxième se lit comme la première à
+    /// qui se tromperait de rang ; la troisième pèse vraiment.
+    fn message_with_parts(root: &camino::Utf8Path) -> i64 {
+        let heavy = "0123456789abcdef\r\n".repeat(200_000);
+        let raw = format!(
+            "From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+             --f\r\nContent-Type: text/plain\r\n\r\nLe corps.\r\n\
+             --f\r\nContent-Type: application/pdf; name=\"un.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"un.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\ndW4=\r\n\
+             --f\r\nContent-Type: image/png; name=\"../deux.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"../deux.txt\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nZGV1eA==\r\n\
+             --f\r\nContent-Type: application/octet-stream; name=\"lourd.bin\"\r\n\
+             Content-Disposition: attachment; filename=\"lourd.bin\"\r\n\r\n{heavy}\r\n--f--\r\n"
+        );
+        store_message(root, raw.as_bytes())
+    }
+
+    /// Range un message dans un store, neuf ou non.
+    fn store_message(root: &camino::Utf8Path, raw: &[u8]) -> i64 {
+        let store = mailcore::Store::open(root).unwrap();
+        let blob = store.blobs().put(raw).unwrap().hash;
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("mbox", "local").unwrap();
+        let folder = writer
+            .upsert_folder(account, "INBOX", mailcore::FolderKind::Inbox)
+            .unwrap();
+        let (id, _) = writer
+            .insert_message(&mailcore::NewMessage {
+                blob,
+                rfc822_id: Some("<pieces@exemple.invalid>"),
+                date: 1_757_000_000,
+                from_addr: "a@exemple.invalid",
+                from_name: None,
+                subject: "pièces",
+                size: raw.len() as u64,
+                has_attachments: true,
+            })
+            .unwrap();
+        writer
+            .insert_ref(id, folder, 1_757_000_000, mailcore::MessageFlags::empty())
+            .unwrap();
+        writer.commit().unwrap();
+        id.0
+    }
+
+    fn preview(id: i64, part: usize) -> Order {
+        Order::Preview {
+            id,
+            part,
+            name: Some("../deux.txt".to_owned()),
+        }
+    }
+
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Le même scénario sur une origine : lire, enregistrer deux fois, demander l'absent.
+    fn a_part_comes_back(origin: Origin, id: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(origin, outbox, move || Some(downloads.clone()), || {});
+        let next = || -> Fetched { fetched.recv_timeout(PATIENCE).unwrap() };
+
+        fetcher.ask(preview(id, 1));
+        let it = next();
+        assert_eq!((it.id, it.part), (id, Some(1)));
+        let Outcome::Read(piece) = it.outcome else {
+            panic!("{it:?}");
+        };
+        assert_eq!(*piece.bytes.0, b"deux");
+        assert_eq!(piece.text.as_ref().unwrap().text, "deux");
+        // Ni le contenu ni le nom dans ce qu'un journal recopierait.
+        let said = format!("{piece:?}");
+        assert!(said.contains("PartBytes(4 octets)"), "{said}");
+
+        for (known, expected) in [(None, "deux.txt"), (Some(piece.bytes), "deux (2).txt")] {
+            fetcher.ask(Order::Save {
+                id,
+                part: 1,
+                name: Some("../deux.txt".to_owned()),
+                known,
+            });
+            let Outcome::Saved(saved) = next().outcome else {
+                panic!("non enregistrée");
+            };
+            assert_eq!(saved.path, dir.path().join(expected));
+            assert_eq!(std::fs::read(&saved.path).unwrap(), b"deux");
+        }
+
+        fetcher.ask(preview(id, 9));
+        let it = next();
+        assert_eq!((it.id, it.part), (id, Some(9)));
+        assert!(
+            matches!(
+                it.outcome,
+                Outcome::Failed {
+                    reason: Reason::Missing,
+                    saving: false,
+                    ..
+                }
+            ),
+            "{it:?}"
+        );
+    }
+
+    #[test]
+    fn a_part_comes_back_from_a_remote_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_parts(&root);
+        let (link, _, stopping) = daemon(&root);
+        let Link::Remote { host, token, .. } = link else {
+            panic!("lien distant attendu");
+        };
+        a_part_comes_back(Origin::Remote { host, token }, id);
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_part_comes_back_from_the_embedded_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_parts(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        a_part_comes_back(Origin::Embedded(service.api.clone()), id);
+        service.stop();
+    }
+
+    /// Un démon qui accepte tout et ne répond rien, et le nombre de connexions reçues.
+    fn mute() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (host, seen)
+    }
+
+    #[test]
+    fn stuck_downloads_are_bounded_deduplicated_and_can_be_given_up() {
+        use std::sync::atomic::Ordering;
+        let (host, seen) = mute();
+        let token = TOKEN.to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(Origin::Remote { host, token }, outbox, || None, || {});
+        // Cinq pièces, chacune demandée deux fois.
+        for part in 0..5 {
+            fetcher.ask(preview(1, part));
+            fetcher.ask(preview(1, part));
+        }
+        for _ in 0..200 {
+            if seen.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "deux à la fois, pas plus");
+
+        // De la dernière à la première : celles qui attendent partent avant d'avoir commencé.
+        for part in (0..5).rev() {
+            fetcher.cancel(1, Some(part));
+        }
+        let mut stopped: Vec<usize> = (0..5)
+            .map(|_| {
+                let it = fetched.recv_timeout(PATIENCE).unwrap();
+                assert!(
+                    matches!(
+                        it.outcome,
+                        Outcome::Failed {
+                            reason: Reason::Cancelled,
+                            ..
+                        }
+                    ),
+                    "{it:?}"
+                );
+                it.part.unwrap()
+            })
+            .collect();
+        stopped.sort_unstable();
+        assert_eq!(stopped, [0, 1, 2, 3, 4]);
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "une annulée est partie");
+    }
+
+    #[test]
+    fn a_stuck_download_does_not_hold_the_reading_thread() {
+        // Deux pièces qui n'arriveront jamais, puis une demande ordinaire : elle est servie tout de
+        // suite. C'est la règle du fil du service, et le démon muet est le pire des réseaux.
+        let (host, seen) = mute();
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let (parts, _fetched) = std::sync::mpsc::channel();
+        let token = TOKEN.to_owned();
+        let fetcher = Fetcher::new(Origin::Remote { host, token }, parts, || None, || {});
+        let (requests, inbox) = std::sync::mpsc::channel();
+        let (outbox, replies) = std::sync::mpsc::channel();
+        let (link, _other) = Link::pair(super::Backend::Embedded(service));
+        let serving = std::thread::spawn(move || {
+            super::interactive(link, &fetcher, &inbox, &outbox, &std::sync::Arc::default());
+        });
+
+        for part in 0..3 {
+            requests.send(Request::FetchPart(preview(1, part))).unwrap();
+        }
+        requests.send(Request::Folders).unwrap();
+        let reply = replies
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
+        // Le contrôle : les pièces sont bien en route, et pas oubliées.
+        for _ in 0..200 {
+            if seen.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(requests);
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn the_worker_hands_parts_over_on_their_own_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_parts(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let worker = Worker::start(super::Backend::Embedded(service));
+        worker.ask(Request::FetchPart(preview(id, 2)));
+        let started = std::time::Instant::now();
+        let found = loop {
+            if let Some(found) = worker.fetched().pop() {
+                break found;
+            }
+            assert!(started.elapsed() < PATIENCE, "rien n'est revenu");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let Outcome::Read(piece) = found.outcome else {
+            panic!("{found:?}");
+        };
+        assert_eq!(piece.bytes.0.len(), 18 * 200_000);
+    }
+
+    /// Un message dont le corps montre deux images embarquées, une pièce qui n'en est pas une, et
+    /// une qui n'existe pas.
+    fn message_with_images(root: &camino::Utf8Path) -> i64 {
+        let part = |headers: &str, body: &str| {
+            format!(
+                "--f\r\nContent-Type: image/png\r\n{headers}\
+                 Content-Transfer-Encoding: base64\r\n\r\n{body}\r\n"
+            )
+        };
+        // Deux débuts de PNG, qui diffèrent par leur dernier octet.
+        let raw = [
+            "From: a@exemple.invalid\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"f\"\r\n\r\n\
+             --f\r\nContent-Type: text/html\r\n\r\n\
+             <img src=\"cid:deux\"><img src=\"cid:un\"><img src=\"cid:faux\"><img src=\"cid:rien\">\r\n"
+                .to_owned(),
+            part("", "iVBORw0KGgox"),
+            part("Content-ID: <un>\r\n", "iVBORw0KGgoy"),
+            part("Content-ID: <faux>\r\n", "TVqQAA=="),
+            part("Content-ID: <deux>\r\n", "iVBORw0KGgoz"),
+            "--f--\r\n".to_owned(),
+        ]
+        .concat();
+        store_message(root, raw.as_bytes())
+    }
+
+    #[test]
+    fn the_images_of_a_body_come_back_together_under_their_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_images(&root);
+        let (mut link, _, stopping) = daemon(&root);
+
+        // La demande que la fenêtre fait : le corps garde ses `cid:`, et `inline` les nomme.
+        let open = Request::Open {
+            id,
+            remote_images: false,
+        };
+        let Reply::Open(opened) = serve(&mut link, open) else {
+            panic!("message non ouvert");
+        };
+        let opened = opened.unwrap();
+        let wanted: Vec<(usize, &str)> =
+            opened.inline.iter().map(|it| (it.part, &*it.cid)).collect();
+        assert_eq!(wanted, [(3, "deux"), (1, "un"), (2, "faux")]);
+
+        let Link::Remote { host, token, .. } = link else {
+            panic!("lien distant attendu");
+        };
+        let remote = Origin::Remote { host, token };
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        for origin in [remote, Origin::Embedded(service.api.clone())] {
+            let (outbox, fetched) = std::sync::mpsc::channel();
+            let fetcher = Fetcher::new(origin, outbox, || None, || {});
+            fetcher.ask(Order::Inline {
+                id,
+                wanted: opened.inline.clone(),
+            });
+            let it = fetched.recv_timeout(PATIENCE).unwrap();
+            assert_eq!((it.id, it.part), (id, None));
+            let Outcome::Inline { images, missing } = it.outcome else {
+                panic!("{it:?}");
+            };
+            let found: Vec<(usize, &str, Option<&u8>)> = images
+                .iter()
+                .map(|it| (it.part, &*it.cid, it.bytes.0.last()))
+                .collect();
+            // Le programme déguisé en image n'est pas remis au rendu.
+            assert_eq!(found, [(3, "deux", Some(&b'3')), (1, "un", Some(&b'2'))]);
+            assert_eq!(missing, 1);
+        }
+        service.stop();
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn leaving_a_message_stops_its_images_and_not_its_saves() {
+        let (host, seen) = mute();
+        let token = TOKEN.to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(Origin::Remote { host, token }, outbox, || None, || {});
+        let wanted = (0..5)
+            .map(|part| crate::pieces::InlineWanted {
+                part,
+                cid: part.to_string(),
+            })
+            .collect();
+        fetcher.ask(Order::Inline { id: 1, wanted });
+        fetcher.ask(Order::Save {
+            id: 1,
+            part: 0,
+            name: None,
+            known: None,
+        });
+        // Trois images à la fois et l'enregistrement.
+        for _ in 0..500 {
+            if seen.load(std::sync::atomic::Ordering::SeqCst) >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fetcher.cancel(1, None);
+        let it = fetched.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(it.part, None);
+        assert!(
+            matches!(
+                it.outcome,
+                Outcome::Failed {
+                    reason: Reason::Cancelled,
+                    ..
+                }
+            ),
+            "{it:?}"
+        );
+        let quiet = fetched.recv_timeout(std::time::Duration::from_millis(500));
+        assert!(quiet.is_err(), "l'enregistrement a été arrêté : {quiet:?}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }
