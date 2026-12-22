@@ -3116,6 +3116,60 @@ mod tests {
         assert_eq!(invitation["caveats"].as_array().map(Vec::len), Some(0));
     }
 
+    /// Une panique dans une lecture empoisonne le verrou de la boîte. Elle ne coûte que sa propre
+    /// réponse : les lectures et les écritures suivantes marchent, y compris quand une transaction
+    /// était ouverte — la lâcher l'annule.
+    #[tokio::test]
+    async fn a_panic_in_one_read_costs_that_answer_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let raw = b"Subject: x\r\nContent-Type: text/html\r\n\r\n<p>Bonjour</p>";
+        let (api, id) = api_with_message(&root, raw);
+        let account = mailcore::AccountId(1);
+        let signature = mailhtml::rich::Document::default();
+
+        let refused = api
+            .read::<(), _>(move |mailbox| {
+                let writer = mailbox.store().writer().unwrap();
+                writer.set_signature(account, Some(&signature)).unwrap();
+                panic!("panique voulue par le test")
+            })
+            .await;
+        assert_eq!(refused.unwrap_err().code, jsonrpc::INTERNAL_ERROR);
+        assert!(
+            api.mailbox.is_poisoned(),
+            "le test doit empoisonner le verrou"
+        );
+
+        let message = call(&api, "messages.get", json!({"id": id, "body": "html"})).await;
+        assert_eq!(message["html"]["html"], "<p>Bonjour</p>");
+        let set = json!({"account": 1, "signature": null});
+        call(&api, "accounts.set_signature", set).await;
+    }
+
+    /// Le corps s'assainit sous le verrou de la boîte : un message très imbriqué figeait toutes les
+    /// autres lectures. Il revient en texte, et vite.
+    #[tokio::test]
+    async fn a_deeply_nested_message_comes_back_as_text_without_holding_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let raw = format!(
+            "Subject: x\r\nContent-Type: text/html\r\n\r\n<p>Bonjour</p>{}",
+            "<div>\r\n".repeat(100_000)
+        );
+        let (api, id) = api_with_message(&root, raw.as_bytes());
+
+        let start = std::time::Instant::now();
+        let message = call(&api, "messages.get", json!({"id": id, "body": "html"})).await;
+        // Large : sans la borne, c'est plusieurs dizaines de secondes, optimisations comprises.
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        let html = message["html"]["html"].as_str().unwrap();
+        assert!(
+            html.contains("trop complexe") && html.contains("Bonjour"),
+            "{html}"
+        );
+    }
+
     #[tokio::test]
     async fn a_message_without_an_invitation_carries_no_invitation_field() {
         // Le champ est omis, pas rendu `null` : 930 pièces sur 73 825 messages du corpus, donc
