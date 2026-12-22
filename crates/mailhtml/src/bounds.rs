@@ -27,6 +27,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
@@ -61,6 +62,10 @@ const MAX_WORK: usize = 50_000_000;
 /// Ce que coûte un attribut recopié, en comparaisons.
 const PER_COPY: usize = 16;
 
+/// Le temps laissé au compte lui-même : ce qui rattrape une règle coûteuse que personne n'a comptée.
+/// Un message ordinaire se compte en millisecondes.
+const MAX_TIME: Duration = Duration::from_secs(5);
+
 /// Un morceau donné à l'analyseur : ce qui peut encore être lu une fois une borne dépassée.
 const PIECE: usize = 1024;
 
@@ -84,6 +89,7 @@ struct Cost {
     texts: usize,
     copied: usize,
     work: usize,
+    late: bool,
 }
 
 impl Cost {
@@ -93,10 +99,16 @@ impl Cost {
             && self.texts <= MAX_TEXTS
             && self.copied <= MAX_COPIED
             && self.work <= MAX_WORK
+            && !self.late
     }
 }
 
 fn measure(html: &str) -> Cost {
+    measure_for(html, MAX_TIME)
+}
+
+fn measure_for(html: &str, time: Duration) -> Cost {
+    let start = Instant::now();
     let sink = Skeleton::default();
     // Le même contexte qu'`ammonia` : un fragment dans un `<div>`.
     let context = sink.create_element(
@@ -143,6 +155,7 @@ fn measure(html: &str) -> Cost {
         } else {
             cost.work = cost.work.saturating_add(pending);
         }
+        cost.late = start.elapsed() >= time;
         if !cost.within() {
             return cost;
         }
@@ -254,11 +267,8 @@ impl TokenSink for Watched {
             cost.texts += 1;
             self.builder.sink.cost.set(cost);
         }
-        if let Token::TagToken(tag) = &token
-            && tag.kind == TagKind::StartTag
-            && is_formatting(&tag.name)
-        {
-            self.compare_with_open_ones(tag);
+        if !matches!(token, Token::ParseError(_)) {
+            self.count_open_ones(&token);
         }
         self.builder.process_token(token, line)
     }
@@ -274,24 +284,37 @@ impl TokenSink for Watched {
 }
 
 impl Watched {
-    /// Ce que coûte l'ouverture d'une mise en forme : l'analyseur la compare à toutes celles qui
-    /// sont encore ouvertes, et recopie puis trie les attributs des deux quand le nom est le même.
+    /// Ce que coûte ce qui est resté ouvert.
     ///
-    /// Leur liste est lue chez l'analyseur : un compte tenu à part croirait une fermeture qu'il
+    /// Tout ce que l'analyseur reçoit peut lui faire relire la pile. Une mise en forme, en plus, est
+    /// comparée à son ouverture à toutes celles qui sont ouvertes, et les attributs des deux sont
+    /// recopiés puis triés quand le nom est le même ; à sa fermeture, la dernière de ce nom est
+    /// recopiée, **même quand l'analyseur ignore ensuite la fermeture**.
+    ///
+    /// La liste est lue chez l'analyseur : un compte tenu à part croirait une fermeture qu'il
     /// ignore. La pile des éléments ouverts passe avec elle, donc le compte est au plus doublé.
-    fn compare_with_open_ones(&self, tag: &Tag) {
+    fn count_open_ones(&self, token: &Token) {
         let open = OpenOnes {
-            tag,
+            formatting: match token {
+                Token::TagToken(tag) if is_formatting(&tag.name) => Some(tag),
+                _ => None,
+            },
             work: Cell::new(0),
+            largest: Cell::new(0),
         };
         self.builder.trace_handles(&open);
-        self.builder.sink.work(open.work.get());
+        let copied = open.largest.get().saturating_mul(PER_COPY);
+        self.builder
+            .sink
+            .work(open.work.get().saturating_add(copied));
     }
 }
 
 struct OpenOnes<'a> {
-    tag: &'a Tag,
+    formatting: Option<&'a Tag>,
     work: Cell<usize>,
+    /// Le plus grand nombre d'attributs d'une mise en forme de ce nom.
+    largest: Cell<usize>,
 }
 
 impl Tracer for OpenOnes<'_> {
@@ -299,8 +322,14 @@ impl Tracer for OpenOnes<'_> {
 
     fn trace_handle(&self, node: &Rc<Node>) {
         let mut work = 1;
-        if node.name.local == self.tag.name {
-            work += PER_COPY / 2 * (self.tag.attrs.len() + node.attributes.get());
+        if let Some(tag) = self.formatting
+            && node.name.local == tag.name
+        {
+            let attributes = node.attributes.get();
+            self.largest.set(self.largest.get().max(attributes));
+            if tag.kind == TagKind::StartTag {
+                work += PER_COPY / 2 * (tag.attrs.len() + attributes);
+            }
         }
         self.work.set(self.work.get().saturating_add(work));
     }
@@ -445,6 +474,10 @@ impl TreeSink for Skeleton {
     }
 
     fn create_comment(&self, _text: StrTendril) -> Rc<Node> {
+        // Un nœud comme un autre, dans l'arbre de l'assainisseur.
+        let mut cost = self.cost.get();
+        cost.elements += 1;
+        self.cost.set(cost);
         Node::anonymous()
     }
 
@@ -692,6 +725,39 @@ mod tests {
                 "mises en forme ouvertes, sans attribut",
                 Box::new(|n| open_fonts(n.min(480), 1) + &"<font a></font>".repeat(n)),
             ),
+            // Dans un tableau, la fermeture est ignorée, après une copie de la mise en forme.
+            (
+                "fermetures ignorées",
+                Box::new(|n| open_fonts(1, n.min(5_000)) + "<table>" + &"</font>".repeat(n)),
+            ),
+            // La même, une cellule plus bas, et par un lien, qui ferme le précédent en s'ouvrant.
+            (
+                "liens ignorés",
+                Box::new(|n| {
+                    let link = open_fonts(1, n.min(5_000)).replace("font", "a");
+                    link + "<table>" + &"</a>".repeat(n)
+                }),
+            ),
+            // Une fermeture inconnue relit toute la pile, un texte aussi.
+            (
+                "fermetures inconnues",
+                Box::new(|n| "<span>".repeat(n.min(480)) + &"</x>".repeat(n)),
+            ),
+            (
+                "textes sous une pile",
+                Box::new(|n| "<span>".repeat(n.min(480)) + &"&lt;".repeat(n)),
+            ),
+            ("commentaires", Box::new(many("<!---->"))),
+            ("commentaires vides", Box::new(many("<!>"))),
+            // Du texte mal placé, posé avant le tableau, un morceau à la fois.
+            (
+                "textes mal placés",
+                Box::new(|n| format!("<table>{}", "x<tr>".repeat(n))),
+            ),
+            (
+                "templates dans un tableau",
+                Box::new(many("<table><template><tr>")),
+            ),
             // Une seule mise en forme, recopiée avec tous ses attributs dans chaque paragraphe.
             (
                 "attributs recopiés",
@@ -712,7 +778,9 @@ mod tests {
             assert!(within(&shape(20)), "{name}, ordinaire");
             let large = shape(300_000);
             let start = std::time::Instant::now();
-            assert!(!within(&large), "{name}, {:?}", measure(&large));
+            // Par son compte, pas par le temps : une machine lente ne doit pas cacher un oubli.
+            let cost = measure_for(&large, Duration::MAX);
+            assert!(!cost.within(), "{name}, {cost:?}");
             // Large, pour une machine chargée et une compilation sans optimisation.
             assert!(
                 start.elapsed().as_secs() < 10,
@@ -733,6 +801,14 @@ mod tests {
                 measure(&html)
             );
         }
+    }
+
+    /// Le temps compte aussi : c'est ce qui reste quand une forme échappe à tous les comptes.
+    #[test]
+    fn a_count_that_takes_too_long_is_a_refusal() {
+        let html = "<p>x</p>".repeat(10);
+        assert!(measure(&html).within());
+        assert!(!measure_for(&html, Duration::ZERO).within());
     }
 
     /// Des mises en forme ouvertes, dont aucun attribut n'a le nom d'un autre.
