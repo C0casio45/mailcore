@@ -185,7 +185,7 @@ pub fn push_account<S: Read + Write>(
     let mut report = MovesReport::default();
     let mut sources: Vec<&Discovered> = Vec::new();
     for folder in folders {
-        if store.has_moves(folder.folder)? {
+        if store.has_moves(folder.folder, now())? {
             sources.push(folder);
         }
     }
@@ -216,7 +216,7 @@ pub fn push_account<S: Read + Write>(
             // remonter arrêterait la synchronisation de tout le compte, à chaque passage, pour une
             // ligne `copying` que rien ne peut annuler.
             Err(error) if error.is_refusal() => {
-                let rows = store.moves_in(source.folder)?;
+                let rows = store.moves_in(source.folder, now())?;
                 let noted = store.note_move_errors(
                     &rows,
                     &server_said("relire l'état du déplacement", &error),
@@ -260,7 +260,7 @@ fn push_folder<S: Read + Write>(
     };
     let now = now();
     // Relues **sous le verrou** : le lot d'avant le verrou est une lecture ancienne.
-    let rows = store.moves_in(source.folder)?;
+    let rows = store.moves_in(source.folder, now)?;
     if rows.is_empty() {
         return Ok(report);
     }
@@ -1052,7 +1052,7 @@ fn hold_unknown<S: Read + Write>(
 fn reread(store: &Store, folder: FolderId, held: &[Move]) -> Result<Vec<Move>> {
     let ids: HashSet<i64> = held.iter().map(|it| it.id.0).collect();
     Ok(store
-        .moves_in(folder)?
+        .moves_in(folder, now())?
         .into_iter()
         .filter(|it| ids.contains(&it.id.0))
         .collect())

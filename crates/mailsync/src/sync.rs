@@ -685,7 +685,7 @@ fn up_to_date(
     // désigne pour tout nouveau. Le pré-passage l'a d'ordinaire terminé ; s'il reste une ligne —
     // verrou tenu par un autre pousseur, purge refusée, validité changée —, la moisson du dossier
     // doit passer : c'est elle qui voit une renumérotation et repose les lignes par message.
-    if store.has_moves(folder.folder)? {
+    if store.has_moves(folder.folder, now())? {
         return Ok(None);
     }
 
