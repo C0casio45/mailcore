@@ -376,17 +376,28 @@ fn index_one(
     text.clear();
     let mut recipients = String::new();
 
-    match parser.parse(&raw) {
-        Some(parsed) => {
-            body_text(&parsed, &stored, text);
-            addresses(parsed.to(), &mut recipients);
-            addresses(parsed.cc(), &mut recipients);
-        }
-        None => {
-            // En-têtes illisibles : on indexe quand même sur ce que SQLite sait déjà. Un
-            // message introuvable serait pire qu'un message mal indexé.
-            stats.degraded += 1;
-        }
+    let read = contained(|| {
+        let Some(parsed) = parser.parse(&raw) else {
+            return false;
+        };
+        body_text(&parsed, &stored, text);
+        addresses(parsed.to(), &mut recipients);
+        addresses(parsed.cc(), &mut recipients);
+        true
+    });
+    if read != Some(true) {
+        // En-têtes illisibles : on indexe quand même sur ce que SQLite sait déjà. Un
+        // message introuvable serait pire qu'un message mal indexé.
+        stats.degraded += 1;
+    }
+    if read.is_none() {
+        // Le crochet de panique a déjà dit où. Rien de ce qui a été lu à moitié n'est gardé.
+        tracing::error!(
+            id = row.id.0,
+            "contenu illisible, message indexé sans son texte"
+        );
+        text.clear();
+        recipients.clear();
     }
 
     let sender = match &row.from_name {
@@ -414,6 +425,16 @@ fn index_one(
     ))?;
     stats.indexed += 1;
     Ok(revision)
+}
+
+/// Lit le contenu d'un message ; `None` si la lecture a paniqué.
+///
+/// Un message qui arrêterait la passe ne serait jamais marqué : il reviendrait en tête à chaque
+/// fois, et aucun message arrivé après lui ne serait indexé. Seule la lecture passe par ici — ni le
+/// store, ni l'écrivain de l'index —, donc une panique ne laisse à moitié écrits que les tampons
+/// que l'appelant vide.
+fn contained<T>(read: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()
 }
 
 /// Aplatit le corps du message en texte indexable.
@@ -472,7 +493,81 @@ mod tests {
     use tantivy::directory::error::LockError;
     use tantivy::error::DataCorruption;
 
-    use super::unreadable;
+    use super::{contained, unreadable};
+    use crate::model::{FolderKind, MessageFlags};
+    use crate::{NewMessage, Progress, Store};
+
+    /// Une pièce que la lecture ne comprend pas ne prive d'index ni son message, ni les suivants.
+    #[test]
+    fn a_message_with_an_odd_calendar_is_indexed_and_so_is_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        let calendar = [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTIMEZONE",
+            "TZID:Ailleurs",
+            "BEGIN:STANDARD",
+            "DTSTART:16011028T030000",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;BYDAY=é€;BYMONTH=10",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "DTSTART;TZID=Ailleurs:20260910T140000",
+            "SUMMARY:Bibliothèque",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ]
+        .join("\r\n");
+        let first = format!(
+            "From: a@exemple.invalid\r\nSubject: premier\r\n\
+             Content-Type: text/calendar; charset=utf-8\r\n\r\n{calendar}\r\n"
+        );
+        let second = "From: b@exemple.invalid\r\nSubject: second\r\n\r\nLe pamplemousse.\r\n";
+
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("imap", "compte").unwrap();
+        let inbox = writer
+            .upsert_folder(account, "INBOX", FolderKind::Inbox)
+            .unwrap();
+        for (raw, subject) in [(first.as_str(), "premier"), (second, "second")] {
+            let put = store.blobs().put(raw.as_bytes()).unwrap();
+            let (id, _) = writer
+                .insert_message(&NewMessage {
+                    blob: put.hash,
+                    rfc822_id: None,
+                    date: 1_700_000_000,
+                    from_addr: "a@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: raw.len() as u64,
+                    has_attachments: false,
+                })
+                .unwrap();
+            writer
+                .insert_ref(id, inbox, 1_700_000_000, MessageFlags::empty())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let stats = super::update(&store, &Progress::default()).unwrap();
+        assert_eq!(stats.indexed, 2);
+        assert_eq!(store.unindexed_total().unwrap(), 0);
+        drop(store);
+
+        let mailbox = crate::Mailbox::open(root).unwrap();
+        for word in ["premier", "pamplemousse"] {
+            assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
+        }
+        assert_eq!(stats.degraded, 0);
+    }
+
+    #[test]
+    fn a_reading_that_panics_is_contained() {
+        assert_eq!(contained(|| 3), Some(3));
+        assert_eq!(contained(|| -> u8 { panic!("lecture impossible") }), None);
+    }
 
     #[test]
     fn only_an_index_that_cannot_be_read_any_more_makes_a_rebuild_erase() {
