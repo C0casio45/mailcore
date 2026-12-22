@@ -22,7 +22,7 @@ pub(super) struct Closing {
     /// Ce qui n'a pas pu être enregistré depuis la demande.
     lost: Vec<String>,
     /// Ce qui est arrivé au message : pas rangé, ou pas parti.
-    failed: Vec<String>,
+    failures: Vec<String>,
     /// Le message a été refusé une fois : le redemander à chaque image serait une boucle.
     refused: bool,
     /// Le message tel qu'il a été confié au service, puis tel que le service l'a rangé.
@@ -43,22 +43,24 @@ impl Closing {
     /// Il ne l'est pas.
     pub(super) fn not_stored(&mut self, draft: &Compose, why: &str) {
         self.asked.take_if(|it| it.window == draft.window);
-        if self.waiting {
-            self.refused = true;
-            let name = named(draft);
-            self.failed
-                .push(format!("Le message {name} n'a pas pu être rangé — {why}"));
-        }
+        self.refused = self.waiting;
+        let name = named(draft);
+        self.failed(format!("Le message {name} n'a pas pu être rangé — {why}"));
     }
 
     /// L'envoi en vol n'a pas abouti. Il croyait l'avoir envoyé : on ne part pas sans le dire.
     pub(super) fn not_sent(&mut self, why: &str, lost_contact: bool) {
+        self.failed(if lost_contact {
+            "Le service s'est coupé pendant l'envoi : le message est peut-être en file.".to_owned()
+        } else {
+            format!("Le message n'est pas parti — {why}")
+        });
+    }
+
+    /// Un échec survenu depuis la demande : on ne part plus tout seul.
+    pub(super) fn failed(&mut self, what: String) {
         if self.waiting {
-            self.failed.push(if lost_contact {
-                "Le service s'est coupé pendant l'envoi : le message est peut-être en file.".to_owned()
-            } else {
-                format!("Le message n'est pas parti — {why}")
-            });
+            self.failures.push(what);
         }
     }
 }
@@ -104,7 +106,7 @@ impl Shell {
         }
         self.save_the_open_message();
         self.closing.lost.extend(self.parts.take_lost());
-        let silent = self.closing.lost.is_empty() && self.closing.failed.is_empty();
+        let silent = self.closing.lost.is_empty() && self.closing.failures.is_empty();
         if self.parts.saving() == 0 && silent && self.unfinished().is_empty() {
             self.leave(ctx);
             return;
@@ -212,7 +214,7 @@ fn closing_body(
         };
         ui.label(egui::RichText::new(title).strong().size(17.0));
         ui.add_space(4.0);
-        if closing.failed.is_empty() && lost.is_empty() {
+        if closing.failures.is_empty() && lost.is_empty() {
             ui.label("La fenêtre se fermera dès que ce sera fini.");
             ui.add_space(8.0);
         }
@@ -223,7 +225,7 @@ fn closing_body(
         names(ui, pending);
         ui.add_space(8.0);
     }
-    for failure in &closing.failed {
+    for failure in &closing.failures {
         let text = egui::RichText::new(failure).color(crate::theme::warn(ui.ctx()));
         ui.add(egui::Label::new(text).wrap());
         ui.add_space(8.0);
@@ -237,7 +239,7 @@ fn closing_body(
     ui.horizontal(|ui| {
         let stay = ui.button("Annuler").clicked();
         // La question peut changer sous le pointeur : elle se relit.
-        let label = if waits || !closing.failed.is_empty() {
+        let label = if waits || !closing.failures.is_empty() {
             "Fermer quand même"
         } else {
             "Fermer"

@@ -485,9 +485,11 @@ pub struct Shell {
     suggest_for: String,
 
     /// Les signatures connues, par compte. `None` dit « ce compte n'en a pas », et l'absence
-    /// de clé dit « on ne sait pas encore » — deux états qu'un seul `Option` confondrait, et
-    /// la confusion redemanderait la signature à chaque image pour un compte qui n'en a pas.
+    /// de clé dit « on ne sait pas » : le service la joindra peut-être, et l'écran ne doit ni la
+    /// dire absente ni proposer d'en écrire une par-dessus.
     signatures: std::collections::HashMap<i64, Option<mailhtml::rich::Document>>,
+    /// Les comptes dont la signature est demandée : une fois, pas soixante par seconde.
+    signatures_asked: std::collections::HashSet<i64>,
     /// Les brouillons connus, du plus récemment touché au plus ancien.
     ///
     /// Relus au démarrage et après chaque écriture : un brouillon enregistré par un autre
@@ -770,6 +772,7 @@ impl Shell {
             suggest_token: 0,
             suggest_for: String::new(),
             signatures: std::collections::HashMap::new(),
+            signatures_asked: std::collections::HashSet::new(),
             drafts: Vec::new(),
             editor: None,
             source: None,
@@ -1520,6 +1523,7 @@ impl Shell {
                     self.offline = None;
                     // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
                     self.save_the_unsaved();
+                    self.signatures_asked.clear();
                     self.worker.ask(Request::Outbox);
                 }
                 Reply::Failed {
@@ -1593,6 +1597,18 @@ impl Shell {
                         // barre d'état : une fenêtre qui reste vide sans rien dire ferait
                         // croire à un message sans en-têtes.
                         view.error = Some(message.clone());
+                    }
+                    if what == "enregistrement de la signature" {
+                        // Le texte est toujours dans sa fenêtre : le bouton doit resservir.
+                        if let Some(editor) = &mut self.editor {
+                            editor.saving = false;
+                        }
+                        self.closing
+                            .failed(format!("La signature n'a pas pu être enregistrée — {message}"));
+                        self.say(
+                            theme::Tone::Failed,
+                            format!("Signature non enregistrée — {message}"),
+                        );
                     }
                     if what == "brouillons"
                         && let Some(wanted) = self.reopening.take()
@@ -2499,6 +2515,7 @@ impl Shell {
     /// arrivent par `Reply::Attached`, qui n'est lu qu'au début d'une image suivante — quand la
     /// nouvelle fenêtre est déjà en place.
     fn park_compose(&mut self) {
+        self.signatures_asked.clear();
         if let Some(current) = self.compose.take() {
             self.save_draft(current);
         }
@@ -2969,16 +2986,10 @@ impl Shell {
         }
     }
 
-    /// Demande la signature de ce compte, une seule fois.
+    /// Demande la signature de ce compte, une seule fois — puis de nouveau à la fenêtre suivante, ou
+    /// au retour du service, si elle n'a pas pu être lue.
     fn know_signature(&mut self, account: i64) {
-        let unknown = match self.signatures.entry(account) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(None);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        if unknown {
+        if !self.signatures.contains_key(&account) && self.signatures_asked.insert(account) {
             self.worker.ask(Request::Signature { account });
         }
     }
@@ -2987,12 +2998,6 @@ impl Shell {
         let Some(mut draft) = self.compose.clone() else {
             return;
         };
-        // La signature du compte choisi, demandée une fois. L'absence de clé dit « on ne sait
-        // pas encore » ; sans cette distinction, un compte sans signature serait redemandé
-        // soixante fois par seconde.
-        //
-        // L'entrée est posée **avant** la demande, et c'est ce qui borne la demande à une : la
-        // réponse écrasera ce `None` par ce que le store a.
         self.know_signature(draft.account);
         let mut open = true;
         // Ce que le formulaire relève pendant le dessin, et que cette fonction consomme après.
@@ -3343,7 +3348,8 @@ impl Shell {
         // quand il y en a une. Sans cette réserve, la signature repousse « Envoyer » hors de la
         // fenêtre, c'est-à-dire exactement le défaut que `COMPOSE_FOOTER` a été écrit pour
         // corriger.
-        let signature = self.signatures.get(&draft.account).and_then(Option::as_ref);
+        let known = self.signatures.get(&draft.account);
+        let signature = known.and_then(Option::as_ref);
         let reserved = COMPOSE_FOOTER
             + SIGNATURE_LINE
             + if signature.is_some() && draft.sign {
@@ -3379,18 +3385,22 @@ impl Shell {
                 Some(_) => {
                     ui.checkbox(&mut draft.sign, "Signature :");
                 }
+                None if known.is_none() => {
+                    ui.checkbox(
+                        &mut draft.sign,
+                        "Signature pas encore lue : jointe si ce compte en a une.",
+                    );
+                }
                 None => {
                     ui.weak("Signature : aucune pour ce compte.");
                 }
             }
-            if ui
-                .small_button(if signature.is_some() {
-                    "Modifier"
-                } else {
-                    "Ajouter"
-                })
-                .clicked()
-            {
+            let label = if signature.is_some() {
+                "Modifier"
+            } else {
+                "Ajouter"
+            };
+            if known.is_some() && ui.small_button(label).clicked() {
                 pending.edit_signature = true;
             }
         });
