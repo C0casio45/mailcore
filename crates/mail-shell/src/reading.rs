@@ -221,8 +221,8 @@ impl Shell {
     /// Un lien a été cliqué : demander, jamais ouvrir.
     pub(super) fn follow(&mut self, url: &str, body: &[Block]) {
         match Target::judge(url, &texts_of(url, body)) {
-            Some(target) => self.following = Some(Asking::new(target)),
-            None => self.say(theme::Tone::Attention, "Ce lien ne s'ouvre pas."),
+            Ok(target) => self.following = Some(Asking::new(target)),
+            Err(refusal) => self.say(theme::Tone::Attention, refusal.text()),
         }
     }
 
@@ -303,7 +303,11 @@ fn has_layout(message: &dto::Message) -> bool {
 /// La mise en page ne rend que des rectangles ; les textes viennent des blocs, qui sont le même
 /// corps. Un lien qui n'y est pas — une image — n'a pas de texte, donc rien à comparer.
 fn texts_of(url: &str, body: &[Block]) -> Vec<String> {
-    let canonical = |raw: &str| url::Url::parse(raw.trim()).map(String::from).ok();
+    // Ce qui ne s'ouvre pas n'a pas à être comparé.
+    let canonical = |raw: &str| {
+        let short = raw.len() <= crate::links::MAX_ADDRESS;
+        short.then(|| url::Url::parse(raw.trim()).map(String::from).ok())?
+    };
     let Some(wanted) = canonical(url) else {
         return Vec::new();
     };
@@ -567,6 +571,35 @@ mod tests {
         .drop_without_applying_deltas();
     }
 
+    /// Dessiner un message ne lit pas les adresses de ses liens ; seul le lien survolé est lu, et
+    /// pas s'il est démesuré.
+    #[test]
+    fn drawing_a_message_does_not_read_its_addresses() {
+        use crate::settle::tests::{Screen, place};
+        let reads = |address: &str, over: bool| {
+            let body = mailhtml::blocks::blocks(&format!("<p><a href=\"{address}\">Ici</a></p>"));
+            assert!(body[0].runs[0].style.link.is_some());
+            let mut screen = Screen::new();
+            let mut events = Vec::new();
+            let before = crate::links::tests::READ.get();
+            // Une infobulle attend que la souris ne bouge plus.
+            for frame in 0..20 {
+                let texts = screen.frame(0.1, std::mem::take(&mut events), |ui| {
+                    super::super::render_blocks(ui, &body);
+                });
+                if over && frame == 1 {
+                    events.push(egui::Event::PointerMoved(place(&texts, "Ici")));
+                }
+            }
+            crate::links::tests::READ.get() - before
+        };
+        let endless = format!("https://exemple.fr/{}", "a".repeat(1_900_000));
+        assert_eq!(reads("https://exemple.fr/", false), 0);
+        assert_eq!(reads(&endless, true), 0);
+        // Le contrôle : le survol est bien simulé, et le compteur compte.
+        assert!(reads("https://exemple.fr/", true) > 0);
+    }
+
     #[test]
     fn every_text_of_an_address_is_read_and_no_other() {
         let body = mailhtml::blocks::blocks(
@@ -583,6 +616,6 @@ mod tests {
             "https://autre.example/",
             &texts_of("https://autre.example/", &body),
         );
-        assert!(format!("{target:?}").contains("annonce banque.example"));
+        assert!(target.is_ok() && format!("{target:?}").contains("annonce banque.example"));
     }
 }

@@ -18,6 +18,28 @@ enum Kind {
     Mail,
 }
 
+/// La plus longue adresse qu'on ouvre, celle que la mise en page accepte déjà. Au-delà, la relire à
+/// chaque image fige la fenêtre, et personne ne la lirait.
+pub const MAX_ADDRESS: usize = 8 * 1024;
+
+/// Pourquoi une adresse ne s'ouvre pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Ni un site ni une adresse de courrier.
+    Unsupported,
+    /// Plus de [`MAX_ADDRESS`] octets, telle quelle ou une fois encodée.
+    TooLong,
+}
+
+impl Refusal {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Unsupported => "Ce lien ne s'ouvre pas.",
+            Self::TooLong => "Ce lien ne s'ouvre pas : son adresse est démesurée.",
+        }
+    }
+}
+
 /// Un lien jugé.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -31,12 +53,25 @@ pub struct Target {
 }
 
 impl Target {
-    /// Juge une adresse. `None` pour tout ce qui n'est ni `http`, ni `https`, ni `mailto` : elle
-    /// ne s'ouvre pas.
+    /// Juge une adresse. Ce qui n'est ni `http`, ni `https`, ni `mailto` ne s'ouvre pas, ni ce qui
+    /// dépasse [`MAX_ADDRESS`].
     ///
     /// `texts` : ce que le message affiche à la place de cette adresse, quand on le sait.
-    pub fn judge(raw: &str, texts: &[String]) -> Option<Self> {
-        let url = Url::parse(raw.trim()).ok()?;
+    pub fn judge(raw: &str, texts: &[String]) -> Result<Self, Refusal> {
+        // Avant toute lecture : c'est elle qui coûte.
+        if raw.len() > MAX_ADDRESS {
+            return Err(Refusal::TooLong);
+        }
+        #[cfg(test)]
+        tests::READ.set(tests::READ.get() + 1);
+        let url = Url::parse(raw.trim()).map_err(|_| Refusal::Unsupported)?;
+        if url.as_str().len() > MAX_ADDRESS {
+            return Err(Refusal::TooLong);
+        }
+        Self::parsed(url, texts).ok_or(Refusal::Unsupported)
+    }
+
+    fn parsed(url: Url, texts: &[String]) -> Option<Self> {
         let mut warnings = Vec::new();
         let (kind, place) = match url.scheme() {
             "http" | "https" => {
@@ -164,13 +199,13 @@ pub fn hover(response: egui::Response, url: &str) {
     response.on_hover_ui_at_pointer(|ui| {
         ui.set_max_width(480.0);
         match Target::judge(url, &[]) {
-            Some(target) => {
+            Ok(target) => {
                 ui.strong(&target.place);
                 let address = egui::RichText::new(shortened(&target.url)).weak();
                 ui.add(egui::Label::new(address).wrap());
             }
-            None => {
-                ui.weak("Ce lien ne s'ouvre pas.");
+            Err(refusal) => {
+                ui.weak(refusal.text());
             }
         }
     });
@@ -275,8 +310,31 @@ impl Asking {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// Combien d'adresses ont été lues : ce que coûte un lien, sans chronomètre.
+        pub static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn an_endless_address_is_refused_before_being_read() {
+        let of = |len: usize| format!("https://exemple.fr/{}", "a".repeat(len - 19));
+        assert!(Target::judge(&of(MAX_ADDRESS), &[]).is_ok());
+        let before = READ.get();
+        for len in [MAX_ADDRESS + 1, 1_900_000] {
+            assert_eq!(Target::judge(&of(len), &[]), Err(Refusal::TooLong));
+        }
+        assert_eq!(
+            Target::judge(&" ".repeat(1_900_000), &[]),
+            Err(Refusal::TooLong)
+        );
+        assert_eq!(READ.get(), before, "lue avant d'être refusée");
+        // Courte telle quelle, trop longue une fois encodée : c'est celle-là qui s'affiche.
+        let accents = format!("https://exemple.fr/{}", "é".repeat(3000));
+        assert_eq!(Target::judge(&accents, &[]), Err(Refusal::TooLong));
+    }
 
     fn judged(url: &str, text: &str) -> Target {
         Target::judge(url, &[text.to_owned()]).unwrap()
@@ -337,7 +395,7 @@ mod tests {
             "exemple.fr",
             "",
         ] {
-            assert_eq!(Target::judge(url, &[]), None, "{url}");
+            assert_eq!(Target::judge(url, &[]), Err(Refusal::Unsupported), "{url}");
         }
         // La seconde barrière tient seule, même si la première laissait passer.
         let mut target = judged("https://exemple.fr/", "");
