@@ -134,7 +134,7 @@ pub fn measure(messages: usize) -> Result<()> {
     Ok(())
 }
 
-fn show(elapsed: Duration) -> String {
+pub fn show(elapsed: Duration) -> String {
     let ms = elapsed.as_secs_f64() * 1000.0;
     if ms >= 100.0 {
         format!("{ms:.0} ms")
@@ -143,10 +143,11 @@ fn show(elapsed: Duration) -> String {
     }
 }
 
-struct World {
+pub struct World {
     account: mailcore::AccountId,
     inbox: mailcore::FolderId,
-    target: mailcore::FolderId,
+    /// Le dossier où ranger.
+    pub target: mailcore::FolderId,
 }
 
 fn filter(store: &Store, world: &World, name: &str, condition: Condition) -> Result<FilterId> {
@@ -167,7 +168,7 @@ fn filter(store: &Store, world: &World, name: &str, condition: Condition) -> Res
         .id)
 }
 
-fn seed(store: &Store, messages: usize) -> Result<World> {
+pub fn seed(store: &Store, messages: usize) -> Result<World> {
     use mailcore::{AuthKind, FolderKind, Security, Server, SyncState};
 
     let writer = store.writer()?;

@@ -450,7 +450,9 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   documentation de Gmail, pas une mesure.
 
 Exposé par `mail move` et par quatre méthodes du démon — `messages.move`, `moves.list`,
-`moves.cancel`, `moves.retry`. **Aucun outil MCP ne déplace** : la liste des outils est close, et un
+`moves.cancel`, `moves.retry` —, et pour une interface `messages.file`, `moves.undo`,
+`moves.attention`, `moves.cancel_many`, `moves.retry_many` : par lots, avec dix secondes pour annuler
+sans que le serveur en sache rien (`docs/design-deplacement.md`). **Aucun outil MCP ne déplace** : la liste des outils est close, et un
 test le vérifie.
 
 ## Les filtres — 2026-12-10
