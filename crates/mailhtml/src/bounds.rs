@@ -3,7 +3,7 @@
 //! `ammonia` construit l'arbre du message, et plusieurs règles de l'analyse HTML y sont
 //! quadratiques : fermer un `<p>` relit toute la pile des éléments ouverts, un élément mal placé
 //! dans un tableau cherche ce tableau parmi tous ses frères, un attribut est comparé à tous ceux de
-//! sa balise. Un demi-mégaoctet de `<div>` prenait plus de vingt secondes, et l'assainissement a
+//! sa balise, une mise en forme à toutes celles qui sont encore ouvertes. Un demi-mégaoctet de `<div>` prenait plus de vingt secondes, et l'assainissement a
 //! lieu **sous le verrou de la boîte** : un seul mail figeait toutes les autres lectures.
 //!
 //! ## Le même analyseur, sans l'arbre, et qui s'arrête
@@ -12,8 +12,9 @@
 //! `<p>` et les `<li>` jamais fermés, qui sont corrects, ou il croit une fermeture que l'analyseur
 //! ignore. On fait donc tourner `html5ever` — celui dont `ammonia` se sert, donc rien de neuf dans
 //! l'arbre des dépendances — sur le document donné par petits morceaux, dans un arbre réduit aux
-//! liens de parenté, et on s'arrête au premier dépassement. Le coût est ainsi borné par les bornes
-//! elles-mêmes.
+//! liens de parenté, et on s'arrête au premier dépassement. Le coût n'est borné que pour ce que les
+//! bornes comptent : une règle coûteuse de l'analyseur doit y avoir sa ligne, et sa forme dans le
+//! test `every_quadratic_shape_is_refused_when_large_and_accepted_when_small`.
 //!
 //! Relevé sur vingt-cinq messages réels très mis en page, le 2026-12-22 : 84 niveaux, 1 343
 //! éléments et 4 510 morceaux de texte au plus. Les bornes laissent six fois la profondeur, et
@@ -27,11 +28,13 @@ use std::rc::{Rc, Weak};
 
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
-use html5ever::tree_builder::{
-    ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
+use html5ever::tokenizer::{
+    Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use html5ever::{Attribute, ExpandedName, QualName, TokenizerResult, local_name, ns};
+use html5ever::tree_builder::{
+    ElementFlags, NodeOrText, QuirksMode, Tracer, TreeBuilder, TreeBuilderOpts, TreeSink,
+};
+use html5ever::{Attribute, ExpandedName, LocalName, QualName, TokenizerResult, local_name, ns};
 
 /// La taille du HTML brut. Le corps rendu est de toute façon coupé à deux mégaoctets.
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
@@ -45,9 +48,16 @@ const MAX_ELEMENTS: usize = 100_000;
 /// Le nombre de morceaux de texte : une entité, ou un `<` isolé, en fait un à elle seule.
 const MAX_TEXTS: usize = 500_000;
 
+/// Ce que l'analyseur recopie : une mise en forme restée ouverte est refaite dans chaque bloc, avec
+/// ses attributs. Une première copie de tout le document y tient toujours.
+const MAX_COPIED: usize = 2 * MAX_SOURCE;
+
 /// Le nombre de comparaisons que coûtent les règles quadratiques : attributs d'une même balise,
-/// frères d'un élément qu'on déplace. Atteint par dix mille attributs sur une seule balise.
+/// frères d'un élément qu'on déplace, mises en forme encore ouvertes. Atteint par dix mille attributs sur une seule balise.
 const MAX_WORK: usize = 50_000_000;
+
+/// Ce que coûte un attribut recopié, en comparaisons.
+const PER_COPY: usize = 16;
 
 /// Un morceau donné à l'analyseur : ce qui peut encore être lu une fois une borne dépassée.
 const PIECE: usize = 1024;
@@ -68,6 +78,7 @@ struct Cost {
     depth: usize,
     elements: usize,
     texts: usize,
+    copied: usize,
     work: usize,
 }
 
@@ -76,6 +87,7 @@ impl Cost {
         self.depth <= MAX_DEPTH
             && self.elements <= MAX_ELEMENTS
             && self.texts <= MAX_TEXTS
+            && self.copied <= MAX_COPIED
             && self.work <= MAX_WORK
     }
 }
@@ -219,6 +231,12 @@ impl TokenSink for Watched {
             cost.texts += 1;
             self.builder.sink.cost.set(cost);
         }
+        if let Token::TagToken(tag) = &token
+            && tag.kind == TagKind::StartTag
+            && is_formatting(&tag.name)
+        {
+            self.compare_with_open_ones(tag);
+        }
         self.builder.process_token(token, line)
     }
 
@@ -230,6 +248,48 @@ impl TokenSink for Watched {
         self.builder
             .adjusted_current_node_present_but_not_in_html_namespace()
     }
+}
+
+impl Watched {
+    /// Ce que coûte l'ouverture d'une mise en forme : l'analyseur la compare à toutes celles qui
+    /// sont encore ouvertes, et recopie puis trie les attributs des deux quand le nom est le même.
+    ///
+    /// Leur liste est lue chez l'analyseur : un compte tenu à part croirait une fermeture qu'il
+    /// ignore. La pile des éléments ouverts passe avec elle, donc le compte est au plus doublé.
+    fn compare_with_open_ones(&self, tag: &Tag) {
+        let open = OpenOnes {
+            tag,
+            work: Cell::new(0),
+        };
+        self.builder.trace_handles(&open);
+        self.builder.sink.work(open.work.get());
+    }
+}
+
+struct OpenOnes<'a> {
+    tag: &'a Tag,
+    work: Cell<usize>,
+}
+
+impl Tracer for OpenOnes<'_> {
+    type Handle = Rc<Node>;
+
+    fn trace_handle(&self, node: &Rc<Node>) {
+        let mut work = 1;
+        if node.name.local == self.tag.name {
+            work += PER_COPY / 2 * (self.tag.attrs.len() + node.attributes.get());
+        }
+        self.work.set(self.work.get().saturating_add(work));
+    }
+}
+
+/// Les balises dont l'analyseur retient la mise en forme.
+fn is_formatting(name: &LocalName) -> bool {
+    const NAMES: &[&str] = &[
+        "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt",
+        "u",
+    ];
+    NAMES.contains(&&**name)
 }
 
 /// Un élément réduit à son nom et à sa place.
@@ -345,6 +405,12 @@ impl TreeSink for Skeleton {
     ) -> Rc<Node> {
         let mut cost = self.cost.get();
         cost.elements += 1;
+        cost.work = cost
+            .work
+            .saturating_add(attributes.len().saturating_mul(PER_COPY));
+        cost.copied = attributes
+            .iter()
+            .fold(cost.copied, |sum, it| sum.saturating_add(it.value.len()));
         self.cost.set(cost);
         let node = Node::new(name, attributes.len());
         if flags.template {
@@ -581,6 +647,27 @@ mod tests {
                 "mises en forme",
                 Box::new(numbered("<p>", |i| format!("<font size={i}>x<p>"), "")),
             ),
+            // Chaque ouverture est comparée à toutes les mises en forme encore ouvertes.
+            (
+                "mises en forme ouvertes",
+                Box::new(|n| open_fonts(n.min(480), 100) + &"<font></font>".repeat(n)),
+            ),
+            (
+                "mises en forme ouvertes, sans attribut",
+                Box::new(|n| open_fonts(n.min(480), 1) + &"<font a></font>".repeat(n)),
+            ),
+            // Une seule mise en forme, recopiée avec tous ses attributs dans chaque paragraphe.
+            (
+                "attributs recopiés",
+                Box::new(|n| open_fonts(1, n.min(5_000)) + &"<p>x".repeat(n.min(90_000))),
+            ),
+            (
+                "valeur recopiée",
+                Box::new(|n| {
+                    let title = "x".repeat(n);
+                    format!("<font title={title}>{}", "<p>x".repeat(n.min(90_000)))
+                }),
+            ),
             ("br", Box::new(many("<br>"))),
             ("entités", Box::new(many("&eacute;&amp;"))),
             ("chevrons", Box::new(many("<<<"))),
@@ -597,6 +684,44 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    /// Des mises en forme ouvertes, dont aucun attribut n'a le nom d'un autre.
+    fn open_fonts(depth: usize, attributes: usize) -> String {
+        (0..depth)
+            .map(|i| {
+                let all: String = (0..attributes).map(|j| format!(" a{i}x{j}")).collect();
+                format!("<font{all}>")
+            })
+            .collect()
+    }
+
+    /// Du courrier d'entreprise lourd mais ordinaire garde sa mise en page, loin des bornes.
+    #[test]
+    fn heavy_ordinary_mail_keeps_its_layout() {
+        let cell = |i: usize| {
+            format!(
+                "<td align=left valign=top width=200 bgcolor=\"#ffffff\" \
+                 style=\"padding:4px;font-family:Arial,sans-serif;font-size:13px;color:#333\">\
+                 <font face=Arial size=2 color=\"#333333\"><b>Ligne {i}</b> \
+                 <a href=\"https://exemple.fr/{i}\" style=\"color:#06c\"><u>voir</u></a></font></td>"
+            )
+        };
+        let rows: String = (0..300).map(|i| format!("<tr>{}</tr>", cell(i))).collect();
+        let layers = 12;
+        let html = format!(
+            "{}<table width=600>{rows}</table>{}",
+            "<table width=100%><tr><td style=\"padding:0\"><font face=Arial>".repeat(layers),
+            "</font></td></tr></table>".repeat(layers)
+        );
+        let cost = measure(&html);
+        assert!(cost.work < MAX_WORK / 20, "{cost:?}");
+        let out = clean(&html, Policy::default()).html;
+        assert_eq!(out.matches("<a href").count(), 300);
+        assert!(!out.contains("trop complexe"));
+        // Dix mille mises en forme refermées : aucune ne reste ouverte, aucune ne se compare.
+        let closed = "<font face=Arial size=2 color=red>x</font>".repeat(10_000);
+        assert!(within(&closed), "{:?}", measure(&closed));
     }
 
     /// Une grande image embarquée n'a qu'un attribut, quoi que porte sa valeur.
