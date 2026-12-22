@@ -1447,6 +1447,8 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
 
     let mut known: Option<String> = None;
     let mut down = false;
+    // Vrai dès que la révision connue est oubliée : ce qui a bougé depuis ne se verrait plus.
+    let mut missed = false;
 
     /// Signale une panne de transport, une seule fois par épisode.
     fn report(
@@ -1477,6 +1479,15 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
             None => match link.call(mailapi::method::STORE_REVISION, Value::Null) {
                 Outcome::Done(result) => match serde_json::from_value::<dto::Revision>(result) {
                     Ok(it) => {
+                        // Ici, et pas après `store.wait` : sur une boîte calme, l'interface
+                        // resterait « injoignable » le temps d'une attente entière.
+                        if std::mem::take(&mut down) && outbox.send(Reply::Online).is_err() {
+                            return;
+                        }
+                        if std::mem::take(&mut missed) && outbox.send(Reply::Changed).is_err() {
+                            return;
+                        }
+                        wake(context);
                         known = Some(it.revision.clone());
                         it.revision
                     }
@@ -1502,13 +1513,6 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
         let params = json!({"revision": revision, "timeout_ms": WAIT_MS});
         match link.call(mailapi::method::STORE_WAIT, params) {
             Outcome::Done(result) => {
-                if down {
-                    down = false;
-                    if outbox.send(Reply::Online).is_err() {
-                        return;
-                    }
-                    wake(context);
-                }
                 match serde_json::from_value::<dto::Change>(result) {
                     Ok(change) if change.changed => {
                         known = Some(change.revision);
@@ -1522,16 +1526,19 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                     Ok(_) => {}
                     Err(_) => {
                         known = None;
+                        missed = true;
                         std::thread::sleep(BACKOFF);
                     }
                 }
             }
             Outcome::Refused(_) => {
                 known = None;
+                missed = true;
                 std::thread::sleep(BACKOFF);
             }
             Outcome::Down(message) => {
                 known = None;
+                missed = true;
                 if !report(outbox, context, &mut down, message) {
                     return;
                 }
@@ -2963,6 +2970,61 @@ mod tests {
         // Le contrôle : nommée, elle s'arrête.
         fetcher.cancel(1, Some(0));
         assert_eq!(fetched.recv_timeout(PATIENCE).unwrap().part, Some(0));
+    }
+
+    /// Un démon qui dit la révision 1, coupe, puis dit la révision 2 et ne bouge plus.
+    #[test]
+    fn what_moved_during_an_outage_is_announced_when_the_service_returns() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut cut = false;
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                loop {
+                    let mut size = 0;
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                        if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                            size = it.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; size];
+                    stream.read_exact(&mut body).unwrap();
+                    let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        break;
+                    };
+                    if call["method"] == "store.wait" {
+                        // La première attente se coupe ; la seconde n'aura jamais de réponse.
+                        if std::mem::replace(&mut cut, true) {
+                            held.push(stream);
+                        }
+                        break;
+                    }
+                    let revision = if cut { "2" } else { "1" };
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": call["id"],
+                        "result": {"revision": revision}})
+                    .to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream.get_mut().write_all((head + &body).as_bytes()).unwrap();
+                }
+            }
+        });
+        let link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        let (outbox, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
+        let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(next(), Ok(Reply::Failed { transport: true, .. })));
+        // Tout de suite, pas au bout d'une attente ; et ce qui a bougé se relit.
+        assert!(matches!(next(), Ok(Reply::Online)));
+        assert!(matches!(next(), Ok(Reply::Changed)));
     }
 
     #[test]
