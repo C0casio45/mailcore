@@ -245,6 +245,66 @@ struct Preview {
     actual_size: bool,
 }
 
+/// Un « Tout enregistrer » en cours : une phrase à la fin, au lieu d'une par pièce dont seule la
+/// dernière se lisait.
+#[derive(Default)]
+struct Batch {
+    /// Le message et la pièce de ce qui n'est pas réglé.
+    waiting: Vec<(i64, usize)>,
+    saved: usize,
+    folder: Option<std::path::PathBuf>,
+    /// Une pièce au moins n'a pas pu porter sa marque de provenance.
+    unmarked: bool,
+    /// Les échecs, « nom — raison ».
+    lost: Vec<String>,
+    /// Celles qui attendent une confirmation.
+    asked: usize,
+}
+
+/// Comment une pièce d'un lot s'est réglée.
+enum End<'a> {
+    Saved(&'a pieces::Saved),
+    Lost(String),
+    Asked,
+}
+
+impl Batch {
+    fn report(&self) -> (Tone, String) {
+        let total = self.saved + self.lost.len() + self.asked;
+        let of = if self.saved == total {
+            String::new()
+        } else {
+            format!(" sur {total}")
+        };
+        let mut text = match self.saved {
+            0 => format!("Aucune pièce enregistrée{of}"),
+            1 => format!("1 pièce{of} enregistrée"),
+            many => format!("{many} pièces{of} enregistrées"),
+        };
+        if let Some(folder) = &self.folder {
+            text.push_str(&format!(" dans {}", folder.display()));
+        }
+        text.push('.');
+        match self.asked {
+            0 => {}
+            1 => text.push_str(" Une attend une confirmation."),
+            many => text.push_str(&format!(" {many} attendent une confirmation.")),
+        }
+        if !self.lost.is_empty() {
+            text.push_str(&format!(" Échec : {}.", self.lost.join(" ; ")));
+        }
+        if cfg!(windows) && self.unmarked {
+            text.push_str(" Ce disque ne garde pas la marque « vient d'Internet ».");
+        }
+        let tone = match (self.lost.is_empty(), self.asked) {
+            (false, _) => Tone::Failed,
+            (true, 0) => Tone::Done,
+            (true, _) => Tone::Attention,
+        };
+        (tone, text)
+    }
+}
+
 /// Un enregistrement demandé et pas fini.
 struct Pending {
     id: i64,
@@ -271,6 +331,8 @@ pub struct Parts {
     orphans: Vec<Orphan>,
     /// Les enregistrements demandés et pas finis, message par message : on peut en être parti.
     saving: Vec<Pending>,
+    /// « Tout enregistrer », jusqu'à ce que sa dernière pièce soit réglée.
+    batch: Option<Batch>,
     /// Ce qui n'a pas été enregistré, et pourquoi, jusqu'à ce que la fermeture le lise.
     lost: Vec<String>,
     /// À partir de quand lire des vignettes.
@@ -490,10 +552,50 @@ impl Parts {
     /// Toutes les pièces du panneau. Les dangereuses attendent chacune sa confirmation.
     fn save_all(&mut self) {
         for part in 0..self.items.len() {
-            if !self.items[part].embedded {
-                self.save(part);
+            if self.items[part].embedded {
+                continue;
+            }
+            self.save(part);
+            let batch = self.batch.get_or_insert_default();
+            if !batch.waiting.contains(&(self.id, part)) {
+                batch.waiting.push((self.id, part));
             }
         }
+        // Après : réglée au passage, la première viderait le lot, et le bilan partirait sans les
+        // autres.
+        for part in 0..self.items.len() {
+            if self.items[part].asking {
+                self.settle(self.id, part, End::Asked);
+            }
+        }
+    }
+
+    /// Règle une pièce d'un lot, et dit le bilan à la dernière. Rend faux si elle n'est d'aucun
+    /// lot : elle se dit alors seule.
+    fn settle(&mut self, id: i64, part: usize, end: End<'_>) -> bool {
+        let Some(batch) = &mut self.batch else {
+            return false;
+        };
+        let Some(at) = batch.waiting.iter().position(|it| *it == (id, part)) else {
+            return false;
+        };
+        batch.waiting.swap_remove(at);
+        match end {
+            End::Saved(saved) => {
+                batch.saved += 1;
+                batch.unmarked |= !saved.marked;
+                batch.folder = saved.path.parent().map(std::path::Path::to_owned);
+            }
+            End::Lost(why) => batch.lost.push(why),
+            End::Asked => batch.asked += 1,
+        }
+        if batch.waiting.is_empty()
+            && let Some(batch) = self.batch.take()
+        {
+            let (tone, text) = batch.report();
+            self.asks.push(Ask::Say(tone, text));
+        }
+        true
     }
 
     /// L'enregistrement lui-même. **Rien n'appelle ceci sans avoir passé [`Self::save`] ou la
@@ -524,7 +626,9 @@ impl Parts {
     /// Une réponse de `crate::fetching`.
     pub fn arrived(&mut self, id: i64, part: usize, outcome: Outcome) {
         // Un enregistrement se dit toujours, même si on regarde autre chose : le fichier est là.
-        if let Outcome::Saved(saved) = &outcome {
+        if let Outcome::Saved(saved) = &outcome
+            && !self.settle(id, part, End::Saved(saved))
+        {
             let mut text = format!("Enregistrée : {}", saved.path.display());
             if cfg!(windows) && !saved.marked {
                 text.push_str(" — ce disque ne garde pas la marque « vient d'Internet »");
@@ -539,13 +643,15 @@ impl Parts {
                 saving: true,
                 message,
             } => {
-                let failed = self
+                let name = self
                     .saving
                     .iter()
-                    .filter(|it| (it.id, it.part) == (id, part));
-                self.lost
-                    .extend(failed.map(|it| format!("{} — {message}", it.name)));
-                if *reason != Reason::Cancelled {
+                    .find(|it| (it.id, it.part) == (id, part))
+                    .map(|it| format!("{} — {message}", it.name));
+                self.lost.extend(name.clone());
+                let told =
+                    self.settle(id, part, End::Lost(name.unwrap_or_else(|| message.clone())));
+                if !told && *reason != Reason::Cancelled {
                     self.asks.push(Ask::Say(Tone::Failed, message.clone()));
                 }
                 if *reason == Reason::Outdated {
@@ -608,8 +714,11 @@ impl Parts {
                     }));
                 }
                 Some(danger) => {
-                    self.lost
-                        .push(format!("{name} — à confirmer : {}", danger.reason()));
+                    let why = format!("{name} — à confirmer : {}", danger.reason());
+                    self.lost.push(why.clone());
+                    if self.settle(orphan.id, orphan.part, End::Lost(why)) {
+                        return;
+                    }
                     self.asks.push(Ask::Say(
                         Tone::Attention,
                         format!(
@@ -620,7 +729,11 @@ impl Parts {
                 }
             },
             Outcome::Failed { message, .. } => {
-                self.lost.push(format!("{name} — {message}"));
+                let why = format!("{name} — {message}");
+                self.lost.push(why.clone());
+                if self.settle(orphan.id, orphan.part, End::Lost(why)) {
+                    return;
+                }
                 self.asks
                     .push(Ask::Say(Tone::Failed, format!("« {name} » : {message}")));
             }
@@ -657,6 +770,7 @@ impl Parts {
                 item.asking = true;
                 self.lost
                     .push(format!("{} — à confirmer : {}", item.name, danger.reason()));
+                self.settle(id, part, End::Asked);
             } else {
                 self.write(part);
             }
@@ -737,11 +851,12 @@ impl Parts {
             item.thumb = Thumb::Broken;
         }
         if std::mem::take(&mut item.to_save) {
-            self.lost.push(format!("{} — {message}", item.name));
-            self.asks.push(Ask::Say(
-                Tone::Failed,
-                format!("« {} » n'a pas été enregistrée : {message}", item.name),
-            ));
+            let why = format!("{} — {message}", item.name);
+            self.lost.push(why.clone());
+            let said = format!("« {} » n'a pas été enregistrée : {message}", item.name);
+            if !self.settle(self.id, part, End::Lost(why)) {
+                self.asks.push(Ask::Say(Tone::Failed, said));
+            }
         }
         if let Some(preview) = &mut self.preview
             && preview.part == part
@@ -1740,6 +1855,87 @@ pub(crate) mod tests {
         parts.thumbs_from = None;
         egui::__run_test_ui(|ui| parts.pump(ui.ctx()));
         assert!(parts.take_asks().is_empty());
+    }
+
+    /// Le défaut du 2026-12-22 : seul le dernier fichier écrit se lisait.
+    #[test]
+    fn saving_everything_says_how_many_where_and_what_failed() {
+        let told = |parts: &mut Parts| -> Vec<(Tone, String)> {
+            let asks = parts.take_asks().into_iter();
+            asks.filter_map(|it| match it {
+                Ask::Say(tone, text) => Some((tone, text)),
+                _ => None,
+            })
+            .collect()
+        };
+        let folder = std::path::Path::new("Telechargements");
+        let done = |name: &str| {
+            Outcome::Saved(pieces::Saved {
+                path: folder.join(name),
+                marked: true,
+            })
+        };
+        let full = || Outcome::Failed {
+            reason: Reason::Refused,
+            saving: true,
+            message: "disque plein".to_owned(),
+        };
+        let names = ["a.txt", "b.txt", "c.txt"];
+        let start = || {
+            let mut parts = opened(&names.map(|it| (it, "text/plain", 100)));
+            parts.save_all();
+            for (part, name) in names.into_iter().enumerate() {
+                parts.arrived(1, part, read(name, b"bonjour"));
+            }
+            parts
+        };
+
+        let mut parts = start();
+        parts.arrived(1, 0, done("a.txt"));
+        parts.arrived(1, 1, done("b.txt"));
+        assert!(told(&mut parts).is_empty(), "un bilan avant la fin");
+        // Le message est quitté : le bilan vient quand même.
+        parts.reset(2, &[], &[]);
+        parts.arrived(1, 2, done("c.txt"));
+        assert_eq!(
+            told(&mut parts),
+            [(
+                Tone::Done,
+                "3 pièces enregistrées dans Telechargements.".to_owned()
+            )]
+        );
+
+        let mut parts = start();
+        parts.arrived(1, 0, full());
+        parts.arrived(1, 1, done("b.txt"));
+        parts.arrived(1, 2, full());
+        let said = told(&mut parts);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0],
+            (
+                Tone::Failed,
+                "1 pièce sur 3 enregistrée dans Telechargements. Échec : a.txt — disque plein ; \
+                 c.txt — disque plein."
+                    .to_owned()
+            )
+        );
+
+        // Une pièce dangereuse n'est ni enregistrée ni perdue : elle attend.
+        let mut parts = opened(&[
+            ("maj.exe", "application/octet-stream", 100),
+            ("a.txt", "text/plain", 100),
+        ]);
+        parts.save_all();
+        parts.arrived(1, 1, read("a.txt", b"bonjour"));
+        parts.arrived(1, 1, done("a.txt"));
+        let said = told(&mut parts);
+        assert!(said[0].1.contains("1 pièce sur 2") && said[0].1.contains("confirmation"));
+
+        // Le contrôle : une pièce enregistrée seule se dit toujours par son chemin.
+        parts.save(1);
+        parts.arrived(1, 1, done("a (2).txt"));
+        assert!(told(&mut parts)[0].1.contains("a (2).txt"));
     }
 
     #[test]
