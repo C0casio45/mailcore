@@ -77,6 +77,18 @@ const FALLBACK_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 ];
 
+/// Les polices de repli pour le coréen : la police CJK de Windows et de macOS ne porte pas le
+/// hangûl. Noto CJK le porte ; Nanum est là pour les Linux qui n'ont qu'elle.
+const HANGUL_CANDIDATES: &[&str] = &[
+    "C:/Windows/Fonts/malgun.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/nanum/NanumGothic.ttf",
+];
+
+/// Le nom de la police de repli du coréen.
+const HANGUL_FONT: &str = "hangul";
+
 /// Lit le premier fichier lisible de la liste.
 fn first_readable(candidates: &[&str]) -> Option<(String, Vec<u8>)> {
     candidates.iter().find_map(|path| {
@@ -119,10 +131,17 @@ pub fn spawn_fallback(ctx: &egui::Context) -> Option<std::thread::JoinHandle<()>
     let spawned = std::thread::Builder::new()
         .name("mailcore-shell-polices".to_owned())
         .spawn(move || {
-            let Some((path, bytes)) = first_readable(FALLBACK_CANDIDATES) else {
+            let fallbacks: Vec<_> = [
+                (FALLBACK_FONT, FALLBACK_CANDIDATES),
+                (HANGUL_FONT, HANGUL_CANDIDATES),
+            ]
+            .into_iter()
+            .filter_map(|(name, candidates)| Some((name, first_readable(candidates)?)))
+            .collect();
+            if fallbacks.is_empty() {
                 tracing::debug!("aucune police CJK trouvée : les idéogrammes seront absents");
                 return;
-            };
+            }
 
             // `FontDefinitions::default()` puis les deux ajouts : reconstruire la définition
             // complète est le seul moyen d'ajouter une famille après coup, egui ne sachant pas
@@ -133,19 +152,21 @@ pub fn spawn_fallback(ctx: &egui::Context) -> Option<std::thread::JoinHandle<()>
                     .font_data
                     .insert(UI_FONT.to_owned(), Arc::new(egui::FontData::from_owned(ui)));
             }
-            fonts.font_data.insert(
-                FALLBACK_FONT.to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                if fonts.font_data.contains_key(UI_FONT) {
-                    family.insert(0, UI_FONT.to_owned());
-                }
-                // En **dernier** : c'est un repli, il ne doit pas décider du dessin du latin.
-                family.push(FALLBACK_FONT.to_owned());
+            if fonts.font_data.contains_key(UI_FONT)
+                && let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional)
+            {
+                family.insert(0, UI_FONT.to_owned());
             }
-
-            tracing::debug!(police = %path, "police de repli chargée");
+            for (name, (path, bytes)) in fallbacks {
+                fonts
+                    .font_data
+                    .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                // En **dernier** : c'est un repli, il ne doit pas décider du dessin du latin.
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.push(name.to_owned());
+                }
+                tracing::debug!(police = %path, "police de repli chargée");
+            }
             ctx.set_fonts(fonts);
             ctx.request_repaint();
         });
