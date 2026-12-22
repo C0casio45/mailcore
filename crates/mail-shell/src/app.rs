@@ -40,9 +40,6 @@ pub mod capture;
 #[path = "reading.rs"]
 mod reading;
 
-/// En dessous, les actions du lecteur prennent deux lignes.
-const ACTIONS_WIDTH: f32 = 620.0;
-
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -204,6 +201,15 @@ pub struct Shell {
     open_error: Option<String>,
     /// Toujours faux aujourd'hui : aucun geste ne demande les images, faute d'un rendu qui les charge.
     images_shown: bool,
+    /// Sous la largeur des trois volets : la liste et le lecteur se remplacent au lieu de se
+    /// côtoyer. Recalculé à chaque image.
+    narrow: bool,
+    /// Dans ce cas, c'est le lecteur qui est devant.
+    reader_front: bool,
+    /// Les largeurs voulues des volets : ce que l'utilisateur a tiré, pas ce que la fenêtre du
+    /// moment permet. `None` tant que le lecteur n'a pas été tiré.
+    side_width: f32,
+    reader_width: Option<f32>,
     /// Le fil du message ouvert, quand il en a un. Vide sinon.
     thread: Vec<dto::Row>,
     /// La mise en page du message ouvert. Voir [`crate::page`].
@@ -557,6 +563,10 @@ impl Shell {
             opening: false,
             open_error: None,
             images_shown: false,
+            narrow: false,
+            reader_front: false,
+            side_width: SIDE_DEFAULT,
+            reader_width: None,
             thread: Vec::new(),
             page: crate::page::Page::default(),
             studio: crate::studio::Studio::new(),
@@ -640,6 +650,7 @@ impl Shell {
     fn open_folder(&mut self, id: i64) {
         self.view = View::Messages;
         self.current = Some(id);
+        self.reader_front = false;
         self.results = None;
         self.rows.clear();
         self.cursor = None;
@@ -752,6 +763,7 @@ impl Shell {
     /// Ouvre un message.
     fn open_message(&mut self, id: i64, with_images: bool) {
         self.selected = Some(id);
+        self.reader_front = true;
         self.opening = true;
         self.open_error = None;
         self.images_shown = with_images;
@@ -788,6 +800,7 @@ impl Shell {
         }
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
+        self.reader_front = false;
         self.searching = true;
         self.worker.ask(Request::Search {
             query,
@@ -1587,18 +1600,56 @@ impl Shell {
         egui::Panel::bottom("etat")
             .resizable(false)
             .show(root, |ui| self.status_bar(ui));
-        egui::Panel::left("dossiers")
-            .default_size(SIDE_DEFAULT)
-            .size_range(SIDE_MIN..=SIDE_MAX)
-            .show(root, |ui| self.folders_pane(ui));
+        // **Les largeurs se bornent à la place réelle.** Sous la somme des trois minima, la
+        // liste et le lecteur ne tiennent pas côte à côte : un seul des deux est dessiné.
+        let width = root.available_width();
+        self.narrow = width < SIDE_MIN + LIST_MIN + READER_MIN;
+        let reader_beside = self.view == View::Messages && !self.narrow;
+        let beside = LIST_MIN + if reader_beside { READER_MIN } else { 0.0 };
+        let side_max = (width - beside).clamp(SIDE_MIN, SIDE_MAX);
+        let mut side = self.side_width;
+        kept_panel(
+            root,
+            egui::Panel::left("dossiers"),
+            "dossiers",
+            &mut side,
+            SIDE_MIN..=side_max,
+            |ui| self.folders_pane(ui),
+        );
+        self.side_width = side;
         // Le lecteur n'a de sens qu'à côté d'une liste de messages : la file, les brouillons et
         // l'activité prennent toute la largeur.
-        if self.view == View::Messages {
-            egui::Panel::right("lecture")
-                .default_size((root.available_width() * 0.45).clamp(READER_MIN, READER_DEFAULT))
-                .size_range(READER_MIN..=READER_MAX)
-                .frame(egui::Frame::side_top_panel(root.style()).inner_margin(READER_MARGIN))
-                .show(root, |ui| self.reader_pane(ui));
+        if reader_beside {
+            let room = root.available_width();
+            let mut reader = self
+                .reader_width
+                .unwrap_or((width * 0.45).min(READER_DEFAULT));
+            let frame = egui::Frame::side_top_panel(root.style()).inner_margin(READER_MARGIN);
+            let dragged = kept_panel(
+                root,
+                egui::Panel::right("lecture").frame(frame),
+                "lecture",
+                &mut reader,
+                READER_MIN..=(room - LIST_MIN).clamp(READER_MIN, READER_MAX),
+                |ui| self.reader_pane(ui),
+            );
+            if dragged {
+                self.reader_width = Some(reader);
+            }
+        }
+        if self.view == View::Messages && self.narrow && self.reader_front {
+            let frame = egui::Frame::central_panel(root.style()).inner_margin(READER_MARGIN);
+            egui::CentralPanel::default().frame(frame).show(root, |ui| {
+                if ui
+                    .add(egui::Button::new("← Liste").shortcut_text(key_hint("Échap")))
+                    .clicked()
+                {
+                    self.reader_front = false;
+                }
+                ui.add_space(8.0);
+                self.reader_pane(ui);
+            });
+            return;
         }
         egui::CentralPanel::default().show(root, |ui| match self.view {
             View::Messages => self.list_pane(ui),
@@ -1606,6 +1657,12 @@ impl Shell {
             View::Drafts => self.drafts_view(ui),
             View::Activity => self.activity_view(ui),
         });
+    }
+
+    /// Le message ouvert est à l'écran : à côté de la liste, ou à sa place dans une petite
+    /// fenêtre.
+    fn reader_visible(&self) -> bool {
+        !self.narrow || self.reader_front
     }
 
     /// Change la vue centrale, et relit ce qu'elle montre.
@@ -3630,9 +3687,6 @@ impl Shell {
                 .show(ui, |ui| {
                     header(ui, message);
                     ui.add_space(8.0);
-                    // Comment on regarde le message : au bout de la ligne, ou sur la suivante quand
-                    // le volet est trop étroit pour les deux groupes.
-                    let narrow = ui.available_width() < ACTIONS_WIDTH;
                     let view_actions =
                         |shell: &mut Self, ui: &mut egui::Ui, reply: &mut Option<Answer>| {
                             if source_button(ui).clicked() {
@@ -3711,21 +3765,18 @@ impl Shell {
                                 reply = Some(Answer::ToggleRead);
                             }
                         }
-                        if !narrow {
+                        // Comment on regarde le message : au bout de la ligne, ou sur la suivante
+                        // quand il ne reste pas la place, au lieu de se dessiner par-dessus.
+                        if ui.available_size_before_wrap().x < VIEW_ACTIONS {
+                            ui.end_row();
+                            view_actions(self, ui, &mut reply);
+                        } else {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| view_actions(self, ui, &mut reply),
                             );
                         }
                     });
-                    if narrow {
-                        ui.horizontal(|ui| {
-                            if frozen {
-                                ui.disable();
-                            }
-                            view_actions(self, ui, &mut reply);
-                        });
-                    }
                     ui.separator();
                     // **Le rendez-vous avant le corps, et pas dans les pièces jointes.** Quand
                     // un message porte une invitation, ce qu'on veut savoir est quand, où et
@@ -3912,6 +3963,8 @@ impl Shell {
             // recherche vers le dossier.
             if self.view != View::Messages {
                 self.view = View::Messages;
+            } else if self.narrow && self.reader_front {
+                self.reader_front = false;
             } else if self.results.is_some() {
                 self.clear_search();
             }
@@ -3923,7 +3976,11 @@ impl Shell {
         }
         // Répondre porte sur le message ouvert, et seulement quand on le voit : depuis la file,
         // `r` ne doit pas répondre à un message qui n'est plus à l'écran.
-        if self.view == View::Messages && can_send && self.message.is_some() {
+        if self.view == View::Messages
+            && self.reader_visible()
+            && can_send
+            && self.message.is_some()
+        {
             if reply {
                 self.start_reply(false);
             } else if everyone && self.message.as_ref().is_some_and(|it| it.to.len() > 1) {
@@ -4984,7 +5041,7 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
     let mut followed = None;
     for block in body {
         if let Some(previous) = previous {
-            ui.add_space(block_gap(previous, &block.kind));
+            ui.add_space(block_gap(previous, block));
         }
         previous = Some(&block.kind);
         match &block.kind {
@@ -5038,16 +5095,13 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
     followed
 }
 
-/// Ce qui sépare deux blocs qui se suivent. Les lignes d'un `<pre>` sont un bloc chacune et se
-/// touchent ; les puces d'une liste restent groupées.
-///
-/// `mailhtml::blocks` rend `<br>`, `<div>` et `<p>` par le même [`Kind::Paragraph`] : une ligne
-/// coupée d'un `<br>` est donc espacée comme un paragraphe.
-fn block_gap(previous: &Kind, next: &Kind) -> f32 {
-    match (previous, next) {
-        (Kind::Pre, Kind::Pre) => 0.0,
+/// Ce qui sépare deux blocs qui se suivent. Une ligne suivante ([`Block::tight`]) touche la
+/// précédente, les puces respirent un peu, le reste est un paragraphe ou une ligne vide.
+fn block_gap(previous: &Kind, next: &Block) -> f32 {
+    match (previous, &next.kind) {
+        _ if !next.tight => 8.0,
         (Kind::Item { .. }, Kind::Item { .. }) => 2.0,
-        _ => 8.0,
+        _ => 0.0,
     }
 }
 
@@ -5438,6 +5492,35 @@ fn outgoing_title(line: &dto::Outgoing) -> String {
         .unwrap_or_else(|| format!("envoi #{}", line.id))
 }
 
+/// Un volet redimensionnable dont la largeur voulue survit au rétrécissement de la fenêtre.
+///
+/// egui retient la largeur **bornée** qu'il a dessinée : une petite fenêtre écrasait pour
+/// toujours la largeur choisie en grand. La mémoire du volet est donc effacée à chaque image, et
+/// `wanted` ne change que lorsqu'on tire la poignée. Rend vrai dans ce cas.
+fn kept_panel(
+    root: &mut egui::Ui,
+    panel: egui::Panel,
+    name: &str,
+    wanted: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let id = egui::Id::new(name);
+    root.data_mut(|data| data.remove::<egui::PanelState>(id));
+    let shown = panel
+        .default_size(*wanted)
+        .size_range(range)
+        .show(root, contents);
+    let dragged = root
+        .ctx()
+        .read_response(id.with("__resize"))
+        .is_some_and(|grip| grip.dragged() || grip.drag_stopped());
+    if dragged {
+        *wanted = shown.response.rect.width();
+    }
+    dragged
+}
+
 /// Fait occuper au contenu d'un volet latéral toute la largeur qu'il a reçue.
 ///
 /// **Un volet d'egui 0.36 retient la largeur de son contenu, pas celle qu'on lui a donnée** :
@@ -5790,6 +5873,7 @@ mod tests {
             style,
         };
         let block = Block {
+            tight: false,
             kind: Kind::Paragraph,
             runs: vec![
                 run("a ", Style::default()),
@@ -5852,8 +5936,9 @@ mod tests {
 
     #[test]
     fn the_lines_of_a_preformatted_text_stay_together() {
-        assert!(block_gap(&Kind::Pre, &Kind::Pre) < 1.0);
-        assert!(block_gap(&Kind::Paragraph, &Kind::Paragraph) > 7.0);
+        let pre = mailhtml::blocks::blocks("<pre>a\nb\n\nc</pre>");
+        assert!(block_gap(&pre[0].kind, &pre[1]) < 1.0);
+        assert!(block_gap(&pre[1].kind, &pre[2]) > 7.0);
         let html = "<p>un <b>gras</b></p><ul><li>puce</li></ul><blockquote>cité</blockquote>\
                     <pre>a\nb</pre><hr><h1>titre</h1><img src=\"cid:x\">";
         let blocks = mailhtml::blocks::blocks(html);
@@ -6029,6 +6114,62 @@ mod tests {
             .drop_without_applying_deltas();
         assert!(shell.focus_search);
         assert!(shell.compose.is_none());
+    }
+
+    /// Dessine les volets dans une fenêtre de cette largeur ; rend la largeur des deux volets.
+    fn drawn(shell: &mut Shell, ctx: &egui::Context, width: f32) -> (f32, Option<f32>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 500.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut found = (0.0, None);
+        for _ in 0..3 {
+            ctx.run_ui(input.clone(), |ui| {
+                shell.panes(ui);
+                let of = |name: &str| {
+                    egui::PanelState::load(ui.ctx(), egui::Id::new(name))
+                        .map(|it| it.outer_rect.width())
+                };
+                found = (of("dossiers").unwrap_or(0.0), of("lecture"));
+            })
+            .drop_without_applying_deltas();
+        }
+        found
+    }
+
+    #[test]
+    fn the_panes_never_overlap_and_remember_their_width() {
+        let ctx = egui::Context::default();
+        let mut shell = reading();
+        shell.side_width = 300.0;
+        shell.reader_width = Some(600.0);
+        for width in [720.0_f32, 800.0, 900.0, 1280.0, 2400.0] {
+            let (side, reader) = drawn(&mut shell, &ctx, width);
+            let reader = reader.unwrap_or(0.0);
+            assert!(
+                width - side - reader >= LIST_MIN - 1.0,
+                "{width}: {side} + {reader}"
+            );
+            assert_eq!(shell.narrow, width < 840.0, "{width}");
+        }
+        // La petite fenêtre n'a rien écrasé.
+        let (side, reader) = drawn(&mut shell, &ctx, 1600.0);
+        assert!((side - 300.0).abs() < 1.0, "{side}");
+        assert!((reader.unwrap() - 600.0).abs() < 1.0, "{reader:?}");
+    }
+
+    #[test]
+    fn in_a_small_window_escape_returns_to_the_list_and_nothing_replies_unseen() {
+        let mut shell = reading();
+        shell.narrow = true;
+        press(&mut shell, REPLY_KEY);
+        assert!(shell.compose.is_none(), "le lecteur n'est pas à l'écran");
+        shell.reader_front = true;
+        press(&mut shell, egui::Key::Escape);
+        assert!(!shell.reader_front && shell.selected == Some(1));
     }
 
     #[test]
@@ -6344,6 +6485,7 @@ const _: () = assert!(OUTBOX_HISTORY <= mailapi::dto::OUTGOING_SUBJECTS_SENT);
 /// La colonne de gauche : sa largeur au premier lancement, et ce qu'on peut en faire. Assez
 /// large au départ pour « Boîte de réception » et un compteur à quatre chiffres ; jamais moins
 /// qu'un nom de dossier court, jamais plus qu'un tiers d'écran ordinaire.
+const LIST_MIN: f32 = 360.0;
 const SIDE_DEFAULT: f32 = 240.0;
 const SIDE_MIN: f32 = 160.0;
 const SIDE_MAX: f32 = 480.0;
@@ -6378,6 +6520,8 @@ const BODY_TEXT: f32 = 14.0;
 const READER_MARGIN: i8 = 12;
 const SUBJECT_TEXT: f32 = 17.0;
 const SECONDARY_TEXT: f32 = 12.0;
+/// La place de « Mise en page », « Texte » et « Source ».
+const VIEW_ACTIONS: f32 = 220.0;
 const RECIPIENTS_SHOWN: usize = 3;
 const RECIPIENTS_HEIGHT: f32 = 120.0;
 const ADDRESS_MAX: usize = 120;
