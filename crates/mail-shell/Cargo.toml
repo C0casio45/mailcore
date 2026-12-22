@@ -64,6 +64,9 @@ eframe = { version = "0.36.1", default-features = false, features = [
 ] }
 egui = "0.36.1"
 
+# L'écriture des captures du mode capture. Déjà au graphe par `eframe`.
+png = "0.18.1"
+
 # Ouvrir un fichier ou une URL avec l'application du système. Utilisé pour l'échappatoire de
 # fidélité du volet de lecture, et pour les liens d'un message.
 #

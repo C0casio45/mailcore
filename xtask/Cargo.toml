@@ -25,6 +25,11 @@ tantivy.workspace    = true
 mailcal.workspace    = true
 # Le parcours MIME, pour trouver les pièces `text/calendar` là où elles sont.
 mail-parser.workspace = true
+# La boîte d'essai et les captures de la coquille : des images à fabriquer (et à vérifier), et
+# des messages à dater et encoder. Aucune capacité réseau.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64.workspace = true
+jiff.workspace = true
 mailhtml.workspace    = true
 mailsmtp.workspace   = true
 mailimport.workspace = true

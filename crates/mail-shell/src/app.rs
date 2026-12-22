@@ -32,6 +32,10 @@ use crate::worker::{Compose, Reply, Request, Worker};
 use crate::{Bench, MARK};
 use mailapi::human;
 
+/// Le mode capture, enfant de ce module pour lire l'état de la coquille sans l'exposer.
+#[path = "capture.rs"]
+pub mod capture;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -339,6 +343,12 @@ pub struct Shell {
 
     /// Le relevé des deux actions tentées hors ligne — banc du critère 9.
     probe: Probe,
+
+    /// La capture demandée par l'outillage, s'il y en a une. Voir [`capture`].
+    capture: Option<capture::Capture>,
+    /// Vrai pour toute la durée d'une capture : [`Self::capture`] est vide pendant son propre pas,
+    /// il ne peut donc pas le dire.
+    capturing: bool,
 }
 
 /// La fenêtre « source du message ».
@@ -468,6 +478,8 @@ pub struct Setup {
     pub local: Option<crate::gesture::Local>,
     /// Le répertoire du journal de ce lancement — voir [`crate::journal`].
     pub journal: Option<camino::Utf8PathBuf>,
+    /// La capture demandée — voir [`capture`].
+    pub capture: Option<capture::Capture>,
 }
 
 impl Shell {
@@ -481,6 +493,7 @@ impl Shell {
             seed,
             local,
             journal,
+            capture,
         } = setup;
 
         // Le fuseau se lit pendant que la fenêtre se crée : les premières lignes en ont besoin.
@@ -542,6 +555,8 @@ impl Shell {
             rows_announced: false,
             bench_state: BenchState::default(),
             probe: Probe::default(),
+            capturing: capture.is_some(),
+            capture,
             accounts: Vec::new(),
             outbox: Vec::new(),
             compose: None,
@@ -729,7 +744,8 @@ impl Shell {
         // et `Store::mark_seen` est idempotent — un message déjà lu ne produit aucune écriture.
         // Filtrer ici sur la ligne de liste demanderait de la retrouver, et la ligne peut ne
         // pas être chargée.
-        if let Some(folder) = self.current {
+        // Une capture ne change pas la boîte : la suivante doit montrer la même liste.
+        if let Some(folder) = self.current.filter(|_| !self.capturing) {
             self.worker.ask(Request::MarkRead { id, folder });
         }
     }
@@ -1474,7 +1490,10 @@ impl eframe::App for Shell {
                 self.started.elapsed().as_secs_f64() * 1000.0
             );
             // La police de repli — CJK — se charge maintenant, hors du chemin de démarrage.
-            theme::spawn_fallback(&ctx);
+            let fallback = theme::spawn_fallback(&ctx);
+            if let Some(capture) = &mut self.capture {
+                capture.fallback(fallback);
+            }
 
             // En mesure, la fenêtre est mise devant. **Ce n'est pas de la triche, c'est une
             // condition de validité** : le compositeur bride la cadence d'une fenêtre qui n'a
@@ -1515,6 +1534,7 @@ impl eframe::App for Shell {
             Bench::Signature => self.advance_signature(&ctx, delta, work),
             Bench::None => {}
         }
+        self.advance_capture(&ctx);
     }
 }
 

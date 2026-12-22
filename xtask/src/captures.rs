@@ -1,0 +1,277 @@
+//! `cargo xtask captures` : la boîte d'essai, puis une capture de chaque écran de la coquille.
+//!
+//! La boîte vit sous `--work`, sans aucun compte, et elle est refaite à chaque fois. Les
+//! fenêtres sont lancées une à la fois : deux coquilles sur un même store seraient deux
+//! écrivains.
+
+use std::fs::OpenOptions;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use camino::{Utf8Path, Utf8PathBuf};
+
+use crate::demobox;
+
+/// Au-delà, la coquille est arrêtée. La sienne (20 s) se déclenche avant.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Posé dans la boîte d'essai : ce qui autorise à l'effacer.
+const MARKER: &str = ".boite-d-essai";
+
+struct Shot {
+    name: String,
+    screen: String,
+    theme: &'static str,
+    size: &'static str,
+}
+
+fn shot(name: impl Into<String>, screen: impl Into<String>) -> Shot {
+    Shot {
+        name: name.into(),
+        screen: screen.into(),
+        theme: "light",
+        size: "1280x800",
+    }
+}
+
+impl Shot {
+    fn dark(mut self) -> Self {
+        self.theme = "dark";
+        self
+    }
+
+    fn sized(mut self, size: &'static str) -> Self {
+        self.size = size;
+        self
+    }
+}
+
+/// La série de la boîte synthétique.
+fn series() -> Result<Vec<Shot>> {
+    let message = |name: &str, id: &str| -> Result<Shot> {
+        Ok(shot(name, format!("message:{}", demobox::rank(id)?)))
+    };
+    let mut shots = vec![shot("01-liste", "list")];
+    for (rank, id) in [
+        "texte",
+        "html-simple",
+        "newsletter",
+        "recu",
+        "cid",
+        "distante",
+        "photos",
+        "gif-webp",
+        "textes",
+        "pdf",
+        "html-svg",
+        "exe",
+        "noms",
+        "corrompue",
+        "long-sujet",
+        "emoji",
+        "fil-3",
+        "long",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shots.push(message(&format!("{:02}-{id}", rank + 2), id)?);
+    }
+    shots.extend([
+        shot("20-recherche", "search:photos"),
+        shot("21-redaction", "compose"),
+        shot("22-reglages", "settings"),
+        shot("23-filtres", "filters"),
+        shot("24-activite", "activity"),
+        shot("30-sombre-liste", "list").dark(),
+        message("31-sombre-newsletter", "newsletter")?.dark(),
+        message("32-sombre-recu", "recu")?.dark(),
+        shot("33-sombre-redaction", "compose").dark(),
+        message("40-petite-newsletter", "newsletter")?.sized("800x500"),
+        message("41-petite-noms", "noms")?.sized("800x500"),
+    ]);
+    Ok(shots)
+}
+
+/// Une boîte faite de `.eml` qu'on a déjà : chaque message, dans la limite de `limit`.
+fn private_box(source: &Utf8Path, profile: &Utf8Path, limit: usize) -> Result<Vec<Shot>> {
+    let mut files: Vec<Utf8PathBuf> = source
+        .read_dir_utf8()
+        .with_context(|| format!("lecture de {source}"))?
+        .filter_map(|it| it.ok().map(camino::Utf8DirEntry::into_path))
+        .filter(|it| it.extension() == Some("eml"))
+        .collect();
+    files.sort();
+    files.truncate(limit);
+    anyhow::ensure!(!files.is_empty(), "aucun .eml dans {source}");
+    let mut mbox = Vec::new();
+    for file in &files {
+        demobox::append(&mut mbox, &std::fs::read(file)?, false);
+    }
+    demobox::write_inbox(profile, &mbox)?;
+    let mut shots = vec![shot("00-liste", "list")];
+    shots.extend(
+        (1..=files.len()).map(|it| shot(format!("{it:02}-message"), format!("message:{it}"))),
+    );
+    Ok(shots)
+}
+
+/// Une commande sans rien de ce que l'environnement pourrait désigner d'autre que la boîte.
+fn isolated(binary: &Utf8Path) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env_remove("MAILCORE_STORE")
+        .env_remove("MAILCORE_DAEMON")
+        .env_remove("MAILCORE_TB_PROFILE")
+        .env_remove("MAILCORE_UI_BENCH")
+        .env(maild::vectors::DELAY_ENV, crate::guard::NO_BACKGROUND_MS);
+    command
+}
+
+fn run_cli(mail: &Utf8Path, store: &Utf8Path, arguments: &[&str]) -> Result<()> {
+    let output = isolated(mail)
+        .args(["--store", store.as_str()])
+        .args(arguments)
+        .output()
+        .with_context(|| format!("lancement de {mail}"))?;
+    if !output.status.success() {
+        bail!(
+            "mail {} : {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn capture(
+    shell: &Utf8Path,
+    store: &Utf8Path,
+    shot: &Shot,
+    out: &Utf8Path,
+    log: &Utf8Path,
+) -> Result<()> {
+    let png = out.join(format!("{}.png", shot.name));
+    // Une capture d'une série précédente ne doit pas passer pour celle-ci.
+    if png.exists() {
+        std::fs::remove_file(&png).with_context(|| format!("effacement de {png}"))?;
+    }
+    let traces = OpenOptions::new().create(true).append(true).open(log)?;
+    let mut child = isolated(shell)
+        .args(["--store", store.as_str()])
+        .env("MAILCORE_UI_CAPTURE", &png)
+        .env("MAILCORE_UI_CAPTURE_SCREEN", &shot.screen)
+        .env("MAILCORE_UI_CAPTURE_THEME", shot.theme)
+        .env("MAILCORE_UI_CAPTURE_SIZE", shot.size)
+        .env("RUST_LOG", "warn,html5ever=error")
+        .stdout(Stdio::null())
+        .stderr(traces)
+        .spawn()
+        .with_context(|| format!("démarrage de {shell}"))?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > PATIENCE {
+            child.kill()?;
+            child.wait()?;
+            bail!("{} : la coquille ne s'est pas arrêtée", shot.name);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    anyhow::ensure!(
+        status.success() && png.is_file(),
+        "{} : pas de capture ({status}), voir {log}",
+        shot.name
+    );
+    let (width, height) = image::image_dimensions(&png)?;
+    println!(
+        "{:<28} {width}x{height}  {:>5} ms",
+        shot.name,
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+/// Compile `mail` et la coquille, à côté de cet exécutable.
+fn binaries(no_build: bool) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+    if !no_build {
+        let built = Command::new(env!("CARGO"))
+            .args(["build", "-j", "4", "-p", "mail-cli", "-p", "mail-shell"])
+            .status()
+            .context("compilation")?;
+        anyhow::ensure!(built.success(), "la compilation a échoué");
+    }
+    let here = Utf8PathBuf::from_path_buf(std::env::current_exe()?)
+        .map_err(|it| anyhow::anyhow!("chemin non UTF-8 : {}", it.display()))?;
+    let dir = here.parent().context("répertoire de compilation")?;
+    let binary = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    Ok((binary("mail"), binary("mail-shell")))
+}
+
+pub(crate) fn run(
+    work: &Utf8Path,
+    out: &Utf8Path,
+    eml: Option<&Utf8Path>,
+    only: Option<&str>,
+    no_build: bool,
+) -> Result<()> {
+    let (mail, shell) = binaries(no_build)?;
+    let started = Instant::now();
+    let kind = if eml.is_some() { "prive" } else { "boite" };
+    let store = work.join(kind);
+    let profile = work.join(format!("profil-{kind}"));
+
+    // On n'efface qu'un répertoire qu'on a fait : `--work` peut désigner n'importe quoi.
+    for dir in [&store, &profile] {
+        if dir.exists() {
+            anyhow::ensure!(
+                dir.join(MARKER).is_file(),
+                "{dir} existe et n'est pas une boîte d'essai : rien n'est effacé"
+            );
+            std::fs::remove_dir_all(dir).with_context(|| format!("effacement de {dir}"))?;
+        }
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(MARKER), "")?;
+    }
+    let mut shots = match eml {
+        Some(source) => private_box(source, &profile, 30)?,
+        None => {
+            demobox::write_profile(&profile)?;
+            series()?
+        }
+    };
+    if let Some(only) = only {
+        shots.retain(|it| it.name.contains(only));
+    }
+
+    run_cli(&mail, &store, &["import", "--profile", profile.as_str()])?;
+    run_cli(&mail, &store, &["index"])?;
+    run_cli(&mail, &store, &["thread"])?;
+    println!("boîte d'essai : {store}");
+
+    std::fs::create_dir_all(out)?;
+    let log = work.join("captures.log");
+    std::fs::write(&log, "")?;
+    let mut failed = 0;
+    for shot in &shots {
+        // Une reprise, dite : sur une machine chargée, une fenêtre peut dépasser le délai.
+        let taken = capture(&shell, &store, shot, out, &log).or_else(|error| {
+            println!("{error:#} — second essai");
+            capture(&shell, &store, shot, out, &log)
+        });
+        if let Err(error) = taken {
+            println!("{error:#}");
+            failed += 1;
+        }
+    }
+    println!(
+        "{} captures dans {out} en {:.0} s",
+        shots.len() - failed,
+        started.elapsed().as_secs_f64()
+    );
+    anyhow::ensure!(failed == 0, "{failed} capture(s) manquante(s)");
+    Ok(())
+}

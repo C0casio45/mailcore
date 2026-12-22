@@ -1,0 +1,371 @@
+//! Le mode capture : ouvrir un écran donné, attendre qu'il soit chargé, l'écrire en PNG, sortir.
+//!
+//! Actif seulement quand [`OUT_ENV`] nomme un fichier, comme les bancs de [`crate::Bench`] —
+//! c'est `cargo xtask captures` qui le pose, sur une boîte jetable. Il n'ouvre ni journal ni
+//! profil Thunderbird, et ne marque rien lu : deux captures de la même boîte montrent la même
+//! chose.
+//!
+//! La sortie est garantie par un fil à part ([`watchdog`]) : un délai compté dans la boucle de
+//! dessin ne se déclencherait pas si le système cessait de demander des images.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use super::Shell;
+use crate::worker::Compose;
+
+/// Le PNG à écrire. Sa présence active le mode.
+const OUT_ENV: &str = "MAILCORE_UI_CAPTURE";
+/// L'écran : `list`, `message:N`, `search:texte`, `settings`, `filters`, `compose`, `drafts`,
+/// `outbox`, `activity`.
+const SCREEN_ENV: &str = "MAILCORE_UI_CAPTURE_SCREEN";
+/// `light` ou `dark`.
+const THEME_ENV: &str = "MAILCORE_UI_CAPTURE_THEME";
+/// `largeurxhauteur`, en pixels : la capture est prise à un pixel par point.
+const SIZE_ENV: &str = "MAILCORE_UI_CAPTURE_SIZE";
+
+/// Au-delà, le processus sort en erreur, quoi qu'il fasse.
+const DEADLINE: Duration = Duration::from_secs(20);
+/// Après que l'écran est prêt, le temps laissé aux dernières réponses et à la mise en page.
+const SETTLE: Duration = Duration::from_millis(600);
+/// Au-delà, on capture à la taille que le système a bien voulu donner.
+const SIZE_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Le pas en cours, pour que la sortie forcée dise où la capture s'est arrêtée.
+static REACHED: AtomicU8 = AtomicU8::new(0);
+
+/// L'écran demandé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    /// La liste, sans message ouvert.
+    List,
+    /// Le N-ième message de la liste, à partir de 1.
+    Message(usize),
+    /// Les résultats d'une recherche.
+    Search(String),
+    /// La fenêtre des paramètres.
+    Settings,
+    /// La fenêtre des filtres.
+    Filters,
+    /// La fenêtre de rédaction.
+    Compose,
+    /// La vue des brouillons.
+    Drafts,
+    /// La file d'envoi.
+    Outbox,
+    /// La vue des tâches.
+    Activity,
+}
+
+impl Screen {
+    /// Lit la valeur de [`SCREEN_ENV`].
+    fn parse(raw: &str) -> Option<Self> {
+        if let Some(rank) = raw.strip_prefix("message:") {
+            return rank.parse().ok().filter(|&n| n > 0).map(Self::Message);
+        }
+        if let Some(query) = raw.strip_prefix("search:") {
+            return (!query.trim().is_empty()).then(|| Self::Search(query.to_owned()));
+        }
+        Some(match raw {
+            "list" => Self::List,
+            "settings" => Self::Settings,
+            "filters" => Self::Filters,
+            "compose" => Self::Compose,
+            "drafts" => Self::Drafts,
+            "outbox" => Self::Outbox,
+            "activity" => Self::Activity,
+            _ => return None,
+        })
+    }
+}
+
+/// Ce qu'il faut capturer.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    out: PathBuf,
+    screen: Screen,
+    theme: egui::Theme,
+    size: egui::Vec2,
+}
+
+/// `1280x800`.
+fn parse_size(raw: &str) -> Option<egui::Vec2> {
+    let (width, height) = raw.split_once('x')?;
+    let width: u16 = width.parse().ok()?;
+    let height: u16 = height.parse().ok()?;
+    (width > 0 && height > 0).then(|| egui::vec2(f32::from(width), f32::from(height)))
+}
+
+impl Plan {
+    /// La demande de l'environnement : `None` sans [`OUT_ENV`].
+    ///
+    /// # Errors
+    ///
+    /// Une valeur illisible est refusée plutôt que remplacée par un défaut : une capture qui
+    /// montre autre chose que ce qu'on a demandé se lit comme un défaut de l'interface.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        let Some(out) = std::env::var_os(OUT_ENV) else {
+            return Ok(None);
+        };
+        let read =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
+        let screen = read(SCREEN_ENV, "list");
+        let theme = read(THEME_ENV, "light");
+        let size = read(SIZE_ENV, "1280x800");
+        Ok(Some(Self {
+            out: out.into(),
+            screen: Screen::parse(&screen)
+                .ok_or_else(|| anyhow::anyhow!("{SCREEN_ENV} : écran inconnu « {screen} »"))?,
+            theme: match theme.as_str() {
+                "light" => egui::Theme::Light,
+                "dark" => egui::Theme::Dark,
+                _ => anyhow::bail!("{THEME_ENV} : « light » ou « dark », pas « {theme} »"),
+            },
+            size: parse_size(&size)
+                .ok_or_else(|| anyhow::anyhow!("{SIZE_ENV} : taille illisible « {size} »"))?,
+        }))
+    }
+}
+
+/// Où en est la capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Thème, échelle, puis taille.
+    Prepare(u8),
+    /// Attendre le premier écran.
+    Load,
+    /// Attendre ce que l'écran demandé a demandé au service.
+    Wait,
+    /// Laisser la mise en page se poser, depuis cet instant.
+    Settle(Instant),
+    /// La capture est demandée.
+    Shot,
+    /// Fini, réussi ou non.
+    Done,
+}
+
+impl Step {
+    /// Un numéro, dans l'ordre de la déclaration.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Prepare(_) => 1,
+            Self::Load => 2,
+            Self::Wait => 3,
+            Self::Settle(_) => 4,
+            Self::Shot => 5,
+            Self::Done => 6,
+        }
+    }
+}
+
+/// Une capture en cours.
+#[derive(Debug)]
+pub struct Capture {
+    plan: Plan,
+    step: Step,
+    sized_at: Option<Instant>,
+    /// Le fil de la police de repli : sans elle, le CJK se capture en rectangles.
+    fallback: Option<std::thread::JoinHandle<()>>,
+    /// Vrai une fois le PNG écrit ; `main` en fait son code de sortie.
+    written: Arc<AtomicBool>,
+}
+
+impl Capture {
+    pub fn new(plan: Plan, written: Arc<AtomicBool>) -> Self {
+        Self {
+            plan,
+            step: Step::Prepare(0),
+            sized_at: None,
+            fallback: None,
+            written,
+        }
+    }
+
+    /// Garde le fil de la police de repli, pour l'attendre.
+    pub(super) fn fallback(&mut self, handle: Option<std::thread::JoinHandle<()>>) {
+        self.fallback = handle;
+    }
+}
+
+/// Arme la sortie forcée. À appeler avant la fenêtre.
+///
+/// # Errors
+///
+/// Si le fil ne démarre pas : sans lui, rien ne garantit la sortie.
+pub fn watchdog() -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("capture-delai".to_owned())
+        .spawn(|| {
+            std::thread::sleep(DEADLINE);
+            tracing::error!(
+                pas = REACHED.load(Ordering::SeqCst),
+                "capture : délai de {} s dépassé (pas : 0 fenêtre, 1 préparation, 2 premier écran, \
+                 3 réponse, 4 mise en page, 5 image)",
+                DEADLINE.as_secs()
+            );
+            // `abort` et non `exit` : sous Windows, `exit` démonte les bibliothèques et peut rester
+            // bloqué sur un fil principal coincé — le cas même que ce fil couvre.
+            std::process::abort();
+        })
+        .map(drop)
+}
+
+/// Écrit une image opaque en PNG.
+fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> anyhow::Result<()> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(
+        file,
+        u32::try_from(image.width())?,
+        u32::try_from(image.height())?,
+    );
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let pixels: Vec<u8> = image.pixels.iter().flat_map(|it| it.to_array()).collect();
+    writer.write_image_data(&pixels)?;
+    writer.finish()?;
+    Ok(())
+}
+
+impl Shell {
+    /// Une image de la capture : au plus un pas, et une autre image demandée.
+    pub(super) fn advance_capture(&mut self, ctx: &egui::Context) {
+        let Some(mut capture) = self.capture.take() else {
+            return;
+        };
+        capture.step = match capture.step {
+            Step::Prepare(0) => {
+                // Les fenêtres secondaires dessinées dans la principale : eframe ne capture pas
+                // une fenêtre immédiate du système.
+                ctx.set_embed_viewports(true);
+                ctx.set_theme(capture.plan.theme);
+                ctx.set_pixels_per_point(1.0);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                Step::Prepare(1)
+            }
+            // La taille se donne en points : l'échelle doit déjà valoir 1.
+            Step::Prepare(1) => Step::Prepare(2),
+            Step::Prepare(_) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(capture.plan.size));
+                capture.sized_at = Some(Instant::now());
+                Step::Load
+            }
+            Step::Load => self.capture_load(ctx, &capture),
+            Step::Wait if self.capture_ready() => Step::Settle(Instant::now()),
+            Step::Settle(since) if since.elapsed() >= SETTLE => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                Step::Shot
+            }
+            Step::Shot => {
+                let image = ctx.input(|input| {
+                    input.events.iter().find_map(|event| match event {
+                        egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                        _ => None,
+                    })
+                });
+                match image {
+                    Some(image) => {
+                        match write_png(&capture.plan.out, &image) {
+                            Ok(()) => capture.written.store(true, Ordering::SeqCst),
+                            Err(error) => tracing::error!(%error, "capture : PNG non écrit"),
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        Step::Done
+                    }
+                    None => Step::Shot,
+                }
+            }
+            step => step,
+        };
+        REACHED.store(capture.step.rank(), Ordering::SeqCst);
+        if capture.step != Step::Done {
+            ctx.request_repaint();
+        }
+        self.capture = Some(capture);
+    }
+
+    /// Le premier écran est là : faire le geste demandé.
+    fn capture_load(&mut self, ctx: &egui::Context, capture: &Capture) -> Step {
+        let sized = (ctx.content_rect().size() - capture.plan.size).length() < 2.0
+            || capture
+                .sized_at
+                .is_some_and(|at| at.elapsed() > SIZE_PATIENCE);
+        let font = capture.fallback.as_ref().is_none_or(|it| it.is_finished());
+        if !sized || !font || self.hello.is_none() || self.rows.is_empty() {
+            return Step::Load;
+        }
+        match &capture.plan.screen {
+            Screen::List => {}
+            Screen::Message(rank) => match self.rows.get(rank - 1) {
+                Some(row) => {
+                    let id = row.id;
+                    self.open_message(id, false);
+                }
+                None => {
+                    tracing::error!(rank, lignes = self.rows.len(), "capture : pas de ligne");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return Step::Done;
+                }
+            },
+            Screen::Search(query) => {
+                self.query.clone_from(query);
+                self.run_search();
+            }
+            Screen::Settings => self.open_settings(),
+            Screen::Filters => self.open_filters(),
+            // Construite ici et non par `start_compose`, qui refuse sans compte d'envoi : la
+            // boîte jetable n'en a aucun, et rien ne part.
+            Screen::Compose => {
+                self.compose = Some(Compose {
+                    window: self.flight.open(),
+                    to: "camille.martin@exemple.invalid".to_owned(),
+                    subject: "Réunion de jeudi".to_owned(),
+                    text: "Bonjour Camille,\n\nJe confirme la réunion de jeudi à 14 h. \
+                           J'apporte le compte rendu.\n\nÀ jeudi,\nDominique"
+                        .to_owned(),
+                    ..Compose::default()
+                });
+            }
+            Screen::Drafts => self.show_view(super::View::Drafts),
+            Screen::Outbox => self.show_view(super::View::Outbox),
+            Screen::Activity => self.show_view(super::View::Activity),
+        }
+        Step::Wait
+    }
+
+    /// Ce qui a été demandé au service est arrivé.
+    fn capture_ready(&self) -> bool {
+        !self.opening
+            && !self.searching
+            && self.semantic_retry.is_none()
+            && (self.selected.is_none() || self.message.is_some() || self.open_error.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Screen, parse_size};
+
+    #[test]
+    fn the_screens_are_read() {
+        assert_eq!(Screen::parse("list"), Some(Screen::List));
+        assert_eq!(Screen::parse("message:3"), Some(Screen::Message(3)));
+        assert_eq!(
+            Screen::parse("search:facture"),
+            Some(Screen::Search("facture".to_owned()))
+        );
+        for raw in ["", "message:0", "message:x", "search: ", "autre"] {
+            assert_eq!(Screen::parse(raw), None, "pour {raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_size_is_two_positive_numbers() {
+        assert_eq!(parse_size("800x500"), Some(egui::vec2(800.0, 500.0)));
+        for raw in ["800", "0x500", "800x0", "ax1", "-1x5"] {
+            assert_eq!(parse_size(raw), None, "pour {raw:?}");
+        }
+    }
+}

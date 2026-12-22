@@ -17,8 +17,10 @@ mod attach;
 mod bertmodel;
 mod browser;
 mod calendar;
+mod captures;
 mod client;
 mod corpus;
+mod demobox;
 mod filters;
 mod findq;
 mod followup;
@@ -863,6 +865,26 @@ enum Command {
         work: Utf8PathBuf,
     },
 
+    /// Capture chaque écran de la coquille native, en PNG, sur une boîte d'essai refaite à
+    /// chaque fois et sans aucun compte.
+    Captures {
+        /// Où faire la boîte d'essai.
+        #[arg(long, default_value = "target/captures")]
+        work: Utf8PathBuf,
+        /// Où écrire les PNG.
+        #[arg(long, default_value = "target/captures/png")]
+        out: Utf8PathBuf,
+        /// Capturer une boîte faite de ces `.eml` au lieu de la boîte synthétique.
+        #[arg(long)]
+        eml: Option<Utf8PathBuf>,
+        /// Ne prendre que les captures dont le nom contient ceci.
+        #[arg(long)]
+        only: Option<String>,
+        /// Ne pas compiler `mail` et la coquille.
+        #[arg(long)]
+        no_build: bool,
+    },
+
     /// Mesure les critères 1 et 2 dans une coquille, avec son vrai moteur de rendu.
     ///
     /// Lance l'application en release, la chronomètre depuis le `spawn` et lit le relevé
@@ -1181,6 +1203,13 @@ fn run() -> Result<()> {
         Command::BrowserProbe { length, wait } => {
             browser::probe(length, std::time::Duration::from_secs(wait))
         }
+        Command::Captures {
+            work,
+            out,
+            eml,
+            only,
+            no_build,
+        } => captures::run(&work, &out, eml.as_deref(), only.as_deref(), no_build),
         Command::MeasureUi {
             store,
             shell,

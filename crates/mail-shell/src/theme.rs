@@ -114,7 +114,7 @@ pub fn install(ctx: &egui::Context) {
 /// Charge la police de repli sur un fil, puis réveille l'interface.
 ///
 /// À appeler **après** la première image : voir l'en-tête du module.
-pub fn spawn_fallback(ctx: &egui::Context) {
+pub fn spawn_fallback(ctx: &egui::Context) -> Option<std::thread::JoinHandle<()>> {
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("mailcore-shell-polices".to_owned())
@@ -149,9 +149,9 @@ pub fn spawn_fallback(ctx: &egui::Context) {
             ctx.set_fonts(fonts);
             ctx.request_repaint();
         });
-    if let Err(source) = spawned {
-        tracing::debug!(%source, "fil de chargement des polices non démarré");
-    }
+    spawned
+        .inspect_err(|source| tracing::debug!(%source, "fil de chargement des polices non démarré"))
+        .ok()
 }
 
 /// L'accent, en clair puis en sombre. Un seul, pour la sélection, le non-lu, le focus et le
