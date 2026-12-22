@@ -21,14 +21,19 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::pieces::{self, Class, Kind, Saved, TextPreview};
+use crate::pieces::{
+    self, Class, InlineWanted, Kind, MAX_INLINE, MAX_INLINE_BYTES, Saved, TextPreview,
+};
 
-/// Combien de pièces voyagent en même temps.
+/// Combien de demandes sont servies en même temps.
 const LANES: usize = 2;
+
+/// Combien d'images embarquées d'un même message voyagent en même temps, en distant.
+const INLINE_LANES: usize = 3;
 
 /// Les octets d'une pièce. Partagés, donc bon marché à cloner.
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +66,10 @@ pub enum Order {
         name: Option<String>,
         known: Option<PartBytes>,
     },
+    /// Lire les images embarquées d'un message, celles que `pieces::inline_wanted` a trouvées.
+    ///
+    /// Une seule réponse, bornée à [`MAX_INLINE`] pièces et [`MAX_INLINE_BYTES`] octets.
+    Inline { id: i64, wanted: Vec<InlineWanted> },
 }
 
 impl std::fmt::Debug for Order {
@@ -75,6 +84,7 @@ impl std::fmt::Debug for Order {
 enum Key {
     Preview(i64, usize),
     Save(i64, usize),
+    Inline(i64),
 }
 
 impl Order {
@@ -82,16 +92,29 @@ impl Order {
         match self {
             Self::Preview { id, part, .. } => Key::Preview(*id, *part),
             Self::Save { id, part, .. } => Key::Save(*id, *part),
+            Self::Inline { id, .. } => Key::Inline(*id),
         }
     }
 }
 
 impl Key {
-    /// Le message et le rang.
-    const fn target(self) -> (i64, usize) {
+    /// Le message, et le rang s'il s'agit d'une seule pièce.
+    const fn target(self) -> (i64, Option<usize>) {
         match self {
-            Self::Preview(id, part) | Self::Save(id, part) => (id, part),
+            Self::Preview(id, part) | Self::Save(id, part) => (id, Some(part)),
+            Self::Inline(id) => (id, None),
         }
+    }
+
+    /// Vrai si renoncer à `part` — ou au message entier, pour `None` — y renonce aussi. Quitter un
+    /// message n'arrête pas un enregistrement : il a été demandé pour plus tard.
+    fn stops_with(self, id: i64, part: Option<usize>) -> bool {
+        let (own_id, own_part) = self.target();
+        own_id == id
+            && match part {
+                Some(_) => own_part == part,
+                None => !matches!(self, Self::Save(..)),
+            }
     }
 }
 
@@ -104,11 +127,21 @@ pub struct Piece {
     pub text: Option<TextPreview>,
 }
 
+/// Une image embarquée, prête pour le rendu.
+#[derive(Debug, Clone)]
+pub struct InlineImage {
+    pub part: usize,
+    pub cid: String,
+    /// Une image matricielle, vérifiée sur ses premiers octets — et pas décodée.
+    pub bytes: PartBytes,
+}
+
 /// La réponse à une demande.
 #[derive(Debug)]
 pub struct Fetched {
     pub id: i64,
-    pub part: usize,
+    /// Le rang demandé ; `None` pour les images embarquées.
+    pub part: Option<usize>,
     pub outcome: Outcome,
 }
 
@@ -117,6 +150,12 @@ pub struct Fetched {
 pub enum Outcome {
     Read(Box<Piece>),
     Saved(Saved),
+    /// Les images embarquées, dans l'ordre demandé.
+    Inline {
+        images: Vec<InlineImage>,
+        /// Combien manquent : absentes, trop lourdes, ou pas des images.
+        missing: usize,
+    },
     Failed {
         reason: Reason,
         /// Vrai si c'est l'enregistrement qui a échoué, faux si c'est l'aperçu.
@@ -154,23 +193,24 @@ pub enum Origin {
 type Failure = (Reason, String);
 
 impl Origin {
-    fn fetch(&self, id: i64, part: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, Failure> {
+    /// Une pièce d'au plus `limit` octets.
+    fn fetch(
+        &self,
+        id: i64,
+        part: usize,
+        limit: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, Failure> {
         match self {
-            Self::Embedded(api) => {
-                use maild::api::jsonrpc::PartError;
-                api.read_part(id, part).map_err(|source| {
-                    let reason = match source {
-                        PartError::Missing => Reason::Missing,
-                        PartError::TooLarge => Reason::TooLarge,
-                        PartError::Store => Reason::Refused,
-                    };
-                    (reason, source.to_string())
-                })
-            }
+            Self::Embedded(api) => api.read_part(id, part).map_err(refused),
             Self::Remote { host, token } => {
-                use mailapi::client::{Client, Error, Patience};
+                use mailapi::client::{Client, Error, Limits};
+                let limits = Limits {
+                    bytes: limit as u64,
+                    ..Limits::default()
+                };
                 Client::connect(host, token)
-                    .and_then(|client| client.download(id, part, Patience::default(), cancelled))
+                    .and_then(|client| client.download(id, part, limits, cancelled))
                     .map_err(|source| {
                         let reason = match source {
                             Error::Cancelled => Reason::Cancelled,
@@ -188,6 +228,77 @@ impl Origin {
             }
         }
     }
+
+    /// Plusieurs pièces d'un message, sous [`MAX_INLINE_BYTES`] en tout. Dans l'ordre demandé.
+    ///
+    /// Une pièce qui manque n'empêche pas les autres. L'échec n'est rendu que s'il vaut pour
+    /// toutes : message absent, démon trop ancien ou injoignable, renoncement.
+    fn fetch_all(
+        &self,
+        id: i64,
+        parts: &[usize],
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Option<Vec<u8>>>, Failure> {
+        if let Self::Embedded(api) = self {
+            return api.read_parts(id, parts, MAX_INLINE_BYTES).map_err(refused);
+        }
+        let next = AtomicUsize::new(0);
+        let left = Mutex::new(MAX_INLINE_BYTES);
+        let found = Mutex::new(vec![None; parts.len()]);
+        let fatal = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..INLINE_LANES.min(parts.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        if at >= parts.len() || locked(&fatal).is_some() {
+                            return;
+                        }
+                        let limit = *locked(&left);
+                        match self.fetch(id, parts[at], limit, cancelled) {
+                            Ok(bytes) => {
+                                let mut left = locked(&left);
+                                // Relu : d'autres ont pris leur part pendant le transfert.
+                                if let Some(rest) = left.checked_sub(bytes.len()) {
+                                    *left = rest;
+                                    drop(left);
+                                    locked(&found)[at] = Some(bytes);
+                                }
+                            }
+                            Err((Reason::Missing | Reason::TooLarge | Reason::Refused, _)) => {}
+                            Err(failure) => *locked(&fatal) = Some(failure),
+                        }
+                    }
+                });
+            }
+        });
+        let fatal = fatal.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+        match fatal {
+            // Une coupure en route garde ce qui est arrivé ; un renoncement ne garde rien.
+            Some((reason, _))
+                if reason == Reason::Unreachable && found.iter().any(Option::is_some) =>
+            {
+                Ok(found)
+            }
+            Some(failure) => Err(failure),
+            None => Ok(found),
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn refused(source: maild::api::jsonrpc::PartError) -> Failure {
+    use maild::api::jsonrpc::PartError;
+    let reason = match source {
+        PartError::Missing => Reason::Missing,
+        PartError::TooLarge => Reason::TooLarge,
+        PartError::Store => Reason::Refused,
+    };
+    (reason, source.to_string())
 }
 
 /// Une demande en file ou en cours.
@@ -216,7 +327,7 @@ struct Shared {
 
 impl Shared {
     fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        locked(&self.queue)
     }
 
     fn answer(&self, key: Key, outcome: Outcome) {
@@ -247,7 +358,9 @@ impl Shared {
             }
         };
         let fetch = |id, part| {
-            let bytes = self.origin.fetch(id, part, cancelled)?;
+            let bytes = self
+                .origin
+                .fetch(id, part, mailapi::MAX_ATTACHMENT as usize, cancelled)?;
             wanted(PartBytes(Arc::new(bytes)))
         };
         match order {
@@ -271,6 +384,28 @@ impl Shared {
                     None => fetch(*id, *part)?,
                 };
                 self.save(name.as_deref(), &bytes)
+            }
+            Order::Inline { id, wanted } => {
+                let kept = &wanted[..wanted.len().min(MAX_INLINE)];
+                let parts: Vec<usize> = kept.iter().map(|it| it.part).collect();
+                let found = self.origin.fetch_all(*id, &parts, cancelled)?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(given_up());
+                }
+                let images: Vec<InlineImage> = kept
+                    .iter()
+                    .zip(found)
+                    .filter_map(|(it, bytes)| {
+                        let bytes = bytes.filter(|bytes| pieces::is_image(bytes))?;
+                        Some(InlineImage {
+                            part: it.part,
+                            cid: it.cid.clone(),
+                            bytes: PartBytes(Arc::new(bytes)),
+                        })
+                    })
+                    .collect();
+                let missing = wanted.len() - images.len();
+                Ok(Outcome::Inline { images, missing })
             }
         }
     }
@@ -404,11 +539,12 @@ impl Fetcher {
         }
     }
 
-    /// Renonce à une pièce, aperçu et enregistrement compris. Chaque demande arrêtée répond
+    /// Renonce à une pièce, aperçu et enregistrement compris — ou, avec `None`, à tout ce qu'un
+    /// message montrait, ses enregistrements exceptés. Chaque demande arrêtée répond
     /// [`Reason::Cancelled`].
-    pub fn cancel(&self, id: i64, part: usize) {
+    pub fn cancel(&self, id: i64, part: Option<usize>) {
         let mut queue = self.0.queue();
-        let ours = |it: &Ticket| it.order.key().target() == (id, part);
+        let ours = |it: &Ticket| it.order.key().stops_with(id, part);
         for ticket in queue.running.iter().filter(|it| ours(it)) {
             ticket.cancelled.store(true, Ordering::Relaxed);
         }

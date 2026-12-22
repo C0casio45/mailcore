@@ -805,6 +805,36 @@ impl Api {
     ///
     /// [`PartError`].
     pub fn read_part(&self, message: i64, part: usize) -> Result<Vec<u8>, PartError> {
+        let raw = self.read_raw(message)?;
+        let (_, bytes) = mailcore::attachment_bytes(&raw, part).ok_or(PartError::Missing)?;
+        if bytes.len() as u64 > mailapi::MAX_ATTACHMENT {
+            return Err(PartError::TooLarge);
+        }
+        // Ni le nom ni le type : le premier est choisi par l'expéditeur.
+        tracing::info!(message, part, size = bytes.len(), "pièce jointe lue");
+        Ok(bytes)
+    }
+
+    /// Plusieurs pièces d'un même message, en une seule lecture : ses images embarquées.
+    ///
+    /// `None` à la place d'une pièce absente, ou qui ferait dépasser `budget` octets au total.
+    /// **Bloquante**, comme [`Api::read_part`], et réservée comme elle à la coquille embarquée.
+    ///
+    /// # Errors
+    ///
+    /// [`PartError`], si c'est le message lui-même qui ne se lit pas.
+    pub fn read_parts(
+        &self,
+        message: i64,
+        parts: &[usize],
+        budget: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, PartError> {
+        let raw = self.read_raw(message)?;
+        Ok(mailcore::attachments_bytes(&raw, parts, budget))
+    }
+
+    /// Les octets d'un message, pour en sortir des pièces.
+    fn read_raw(&self, message: i64) -> Result<Vec<u8>, PartError> {
         let source = {
             let mailbox = self
                 .mailbox
@@ -830,13 +860,7 @@ impl Api {
         if raw.len() as u64 > MAX_PART_SOURCE {
             return Err(PartError::TooLarge);
         }
-        let (_, bytes) = mailcore::attachment_bytes(&raw, part).ok_or(PartError::Missing)?;
-        if bytes.len() as u64 > mailapi::MAX_ATTACHMENT {
-            return Err(PartError::TooLarge);
-        }
-        // Ni le nom ni le type : le premier est choisi par l'expéditeur.
-        tracing::info!(message, part, size = bytes.len(), "pièce jointe lue");
-        Ok(bytes)
+        Ok(raw)
     }
 
     /// Range les octets qu'un client distant dépose, au fil de leur arrivée.

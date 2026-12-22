@@ -183,6 +183,7 @@ fn unblocking_restores_the_images_and_nothing_else() {
         &trapped_message(&host),
         Policy {
             allow_remote_images: true,
+            ..Policy::default()
         },
     );
 
