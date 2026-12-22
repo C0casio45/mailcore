@@ -215,8 +215,12 @@ pub(crate) fn read_rendered(
 }
 
 /// Vrai pour une cible que l'interface peut proposer d'ouvrir.
+///
+/// En ASCII seulement : une adresse normalisée l'est toujours, et le reste — caractères de sens,
+/// lettres d'un autre alphabet — ferait lire un autre hôte que celui qui s'ouvre.
 pub(crate) fn acceptable_url(url: &str) -> bool {
     url.len() <= URL_CAP
+        && url.is_ascii()
         && ["http://", "https://", "mailto:"]
             .iter()
             .any(|scheme| url.starts_with(scheme))
@@ -369,6 +373,8 @@ mod tests {
             link("javascript:alert(1)", 0, 0, 1, 1),
             link("file:///C:/x", 0, 0, 1, 1),
             link("https://x.invalid/\nHost: y", 0, 0, 1, 1),
+            link("https://x.invalid/\u{202e}dilavni.y", 0, 0, 1, 1),
+            link("https://b\u{430}nque.invalid/", 0, 0, 1, 1),
             link(&format!("https://{}", "a".repeat(URL_CAP)), 0, 0, 1, 1),
             link("https://x.invalid/", 5, 0, 6, 1),
             link("https://x.invalid/", u32::MAX, 0, 2, 1),
