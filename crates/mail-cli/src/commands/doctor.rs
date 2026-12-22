@@ -55,6 +55,22 @@ pub fn run(store_root: Option<&Utf8PathBuf>, purge_orphans: bool) -> Result<()> 
         ));
     }
 
+    //    Et la même perte pour ce qui n'est pas encore parti, sans réimport possible.
+    let lost = store
+        .missing_outgoing_blobs()
+        .context("contenus manquants des envois et des brouillons")?;
+    for owner in &lost {
+        findings.push(match owner {
+            mailcore::store::read::BlobOwner::Outgoing(id) => {
+                format!("envoi #{} : le corps du message est absent du store", id.0)
+            }
+            mailcore::store::read::BlobOwner::Draft(id) => format!(
+                "brouillon #{} : une pièce jointe est absente du store — à joindre de nouveau",
+                id.0
+            ),
+        });
+    }
+
     // 3. Le symétrique du précédent : un blob que plus aucun message ne désigne. Un lot de
     //    moisson coupé entre l'écriture des blobs et celle des lignes en laisse un, et rien ne
     //    peut l'empêcher — un `ROLLBACK` n'efface pas un fichier.
@@ -65,25 +81,36 @@ pub fn run(store_root: Option<&Utf8PathBuf>, purge_orphans: bool) -> Result<()> 
     let orphans = store.orphan_blobs().context("blobs non référencés")?;
     if orphans > 0 && !purge_orphans {
         findings.push(format!(
-            "{orphans} blobs que plus aucun message ne désigne — de la place, pas du courrier \
-             perdu. `--purge-orphans` les supprime, **quand rien n'écrit**"
+            "{orphans} blobs que plus rien ne désigne — de la place, pas du courrier perdu. \
+             `--purge-orphans` les supprime, une fois l'application et le démon fermés"
+        ));
+    }
+    let abandoned = store
+        .stale_temporaries()
+        .context("temporaires abandonnés")?;
+    if !abandoned.is_empty() && !purge_orphans {
+        findings.push(format!(
+            "{} temporaires laissés par un processus interrompu, {} — `--purge-orphans` les \
+             supprime aussi",
+            abandoned.len(),
+            human::bytes(abandoned.iter().map(|it| it.1).sum())
         ));
     }
     if purge_orphans {
         // **Le drapeau est explicite exprès.** Un import ou une moisson écrit ses blobs avant
-        // les lignes qui les désignent, donc un blob fraîchement écrit ressemble à un orphelin.
-        // Purger pendant un import supprimerait du courrier en cours d'arrivée, et c'est pour
-        // ça que ce n'est ni automatique ni le défaut du diagnostic.
+        // les lignes qui les désignent, donc un blob fraîchement écrit ressemble à un orphelin :
+        // la purge refuse un store ouvert ailleurs (`Error::StoreInUse`).
         let report = store.purge_orphan_blobs().context("purge des orphelins")?;
         println!();
         println!(
-            "Purge              {} blobs supprimés, {} rendus",
+            "Purge              {} blobs et {} temporaires supprimés, {} rendus",
             report.removed,
+            report.temporaries,
             human::bytes(report.freed)
         );
         if report.failed > 0 {
             findings.push(format!(
-                "{} blobs orphelins n'ont pas pu être supprimés — voir le journal",
+                "{} fichiers à purger n'ont pas pu être supprimés — voir le journal",
                 report.failed
             ));
         }
