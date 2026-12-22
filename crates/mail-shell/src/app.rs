@@ -31,7 +31,21 @@ use mailhtml::blocks::{Block, Kind, Source, Style};
 use crate::theme::{self, ROW_HEIGHT};
 use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
+use dates::{full_date, list_date, long_date};
 use mailapi::human;
+use rows::{RowAction, row_widget};
+
+/// Les dates écrites à l'écran et dans les citations.
+#[path = "dates.rs"]
+mod dates;
+
+/// Une ligne de la liste.
+#[path = "rows.rs"]
+mod rows;
+
+/// La colonne de gauche.
+#[path = "column.rs"]
+mod column;
 
 /// Le mode capture, enfant de ce module pour lire l'état de la coquille sans l'exposer.
 #[path = "capture.rs"]
@@ -178,79 +192,6 @@ const SHORTCUTS: [(&str, &str); 15] = [
     ("Échap", "Revenir en arrière"),
     ("Ctrl+Entrée", "Envoyer"),
 ];
-
-/// Ce qu'une ligne de la colonne de gauche a reçu.
-struct SideDone {
-    open: bool,
-    fold: bool,
-}
-
-/// Une ligne de la colonne de gauche : toute sa largeur se clique, sa flèche la déplie.
-fn side_line(ui: &mut egui::Ui, line: &crate::side::Line, here: Option<i64>) -> SideDone {
-    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &line.label));
-    #[allow(clippy::cast_precision_loss)]
-    let left = rect.left() + 4.0 + line.depth as f32 * 12.0;
-    let arrow = egui::Rect::from_min_size(
-        egui::pos2(left, rect.top()),
-        egui::vec2(SIDE_ARROW, ROW_HEIGHT),
-    );
-    let fold = line.open.map(|open| {
-        let arrow = ui
-            .interact(arrow, response.id.with("plier"), egui::Sense::click())
-            .on_hover_text(if open { "Replier" } else { "Déplier" });
-        let label = if open { "Replier" } else { "Déplier" };
-        arrow.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-        (arrow, open)
-    });
-    // Un compte déplié montre sa boîte de réception dessous : c'est elle qui est choisie.
-    let selected =
-        here.is_some() && line.folder == here && !(line.account && line.open == Some(true));
-    let hovered = ui.rect_contains_pointer(rect);
-    if selected || hovered {
-        let fill = if selected {
-            ui.visuals().selection.bg_fill
-        } else {
-            ui.visuals().widgets.hovered.weak_bg_fill
-        };
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    }
-    if let Some((arrow, open)) = &fold {
-        let small = egui::Rect::from_center_size(arrow.rect.center(), egui::Vec2::splat(10.0));
-        let icon = arrow.clone().with_new_rect(small);
-        let openness = if *open { 1.0 } else { 0.0 };
-        egui::collapsing_header::paint_default_icon(ui, openness, &icon);
-    }
-    let mut right = rect.right() - 6.0;
-    // Déplié, le compte laisse sa boîte de réception porter le nombre.
-    if line.unread > 0 && !(line.account && line.open == Some(true)) {
-        let count = egui::RichText::new(line.unread.to_string())
-            .strong()
-            .color(theme::accent(ui.ctx()));
-        right = cell_from_right(ui, rect, right, count, None);
-    }
-    let text = egui::RichText::new(&line.label);
-    let text = if line.unread > 0 || line.account {
-        text.strong()
-    } else {
-        text
-    };
-    let start = left + SIDE_ARROW + 2.0;
-    cell(ui, rect, start, (right - start).max(0.0), text);
-    let folded = fold.is_some_and(|(arrow, _)| arrow.clicked());
-    // Un compte sans boîte de réception n'a rien à ouvrir : son nom le déplie.
-    let nothing = line.folder.is_none();
-    let clicked = response.clicked() && !folded;
-    SideDone {
-        open: clicked && !nothing,
-        fold: folded || (clicked && nothing),
-    }
-}
-
-/// La place de la flèche.
-const SIDE_ARROW: f32 = 14.0;
 
 /// Ce que la colonne centrale montre.
 ///
@@ -4120,151 +4061,6 @@ impl Shell {
         }
     }
 
-    /// Le panneau des dossiers, groupés par compte.
-    ///
-    /// 96 dossiers sur 11 comptes, et `INBOX` existe dans presque chacun : une liste plate de
-    /// chemins complets donne des entrées indiscernables. Le compte en intitulé, le dernier
-    /// segment indenté selon la profondeur.
-    fn folders_pane(&mut self, ui: &mut egui::Ui) {
-        fill_panel(ui);
-        let mut to_open = None;
-        let mut to_show = None;
-        let mut to_fold = None;
-        let in_messages = self.view == View::Messages;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.folders.is_empty() {
-                    ui.add_space(6.0);
-                    ui.weak(format!(
-                        "Aucun dossier. {}",
-                        self.where_to_set("Ajouter un compte…")
-                    ));
-                }
-                let here = self
-                    .current
-                    .filter(|_| in_messages && self.results.is_none());
-                if let Some(home) = &self.home {
-                    let line = crate::side::Line {
-                        key: String::new(),
-                        label: home.path.clone(),
-                        folder: Some(HOME),
-                        unread: home.unread,
-                        total: home.total,
-                        depth: 0,
-                        open: None,
-                        account: false,
-                    };
-                    if side_line(ui, &line, here).open {
-                        to_open = Some(HOME);
-                    }
-                    ui.add_space(8.0);
-                }
-                for line in &self.side {
-                    let done = side_line(ui, line, here);
-                    if done.open {
-                        to_open = line.folder;
-                    }
-                    if done.fold {
-                        to_fold = Some(line.key.clone());
-                    }
-                }
-
-                // **Ce qui n'est pas encore parti**, et seulement quand il y en a : le reste se
-                // consulte par le menu. Une ligne vide en permanence est une ligne à lire.
-                let waiting = self
-                    .outbox
-                    .iter()
-                    .filter(|it| {
-                        it.state == "queued"
-                            || it.state == "sending"
-                            || it.state == "failed"
-                            || it.in_flight
-                    })
-                    .count();
-                let doubtful = self.outbox.iter().filter(|it| it.doubtful).count();
-                let running = self
-                    .jobs
-                    .iter()
-                    .filter(|job| job.state == "running")
-                    .count();
-                let entries = [
-                    (
-                        View::Outbox,
-                        "File d'envoi",
-                        // Le doute passe devant le compte en attente : c'est le seul état qui
-                        // demande une décision, et il ne doit pas se noyer dans un nombre.
-                        match (waiting, doubtful) {
-                            (_, 1..) => Some((format!("⚠ {doubtful}"), theme::warn(ui.ctx()))),
-                            (0, 0) => None,
-                            (n, 0) => Some((n.to_string(), ui.visuals().weak_text_color())),
-                        },
-                    ),
-                    (
-                        View::Drafts,
-                        "Brouillons en cours",
-                        (!self.drafts.is_empty()).then(|| {
-                            (
-                                self.drafts.len().to_string(),
-                                ui.visuals().weak_text_color(),
-                            )
-                        }),
-                    ),
-                    (
-                        View::Activity,
-                        "Activité",
-                        if running > 0 {
-                            Some((
-                                format!("{running} en cours"),
-                                ui.visuals().weak_text_color(),
-                            ))
-                        } else if self.catching_up() {
-                            // Pas une tâche — rien à annuler —, mais du travail de fond qu'on
-                            // doit pouvoir voir sans chercher : la vue dit lequel.
-                            Some((
-                                self.background_label().to_owned(),
-                                ui.visuals().weak_text_color(),
-                            ))
-                        } else {
-                            None
-                        },
-                    ),
-                ];
-                let entries = entries
-                    .into_iter()
-                    .filter(|(view, _, badge)| self.view == *view || badge.is_some());
-                for (index, (view, name, badge)) in entries.enumerate() {
-                    if index == 0 {
-                        ui.add_space(8.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.set_height(ROW_HEIGHT);
-                        if ui.selectable_label(self.view == view, name).clicked() {
-                            to_show = Some(view);
-                        }
-                        if let Some((text, color)) = badge {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.colored_label(color, egui::RichText::new(text).strong());
-                                },
-                            );
-                        }
-                    });
-                }
-            });
-        if let Some(key) = to_fold {
-            self.folds.toggle(&key);
-            self.side = crate::side::lines(&self.folders, &self.folds);
-        }
-        if let Some(id) = to_open {
-            self.open_folder(id);
-        }
-        if let Some(view) = to_show {
-            self.show_view(view);
-        }
-    }
-
     /// La liste, virtualisée par le toolkit.
     fn list_pane(&mut self, ui: &mut egui::Ui) {
         let total = self.total();
@@ -5375,232 +5171,6 @@ fn percentile(series: &[f64], fraction: f64) -> f64 {
     sorted[rank]
 }
 
-/// Une ligne de liste. Rend vrai si elle vient d'être activée.
-///
-/// ## Des colonnes posées à la main, et le fond peint après
-///
-/// La version précédente était une rangée de widgets : la date en `selectable_label`, le reste en
-/// étiquettes. Deux défauts en sortaient. **Seule la date se surlignait** quand la ligne était
-/// choisie — un rectangle d'accent de quarante points au bout d'une ligne de huit cents. Et le
-/// sujet, coupé à la largeur disponible, prenait toute la place : les marques de droite étaient
-/// dessinées au-delà, par-dessus rien.
-///
-/// Les colonnes sont maintenant des rectangles calculés, de droite à gauche pour les marques et
-/// de gauche à droite pour le reste, et le sujet prend **ce qui reste entre les deux**. Le fond
-/// est réservé d'abord et peint ensuite (`Shape::Noop` puis `set`), parce qu'il dépend du survol,
-/// qui ne se sait qu'une fois la ligne enregistrée — et qu'il doit être dessiné sous le texte.
-///
-/// ## La ligne entière est cliquable
-///
-/// Signalé le 2026-09-08 à la première utilisation réelle : seule la date recevait les clics.
-/// `interact` sur le rectangle entier, **après** les cellules, le met au-dessus d'elles ; les
-/// étiquettes ne sont pas sélectionnables et ne prennent pas le clic.
-///
-/// ## Un geste au survol, et un seul
-///
-/// Quand la ligne est survolée, un bouton apparaît à droite : marquer lu ou non lu, sans ouvrir.
-/// Seulement des gestes qui ne touchent que le drapeau `\Seen` — rien d'autre ne s'écrit côté
-/// serveur. Et seulement quand la liste est un dossier (`can_mark`) : un résultat de recherche
-/// n'a pas de dossier, et deviner lequel serait choisir à la place de l'utilisateur, la règle
-/// de `open_message`.
-///
-/// Le bouton est enregistré **après** la ligne, donc au-dessus d'elle pour les clics ; sa place
-/// est réservée **avant** les cellules, pour que le sujet ne passe pas dessous. Le survol se lit
-/// sur le rectangle et pas sur la réponse de la ligne : quand le pointeur est sur le bouton, la
-/// ligne n'est plus « survolée » au sens d'egui, et le bouton disparaîtrait sous la souris.
-fn row_widget(
-    ui: &mut egui::Ui,
-    row: &dto::Row,
-    selected: bool,
-    can_mark: bool,
-) -> Option<RowAction> {
-    let (id, rect) = ui.allocate_space(egui::vec2(ui.available_width(), ROW_HEIGHT));
-    if !ui.is_rect_visible(rect) {
-        return None;
-    }
-    let background = ui.painter().add(egui::Shape::Noop);
-    let hovered = ui.rect_contains_pointer(rect);
-    let strong = row.unread;
-    let styled = |text: String, weak: bool| {
-        let text = egui::RichText::new(text);
-        match (strong, weak) {
-            (true, _) => text.strong(),
-            (false, true) => text.weak(),
-            (false, false) => text,
-        }
-    };
-
-    // Les marques, de droite à gauche : elles décident de la place qui reste au sujet.
-    let mut right = rect.right() - ROW_PAD;
-    let action = (can_mark && hovered).then(|| {
-        let action = egui::Rect::from_min_max(
-            egui::pos2(right - ROW_ACTION, rect.top() + 3.0),
-            egui::pos2(right, rect.bottom() - 3.0),
-        );
-        right = action.left() - MARK_GAP;
-        action
-    });
-    // La date au bout, là où on la cherche. Le geste du survol prend sa place.
-    if action.is_none() {
-        let date = styled(list_date(row.date), !selected);
-        right = cell_from_right(ui, rect, right, date, None).min(rect.right() - DATE_COLUMN);
-    }
-    if row.flagged {
-        right = cell_from_right(ui, rect, right, egui::RichText::new("★"), None);
-    }
-    if row.has_attachments {
-        right = cell_from_right(ui, rect, right, egui::RichText::new("📎"), None);
-    }
-    // Un résultat que les mots n'ont pas trouvé se signale : sans la marque, il ressemble à une
-    // erreur du moteur — « pourquoi celui-là ? ».
-    if row.found_by == Some(dto::FoundBy::Meaning) {
-        right = cell_from_right(
-            ui,
-            rect,
-            right,
-            {
-                let mark = egui::RichText::new("≈ sens").small();
-                if selected { mark } else { mark.weak() }
-            },
-            Some("Trouvé par le sens, pas par les mots cherchés."),
-        );
-    }
-
-    let mut left = rect.left() + ROW_PAD;
-    // Le point du non-lu : le gras seul se lit mal sur une liste dense, et c'est ce que le thème
-    // promettait à l'accent depuis la phase 1.
-    if row.unread {
-        let center = egui::pos2(left + UNREAD_DOT / 2.0, rect.center().y);
-        ui.painter()
-            .circle_filled(center, 3.0, theme::accent(ui.ctx()));
-    }
-    left += UNREAD_DOT + COLUMN_GAP;
-    let who = row
-        .from_name
-        .as_deref()
-        .filter(|it| !it.trim().is_empty())
-        .unwrap_or(&row.from);
-    let sender = sender_column(rect.width());
-    left = cell(ui, rect, left, sender, styled(who.to_owned(), false));
-    cell(
-        ui,
-        rect,
-        left,
-        (right - COLUMN_GAP - left).max(0.0),
-        styled(row.subject.clone(), false),
-    );
-
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let fill = if selected {
-        Some(ui.visuals().selection.bg_fill)
-    } else if hovered {
-        Some(ui.visuals().widgets.hovered.weak_bg_fill)
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        ui.painter().set(
-            background,
-            egui::Shape::rect_filled(rect, egui::CornerRadius::ZERO, fill),
-        );
-    }
-    // Le fond de sélection se distingue peu du panneau : la barre d'accent le dit.
-    if selected {
-        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
-        ui.painter()
-            .rect_filled(bar, egui::CornerRadius::ZERO, theme::accent(ui.ctx()));
-    }
-    if let Some(action) = action
-        && read_toggle(ui, id.with("lu"), action, row.unread).clicked()
-    {
-        return Some(RowAction::ToggleRead);
-    }
-    response.clicked().then_some(RowAction::Open)
-}
-
-/// Ce qu'une ligne de liste demande quand on clique dessus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowAction {
-    /// La ligne : ouvrir le message.
-    Open,
-    /// Le bouton du survol : retourner le drapeau lu.
-    ToggleRead,
-}
-
-/// Le bouton lu / non lu d'une ligne survolée.
-///
-/// **Dessiné, pas écrit.** Il montre ce que la ligne deviendra : le point plein du non-lu pour
-/// une ligne lue, un cercle vide pour une ligne non lue. C'est le même point que la colonne de
-/// gauche, donc on comprend le geste sans lire l'infobulle. Un glyphe de police aurait dépendu
-/// de ce que la police embarquée contient.
-fn read_toggle(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, unread: bool) -> egui::Response {
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let visuals = ui.style().interact(&response);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::ZERO,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let accent = theme::accent(ui.ctx());
-    if unread {
-        ui.painter().circle_stroke(
-            rect.center(),
-            3.0,
-            egui::Stroke::new(1.0, visuals.fg_stroke.color),
-        );
-    } else {
-        ui.painter().circle_filled(rect.center(), 3.0, accent);
-    }
-    response.on_hover_text(if unread {
-        format!("Marquer lu — {}", UNREAD_KEY.symbol_or_name())
-    } else {
-        format!("Marquer non lu — {}", UNREAD_KEY.symbol_or_name())
-    })
-}
-
-/// Une cellule de ligne, posée à `left` sur `width` points, texte coupé à sa largeur. Rend
-/// l'abscisse de la cellule suivante.
-fn cell(ui: &mut egui::Ui, row: egui::Rect, left: f32, width: f32, text: egui::RichText) -> f32 {
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(left, row.top()),
-        egui::vec2(width.max(0.0), row.height()),
-    );
-    // Un enfant **qui n'avance pas le curseur** du parent : la ligne a déjà réservé sa place,
-    // et `put` ou `scope_builder` la réserveraient une seconde fois.
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.add(egui::Label::new(text).truncate().selectable(false));
-    left + width + COLUMN_GAP
-}
-
-/// Une marque posée contre `right`, à sa largeur naturelle. Rend le bord droit de la suivante.
-fn cell_from_right(
-    ui: &mut egui::Ui,
-    row: egui::Rect,
-    right: f32,
-    text: egui::RichText,
-    hover: Option<&str>,
-) -> f32 {
-    let rect = egui::Rect::from_min_max(
-        egui::pos2(row.left(), row.top()),
-        egui::pos2(right, row.bottom()),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    let response = child.add(egui::Label::new(text).selectable(false));
-    if let Some(hover) = hover {
-        response.on_hover_text(hover);
-    }
-    child.min_rect().left() - MARK_GAP
-}
-
 /// La ligne qui dit pourquoi la recherche par le sens n'a pas répondu, et comment l'obtenir.
 ///
 /// Rien quand elle a répondu : une ligne qui dirait « tout va bien » au-dessus de chaque recherche
@@ -6489,12 +6059,6 @@ fn fatal(ui: &mut egui::Ui, message: &str) {
     });
 }
 
-/// La colonne de l'expéditeur suit la largeur de la liste : fixe, elle ne laissait presque rien
-/// au sujet dans la fenêtre la plus étroite.
-fn sender_column(width: f32) -> f32 {
-    (width * SENDER_SHARE).clamp(SENDER_MIN, SENDER_MAX)
-}
-
 /// Coupe une chaîne à `max` caractères, sur une frontière de caractère.
 fn elide(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -6506,74 +6070,6 @@ fn elide(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Les jours de la semaine, abrégés, dimanche en tête — l'ordre de [`weekday`].
-const JOURS: [&str; 7] = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
-
-/// Les mois, abrégés pour l'en-tête d'un message.
-const MOIS_COURTS: [&str; 12] = [
-    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
-    "déc.",
-];
-
-/// Le jour de la semaine d'un nombre de jours depuis l'époque : 0 pour dimanche. Le
-/// 1er janvier 1970 était un jeudi.
-fn weekday(days: i64) -> usize {
-    usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)
-}
-
-/// La date d'une ligne de liste, en heure locale.
-fn list_date(unix: i64) -> String {
-    list_date_at(unix, crate::clock::now(), crate::clock::offset)
-}
-
-/// [`list_date`], avec l'instant présent et le fuseau donnés — pour les tests, qui ne peuvent
-/// dépendre ni de l'heure qu'il est ni du fuseau de la machine qui les lance.
-///
-/// Du plus proche au plus loin : l'heure pour aujourd'hui, « hier », le jour de la semaine pour
-/// les six jours d'avant, puis la date — sans l'année quand c'est celle en cours. Une liste se
-/// lit par proximité : « 09:42 » dit plus vite que « 09/10 » qu'un message vient d'arriver.
-fn list_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> String {
-    if unix <= 0 {
-        // 102 messages du corpus réel n'ont pas de date exploitable dans leur en-tête. Un
-        // tiret est plus honnête qu'une date inventée à partir de zéro.
-        return "—".to_owned();
-    }
-    let local = unix + offset(unix);
-    let here = now + offset(now);
-    let day = local.div_euclid(86_400);
-    let today = here.div_euclid(86_400);
-    let (year, month, date, hour, minute) = civil(local);
-    match today - day {
-        0 => format!("{hour:02}:{minute:02}"),
-        1 => "hier".to_owned(),
-        // Six jours et pas sept : « lun. » le lundi suivant désignerait deux jours à la fois.
-        2..=6 => JOURS[weekday(day)].to_owned(),
-        _ if year == civil(here).0 => format!("{date:02}/{month:02}"),
-        _ => format!("{date:02}/{month:02}/{:02}", year.rem_euclid(100)),
-    }
-}
-
-/// Une date complète pour l'en-tête d'un message, en heure locale : « mer. 8 oct. 2026, 09:42 ».
-fn long_date(unix: i64) -> String {
-    long_date_at(unix, crate::clock::offset(unix))
-}
-
-/// [`long_date`], avec le décalage donné.
-fn long_date_at(unix: i64, offset: i64) -> String {
-    if unix <= 0 {
-        return "date inconnue".to_owned();
-    }
-    let local = unix + offset;
-    let (year, month, day, hour, minute) = civil(local);
-    let mois = MOIS_COURTS
-        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
-        .copied()
-        .unwrap_or("");
-    format!(
-        "{} {day} {mois} {year}, {hour:02}:{minute:02}",
-        JOURS[weekday(local.div_euclid(86_400))]
-    )
-}
 /// L'expéditeur d'un message, tel qu'une ligne d'attribution le nomme.
 ///
 /// Le nom **et** l'adresse quand les deux existent : le nom seul ne dit pas qui c'était
@@ -6646,69 +6142,6 @@ fn quote_body(body: &str) -> String {
         cut -= 1;
     }
     format!("{}\n[…] (citation tronquée)", &body[..cut])
-}
-
-/// Une date lisible pour une ligne d'attribution : « 10 septembre 2026 à 14:05 ».
-///
-/// En français et écrite à la main, comme le reste des dates de la coquille : aucune
-/// dépendance de calendrier, et [`civil`] fait déjà le calcul grégorien.
-fn full_date(unix: i64) -> String {
-    full_date_at(unix, crate::clock::offset(unix))
-}
-
-/// [`full_date`], avec le décalage donné. **En heure locale** : la ligne d'attribution part
-/// chez le destinataire, et « à 12:00 » pour un message reçu à 14:00 heure de Paris l'aurait
-/// trompé autant que l'utilisateur.
-fn full_date_at(unix: i64, offset: i64) -> String {
-    const MOIS: [&str; 12] = [
-        "janvier",
-        "février",
-        "mars",
-        "avril",
-        "mai",
-        "juin",
-        "juillet",
-        "août",
-        "septembre",
-        "octobre",
-        "novembre",
-        "décembre",
-    ];
-    if unix <= 0 {
-        // 102 messages du corpus n'ont pas de date exploitable. Un tiret est plus honnête
-        // qu'une date inventée à partir de zéro.
-        return "—".to_owned();
-    }
-    let (year, month, day, hour, minute) = civil(unix + offset);
-    let mois = MOIS
-        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
-        .copied()
-        .unwrap_or("");
-    format!("{day} {mois} {year} à {hour:02}:{minute:02}")
-}
-
-/// Convertit des secondes Unix en date civile, **sans fuseau** : l'appelant ajoute le décalage
-/// local avant — voir [`crate::clock`].
-///
-/// Algorithme de Howard Hinnant, `days_from_civil` inversé. Le calcul reste écrit ici plutôt que
-/// demandé à `jiff` : il est vérifié sur des instants connus, et le fuseau était la seule chose
-/// qu'on ne pouvait pas faire à la main.
-fn civil(unix: i64) -> (i64, u32, u32, u32, u32) {
-    let days = unix.div_euclid(86_400);
-    let seconds = unix.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    let year = if month <= 2 { year + 1 } else { year };
-    let hour = u32::try_from(seconds / 3600).unwrap_or(0);
-    let minute = u32::try_from((seconds % 3600) / 60).unwrap_or(0);
-    (year, month, day, hour, minute)
 }
 
 #[cfg(test)]
@@ -7442,7 +6875,7 @@ mod tests {
         for unread in [true, false] {
             egui::__run_test_ui(|ui| {
                 let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(26.0, 20.0));
-                assert!(!read_toggle(ui, egui::Id::new("lu"), rect, unread).clicked());
+                assert!(!rows::read_toggle(ui, egui::Id::new("lu"), rect, unread).clicked());
             });
         }
     }
@@ -7460,80 +6893,6 @@ mod tests {
             );
             assert!(name.chars().all(|it| it.is_ascii_uppercase()));
         }
-    }
-
-    #[test]
-    fn a_date_without_a_value_is_a_dash_and_not_the_epoch() {
-        // 102 messages du corpus n'ont pas de date exploitable. « 1 janvier 1970 » serait une
-        // date inventée.
-        assert_eq!(full_date_at(0, 0), "—");
-        assert_eq!(full_date_at(-1, 0), "—");
-        // 2026-09-10T12:00:00Z, soit 20 706 jours depuis l'époque plus douze heures.
-        assert_eq!(full_date_at(1_789_041_600, 0), "10 septembre 2026 à 12:00");
-        // Le décalage d'été de Paris : la même date, deux heures plus tard.
-        assert_eq!(
-            full_date_at(1_789_041_600, 7_200),
-            "10 septembre 2026 à 14:00"
-        );
-    }
-
-    #[test]
-    fn civil_dates_match_known_instants() {
-        // Époque Unix.
-        assert_eq!(civil(0), (1970, 1, 1, 0, 0));
-        // 2026-09-02T10:38:39Z, l'instant d'un relevé de `docs/PHASE-1.md`. Valeur vérifiée
-        // avec `date -u -d @…` plutôt que calculée de tête : la première écrite ici était
-        // fausse d'un jour, et c'est le test qui l'a dit.
-        assert_eq!(civil(1_788_345_519), (2026, 9, 2, 10, 38));
-        // Le lendemain, pour verrouiller le passage de jour.
-        assert_eq!(civil(1_788_431_919), (2026, 9, 3, 10, 38));
-        // Une date avant l'époque : le corpus en contient, mal formées.
-        assert_eq!(civil(-86_400), (1969, 12, 31, 0, 0));
-    }
-
-    #[test]
-    fn a_missing_date_is_a_dash() {
-        assert_eq!(list_date_at(0, 1_789_041_600, |_| 0), "—");
-        assert_eq!(long_date_at(0, 0), "date inconnue");
-    }
-
-    /// Jeudi 10 septembre 2026, 12:00 UTC : l'instant « présent » des tests de date.
-    const NOW: i64 = 1_789_041_600;
-
-    #[test]
-    fn a_list_date_reads_by_proximity() {
-        let utc = |_: i64| 0;
-        // Le jour même : l'heure.
-        assert_eq!(list_date_at(NOW - 8_280, NOW, utc), "09:42");
-        assert_eq!(list_date_at(NOW - 86_400, NOW, utc), "hier");
-        // Trois jours avant un jeudi : lundi.
-        assert_eq!(list_date_at(NOW - 3 * 86_400, NOW, utc), "lun.");
-        // Sept jours : plus le jour de la semaine, qui désignerait aussi aujourd'hui.
-        assert_eq!(list_date_at(NOW - 7 * 86_400, NOW, utc), "03/09");
-        // Une autre année porte la sienne.
-        assert_eq!(list_date_at(NOW - 400 * 86_400, NOW, utc), "06/08/25");
-    }
-
-    #[test]
-    fn the_local_offset_moves_a_message_across_midnight() {
-        // 23:30 UTC la veille. Sans décalage, c'est hier ; à Paris en été, c'est 01:30 le jour
-        // même — le cas exact que l'affichage en UTC faisait mentir.
-        let late = NOW - 45_000;
-        assert_eq!(list_date_at(late, NOW, |_| 0), "hier");
-        assert_eq!(list_date_at(late, NOW, |_| 7_200), "01:30");
-        assert_eq!(long_date_at(NOW, 7_200), "jeu. 10 sept. 2026, 14:00");
-        assert_eq!(long_date_at(NOW, 0), "jeu. 10 sept. 2026, 12:00");
-    }
-
-    #[test]
-    fn the_system_zone_gives_a_plausible_offset() {
-        // Pas de valeur attendue — elle dépend de la machine —, mais une borne : aucun fuseau
-        // terrestre ne s'écarte de plus de quatorze heures, et un décalage aberrant viendrait
-        // d'une confusion d'unités.
-        let offset = crate::clock::offset(NOW);
-        assert!(offset.abs() <= 14 * 3_600, "{offset}");
-        // Et un instant hors de ce que la base représente ne panique pas.
-        assert_eq!(crate::clock::offset(i64::MAX), 0);
     }
 
     #[test]
