@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod child;
+mod drawing;
 #[doc(hidden)]
 pub mod engine;
 mod parent;
@@ -183,6 +184,8 @@ pub enum ImageFormat {
     WebP,
     /// BMP.
     Bmp,
+    /// SVG, dessiné. **Une pièce jointe seulement** : une image embarquée n'en est jamais un.
+    Svg,
 }
 
 /// Pourquoi il n'y a pas d'image. Chaque phrase se montre telle quelle.

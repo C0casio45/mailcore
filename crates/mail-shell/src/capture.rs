@@ -283,7 +283,6 @@ impl Shell {
                 ctx.set_embed_viewports(true);
                 ctx.set_theme(capture.plan.theme);
                 ctx.set_pixels_per_point(capture.plan.scale);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Step::Prepare(1)
             }
             // La taille se donne en points : l'échelle doit déjà être la bonne.

@@ -66,6 +66,7 @@ mod parts;
 mod pieces;
 mod settings;
 mod settle;
+mod side;
 mod signature;
 mod studio;
 mod theme;
@@ -370,6 +371,8 @@ fn main() -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([720.0, 420.0])
+        // Une capture ne prend jamais la main : quelqu'un travaille peut-être sur cette machine.
+        .with_active(!capturing)
         .with_title("mailcore");
 
     // **Où poser la fenêtre, quand on la pose pour mesurer.**

@@ -139,6 +139,8 @@ pub struct Piece {
     pub class: Class,
     /// Posé quand [`Class::kind`] est du texte.
     pub text: Option<TextPreview>,
+    /// Un dessin SVG : il se montre comme une image.
+    pub drawing: bool,
     /// Posé quand la pièce est une page web qui se met en page.
     pub page: Option<Box<pieces::WebPage>>,
 }
@@ -420,10 +422,12 @@ impl Shared {
                     .then(|| pieces::text_preview(name, &bytes.0))
                     .flatten();
                 let page = pieces::web_page(name, &bytes.0).map(Box::new);
+                let drawing = pieces::is_drawing(name, &bytes.0);
                 Ok(Outcome::Read(Box::new(Piece {
                     bytes,
                     class,
                     text,
+                    drawing,
                     page,
                 })))
             }

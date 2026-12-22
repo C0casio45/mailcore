@@ -684,6 +684,76 @@ pub(crate) fn write_inbox(profile: &Utf8Path, mbox: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Un message des comptes en plus : expéditeur, objet, non lu, heures après le plus récent.
+type Line = (&'static str, &'static str, bool, i64);
+
+const ACCOUNTS: [(&str, &[Line]); 9] = [
+    (
+        "imap.atelier.invalid/INBOX",
+        &[
+            ("Claire Fontaine", "Devis pour les étagères", true, 2),
+            ("Atelier Vert", "Livraison mardi matin", false, -7),
+            ("Marc Olivier", "Re: Choix du bois", true, -31),
+        ],
+    ),
+    (
+        "imap.atelier.invalid/Sent",
+        &[("Dominique", "Choix du bois", false, -40)],
+    ),
+    (
+        "imap.atelier.invalid/Clients",
+        &[("Claire Fontaine", "Plan du salon", false, -300)],
+    ),
+    (
+        "imap.atelier.invalid/Clients.sbd/Fontaine",
+        &[("Claire Fontaine", "Mesures du mur", true, -400)],
+    ),
+    (
+        "imap.atelier.invalid/Clients.sbd/Olivier",
+        &[("Marc Olivier", "Premier contact", false, -500)],
+    ),
+    ("imap.atelier.invalid/Trash", &[]),
+    (
+        "imap.asso.invalid/INBOX",
+        &[
+            (
+                "Bureau de l'association",
+                "Ordre du jour de janvier",
+                true,
+                1,
+            ),
+            ("Trésorerie", "Cotisations reçues", false, -12),
+        ],
+    ),
+    ("imap.asso.invalid/Sent", &[]),
+    ("imap.asso.invalid/Trash", &[]),
+];
+
+/// Ajoute au profil factice deux comptes, avec des dossiers et des sous-dossiers.
+pub(crate) fn write_accounts(profile: &Utf8Path) -> Result<()> {
+    let mut rank = 0;
+    for (folder, lines) in ACCOUNTS {
+        let file = profile.join("ImapMail").join(folder);
+        std::fs::create_dir_all(file.parent().context("dossier")?)?;
+        let mut mbox = Vec::new();
+        for (from, subject, unread, hours) in lines {
+            rank += 1;
+            let date = jiff::Timestamp::from_second(NEWEST + hours * 3600)?
+                .strftime("%a, %d %b %Y %H:%M:%S +0000");
+            let raw = format!(
+                "From: {from} <contact{rank}@exemple.invalid>\r\n\
+                 To: Dominique <dominique@exemple.invalid>\r\nSubject: {subject}\r\n\
+                 Message-ID: <compte{rank}@exemple.invalid>\r\nDate: {date}\r\n\
+                 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                 Content-Transfer-Encoding: 8bit\r\n\r\nBonjour,\r\n\r\nUn message d'essai.\r\n"
+            );
+            append(&mut mbox, raw.as_bytes(), *unread);
+        }
+        std::fs::write(&file, mbox)?;
+    }
+    Ok(())
+}
+
 /// Le rang, à partir de 1, du message d'identifiant `id` dans la liste.
 pub(crate) fn rank(id: &str) -> Result<usize> {
     mails()?

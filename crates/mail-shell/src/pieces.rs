@@ -978,6 +978,18 @@ pub fn web_page(name: Option<&str>, bytes: &[u8]) -> Option<WebPage> {
     })
 }
 
+/// Vrai si une pièce est un dessin SVG, donc une image à montrer. Ses octets vont tels quels à l'enfant
+/// de rendu, qui n'en lit que l'UTF-8.
+#[must_use]
+pub fn is_drawing(name: Option<&str>, bytes: &[u8]) -> bool {
+    let extension = extension(&clean(name.unwrap_or_default()));
+    danger_of(&extension, kind_of(&extension, bytes), bytes) == Some(Danger::WebPage)
+        && std::str::from_utf8(bytes).is_ok_and(|it| {
+            let text = it.strip_prefix('\u{feff}').unwrap_or(it);
+            first_element(text).as_deref() == Some("svg")
+        })
+}
+
 /// Vrai si le document **est** une page HTML : son nom le dit, ou il commence par une balise qui n'a
 /// de sens que là. Dans les deux cas, un premier élément `<svg>` dit le contraire.
 fn is_page(extension: &str, text: &str) -> bool {
@@ -1743,6 +1755,28 @@ mod tests {
             assert!(!page(name, text), "{name} : {text}");
         }
         assert_eq!(web_page(Some("a.html"), b"MZ\x90\0"), None);
+    }
+
+    #[test]
+    fn a_drawing_is_told_by_its_first_element() {
+        for (name, text, expected) in [
+            ("a.svg", "<svg/>", true),
+            (
+                "a.html",
+                "\u{feff}<?xml version=\"1.0\"?><!-- b -->\n<svg/>",
+                true,
+            ),
+            ("a.svg", "<html><svg/></html>", false),
+            ("a.svg", "du texte", false),
+            // Le nom d'un programme l'emporte sur ce qu'il contient.
+            ("a.svg.exe", "<svg/>", false),
+        ] {
+            assert_eq!(
+                is_drawing(Some(name), text.as_bytes()),
+                expected,
+                "{name} : {text}"
+            );
+        }
     }
 
     #[test]

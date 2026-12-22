@@ -149,6 +149,8 @@ struct Item {
     class: Option<Class>,
     /// Une page web qui se met en page, une fois lue.
     web: bool,
+    /// Un dessin SVG, une fois lu.
+    drawing: bool,
     /// Montrée dans le corps du message.
     embedded: bool,
     thumb: Thumb,
@@ -182,6 +184,7 @@ impl Item {
             feared,
             class: None,
             web: false,
+            drawing: false,
             embedded,
             thumb,
             reading: false,
@@ -199,7 +202,7 @@ impl Item {
     fn closed(&self) -> Option<String> {
         if let Some(danger) = self.danger()
             // Une page web passe par le chemin des mails : assainie, puis rendue par l'enfant
-            // borné. Un SVG ne se montre qu'en source.
+            // borné. Un SVG est dessiné par le même enfant, qui n'ouvre rien de ce qu'il désigne.
             && danger != Danger::WebPage
         {
             return Some(format!("{}.", danger.reason()));
@@ -221,6 +224,7 @@ impl Item {
     fn label(&self) -> &'static str {
         match (self.class.map(|it| it.kind), self.guess) {
             _ if self.web => "Page web",
+            _ if self.drawing => "Image",
             (Some(Kind::Image(_)), _) | (None, Guess::Image) => "Image",
             (Some(Kind::Text { markup: true }), _) => "Source",
             (Some(Kind::Text { markup: false }), _) | (None, Guess::Text) => "Texte",
@@ -261,6 +265,8 @@ struct Preview {
     /// Les octets : pour décoder à une autre taille, et enregistrer sans les redemander.
     bytes: Option<PartBytes>,
     actual_size: bool,
+    /// Le texte d'un dessin : ce qu'on montre s'il ne se dessine pas.
+    source: Option<TextPreview>,
 }
 
 /// Un « Tout enregistrer » en cours : une phrase à la fin, au lieu d'une par pièce dont seule la
@@ -502,6 +508,7 @@ impl Parts {
             content: Content::Reading,
             bytes: None,
             actual_size: false,
+            source: None,
         });
         self.read(part);
     }
@@ -810,6 +817,7 @@ impl Parts {
             bytes,
             class,
             text,
+            drawing,
             page,
         } = piece;
         let id = self.id;
@@ -817,6 +825,7 @@ impl Parts {
         item.reading = false;
         item.class = Some(class);
         item.web = page.is_some();
+        item.drawing = drawing;
         if matches!(item.thumb, Thumb::Reading) {
             if matches!(class.kind, Kind::Image(_)) {
                 item.thumb = Thumb::Decoding;
@@ -852,6 +861,14 @@ impl Parts {
             let closed = self.items[part].closed();
             preview.content = match (closed, class.kind, text) {
                 (Some(why), ..) => Content::Trouble(why),
+                (None, Kind::Text { .. }, source) if drawing => {
+                    preview.source = source;
+                    Content::Image {
+                        fit: Shown::Idle,
+                        full: Shown::Idle,
+                        original: None,
+                    }
+                }
                 (None, Kind::Text { .. }, Some(source)) => match page {
                     Some(web) => Content::Page { web, source },
                     None => Content::Text(source),
@@ -1266,7 +1283,7 @@ impl Parts {
         }
         ui.horizontal(|ui| {
             ui.set_height(ROW);
-            let back = egui::Button::new("← Message").shortcut_text(hint("Échap"));
+            let back = egui::Button::new("← Message");
             if ui.add(back).clicked() {
                 *close = true;
             }
@@ -1318,10 +1335,6 @@ impl Parts {
         });
         ui.horizontal(|ui| named(ui, &self.items[part], true));
     }
-}
-
-fn hint(key: &str) -> egui::RichText {
-    egui::RichText::new(key.to_owned()).monospace().small()
 }
 
 /// Le nom, coupé **au milieu** pour garder l'extension, puis le type et la taille.
@@ -1560,6 +1573,9 @@ fn content(ui: &mut egui::Ui, preview: &mut Preview) -> Option<(Use, u32)> {
         }
         Content::Trouble(why) => {
             ui.colored_label(theme::warn(ui.ctx()), why.as_str());
+            if let Some(source) = &preview.source {
+                show_text(ui, source);
+            }
             None
         }
         Content::Text(text) => {
@@ -1698,6 +1714,7 @@ pub(crate) mod tests {
             bytes: PartBytes(Arc::new(bytes.to_vec())),
             class: pieces::classify(Some(name), bytes),
             text: pieces::text_preview(Some(name), bytes),
+            drawing: pieces::is_drawing(Some(name), bytes),
             page: pieces::web_page(Some(name), bytes).map(Box::new),
         }
     }
@@ -2301,16 +2318,23 @@ pub(crate) mod tests {
             parts.switch_page();
             draw(&mut parts, ui);
             assert!(parts.page.0.is_shown() && page_jobs(&mut parts).is_empty());
-            // Un SVG n'est jamais demandé.
+            // Un SVG se décode comme une image, et sa source reste s'il ne se dessine pas.
             parts.open(2);
             parts.arrived(1, 2, read("trois.svg", b"<svg><text>a</text></svg>"));
             draw(&mut parts, ui);
-            assert!(page_jobs(&mut parts).is_empty() && parts.settled());
-            parts.switch_page();
-            assert!(matches!(
-                parts.preview.as_ref().unwrap().content,
-                Content::Text(_)
-            ));
+            let asks = parts.take_asks();
+            assert!(!asks.iter().any(|it| matches!(it, Ask::LayOut(_))));
+            assert!(asks.iter().any(|it| matches!(it, Ask::Decode { .. })));
+            assert_eq!(parts.items[2].label(), "Image");
+            let key = Picture {
+                id: 1,
+                part: 2,
+                usage: Use::Fit,
+            };
+            parts.decoded(ui.ctx(), key, Err(mailview::Failure::Corrupt));
+            draw(&mut parts, ui);
+            let preview = parts.preview.as_ref().unwrap();
+            assert!(matches!(preview.content, Content::Trouble(_)) && preview.source.is_some());
         });
     }
 

@@ -219,6 +219,7 @@ phase 1 : aucune méthode n'écrit, donc aucun client ne peut abîmer un store.
 | `server.methods` | la liste des méthodes servies |
 | `folders.list` | les dossiers de tous les comptes, avec compteurs |
 | `messages.page` | une page de liste, avec le curseur opaque de la suivante |
+| `messages.inbox` | la même, pour toutes les boîtes de réception réunies ; chaque ligne porte son dossier |
 | `messages.get` | un message ouvert : en-têtes, corps en texte, pièces jointes listées |
 | `messages.thread` | le fil d'un message |
 | `messages.source` | les octets RFC 5322 d'un message reçu, rendus lisibles |

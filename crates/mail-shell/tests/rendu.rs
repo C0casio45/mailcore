@@ -38,6 +38,8 @@ mod pieces;
 mod settings;
 #[path = "../src/settle.rs"]
 mod settle;
+#[path = "../src/side.rs"]
+mod side;
 #[path = "../src/signature.rs"]
 mod signature;
 #[path = "../src/studio.rs"]

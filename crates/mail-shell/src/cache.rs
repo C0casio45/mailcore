@@ -100,6 +100,15 @@ impl Snapshot {
 /// commande, donc de l'utilisateur, mais un nom de fichier construit sans y regarder est
 /// exactement le genre de ligne qui laisse passer un `../`.
 fn path(host: &str) -> Option<Utf8PathBuf> {
+    named("cache", host)
+}
+
+/// Où retenir ce que l'utilisateur a déplié dans la colonne de gauche. Des numéros, aucun nom.
+pub fn folds(of: &str) -> Option<Utf8PathBuf> {
+    named("plis", of)
+}
+
+fn named(prefix: &str, host: &str) -> Option<Utf8PathBuf> {
     let dirs = directories::BaseDirs::new()?;
     // **`data_local_dir` et non `data_dir`.** Sur Windows, `data_dir` est `%APPDATA%`, le profil
     // **itinérant** : sur un poste en domaine, il est synchronisé vers un serveur de profils. Le
@@ -125,7 +134,7 @@ fn path(host: &str) -> Option<Utf8PathBuf> {
     // Un hôte vide ou entièrement réécrit reste un nom valide : la borne évite un nom
     // interminable si quelqu'un passe une chaîne absurde.
     let safe: String = safe.chars().take(64).collect();
-    root.push(format!("cache-{safe}.json"));
+    root.push(format!("{prefix}-{safe}.json"));
     Some(root)
 }
 
@@ -276,6 +285,7 @@ mod tests {
             has_attachments: false,
             unread: false,
             flagged: false,
+            folder: None,
             score: None,
             found_by: None,
         };

@@ -26,6 +26,7 @@ blitz-traits.workspace        = true
 anyrender.workspace           = true
 anyrender_vello_cpu.workspace = true
 image.workspace               = true
+resvg.workspace               = true
 base64.workspace              = true
 
 [dev-dependencies]

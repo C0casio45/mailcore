@@ -142,6 +142,16 @@ fn series() -> Result<Vec<Shot>> {
     Ok(shots)
 }
 
+/// La série des comptes : l'accueil et la colonne de gauche.
+fn accounts_series() -> Vec<Shot> {
+    vec![
+        shot("90-accueil", "list"),
+        shot("91-accueil-message", "message:1"),
+        shot("92-sombre-accueil", "list").dark(),
+        shot("93-petit-accueil", "list").sized("800x500"),
+    ]
+}
+
 /// Une boîte faite de `.eml` qu'on a déjà : chaque message, dans la limite de `limit`.
 fn private_box(source: &Utf8Path, profile: &Utf8Path, limit: usize) -> Result<Vec<Shot>> {
     let mut files: Vec<Utf8PathBuf> = source
@@ -213,6 +223,8 @@ fn capture(
         .env("MAILCORE_UI_CAPTURE_THEME", shot.theme)
         .env("MAILCORE_UI_CAPTURE_SIZE", shot.size)
         .env("MAILCORE_UI_CAPTURE_SCALE", shot.scale)
+        // Hors de tout écran : une série en ouvre cinquante.
+        .env("MAILCORE_UI_POSITION", "-20000,-20000")
         .env("RUST_LOG", "warn,html5ever=error")
         .stdout(Stdio::null())
         .stderr(traces)
@@ -265,11 +277,16 @@ pub(crate) fn run(
     out: &Utf8Path,
     eml: Option<&Utf8Path>,
     only: Option<&str>,
+    accounts: bool,
     no_build: bool,
 ) -> Result<()> {
     let (mail, shell) = binaries(no_build)?;
     let started = Instant::now();
-    let kind = if eml.is_some() { "prive" } else { "boite" };
+    let kind = match (eml, accounts) {
+        (Some(_), _) => "prive",
+        (None, true) => "comptes",
+        (None, false) => "boite",
+    };
     let store = work.join(kind);
     let profile = work.join(format!("profil-{kind}"));
 
@@ -289,7 +306,12 @@ pub(crate) fn run(
         Some(source) => private_box(source, &profile, 30)?,
         None => {
             demobox::write_profile(&profile)?;
-            series()?
+            if accounts {
+                demobox::write_accounts(&profile)?;
+                accounts_series()
+            } else {
+                series()?
+            }
         }
     };
     if let Some(only) = only {

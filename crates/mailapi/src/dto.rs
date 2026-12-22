@@ -208,6 +208,10 @@ pub struct Row {
     pub unread: bool,
     /// Vrai si le message est marqué.
     pub flagged: bool,
+    /// Le dossier d'où vient la ligne, dans une liste qui en réunit plusieurs : c'est là qu'un
+    /// geste sur elle s'applique. Absent partout ailleurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<i64>,
     /// Pertinence, pour un résultat de recherche. Comparable au sein d'une même requête
     /// seulement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +238,7 @@ impl Row {
             // tort comme non lu se corrige en l'ouvrant, l'inverse le cache.
             unread: !item.flags.contains(MessageFlags::SEEN),
             flagged: item.flags.contains(MessageFlags::FLAGGED),
+            folder: None,
             score,
             found_by: None,
         }

@@ -680,6 +680,38 @@ impl Mailbox {
             .page(folder, after, limit.min(MAX_RESULTS as u32))
     }
 
+    /// Une page de **toutes** les boîtes de réception, comme [`Self::page`], chaque ligne avec le
+    /// dossier d'où elle vient.
+    ///
+    /// Une page par boîte, puis une fusion : chacune reste servie par son index, là où un `IN` sur
+    /// les dossiers trierait tout ce qu'ils contiennent. Un message arrivé dans deux boîtes sort une
+    /// fois, par sa copie non lue s'il en reste une.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn inboxes_page(
+        &self,
+        after: Option<Cursor>,
+        limit: u32,
+    ) -> Result<Vec<(ListItem, FolderId)>> {
+        let limit = limit.min(MAX_RESULTS as u32);
+        let mut rows = Vec::new();
+        for folder in self.store.folders()? {
+            if folder.kind == crate::model::FolderKind::Inbox {
+                let page = self.store.page(folder.id, after, limit)?;
+                rows.extend(page.into_iter().map(|item| (item, folder.id)));
+            }
+        }
+        rows.sort_by_key(|(item, folder)| {
+            let seen = item.flags.contains(crate::model::MessageFlags::SEEN);
+            (std::cmp::Reverse((item.date, item.id.0)), seen, folder.0)
+        });
+        rows.dedup_by_key(|(item, _)| item.id);
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+
     /// Recherche plein texte, avec les métadonnées de chaque résultat.
     ///
     /// Rend une liste vide si l'index est indisponible — la recherche est une fonction en

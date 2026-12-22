@@ -207,7 +207,7 @@ impl Viewer {
     ///
     /// # Errors
     ///
-    /// Toute [`Failure`] ; [`Failure::Format`] pour ce qui n'est pas une image lue, SVG compris.
+    /// Toute [`Failure`] ; [`Failure::Format`] pour ce qui n'est pas une image lue.
     pub fn decode_image(&self, request: &ImageRequest) -> Result<Picture, Failure> {
         if request.bytes.len() > wire::BYTES_CAP {
             return Err(Failure::TooLarge);

@@ -183,29 +183,17 @@ impl Shell {
         laid_out && self.inline_of.is_none() && self.parts.settled()
     }
 
-    /// La place que prennent la bascule et « Source », mesurée : deux polices n'ont pas la même.
-    pub(super) fn view_actions_width(&self, ui: &egui::Ui) -> f32 {
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let button = |label: &str| {
-            let text =
-                ui.painter()
-                    .layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::BLACK);
-            (text.size().x + ui.spacing().button_padding.x * 2.0).ceil()
+    /// L'entrée de menu qui passe de la mise en page au texte. Vrai si elle a servi.
+    pub(super) fn layout_choice(&mut self, ui: &mut egui::Ui) -> bool {
+        let label = match self.page.mode {
+            Mode::Layout => "Afficher le texte seul",
+            Mode::Text => "Afficher la mise en page",
         };
-        let source = button(super::SOURCE_SIGN);
-        if !self.has_layout {
-            return source;
+        let clicked = self.has_layout && ui.add(super::keyed(label, LAYOUT_KEY)).clicked();
+        if clicked {
+            self.page.mode = self.page.mode.other();
         }
-        let switch: f32 = crate::page::CHOICES.iter().map(|it| button(it.1)).sum();
-        source + super::VIEW_GAP + switch
-    }
-
-    /// La bascule, quand le message a du HTML.
-    pub(super) fn layout_switch(&mut self, ui: &mut egui::Ui) {
-        if self.has_layout {
-            let choices = crate::page::CHOICES;
-            crate::page::switch(ui, &mut self.page.mode, choices, LAYOUT_KEY.name());
-        }
+        clicked
     }
 
     /// Ce qui précède le corps : la mise en page impossible, ou coupée.

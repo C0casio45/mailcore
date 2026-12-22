@@ -450,10 +450,7 @@ fn link_at(links: &[Link], x: f32, y: f32) -> Option<&Link> {
     })
 }
 
-/// Les deux choix de la bascule.
-pub const CHOICES: [(Mode, &str); 2] = [(Mode::Layout, "Mise en page"), (Mode::Text, "Texte")];
-
-/// Les mêmes, pour une pièce jointe : son texte est sa source.
+/// Les deux choix de la bascule d'une pièce jointe : son texte est sa source.
 pub const PIECE_CHOICES: [(Mode, &str); 2] =
     [(Mode::Layout, "Mise en page"), (Mode::Text, "Source")];
 
@@ -794,7 +791,7 @@ mod tests {
         egui::__run_test_ui(|ui| {
             for start in [Mode::Layout, Mode::Text] {
                 let mut mode = start;
-                switch(ui, &mut mode, CHOICES, "M");
+                switch(ui, &mut mode, PIECE_CHOICES, "M");
                 assert_eq!(mode, start);
             }
         });

@@ -33,6 +33,8 @@ pub mod method {
     pub const FOLDERS_LIST: &str = "folders.list";
     /// Une page de messages d'un dossier.
     pub const MESSAGES_PAGE: &str = "messages.page";
+    /// Une page de toutes les boîtes de réception réunies. Chaque ligne porte son dossier.
+    pub const MESSAGES_INBOX: &str = "messages.inbox";
     /// Un message ouvert.
     pub const MESSAGES_GET: &str = "messages.get";
     /// Le fil auquel appartient un message.
@@ -181,6 +183,7 @@ pub mod method {
         SERVER_METHODS,
         FOLDERS_LIST,
         MESSAGES_PAGE,
+        MESSAGES_INBOX,
         MESSAGES_GET,
         MESSAGES_THREAD,
         MESSAGES_MARK_READ,
@@ -313,6 +316,15 @@ pub struct PageParams {
     pub after: Option<String>,
     /// Nombre de lignes voulues, plafonné à 500 par le serveur. Une page coupée par le plafond
     /// porte un curseur comme une page coupée par la limite.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Paramètres de `messages.inbox` : ceux de `messages.page`, sans le dossier.
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxParams {
+    #[serde(default)]
+    pub after: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -769,6 +781,26 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
 
             value(&dto::Page {
                 rows: items.iter().map(|item| dto::Row::new(item, None)).collect(),
+                next,
+                revision: mailbox.revision().map_err(opaque)?,
+            })
+        }
+
+        method::MESSAGES_INBOX => {
+            let params: InboxParams = decode::<Option<_>>(params)?.unwrap_or_default();
+            let after = params.after.as_deref().map(decode_cursor).transpose()?;
+            let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            let items = mailbox.inboxes_page(after, limit).map_err(opaque)?;
+            // La règle de `messages.page`.
+            let next = mailcore::query::truncated(items.len(), limit as usize)
+                .then(|| items.last().map(|(it, _)| encode_cursor(it.date, it.id.0)))
+                .flatten();
+            let row = |(item, folder): &(mailcore::ListItem, FolderId)| dto::Row {
+                folder: Some(folder.0),
+                ..dto::Row::new(item, None)
+            };
+            value(&dto::Page {
+                rows: items.iter().map(row).collect(),
                 next,
                 revision: mailbox.revision().map_err(opaque)?,
             })
@@ -1376,6 +1408,73 @@ mod tests {
         assert_eq!(seen.len(), 25);
         let unique: std::collections::HashSet<i64> = seen.iter().copied().collect();
         assert_eq!(unique.len(), 25, "une ligne est sortie deux fois");
+    }
+
+    /// Deux boîtes, un message dans les deux : tout sort, une fois, dans l'ordre, avec son dossier.
+    #[test]
+    fn every_inbox_comes_out_in_one_list_without_a_hole_or_a_double() {
+        let (dir, mailbox, first) = mailbox(9);
+        drop(mailbox);
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let (second, sent) = {
+            let store = Store::open(&root).unwrap();
+            let writer = store.writer().unwrap();
+            let account = writer.upsert_account("imap", "autre").unwrap();
+            let folder = |path, kind| writer.upsert_folder(account, path, kind).unwrap();
+            let second = folder("INBOX", FolderKind::Inbox);
+            let sent = folder("Envoyés", FolderKind::Sent);
+            for index in 0..6 {
+                // Entre les dates de la première boîte, ou à la même.
+                let date = 1_700_000_000 + index * 2;
+                let (id, _) = writer
+                    .insert_message(&NewMessage {
+                        blob: mailcore::BlobHash::of(format!("autre {index}").as_bytes()),
+                        rfc822_id: None,
+                        date,
+                        from_addr: "a@b.c",
+                        from_name: None,
+                        subject: "autre",
+                        size: 100,
+                        has_attachments: false,
+                    })
+                    .unwrap();
+                let into = if index == 5 { sent } else { second };
+                writer
+                    .insert_ref(id, into, date, MessageFlags::SEEN)
+                    .unwrap();
+            }
+            // Le premier message de la première boîte, non lu là-bas, lu ici.
+            writer
+                .insert_ref(
+                    mailcore::MessageId(1),
+                    second,
+                    1_700_000_000,
+                    MessageFlags::SEEN,
+                )
+                .unwrap();
+            writer.commit().unwrap();
+            (second.0, sent.0)
+        };
+        let mailbox = Mailbox::open(&root).unwrap();
+        let mut rows: Vec<dto::Row> = Vec::new();
+        let mut after = None;
+        loop {
+            let params = json!({"limit": 4, "after": after});
+            let page: dto::Page =
+                serde_json::from_value(ok(&mailbox, method::MESSAGES_INBOX, params)).unwrap();
+            rows.extend(page.rows);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        let keys: Vec<_> = rows.iter().map(|it| (it.date, it.id)).collect();
+        assert!(keys.windows(2).all(|it| it[0] > it[1]), "{keys:?}");
+        assert_eq!(rows.len(), 9 + 5);
+        let of = |folder| rows.iter().filter(|it| it.folder == Some(folder)).count();
+        assert_eq!((of(first), of(second), of(sent)), (9, 5, 0));
+        let shared = rows.iter().find(|it| it.id == 1).unwrap();
+        assert!(shared.unread && shared.folder == Some(first));
     }
 
     /// Le défaut trouvé le 2026-09-23 : une page coupée par le plafond du serveur n'avait pas de

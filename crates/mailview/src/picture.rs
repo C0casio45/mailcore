@@ -35,7 +35,7 @@ fn format_of(bytes: &[u8]) -> Result<(ImageFormat, image::ImageFormat), Failure>
         Ok(it @ image::ImageFormat::Gif) => Ok((ImageFormat::Gif, it)),
         Ok(it @ image::ImageFormat::WebP) => Ok((ImageFormat::WebP, it)),
         Ok(it @ image::ImageFormat::Bmp) => Ok((ImageFormat::Bmp, it)),
-        // Tout le reste, SVG compris : un SVG est un document, avec ses références externes.
+        // Tout le reste. Un SVG est un document : il a son module, et `show` seul y mène.
         _ => Err(Failure::Format),
     }
 }
@@ -103,6 +103,10 @@ pub(crate) struct Shown {
 
 /// Décode une image jointe et la réduit pour tenir dans `max_side`.
 pub(crate) fn show(bytes: &[u8], max_side: u32) -> Result<Shown, Failure> {
+    // Ici et pas dans `decode` : ce qu'un message embarque passe par `decode`, et n'est jamais un SVG.
+    if format_of(bytes).is_err() && crate::drawing::looks_like(bytes) {
+        return crate::drawing::show(bytes, max_side);
+    }
     let (format, image) = decode(bytes, PIXELS_CAP)?;
     let original = (image.width(), image.height());
     let side = max_side.clamp(1, MAX_SIDE);
@@ -183,9 +187,13 @@ mod tests {
             assert_eq!((shown.size, shown.original), ((45, 15), (90, 30)));
         }
         // Des formats que la bibliothèque sait nommer, et qu'on ne lit pas.
-        for other in [&b"II*\0aaaa"[..], b"<svg/>", b"%PDF-1.7", b"MZ", b""] {
+        for other in [&b"II*\0aaaa"[..], b"%PDF-1.7", b"MZ", b""] {
             assert_eq!(show(other, 10).err(), Some(Failure::Format));
         }
+        // Un SVG se montre joint, jamais embarqué.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'/>";
+        assert!(show(svg, 10).is_ok());
+        assert_eq!(probe(svg, PIXELS_CAP).err(), Some(Failure::Format));
     }
 
     #[test]

@@ -72,6 +72,28 @@ use serde_json::{Value, json};
 
 use crate::fetching::{Fetched, Fetcher, Order, Origin, downloads_dir};
 
+/// Le « dossier » qui réunit toutes les boîtes de réception. Jamais un numéro de dossier : SQLite les
+/// compte à partir de un.
+pub const HOME: i64 = -1;
+
+/// Combien de boîtes de réception il y a.
+pub fn inboxes(folders: &[dto::Folder]) -> usize {
+    folders.iter().filter(|it| it.kind == "inbox").count()
+}
+
+/// La méthode et les paramètres d'une page.
+fn page_call(folder: i64, after: Option<&str>, limit: u32) -> (&'static str, Value) {
+    let mut params = json!({"limit": limit});
+    if let Some(after) = after {
+        params["after"] = json!(after);
+    }
+    if folder == HOME {
+        return (mailapi::method::MESSAGES_INBOX, params);
+    }
+    params["folder"] = json!(folder);
+    (mailapi::method::MESSAGES_PAGE, params)
+}
+
 /// Ce que l'interface sait demander.
 ///
 /// Un cas par méthode utilisée, et pas de variante fourre-tout : le compilateur doit pouvoir
@@ -1710,8 +1732,23 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
         };
     };
 
-    let params = json!({"folder": folder, "limit": limit});
-    match link.call(mailapi::method::MESSAGES_PAGE, params) {
+    // Plusieurs boîtes : l'accueil les réunit. Un service trop ancien ne sait pas, et on ouvre alors
+    // la première, comme avant.
+    if inboxes(&folders) > 1 {
+        let (method, params) = page_call(HOME, None, limit);
+        if let Outcome::Done(result) = link.call(method, params)
+            && let Ok(page) = serde_json::from_value(result)
+        {
+            return Reply::Bootstrap {
+                folders,
+                folder: HOME,
+                page: Box::new(page),
+            };
+        }
+    }
+
+    let (method, params) = page_call(folder, None, limit);
+    match link.call(method, params) {
         Outcome::Done(result) => match serde_json::from_value(result) {
             Ok(page) => Reply::Bootstrap {
                 folders,
@@ -1756,14 +1793,10 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             folder,
             after,
             limit,
-        } => (
-            "page",
-            m::MESSAGES_PAGE,
-            match after {
-                Some(after) => json!({"folder": folder, "after": after, "limit": limit}),
-                None => json!({"folder": folder, "limit": limit}),
-            },
-        ),
+        } => {
+            let (method, params) = page_call(*folder, after.as_deref(), *limit);
+            ("page", method, params)
+        }
         Request::Open { id, remote_images } => (
             "message",
             m::MESSAGES_GET,

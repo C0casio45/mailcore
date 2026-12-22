@@ -877,6 +877,9 @@ enum Command {
         /// Capturer une boîte faite de ces `.eml` au lieu de la boîte synthétique.
         #[arg(long)]
         eml: Option<Utf8PathBuf>,
+        /// Une boîte de plusieurs comptes, et les écrans qui les réunissent.
+        #[arg(long)]
+        accounts: bool,
         /// Ne prendre que les captures dont le nom contient ceci.
         #[arg(long)]
         only: Option<String>,
@@ -1208,8 +1211,16 @@ fn run() -> Result<()> {
             out,
             eml,
             only,
+            accounts,
             no_build,
-        } => captures::run(&work, &out, eml.as_deref(), only.as_deref(), no_build),
+        } => captures::run(
+            &work,
+            &out,
+            eml.as_deref(),
+            only.as_deref(),
+            accounts,
+            no_build,
+        ),
         Command::MeasureUi {
             store,
             shell,
