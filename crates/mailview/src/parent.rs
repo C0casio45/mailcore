@@ -14,7 +14,7 @@ use crate::{
 /// Ce qu'un enfant peut consommer.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Sa mémoire, posée par le système.
+    /// Sa mémoire, posée par le système, pile du fil de rendu non comprise tant qu'elle ne sert pas.
     pub memory: usize,
     /// Son temps processeur par demande : une machine chargée n'accuse pas le message.
     pub cpu: Duration,
@@ -34,6 +34,16 @@ impl Default for Limits {
         }
     }
 }
+
+/// Ce que la borne compte sans que l'enfant s'en serve : sous Linux, `RLIMIT_DATA` retient la pile
+/// d'un fil en entier dès sa création, là où Windows ne compte que les pages engagées. Sans cet
+/// ajout, une même borne laissait 256 Mio de moins sous Linux, et une borne plus basse que la pile
+/// tuait tout enfant au démarrage.
+const RESERVED: usize = if cfg!(target_os = "linux") {
+    crate::child::STACK
+} else {
+    0
+};
 
 /// L'intervalle entre deux relevés du temps processeur.
 const WATCH: Duration = Duration::from_millis(200);
@@ -299,7 +309,7 @@ impl Viewer {
                 Failure::Spawn
             })?;
         let pipes = child.stdin.take().zip(child.stdout.take());
-        let bound = mailbound::bound(&child, self.limits.memory);
+        let bound = mailbound::bound(&child, self.limits.memory.saturating_add(RESERVED));
         let (Some((stdin, stdout)), Ok(bound)) = (pipes, bound) else {
             let _ = child.kill();
             let _ = child.wait();

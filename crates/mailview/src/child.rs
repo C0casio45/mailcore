@@ -10,7 +10,7 @@ use crate::wire::{self, Answer, Ask};
 use crate::{BAND_HEIGHT, Failure, engine::Engine, picture};
 
 /// La pile du fil de rendu : le moteur descend l'arbre par récursion. Réservée, pas consommée.
-const STACK: usize = 256 * 1024 * 1024;
+pub(crate) const STACK: usize = 256 * 1024 * 1024;
 
 pub(crate) fn run() -> i32 {
     // Le message d'une panique peut citer le contenu d'un mail.
