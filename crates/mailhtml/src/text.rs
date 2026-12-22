@@ -215,14 +215,16 @@ pub(crate) fn entity(html: &str, start: usize) -> (Option<char>, usize) {
     // isolée suivie de texte, et chercher plus loin ferait avaler des mots entiers.
     const MAX: usize = 12;
 
+    // Sur les octets : la fenêtre s'arrête où elle veut, au milieu d'un accent aussi, et un `;` est
+    // toujours une frontière.
     let limit = (start + MAX).min(html.len());
-    let Some(window) = html.get(start..limit) else {
+    let window = html.as_bytes().get(start..limit).unwrap_or_default();
+    let Some(semicolon) = window.iter().position(|byte| *byte == b';') else {
         return (None, 1);
     };
-    let Some(semicolon) = window.find(';') else {
+    let Some(body) = html.get(start + 1..start + semicolon) else {
         return (None, 1);
     };
-    let body = &window[1..semicolon];
     let consumed = semicolon + 1;
 
     if let Some(digits) = body.strip_prefix('#') {
@@ -321,6 +323,33 @@ mod tests {
     fn drops_the_head_and_the_title() {
         let html = "<html><head><title>pas du corps</title></head><body>le corps</body></html>";
         assert_eq!(to_text(html), "le corps");
+    }
+
+    /// La fenêtre de recherche du `;` s'arrêtait au milieu d'un caractère, et l'entité restait.
+    #[test]
+    fn an_entity_is_decoded_whatever_follows_it() {
+        for (name, value) in [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&nbsp;", " "),
+            ("&#233;", "é"),
+        ] {
+            for shift in 0..=12 {
+                for wide in ["é", "’", "😀"] {
+                    let after = format!("{}{wide}", "l".repeat(shift));
+                    let html = format!("a{name}{after}");
+                    let expected = format!("a{value}{after}");
+                    assert_eq!(to_text(&html), expected);
+                    let blocks = crate::blocks::blocks(&html);
+                    assert_eq!(blocks[0].text(), expected);
+                }
+            }
+        }
+        // Une adresse aussi : elle en ouvrait une autre.
+        let html = "<a href=\"https://a.fr/?a=1&amp;ville=Évry\">x</a>";
+        let blocks = crate::blocks::blocks(html);
+        let link = blocks[0].runs[0].style.link.as_deref();
+        assert_eq!(link, Some("https://a.fr/?a=1&ville=Évry"));
     }
 
     #[test]
