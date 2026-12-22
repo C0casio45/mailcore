@@ -95,7 +95,6 @@ impl Drop for Warm {
 
 struct State {
     warm: Option<Warm>,
-    seq: u64,
     closing: bool,
 }
 
@@ -141,7 +140,6 @@ impl Viewer {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 warm: None,
-                seq: 0,
                 closing: false,
             }),
             changed: Condvar::new(),
@@ -234,8 +232,8 @@ impl Viewer {
         read: impl FnOnce(&mut BufReader<ChildStdout>, u64) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         let mut state = lock(&self.shared.state);
-        state.seq += 1;
-        let seq = state.seq;
+        // Imprévisible : un enfant abîmé ne peut pas écrire d'avance la réponse au message suivant.
+        let seq = getrandom::u64().map_err(|_| Failure::Spawn)?;
         // Un enfant chaud peut être mort entre-temps, sans que cette demande y soit pour rien.
         let alive = state.warm.take().filter(|warm| {
             warm.served < SERVED_AT_MOST && matches!(lock(&warm.child).try_wait(), Ok(None))
@@ -269,8 +267,13 @@ impl Viewer {
         };
 
         // Après toute erreur, même motivée, un enfant neuf : celui-ci vient de lire de quoi en
-        // produire une.
-        if !timed_out && result.is_ok() {
+        // produire une. De même s'il a écrit plus que sa réponse : l'enfant honnête ne dit rien
+        // qu'on ne lui ait demandé.
+        let silent = warm.stdout.buffer().is_empty();
+        if !silent {
+            tracing::warn!("enfant de rendu bavard, remplacé");
+        }
+        if !timed_out && silent && result.is_ok() {
             warm.served += 1;
             warm.since = Instant::now();
             state.warm = Some(warm);

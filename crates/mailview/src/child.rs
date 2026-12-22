@@ -15,6 +15,9 @@ pub(crate) const STACK: usize = 256 * 1024 * 1024;
 pub(crate) fn run() -> i32 {
     // Le message d'une panique peut citer le contenu d'un mail.
     std::panic::set_hook(Box::new(|_| {}));
+    if mailbound::die_with_parent().is_err() {
+        return 1;
+    }
     let served = std::thread::Builder::new()
         .name("mailview".to_owned())
         .stack_size(STACK)
@@ -32,6 +35,8 @@ fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
     let mut output = BufWriter::new(output);
     // Avant la première demande : lancé d'avance, l'enfant a déjà ses polices quand elle arrive.
     let engine = Engine::default();
+    // Tous les fils existent : le moteur n'en crée pas (`StyleThreading::Sequential`).
+    mailbound::forbid_new_processes()?;
     while let Some(ask) = wire::read_header::<Ask>(&mut input)? {
         match ask {
             Ask::Render {
