@@ -143,10 +143,38 @@ impl Shell {
         }
     }
 
+    /// La page que le service a refusée, et de quoi la redemander : elle ne se redemande pas seule.
+    fn refused_page(&mut self, ui: &mut egui::Ui) {
+        let Some(why) = self.page_refused.as_ref().filter(|_| self.results.is_none()) else {
+            return;
+        };
+        let text = format!("La liste n'a pas pu être lue : {why}");
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 28,
+            right: 12,
+            top: 6,
+            bottom: 8,
+        });
+        let again = frame.show(ui, |ui| {
+            let text = egui::RichText::new(text).color(theme::warn(ui.ctx()));
+            ui.add(egui::Label::new(text).wrap());
+            ui.button("Réessayer").clicked()
+        });
+        if again.inner {
+            self.page_refused = None;
+            self.request_page();
+        }
+    }
+
     /// La liste, virtualisée.
     pub(super) fn list_pane(&mut self, ui: &mut egui::Ui) {
         let total = self.total();
         self.about_meaning(ui, total > 0);
+        self.refused_page(ui);
+        // Rien n'est chargé : « Aucun message ici » serait faux.
+        if self.results.is_none() && self.page_refused.is_some() && self.rows.is_empty() {
+            return;
+        }
 
         // **Un état vide qui dit quelque chose.** Une zone blanche ne distingue pas « rien
         // trouvé » de « pas encore répondu ».
