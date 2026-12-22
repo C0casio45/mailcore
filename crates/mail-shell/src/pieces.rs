@@ -16,6 +16,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------------------------
 // Le nom
@@ -225,26 +227,86 @@ pub struct Saved {
 /// pris, lien symbolique compris, donc deux enregistrements simultanés ne se marchent pas dessus.
 ///
 /// **Le nom de la pièce n'apparaît qu'avec tout son contenu.** Jusque-là elle s'écrit sous un nom
-/// en `.partiel` : l'application fermée ou tuée au milieu laisse au pire celui-là, que rien
-/// n'ouvre. La marque de provenance est posée **avant** le contenu : le fichier n'existe jamais
+/// en `.partiel` : l'application tuée au milieu laisse au pire celui-là, que rien n'ouvre. Fermée,
+/// elle l'efface ([`Drafts::abandon`]). La marque de provenance est posée **avant** le contenu : le fichier n'existe jamais
 /// entier sans elle.
 ///
 /// # Errors
 ///
 /// L'erreur du système, ou `AlreadyExists` si tous les noms essayés sont pris.
-pub fn save(dir: &Path, name: Option<&str>, bytes: &[u8]) -> std::io::Result<Saved> {
-    Partial::write(dir, bytes)?.publish(name)
+pub fn save(
+    drafts: &Drafts,
+    dir: &Path,
+    name: Option<&str>,
+    bytes: &[u8],
+) -> std::io::Result<Saved> {
+    Partial::write(drafts, dir, bytes)?.publish(name)
+}
+
+/// Les fichiers provisoires **que ce processus a créés** et qui existent encore.
+///
+/// C'est la seule liste d'après laquelle on efface : Téléchargements n'est jamais balayé d'après un
+/// motif. Elle ne survit pas au processus, donc ce qu'une application **tuée** a laissé reste là :
+/// la ranger sur le disque ferait effacer plus tard, d'après un chemin, un fichier que quelqu'un a
+/// pu remplacer entre-temps.
+#[derive(Debug, Default)]
+pub struct Drafts(Mutex<Open>);
+
+#[derive(Debug, Default)]
+struct Open {
+    paths: Vec<PathBuf>,
+    /// L'application se ferme : plus rien ne commence, et ce qui s'écrit s'arrête.
+    closed: bool,
+}
+
+impl Drafts {
+    fn open(&self) -> MutexGuard<'_, Open> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// À la fermeture : arrête l'écriture en cours et efface ce qu'elle laissait. Rend la main en
+    /// deux secondes au plus, même si Windows retient l'effacement.
+    pub fn abandon(&self) {
+        let paths = {
+            let mut open = self.open();
+            open.closed = true;
+            open.paths.clone()
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("mailcore-shell-menage".to_owned())
+            .spawn(move || {
+                for path in paths {
+                    let _ = std::fs::remove_file(path);
+                }
+                let _ = done.send(());
+            });
+        if spawned.is_ok() {
+            let _ = finished.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Ce qui s'écrit d'un coup, avant de regarder si l'on ferme.
+const CHUNK: usize = 1024 * 1024;
+
+fn closing() -> std::io::Error {
+    std::io::Error::other("l'application se ferme")
 }
 
 /// Une pièce écrite sous un nom provisoire. Lâchée sans être publiée, elle s'efface.
 struct Partial<'a> {
+    drafts: &'a Drafts,
     dir: &'a Path,
     path: PathBuf,
     marked: bool,
 }
 
 impl<'a> Partial<'a> {
-    fn write(dir: &'a Path, bytes: &[u8]) -> std::io::Result<Self> {
+    fn write(drafts: &'a Drafts, dir: &'a Path, bytes: &[u8]) -> std::io::Result<Self> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         for _ in 0..MAX_TRIES {
             let number = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -256,12 +318,28 @@ impl<'a> Partial<'a> {
             };
             // Le nôtre, créé à l'instant : il s'efface si la suite échoue.
             let mut partial = Self {
+                drafts,
                 dir,
                 path,
                 marked: false,
             };
+            // Inscrit **après** sa création : avant, le nom pouvait être celui d'un autre fichier.
+            let closed = {
+                let mut open = drafts.open();
+                open.paths.push(partial.path.clone());
+                open.closed
+            };
+            if closed {
+                drop(file);
+                return Err(closing());
+            }
             partial.marked = mark_from_internet(&partial.path);
-            let written = file.write_all(bytes).and_then(|()| file.flush());
+            let written = bytes.chunks(CHUNK).try_for_each(|chunk| {
+                if drafts.open().closed {
+                    return Err(closing());
+                }
+                file.write_all(chunk)
+            });
             // Fermé avant tout effacement : Windows garde un fichier ouvert.
             drop(file);
             return written.map(|()| partial);
@@ -308,6 +386,7 @@ impl<'a> Partial<'a> {
 impl Drop for Partial<'_> {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        self.drafts.open().paths.retain(|it| *it != self.path);
     }
 }
 
@@ -1274,6 +1353,33 @@ mod tests {
         assert_eq!(again.path, dir.path().join("sans (2)"));
     }
 
+    fn save(dir: &Path, name: Option<&str>, bytes: &[u8]) -> std::io::Result<Saved> {
+        super::save(&Drafts::default(), dir, name, bytes)
+    }
+
+    #[test]
+    fn closing_removes_our_partial_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        // Au motif près le nôtre, et pourtant pas à nous.
+        let stranger = format!("mailcore-{}-999999.partiel", std::process::id());
+        std::fs::write(dir.path().join(&stranger), b"a moi").unwrap();
+        let drafts = Drafts::default();
+        let ours = Partial::write(&drafts, dir.path(), b"contenu").unwrap();
+        assert_eq!(names(dir.path()).len(), 2);
+        drafts.abandon();
+        assert_eq!(names(dir.path()), [&*stranger]);
+        // Le fil qui écrivait encore ne peut plus rien publier, ni rien commencer.
+        assert!(ours.publish(Some("a.txt")).is_err());
+        assert!(super::save(&drafts, dir.path(), Some("b.txt"), b"x").is_err());
+        assert_eq!(names(dir.path()), [&*stranger]);
+        // Une pièce finie n'est plus dans la liste : la fermeture n'y touche pas.
+        let drafts = Drafts::default();
+        super::save(&drafts, dir.path(), Some("fini.txt"), b"x").unwrap();
+        assert!(drafts.open().paths.is_empty());
+        drafts.abandon();
+        assert_eq!(names(dir.path()), ["fini.txt", &stranger]);
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -1302,7 +1408,8 @@ mod tests {
     fn an_interrupted_save_never_looks_finished() {
         let dir = tempfile::tempdir().unwrap();
         // Arrêtée après le dernier octet et avant son nom : le pire moment.
-        let partial = Partial::write(dir.path(), b"contenu").unwrap();
+        let drafts = Drafts::default();
+        let partial = Partial::write(&drafts, dir.path(), b"contenu").unwrap();
         let left = names(dir.path());
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(left[0].ends_with(".partiel"), "{left:?}");
@@ -1312,7 +1419,7 @@ mod tests {
         assert_eq!(saved.path, dir.path().join("a.txt"));
         assert_eq!(names(dir.path()), ["a.txt", &left[0]]);
         // Lâchée, elle s'efface.
-        drop(Partial::write(dir.path(), b"contenu").unwrap());
+        drop(Partial::write(&drafts, dir.path(), b"contenu").unwrap());
         assert_eq!(names(dir.path()).len(), 2);
     }
 

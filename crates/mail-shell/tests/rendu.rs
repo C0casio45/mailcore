@@ -63,6 +63,14 @@ pub enum Bench {
 
 fn main() {
     mailview::dispatch();
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|it| it == app::end_to_end::WRITER_FLAG)
+    {
+        app::end_to_end::write_until_killed(args.next().unwrap().as_ref());
+        return;
+    }
     let wanted: Vec<String> = std::env::args()
         .skip(1)
         .filter(|it| !it.starts_with('-'))

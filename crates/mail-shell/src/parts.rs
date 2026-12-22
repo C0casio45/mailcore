@@ -245,6 +245,13 @@ struct Preview {
     actual_size: bool,
 }
 
+/// Un enregistrement demandé et pas fini.
+struct Pending {
+    id: i64,
+    part: usize,
+    name: String,
+}
+
 /// Une pièce à enregistrer dont on a quitté le message : le geste vaut encore.
 struct Orphan {
     id: i64,
@@ -263,7 +270,9 @@ pub struct Parts {
     outdated: bool,
     orphans: Vec<Orphan>,
     /// Les enregistrements demandés et pas finis, message par message : on peut en être parti.
-    saving: Vec<(i64, usize)>,
+    saving: Vec<Pending>,
+    /// Ce qui n'a pas été enregistré, et pourquoi, jusqu'à ce que la fermeture le lise.
+    lost: Vec<String>,
     /// À partir de quand lire des vignettes.
     thumbs_from: Option<Instant>,
     show_embedded: bool,
@@ -327,7 +336,8 @@ impl Parts {
 
     /// Vrai tant que cette pièce s'enregistre, ou se lit pour l'être.
     fn is_saving(&self, part: usize) -> bool {
-        self.saving.contains(&(self.id, part)) || self.items.get(part).is_some_and(|it| it.to_save)
+        let here = |it: &Pending| (it.id, it.part) == (self.id, part);
+        self.saving.iter().any(here) || self.items.get(part).is_some_and(|it| it.to_save)
     }
 
     /// Vrai si plus rien n'est attendu.
@@ -456,7 +466,8 @@ impl Parts {
         let Some(item) = self.items.get_mut(part) else {
             return;
         };
-        if item.to_save || self.saving.contains(&(self.id, part)) {
+        let here = |it: &Pending| (it.id, it.part) == (self.id, part);
+        if item.to_save || self.saving.iter().any(here) {
             return;
         }
         if item.class.is_none() && item.feared.is_none() {
@@ -497,7 +508,11 @@ impl Parts {
             return;
         };
         item.asking = false;
-        self.saving.push((self.id, part));
+        self.saving.push(Pending {
+            id: self.id,
+            part,
+            name: item.name.clone(),
+        });
         self.asks.push(Ask::Fetch(Order::Save {
             id: self.id,
             part,
@@ -524,6 +539,12 @@ impl Parts {
                 saving: true,
                 message,
             } => {
+                let failed = self
+                    .saving
+                    .iter()
+                    .filter(|it| (it.id, it.part) == (id, part));
+                self.lost
+                    .extend(failed.map(|it| format!("{} — {message}", it.name)));
                 if *reason != Reason::Cancelled {
                     self.asks.push(Ask::Say(Tone::Failed, message.clone()));
                 }
@@ -535,7 +556,7 @@ impl Parts {
             _ => false,
         };
         if saved {
-            self.saving.retain(|it| *it != (id, part));
+            self.saving.retain(|it| (it.id, it.part) != (id, part));
             return;
         }
         if let Some(at) = self
@@ -574,7 +595,11 @@ impl Parts {
         match outcome {
             Outcome::Read(piece) => match piece.class.danger {
                 None => {
-                    self.saving.push((orphan.id, orphan.part));
+                    self.saving.push(Pending {
+                        id: orphan.id,
+                        part: orphan.part,
+                        name,
+                    });
                     self.asks.push(Ask::Fetch(Order::Save {
                         id: orphan.id,
                         part: orphan.part,
@@ -582,17 +607,23 @@ impl Parts {
                         known: Some(piece.bytes),
                     }));
                 }
-                Some(danger) => self.asks.push(Ask::Say(
-                    Tone::Attention,
-                    format!(
-                        "« {name} » n'a pas été enregistrée. {}. Rouvrir le message pour confirmer.",
-                        danger.reason()
-                    ),
-                )),
+                Some(danger) => {
+                    self.lost
+                        .push(format!("{name} — à confirmer : {}", danger.reason()));
+                    self.asks.push(Ask::Say(
+                        Tone::Attention,
+                        format!(
+                            "« {name} » n'a pas été enregistrée. {}. Rouvrir le message pour confirmer.",
+                            danger.reason()
+                        ),
+                    ));
+                }
             },
-            Outcome::Failed { message, .. } => self
-                .asks
-                .push(Ask::Say(Tone::Failed, format!("« {name} » : {message}"))),
+            Outcome::Failed { message, .. } => {
+                self.lost.push(format!("{name} — {message}"));
+                self.asks
+                    .push(Ask::Say(Tone::Failed, format!("« {name} » : {message}")));
+            }
             Outcome::Saved(_) | Outcome::Inline { .. } => {}
         }
     }
@@ -622,8 +653,10 @@ impl Parts {
         }
         if std::mem::take(&mut item.to_save) {
             item.held = Some(bytes.clone());
-            if item.danger().is_some() {
+            if let Some(danger) = item.danger() {
                 item.asking = true;
+                self.lost
+                    .push(format!("{} — à confirmer : {}", item.name, danger.reason()));
             } else {
                 self.write(part);
             }
@@ -647,6 +680,17 @@ impl Parts {
         }
     }
 
+    /// Des enregistrements en route, sans fil ni fichier.
+    #[cfg(test)]
+    pub(crate) fn pretend_saving(&mut self, id: i64, names: &[&str]) {
+        let all = names.iter().enumerate();
+        self.saving.extend(all.map(|(part, name)| Pending {
+            id,
+            part,
+            name: (*name).to_owned(),
+        }));
+    }
+
     fn server_is_outdated(&mut self) {
         self.outdated = true;
         for item in &mut self.items {
@@ -659,7 +703,24 @@ impl Parts {
 
     /// Combien d'enregistrements ne sont pas finis, message quitté ou non.
     pub fn saving(&self) -> usize {
-        self.saving.len() + self.orphans.len()
+        let reading = self.items.iter().filter(|it| it.to_save).count();
+        self.saving.len() + self.orphans.len() + reading
+    }
+
+    /// Leurs noms, tels qu'on les montre.
+    pub fn saving_names(&self) -> Vec<String> {
+        let written = self.saving.iter().map(|it| it.name.clone());
+        let read = self.items.iter().filter(|it| it.to_save);
+        let left = self.orphans.iter();
+        written
+            .chain(read.map(|it| it.name.clone()))
+            .chain(left.map(|it| pieces::safe_file_name(it.raw.as_deref())))
+            .collect()
+    }
+
+    /// Ce qui n'a pas pu être enregistré depuis le dernier appel, avec sa raison.
+    pub fn take_lost(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.lost)
     }
 
     fn failed(&mut self, part: usize, reason: Reason, message: &str) {
@@ -676,6 +737,7 @@ impl Parts {
             item.thumb = Thumb::Broken;
         }
         if std::mem::take(&mut item.to_save) {
+            self.lost.push(format!("{} — {message}", item.name));
             self.asks.push(Ask::Say(
                 Tone::Failed,
                 format!("« {} » n'a pas été enregistrée : {message}", item.name),
@@ -1358,7 +1420,7 @@ fn show_text(ui: &mut egui::Ui, text: &TextPreview) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pieces::Saved;
     use std::sync::Arc;
@@ -1411,6 +1473,18 @@ mod tests {
         asks.iter()
             .filter(|it| matches!(it, Ask::Fetch(Order::Save { .. })))
             .count()
+    }
+
+    /// Une pièce lue, qui est un programme.
+    pub(crate) fn a_program(name: &str) -> Outcome {
+        read(name, EXE)
+    }
+
+    impl Parts {
+        /// Un message d'une seule pièce.
+        pub(crate) fn pretend_opened(&mut self, id: i64, name: &str) {
+            self.reset(id, &[attachment(name, "application/pdf", 100)], &[]);
+        }
     }
 
     fn a_picture() -> Decoded {

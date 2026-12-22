@@ -40,6 +40,10 @@ pub mod capture;
 #[path = "reading.rs"]
 mod reading;
 
+/// La fermeture, qui attend les enregistrements.
+#[path = "closing.rs"]
+mod closing;
+
 /// La lecture de bout en bout. Joué par `tests/rendu.rs`, qui sait être l'enfant de rendu.
 #[cfg(test)]
 #[path = "end_to_end.rs"]
@@ -234,6 +238,8 @@ pub struct Shell {
     studio_warmed: bool,
     /// Un lien cliqué, qui attend une confirmation. Voir [`crate::links`].
     following: Option<crate::links::Asking>,
+    /// La fermeture demandée, quand elle attend.
+    closing: closing::Closing,
 
     query: String,
     /// Les résultats de recherche, ou `None` quand on regarde un dossier.
@@ -584,6 +590,7 @@ impl Shell {
             inline_missing: false,
             studio_warmed: false,
             following: None,
+            closing: closing::Closing::default(),
             query: String::new(),
             results: None,
             semantic: None,
@@ -1504,6 +1511,11 @@ impl Shell {
 }
 
 impl eframe::App for Shell {
+    /// Tourne aussi fenêtre réduite, où `ui` ne tourne pas.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.guard_closing(ctx);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let now = Instant::now();
@@ -1533,7 +1545,9 @@ impl eframe::App for Shell {
             self.keyboard(&ctx);
             // Après le clavier : la confirmation vient de prendre la touche qui la ferme.
             self.link_window(&ctx);
+            self.closing_window(&ctx);
         }
+        self.guard_closing(&ctx);
 
         // **Deux jalons, et il faut les deux.** La première image est le moment où la fenêtre
         // répond ; les premières lignes sont le moment où elle sert à quelque chose. Les
@@ -3959,7 +3973,7 @@ impl Shell {
     fn keyboard(&mut self, ctx: &egui::Context) {
         // Rien quand une saisie a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection.
-        if ctx.egui_wants_keyboard_input() || self.reading_keys(ctx) {
+        if ctx.egui_wants_keyboard_input() || self.is_closing() || self.reading_keys(ctx) {
             return;
         }
 

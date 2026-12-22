@@ -605,7 +605,7 @@ impl Worker {
     /// Le dos est **déplacé** dans les fils : personne d'autre ne le touche, donc il n'y a pas
     /// de verrou de plus à prendre côté interface.
     #[must_use]
-    pub fn start(backend: Backend) -> Self {
+    pub fn start(backend: Backend, drafts: Arc<crate::pieces::Drafts>) -> Self {
         // Relevé avant que le dos ne parte dans les fils : la page de paramètres doit savoir
         // si elle peut écrire, et le demander au fil ferait un aller-retour pour une valeur
         // qui ne change jamais de la vie du processus.
@@ -614,7 +614,7 @@ impl Worker {
         let (outbox, replies) = channel::<Reply>();
         let context: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
         let (parts, fetched) = channel::<Fetched>();
-        let fetcher = Fetcher::new(origin(&backend), parts, downloads_dir, {
+        let fetcher = Fetcher::new(origin(&backend), drafts, parts, downloads_dir, {
             let context = Arc::clone(&context);
             move || wake(&context)
         });
@@ -2443,7 +2443,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let downloads = dir.path().to_owned();
         let (outbox, fetched) = std::sync::mpsc::channel();
-        let fetcher = Fetcher::new(origin, outbox, move || Some(downloads.clone()), || {});
+        let fetcher = Fetcher::new(
+            origin,
+            std::sync::Arc::default(),
+            outbox,
+            move || Some(downloads.clone()),
+            || {},
+        );
         let next = || -> Fetched { fetched.recv_timeout(PATIENCE).unwrap() };
 
         fetcher.ask(preview(id, 1));
@@ -2535,7 +2541,13 @@ mod tests {
         let (host, seen) = mute();
         let token = TOKEN.to_owned();
         let (outbox, fetched) = std::sync::mpsc::channel();
-        let fetcher = Fetcher::new(Origin::Remote { host, token }, outbox, || None, || {});
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            outbox,
+            || None,
+            || {},
+        );
         // Cinq pièces, chacune demandée deux fois.
         for part in 0..5 {
             fetcher.ask(preview(1, part));
@@ -2586,7 +2598,13 @@ mod tests {
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
         let (parts, _fetched) = std::sync::mpsc::channel();
         let token = TOKEN.to_owned();
-        let fetcher = Fetcher::new(Origin::Remote { host, token }, parts, || None, || {});
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            parts,
+            || None,
+            || {},
+        );
         let (requests, inbox) = std::sync::mpsc::channel();
         let (outbox, replies) = std::sync::mpsc::channel();
         let (link, _other) = Link::pair(super::Backend::Embedded(service));
@@ -2621,7 +2639,7 @@ mod tests {
         let id = message_with_parts(&root);
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
-        let worker = Worker::start(super::Backend::Embedded(service));
+        let worker = Worker::start(super::Backend::Embedded(service), std::sync::Arc::default());
         worker.ask(Request::FetchPart(preview(id, 2)));
         let started = std::time::Instant::now();
         let found = loop {
@@ -2691,7 +2709,7 @@ mod tests {
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
         for origin in [remote, Origin::Embedded(service.api.clone())] {
             let (outbox, fetched) = std::sync::mpsc::channel();
-            let fetcher = Fetcher::new(origin, outbox, || None, || {});
+            let fetcher = Fetcher::new(origin, std::sync::Arc::default(), outbox, || None, || {});
             fetcher.ask(Order::Inline {
                 id,
                 wanted: opened.inline.clone(),
@@ -2729,6 +2747,7 @@ mod tests {
         let (outbox, fetched) = std::sync::mpsc::channel();
         let fetcher = Fetcher::new(
             Origin::Embedded(service.api.clone()),
+            std::sync::Arc::default(),
             outbox,
             {
                 let at_work = std::sync::Arc::clone(&at_work);
@@ -2782,7 +2801,13 @@ mod tests {
         let (host, seen) = mute();
         let token = TOKEN.to_owned();
         let (outbox, fetched) = std::sync::mpsc::channel();
-        let fetcher = Fetcher::new(Origin::Remote { host, token }, outbox, || None, || {});
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            outbox,
+            || None,
+            || {},
+        );
         let wanted = (0..5)
             .map(|part| crate::pieces::InlineWanted {
                 part,

@@ -361,6 +361,7 @@ impl Way {
 struct Shared {
     origin: Origin,
     downloads: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    drafts: Arc<pieces::Drafts>,
     outbox: Sender<Fetched>,
     wake: Box<dyn Fn() + Send + Sync>,
     reads: Mutex<Queue>,
@@ -461,7 +462,7 @@ impl Shared {
                 "le dossier Téléchargements est introuvable".to_owned(),
             )
         })?;
-        pieces::save(&dir, name, &bytes.0)
+        pieces::save(&self.drafts, &dir, name, &bytes.0)
             .map(Outcome::Saved)
             .map_err(|source| {
                 (
@@ -519,9 +520,11 @@ fn given_up() -> Failure {
 pub struct Fetcher(Arc<Shared>);
 
 impl Fetcher {
+    /// `drafts` tient les fichiers en cours d'écriture, que la fermeture efface.
     /// `downloads` dit où enregistrer ; il est appelé à chaque enregistrement, jamais au démarrage.
     pub fn new(
         origin: Origin,
+        drafts: Arc<pieces::Drafts>,
         outbox: Sender<Fetched>,
         downloads: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
         wake: impl Fn() + Send + Sync + 'static,
@@ -529,6 +532,7 @@ impl Fetcher {
         Self(Arc::new(Shared {
             origin,
             downloads: Box::new(downloads),
+            drafts,
             outbox,
             wake: Box::new(wake),
             reads: Mutex::default(),

@@ -109,13 +109,19 @@ pub mod tests {
                 ..egui::RawInput::default()
             };
             let output = self.ctx.run_ui(input, |ui| draw(ui));
-            let mut texts = Vec::new();
-            for shape in &output.shapes {
-                gather(&shape.shape, &mut texts);
-            }
+            let texts = texts_of(&output);
             output.drop_without_applying_deltas();
             texts
         }
+    }
+
+    /// Les textes d'une image, et où.
+    pub fn texts_of(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            gather(&shape.shape, &mut texts);
+        }
+        texts
     }
 
     fn gather(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {

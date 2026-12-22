@@ -16,7 +16,88 @@ pub const CASES: &[(&str, fn())] = &[
         "image_cid_absente",
         a_body_without_its_image_shows_no_such_pixel,
     ),
+    (
+        "ecriture_tuee",
+        a_killed_save_leaves_no_file_that_looks_whole,
+    ),
 ];
+
+/// Ce qui fait de ce binaire un enregistreur, jusqu'à ce qu'on le tue.
+pub const WRITER_FLAG: &str = "--ecrire-jusqu-a-la-mort";
+
+/// Assez gros pour qu'on ait le temps de le voir à moitié écrit.
+const HEAVY: usize = 48 * 1024 * 1024;
+
+/// Enregistre la même pièce plusieurs fois dans `dir`.
+pub fn write_until_killed(dir: &std::path::Path) {
+    let bytes = vec![0xA5; HEAVY];
+    for _ in 0..20 {
+        let drafts = crate::pieces::Drafts::default();
+        crate::pieces::save(&drafts, dir, Some("piece.bin"), &bytes).unwrap();
+    }
+}
+
+/// Un vrai processus, tué au milieu d'une vraie écriture. Plusieurs fois : le moment compte.
+fn a_killed_save_leaves_no_file_that_looks_whole() {
+    let mut cut = 0;
+    let mut whole = 0;
+    for round in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(WRITER_FLAG)
+            .arg(dir.path())
+            .spawn()
+            .unwrap();
+        // Une fois sur deux, une première pièce finit : le contrôle qu'elle arrive entière.
+        let finished = round % 2;
+        let started = Instant::now();
+        while !halfway(dir.path(), finished) {
+            assert!(started.elapsed() < PATIENCE, "rien ne s'écrit");
+            std::thread::yield_now();
+        }
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        for (name, size) in files(dir.path()) {
+            if name.ends_with(".partiel") {
+                cut += usize::from(size < HEAVY as u64);
+            } else {
+                assert_eq!(
+                    size, HEAVY as u64,
+                    "« {name} » a son nom et pas son contenu"
+                );
+                let read = std::fs::read(dir.path().join(&name)).unwrap();
+                assert!(read.iter().all(|it| *it == 0xA5), "« {name} » est troué");
+                whole += 1;
+            }
+        }
+    }
+    println!("  {cut} écritures coupées, {whole} pièces entières");
+    assert!(
+        cut > 0,
+        "aucune écriture n'a été coupée : rien n'est prouvé"
+    );
+    assert!(whole > 0, "aucune pièce n'a jamais pris son nom");
+}
+
+fn files(dir: &std::path::Path) -> Vec<(String, u64)> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|it| {
+            let path = it.unwrap().path();
+            // Effacé entre-temps : ce n'est plus un fichier.
+            let size = std::fs::metadata(&path).ok()?.len();
+            Some((path.file_name()?.to_string_lossy().into_owned(), size))
+        })
+        .collect()
+}
+
+/// Vrai si `finished` pièces ont fini, et qu'une autre a commencé sans finir.
+fn halfway(dir: &std::path::Path, finished: usize) -> bool {
+    let files = files(dir);
+    let part = |size: u64| size > 0 && size < HEAVY as u64;
+    let whole = files.iter().filter(|it| it.1 == HEAVY as u64).count();
+    files.iter().any(|it| part(it.1)) && whole >= finished
+}
 
 /// La couleur de l'image jointe : aucune du thème, ni du message.
 const INK: [u8; 3] = [214, 31, 158];
@@ -48,7 +129,7 @@ fn read_message(with_image: bool) -> (bool, usize) {
     let service =
         maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
     let mut shell = Shell::new(Setup {
-        worker: Worker::start(Backend::Embedded(service)),
+        worker: Worker::start(Backend::Embedded(service), std::sync::Arc::default()),
         started: Instant::now(),
         bench: Bench::None,
         cache_host: None,

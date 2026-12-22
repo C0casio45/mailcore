@@ -336,11 +336,14 @@ fn main() -> Result<()> {
     let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let capture = capture.map(|plan| app::capture::Capture::new(plan, written.clone()));
 
+    // Les pièces en cours d'écriture : ce qu'il en reste s'efface une fois la fenêtre fermée.
+    let drafts = std::sync::Arc::new(pieces::Drafts::default());
+    let writing = std::sync::Arc::clone(&drafts);
     let opening = std::thread::Builder::new()
         .name("ouverture".to_owned())
         .spawn(move || -> Result<worker::Worker> {
             let backend = open_backend(&cli, started, launch, capturing)?;
-            let worker = worker::Worker::start(backend);
+            let worker = worker::Worker::start(backend, writing);
             // **L'ordre compte.** Le fil est sériel, et `server.hello` calcule les statistiques
             // du store — un compte de blobs et de références sur 102 894 lignes. Le demander en
             // premier retardait `folders.list`, donc la première page, donc les premières lignes
@@ -387,7 +390,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let ran = eframe::run_native(
         "mailcore",
         options,
         Box::new(move |cx| {
@@ -425,8 +428,10 @@ fn main() -> Result<()> {
                 capture,
             })))
         }),
-    )
-    .map_err(|error| {
+    );
+    // Avant toute erreur : la fenêtre n'est plus là, et le processus va finir.
+    drafts.abandon();
+    ran.map_err(|error| {
         // Un pilote OpenGL absent finit ici, avant toute fenêtre : la fenêtre d'erreur passerait
         // par le même `glow` et échouerait pareil. Le journal est le seul témoin.
         tracing::error!(%error, "la fenêtre ne s'ouvre pas");

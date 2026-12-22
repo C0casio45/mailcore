@@ -454,7 +454,9 @@ coquille, et à elle seule, sur un geste. Le texte extrait des PDF reste où il 
   qui commence comme une image matricielle.
 - **Rien sur le disque sans un clic.** Un enregistrement va dans Téléchargements, sous un nom assaini,
   sans rien écraser, avec la marque de provenance « Internet » de Windows — sans adresse ni message.
-  Il s'écrit d'abord sous un nom en `.partiel` : arrêté en route, il laisse au pire celui-là.
+  Il s'écrit d'abord sous un nom en `.partiel`, que l'application efface en se fermant. **Tuée** en
+  route, elle le laisse : rien ne le ramasse ensuite, parce qu'après coup rien ne dit avec certitude
+  qu'il est à elle, et Téléchargements n'est jamais balayé d'après un motif.
 - **Le journal** porte l'identifiant interne, le rang et la taille, jamais le nom.
 
 ## 8 ter. La copie de ce qui part — 2026-12-09
