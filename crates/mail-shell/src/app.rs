@@ -43,7 +43,7 @@ mod reading;
 /// La lecture de bout en bout. Joué par `tests/rendu.rs`, qui sait être l'enfant de rendu.
 #[cfg(test)]
 #[path = "end_to_end.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::unwrap_used)]
 pub mod end_to_end;
 
 /// Lignes demandées par page. Le défaut du service.

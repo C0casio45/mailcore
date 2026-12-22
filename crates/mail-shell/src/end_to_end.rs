@@ -78,7 +78,7 @@ fn read_message(with_image: bool) -> (bool, usize) {
             shell.absorb_reading(ui.ctx());
             shell.panes(ui);
         });
-        for delta in output.textures_delta.set.iter().flat_map(|(_, it)| it) {
+        for delta in output.textures_delta.set.values().flatten() {
             let egui::ImageData::Color(image) = &delta.image;
             inked += image
                 .pixels
