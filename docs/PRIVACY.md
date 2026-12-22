@@ -169,6 +169,36 @@ Ce que ça déplace, dit franchement : le navigateur du système est un logiciel
 pas, et la CSP y est notre seule barrière — il n'y a plus le `sandbox` ni l'origine opaque de
 l'`<iframe>`. En échange, le chemin par défaut du volet de lecture n'a plus de moteur du tout.
 
+### Un moteur revient, dans un enfant — 2026-12-22
+
+La coquille native sait maintenant rendre un message fidèlement (`crates/mailview`, moteur Blitz)
+et montrer une image jointe. Le point 1 ci-dessus demandait des décodeurs « avec des tests sur des
+fichiers malformés » : ils y sont, et ils ne tournent ni dans la coquille ni dans le démon.
+
+**La garantie redevient en partie configurée, et il faut le dire** : il y a de nouveau un moteur,
+qui *demande* des ressources. Ce qui la tient, dans l'ordre :
+
+- le HTML passe par `mailhtml::clean` **dans l'enfant, sans drapeau pour s'en passer** — y compris
+  quand l'appelant l'a déjà assaini. Plus rien ne retouche ensuite sa sortie comme du texte ;
+- le moteur ne sait pas ouvrir de connexion. Il demande à un fournisseur écrit ici, qui sert deux
+  choses — une image `data:` matricielle, une partie `cid:` que l'appelant a donnée — et refuse le
+  reste. Un test lui donne le message piégé **sans** l'assainir et compte les refus : le zéro
+  d'à côté compte donc quelque chose ;
+- `blitz-net`, le seul crate de ce moteur qui sache parler HTTP, n'est pas dans l'arbre.
+
+**L'enfant n'a rien à voler.** Son environnement est une liste blanche — pas le jeton du démon —,
+il n'ouvre ni SQLite ni fichier hors des polices du système. Sa mémoire est bornée par le système
+avant qu'il ne lise un octet, son temps processeur par le parent. **Ce qui n'est pas tenu** : ce
+n'est pas un bac à sable. Du code arbitraire dans l'enfant aurait les droits de l'utilisateur ; ce
+qui l'empêche d'y arriver est que moteur et décodeurs sont en Rust.
+
+**Ce qu'il répond n'est pas cru.** Il vient de lire un message hostile : longueurs plafonnées avant
+d'être réservées, taille d'image calculée et non lue, cibles de liens revérifiées. Sa sortie
+d'erreur n'est pas recopiée au journal, qui ne reçoit qu'un code de motif.
+
+Une image distante reste un emplacement gris avec son texte de remplacement. Un SVG n'est jamais
+rendu, ni dans un message ni en pièce jointe : c'est un document, pas une image.
+
 ## 6. Liens
 
 - Aucune navigation automatique, aucun préchargement, aucune résolution DNS anticipée.

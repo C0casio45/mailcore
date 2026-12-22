@@ -29,7 +29,12 @@ base64.workspace              = true
 
 [dev-dependencies]
 mail-parser.workspace = true
-tempfile.workspace    = true
+
+# Sans le banc de `libtest` : ce binaire est lui-même l'enfant, le vrai ou un menteur, et `libtest`
+# écrirait sur la sortie standard qui porte le protocole.
+[[test]]
+name    = "enfant"
+harness = false
 
 [lints]
 workspace = true

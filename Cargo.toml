@@ -156,7 +156,7 @@ keyring            = { version = "4.1", default-features = false, features = [
 # complète. Les fonctions sont choisies une à une — ni SVG, ni accessibilité, ni sélecteur de
 # fichiers, ni WOFF, et `blitz-net`, le seul crate de Blitz qui sache parler au réseau, n'est pas
 # demandé : `xtask/tests/reseau.rs` le vérifie.
-blitz-dom    = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false, features = ["system-fonts"] }
+blitz-dom    = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false, features = ["system-fonts", "floats"] }
 blitz-html   = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
 blitz-paint  = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }

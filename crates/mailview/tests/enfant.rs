@@ -1,0 +1,539 @@
+//! L'enfant de rendu, le vrai et des faux, vus par le parent.
+//!
+//! Ce binaire joue tous les rôles. Lancé normalement, il déroule les cas. Relancé avec
+//! [`mailview::CHILD_FLAG`], il est l'enfant : le vrai, ou — quand son fichier porte le nom d'un
+//! mensonge — un enfant qui ment, se tait ou tourne en rond. Le nom du fichier et non une variable
+//! d'environnement : le parent n'en transmet aucune, et c'est justement l'un des cas.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
+
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use mailview::{Failure, ImageRequest, InlinePart, Limits, RenderRequest, Rendered, Viewer};
+
+const ENV_ROLE: &str = "MAILVIEW_TEST_ENV";
+
+fn main() {
+    let me = std::env::current_exe().unwrap();
+    let name = me.file_stem().unwrap().to_string_lossy().into_owned();
+    if let Some(lie) = name.strip_prefix("menteur-") {
+        if std::env::args().nth(1).as_deref() == Some(mailview::CHILD_FLAG) {
+            lie_as(lie);
+        }
+        return;
+    }
+    mailview::dispatch();
+    if std::env::var_os(ENV_ROLE).is_some() {
+        the_token_stays_with_the_parent();
+        return;
+    }
+
+    let wanted: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|it| !it.starts_with('-'))
+        .collect();
+    let cases: &[(&str, fn())] = &[
+        ("un_message_simple", a_plain_message_comes_back_whole),
+        ("une_image_data", a_data_image_is_painted),
+        ("une_partie_cid", a_cid_part_is_painted_only_when_given),
+        ("deja_assaini", sanitising_twice_changes_nothing),
+        ("rien_ne_sort", nothing_remote_is_asked_for),
+        ("cent_mille_div", a_hundred_thousand_divs_do_not_hang),
+        ("css_geant", a_giant_style_ends),
+        ("tableaux_imbriques", nested_tables_end),
+        (
+            "un_enfant_a_l_etroit",
+            an_exhausted_child_dies_and_the_next_one_serves,
+        ),
+        (
+            "image_piegee",
+            hostile_images_are_refused_and_the_child_lives,
+        ),
+        ("enfant_congedie", an_idle_child_is_dismissed_and_replaced),
+        ("programme_absent", a_missing_program_is_a_failure),
+        ("menteurs", lying_children_are_failures),
+        ("trop_long", a_child_that_never_answers_is_killed),
+        ("jeton", the_environment_is_not_inherited),
+    ];
+    let mut ran = 0;
+    for (name, case) in cases {
+        if !wanted.is_empty() && !wanted.iter().any(|it| name.contains(it.as_str())) {
+            continue;
+        }
+        let started = Instant::now();
+        case();
+        ran += 1;
+        println!("{name} ... ok ({:.0?})", started.elapsed());
+    }
+    println!("{ran} cas passés");
+}
+
+// ------------------------------------------------------------------ outils
+
+fn viewer() -> Viewer {
+    Viewer::new(std::env::current_exe().unwrap())
+}
+
+fn request(html: impl Into<String>) -> RenderRequest {
+    RenderRequest {
+        html: html.into(),
+        parts: Vec::new(),
+        width: 400,
+        scale: 1.0,
+    }
+}
+
+fn pixel(page: &Rendered, x: u32, y: u32) -> [u8; 3] {
+    let band = page
+        .bands
+        .iter()
+        .find(|band| y >= band.y && y < band.y + band.height)
+        .unwrap();
+    let at = ((y - band.y) as usize * page.width as usize + x as usize) * 4;
+    band.rgba[at..at + 3].try_into().unwrap()
+}
+
+fn count(page: &Rendered, color: [u8; 3]) -> usize {
+    page.bands
+        .iter()
+        .flat_map(|band| band.rgba.chunks_exact(4))
+        .filter(|it| it[..3] == color)
+        .count()
+}
+
+/// Une image unie, encodée.
+fn solid(color: [u8; 3], width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(width, height, image::Rgb(color))
+        .write_to(&mut out, format)
+        .unwrap();
+    out.into_inner()
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+const GREEN: [u8; 3] = [0, 160, 0];
+const PNG: image::ImageFormat = image::ImageFormat::Png;
+
+// ------------------------------------------------------------------ le vrai enfant
+
+fn a_plain_message_comes_back_whole() {
+    let viewer = viewer();
+    let html = r##"<table width="300" cellpadding="0" cellspacing="0"><tr>
+        <td height="5000" bgcolor="#00a000"><a href="https://exemple.invalid/a?b=1&amp;c=2"
+        style="display:block;width:100px;height:40px">x</a></td></tr></table>
+        <a href="javascript:alert(1)">non</a><a href="tel:+33">non plus</a>"##;
+    let page = viewer
+        .render_html(&RenderRequest {
+            scale: 1.5,
+            ..request(html)
+        })
+        .unwrap();
+    assert_eq!(page.width, 600);
+    assert!(page.height > 7_500, "{}", page.height);
+    assert!(page.bands.len() >= 4);
+    assert_eq!(
+        page.bands.iter().map(|band| band.height).sum::<u32>(),
+        page.height
+    );
+    for band in &page.bands {
+        assert!(band.height <= mailview::BAND_HEIGHT);
+        assert_eq!(band.rgba.len(), (page.width * band.height * 4) as usize);
+        assert!(band.rgba.chunks_exact(4).all(|it| it[3] == 255), "opaque");
+    }
+    assert_eq!(pixel(&page, 300, 5_000), GREEN);
+    assert_eq!(pixel(&page, 590, 5_000), [255, 255, 255], "le fond");
+
+    assert_eq!(page.links.len(), 1, "seul le lien https est rendu");
+    assert_eq!(page.links[0].url, "https://exemple.invalid/a?b=1&c=2");
+    let rect = page.links[0].rects[0];
+    assert_eq!((rect.width, rect.height), (150, 60), "en pixels de l'image");
+}
+
+fn a_data_image_is_painted() {
+    let html = format!(
+        r#"<img src="{}"><img alt="un titre" width="120" height="60">"#,
+        data_url(&solid(GREEN, 50, 40, PNG))
+    );
+    let page = viewer().render_html(&request(html)).unwrap();
+    assert_eq!(count(&page, GREEN), 50 * 40);
+    assert_eq!((page.images_missing, page.images_remote), (1, 0));
+    // L'emplacement neutre de la seconde.
+    assert!(count(&page, [0xec, 0xee, 0xf1]) > 120 * 60 / 2);
+}
+
+fn a_cid_part_is_painted_only_when_given() {
+    let viewer = viewer();
+    let html =
+        r#"<img src="cid:logo%40exemple"> <img SRC = 'CID:absent@exemple' width=20 height=20>"#;
+    let given = RenderRequest {
+        parts: vec![
+            InlinePart {
+                cid: "<autre@exemple>".into(),
+                bytes: solid([200, 0, 0], 50, 40, PNG),
+            },
+            InlinePart {
+                cid: "<logo@exemple>".into(),
+                bytes: solid(GREEN, 50, 40, PNG),
+            },
+        ],
+        ..request(html)
+    };
+    let page = viewer.render_html(&given).unwrap();
+    assert_eq!(count(&page, GREEN), 50 * 40);
+    assert_eq!(count(&page, [200, 0, 0]), 0, "une partie que rien ne cite");
+    assert_eq!(page.images_missing, 1);
+
+    let page = viewer.render_html(&request(html)).unwrap();
+    assert_eq!(count(&page, GREEN), 0);
+    assert_eq!(page.images_missing, 2);
+}
+
+/// La coquille reçoit du démon un HTML déjà assaini, et l'enfant l'assainit encore.
+fn sanitising_twice_changes_nothing() {
+    let viewer = viewer();
+    let html = format!(
+        r#"<style>p {{ color: red }}</style><script>x</script><center><table width=90% bgcolor=eee>
+        <tr><td height=1 style="padding:4px; background-image:url(http://x.invalid/a)">Été &amp; &lt;b&gt;
+        &nbsp;<a href="https://exemple.invalid/?a=1&amp;b=%22">lien</a><img src="{}">
+        <blockquote>cité <b>gras<i>les deux</b> italique</i></blockquote></table>"#,
+        data_url(&solid(GREEN, 30, 30, PNG))
+    );
+    let once = mailhtml::clean(&html, mailhtml::Policy::default()).html;
+    assert_ne!(once, html);
+    let (raw, cleaned) = (
+        viewer.render_html(&request(html)).unwrap(),
+        viewer.render_html(&request(once)).unwrap(),
+    );
+    assert_eq!((raw.width, raw.height), (cleaned.width, cleaned.height));
+    assert!(raw.links == cleaned.links && !raw.links.is_empty());
+    assert!(
+        raw.bands
+            .iter()
+            .zip(&cleaned.bands)
+            .all(|(a, b)| a.rgba == b.rgba),
+        "mêmes pixels"
+    );
+}
+
+/// Un vrai écouteur local que tout, dans le message, cherche à joindre.
+fn nothing_remote_is_asked_for() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let html = format!(
+        r#"<link rel="stylesheet" href="{url}/c.css"><style>@import "{url}/i.css"; p{{background:url({url}/b)}}</style>
+        <base href="{url}/"><img src="{url}/p.png" width="9" height="9"><img src="/relatif.png"><iframe src="{url}/f"></iframe>
+        <p style="background-image:url({url}/d);list-style-image:url({url}/e)">x</p>
+        <video poster="{url}/v"></video><object data="{url}/o"></object>
+        <img src="data:image/svg+xml;base64,PHN2Zy8+"><img src="file:///C:/Windows/win.ini">"#
+    );
+    let page = viewer().render_html(&request(html)).unwrap();
+    assert_eq!(page.images_remote, 1);
+    assert!(page.images_missing >= 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        listener.accept().is_err(),
+        "quelque chose a joint l'écouteur"
+    );
+    // Le contrôle : l'écouteur entend bien une connexion.
+    std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(listener.accept().is_ok());
+}
+
+/// Quel que soit le verdict, il arrive vite et le message suivant s'affiche.
+fn survives(html: String) -> Result<Rendered, Failure> {
+    let viewer = viewer();
+    let started = Instant::now();
+    let result = viewer.render_html(&request(html));
+    assert!(
+        started.elapsed() < Limits::default().wall + Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(viewer.render_html(&request("<p>suivant")).is_ok());
+    result
+}
+
+fn a_hundred_thousand_divs_do_not_hang() {
+    let result = survives("<div>".repeat(100_000));
+    assert!(
+        matches!(
+            result,
+            Err(Failure::TooComplex | Failure::Died | Failure::Timeout)
+        ),
+        "{result:?}"
+    );
+    // Le contrôle inverse : l'imbrication d'un long fil de citations s'affiche.
+    let quoted = format!("{}fin", "<blockquote><div>".repeat(150));
+    assert!(survives(quoted).is_ok());
+}
+
+fn a_giant_style_ends() {
+    let style = "color:red;width:10px;".repeat(400_000);
+    let _ = survives(format!(r#"<p style="{style}">x</p>"#));
+    let sheet = "a.b{color:red}".repeat(500_000);
+    assert!(survives(format!("<style>{sheet}</style><p>x</p>")).is_ok());
+    let huge =
+        r#"<div style="width:99999999px;height:99999999px;padding:1e30px;font-size:1e9px">x</div>"#;
+    if let Ok(page) = survives(huge.to_owned()) {
+        assert!(page.width <= mailview::MAX_WIDTH);
+        assert!(u64::from(page.width) * u64::from(page.height) <= mailview::MAX_PIXELS);
+        assert!(page.truncated);
+    }
+}
+
+fn nested_tables_end() {
+    let _ = survives(format!("{}x", "<table><tr><td>".repeat(60)));
+    let _ = survives(format!("{}x", "<table><tr><td height=5>".repeat(300)));
+    let _ = survives("<table><tr><td colspan=65535 rowspan=65534>x</table>".to_owned());
+}
+
+/// Une borne de mémoire trop basse pour le message : l'enfant meurt, le parent le dit, et l'enfant
+/// d'après — celui d'un message ordinaire — sert.
+fn an_exhausted_child_dies_and_the_next_one_serves() {
+    let image = data_url(&solid(GREEN, 6_000, 6_000, PNG));
+    let html = format!(r#"<img width="10" height="10" src="{image}">"#);
+    let tight = Viewer::with_limits(
+        std::env::current_exe().unwrap(),
+        Limits {
+            memory: 120 * 1024 * 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        tight.render_html(&request(html.clone())).unwrap_err(),
+        Failure::Died
+    );
+    assert!(tight.render_html(&request("<p>ordinaire")).is_ok());
+    // Le contrôle : sous la borne ordinaire, le même message passe.
+    let page = viewer().render_html(&request(html)).unwrap();
+    assert_eq!(count(&page, GREEN), 100);
+}
+
+fn hostile_images_are_refused_and_the_child_lives() {
+    let viewer = viewer();
+    let decode = |bytes: &[u8]| {
+        viewer.decode_image(&ImageRequest {
+            bytes: bytes.to_vec(),
+            max_side: 64,
+        })
+    };
+    let good = solid(GREEN, 200, 100, PNG);
+    let picture = decode(&good).unwrap();
+    assert_eq!((picture.width, picture.height), (64, 32));
+    assert_eq!(
+        (picture.original_width, picture.original_height),
+        (200, 100)
+    );
+    assert_eq!(picture.rgba.len(), 64 * 32 * 4);
+    assert_eq!(picture.rgba[..4], [0, 160, 0, 255]);
+
+    assert_eq!(
+        decode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap_err(),
+        Failure::Format
+    );
+    assert_eq!(decode(b"").unwrap_err(), Failure::Format);
+    assert_eq!(
+        decode(&good[..good.len() / 2]).unwrap_err(),
+        Failure::Corrupt
+    );
+    // Et toujours le même enfant, sain.
+    assert!(decode(&good).is_ok());
+}
+
+fn an_idle_child_is_dismissed_and_replaced() {
+    let viewer = Viewer::with_limits(
+        std::env::current_exe().unwrap(),
+        Limits {
+            idle: Duration::from_millis(100),
+            ..Limits::default()
+        },
+    );
+    viewer.warm_up();
+    let mine = || {
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        let me = sysinfo::Pid::from_u32(std::process::id());
+        system
+            .processes()
+            .values()
+            .filter(|it| it.parent() == Some(me) && it.thread_kind().is_none())
+            .count()
+    };
+    viewer.render_html(&request("<p>un")).unwrap();
+    let started = Instant::now();
+    while mine() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "resté chaud");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    viewer.render_html(&request("<p>deux")).unwrap();
+}
+
+fn a_missing_program_is_a_failure() {
+    let viewer = Viewer::new("nulle-part/mailview-absent");
+    viewer.warm_up();
+    assert_eq!(
+        viewer.render_html(&request("<p>x")).unwrap_err(),
+        Failure::Spawn
+    );
+}
+
+// ------------------------------------------------------------------ les faux enfants
+
+/// Ce binaire sous un autre nom.
+fn liar(name: &str) -> PathBuf {
+    let me = std::env::current_exe().unwrap();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("menteur-{name}{}", std::env::consts::EXE_SUFFIX));
+    let _ = std::fs::remove_file(&path);
+    if std::fs::hard_link(&me, &path).is_err() {
+        std::fs::copy(&me, &path).unwrap();
+    }
+    path
+}
+
+fn frame(json: &str) -> Vec<u8> {
+    let mut out = u32::try_from(json.len()).unwrap().to_le_bytes().to_vec();
+    out.extend_from_slice(json.as_bytes());
+    out
+}
+
+fn lie_as(lie: &str) {
+    // La demande n'est lue qu'en partie : assez pour que le parent attende une réponse.
+    let mut start = [0_u8; 64];
+    let _ = std::io::stdin().read(&mut start);
+    let rendered = |seq: u32, width: u32, height: u32, links: &str| {
+        frame(&format!(
+            r#"{{"Rendered":{{"seq":{seq},"width":{width},"height":{height},"links":[{links}],"images_missing":0,"images_remote":0,"truncated":false}}}}"#
+        ))
+    };
+    let answer = match lie {
+        "muet" => return,
+        "sourd" => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        "affaire" => loop {
+            std::hint::black_box(0);
+        },
+        "bavard" => vec![0xff; 1024],
+        "immense" => rendered(1, 4096, u32::MAX, ""),
+        "coupe" => rendered(1, 400, 2000, ""),
+        "ancien" => rendered(7, 400, 1, ""),
+        "etroit" => rendered(1, 10, 10, ""),
+        "lien" => rendered(
+            1,
+            400,
+            1,
+            r#"["file:///C:/x",[{"x":0,"y":0,"width":1,"height":1}]]"#,
+        ),
+        "jeton" => {
+            // Répond « abîmée » quand l'environnement est propre, « format » sinon.
+            let leaked = std::env::var_os("MAILCORE_TOKEN").is_some()
+                || std::env::var_os(ENV_ROLE).is_some();
+            let failure = if leaked { "Format" } else { "Corrupt" };
+            frame(&format!(
+                r#"{{"Refused":{{"seq":1,"failure":"{failure}"}}}}"#
+            ))
+        }
+        _ => return,
+    };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(&answer);
+    // Le parent exige une image entière : celle de « ancien », « etroit » et « lien » est complète,
+    // pour que le refus vienne du mensonge et pas d'un flux court.
+    if matches!(lie, "ancien" | "etroit" | "lien") {
+        let _ = out.write_all(&[255; 1600]);
+    }
+    let _ = out.flush();
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+fn lying_children_are_failures() {
+    for (lie, expected) in [
+        ("muet", Failure::Died),
+        ("bavard", Failure::Protocol),
+        ("immense", Failure::Protocol),
+        ("coupe", Failure::Died),
+        ("ancien", Failure::Protocol),
+        ("etroit", Failure::Protocol),
+        ("lien", Failure::Protocol),
+    ] {
+        let viewer = Viewer::new(liar(lie));
+        let failure = viewer.render_html(&request("<p>x")).unwrap_err();
+        assert_eq!(failure, expected, "{lie}");
+    }
+}
+
+fn a_child_that_never_answers_is_killed() {
+    let limits = Limits {
+        cpu: Duration::from_millis(300),
+        wall: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let viewer = Viewer::with_limits(liar("sourd"), limits);
+    let started = Instant::now();
+    assert_eq!(
+        viewer.render_html(&request("<p>x")).unwrap_err(),
+        Failure::Timeout
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Celui qui calcule tombe sur le temps **processeur**, l'horloge n'ayant rien dit.
+    let viewer = Viewer::with_limits(
+        liar("affaire"),
+        Limits {
+            wall: Duration::from_secs(600),
+            ..limits
+        },
+    );
+    assert_eq!(
+        viewer.render_html(&request("<p>x")).unwrap_err(),
+        Failure::Timeout
+    );
+}
+
+/// Poser une variable dans ce processus est `unsafe` : le parent de ce cas est donc ce binaire,
+/// relancé avec le jeton.
+fn the_environment_is_not_inherited() {
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(ENV_ROLE, "1")
+        .env("MAILCORE_TOKEN", "secret")
+        .status()
+        .unwrap();
+    assert!(
+        run.success(),
+        "le jeton a passé, ou le contrôle ne le voit pas"
+    );
+}
+
+fn the_token_stays_with_the_parent() {
+    // Le contrôle positif d'abord : lancé sans la liste blanche, ce même enfant voit le jeton.
+    let mut child = std::process::Command::new(liar("jeton"))
+        .arg(mailview::CHILD_FLAG)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&[0]).unwrap();
+    let out = child.wait_with_output().unwrap().stdout;
+    assert!(String::from_utf8_lossy(&out).contains("Format"));
+
+    let failure = Viewer::new(liar("jeton"))
+        .render_html(&request("<p>x"))
+        .unwrap_err();
+    assert_eq!(failure, Failure::Corrupt);
+}
