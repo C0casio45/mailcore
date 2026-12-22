@@ -499,12 +499,12 @@ pub fn read(text: &str) -> Invitation {
     // Les URL que la description porte sont relevées aussi : c'est là que les producteurs
     // mettent le lien de visioconférence, et c'est ce que l'utilisateur cherche.
     if let Some(text) = &description {
-        for found in urls_in(text) {
-            if !urls.contains(&found) {
-                urls.push(found);
-            }
-        }
+        urls.extend(urls_in(text));
     }
+    // Une seule passe, à la fin : comparer chaque URL à toutes les précédentes prend des
+    // minutes sur une description qui n'est faite que de liens.
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
 
     let recurrence_id = recurrence_raw
         .as_ref()
@@ -884,20 +884,14 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
 
 /// Relève l'URL d'une propriété — la valeur elle-même, ou son paramètre.
 fn collect_url(property: &Property, urls: &mut Vec<String>) {
-    let mut candidates = Vec::new();
     if is_web_url(property.value.trim()) {
-        candidates.push(property.value.trim().to_owned());
+        urls.push(property.value.trim().to_owned());
     }
     // Les producteurs mettent le lien de visioconférence dans un paramètre `X-` de
     // l'organisateur, ou dans `ALTREP`.
     for (_, value) in &property.params {
         if is_web_url(value.trim()) {
-            candidates.push(value.trim().to_owned());
-        }
-    }
-    for url in candidates {
-        if !urls.contains(&url) {
-            urls.push(url);
+            urls.push(value.trim().to_owned());
         }
     }
 }
@@ -1431,5 +1425,21 @@ mod tests {
         let it = read(&text);
         assert_eq!(it.attendees[0].address, None);
         assert_eq!(it.attendees[0].label(), "urn:x-resource:salle-12");
+    }
+
+    #[test]
+    fn a_description_made_of_links_is_read_in_one_pass() {
+        let links: String = (0..100_000)
+            .map(|it| format!("https://exemple.invalid/{it:06} "))
+            .collect();
+        let text = format!(
+            "BEGIN:VEVENT\r\nURL:https://exemple.invalid/000001\r\nDESCRIPTION:{links}\r\nEND:VEVENT\r\n"
+        );
+        let started = std::time::Instant::now();
+        let it = read(&text);
+        // L'ordre de rencontre est gardé, et un lien donné deux fois ne compte qu'une.
+        assert_eq!(it.urls.len(), 100_000);
+        assert!(it.urls[0].ends_with("000001") && it.urls[1].ends_with("000000"));
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }
