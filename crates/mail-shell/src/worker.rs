@@ -645,12 +645,26 @@ pub struct Opened {
 }
 
 /// Ce que la coquille monte derrière elle.
-#[derive(Debug)]
 pub enum Backend {
     /// Le service dans le processus. Rien n'écoute, pas de jeton.
-    Embedded(maild::Service),
+    ///
+    /// Partagé avec `main`, qui l'arrête une fois la fenêtre fermée : voir `maild::Service::stop`.
+    Embedded(Arc<maild::Service>),
     /// Un démon déjà en place. Le jeton vient du trousseau du système.
     Remote { host: String, token: String },
+}
+
+impl std::fmt::Debug for Backend {
+    /// À la main : le dérivé écrirait le jeton du démon.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Embedded(_) => f.write_str("Embedded"),
+            Self::Remote { host, .. } => f
+                .debug_struct("Remote")
+                .field("host", host)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// La poignée que l'interface garde.
@@ -860,20 +874,12 @@ impl Link {
             Backend::Embedded(service) => {
                 // La poignée d'API est clonable et partage la même boîte derrière le même
                 // verrou : deux liens, un seul store, aucun état dupliqué.
-                let second = service.api.clone();
-                let mailbox = std::sync::Arc::clone(&service.mailbox);
-                (
-                    Self::Embedded {
-                        api: service.api,
-                        mailbox: service.mailbox,
-                        runtime: None,
-                    },
-                    Self::Embedded {
-                        api: second,
-                        mailbox,
-                        runtime: None,
-                    },
-                )
+                let link = || Self::Embedded {
+                    api: service.api.clone(),
+                    mailbox: Arc::clone(&service.mailbox),
+                    runtime: None,
+                };
+                (link(), link())
             }
             Backend::Remote { host, token } => (
                 Self::Remote {
@@ -2761,7 +2767,7 @@ mod tests {
         );
         let (requests, inbox) = std::sync::mpsc::channel();
         let (outbox, replies) = std::sync::mpsc::channel();
-        let (link, _other) = Link::pair(super::Backend::Embedded(service));
+        let (link, _other) = Link::pair(super::Backend::Embedded(service.into()));
         let serving = std::thread::spawn(move || {
             super::interactive(link, &fetcher, &inbox, &outbox, &std::sync::Arc::default());
         });
@@ -2787,13 +2793,22 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_never_writes_its_token() {
+        let (host, token) = ("exemple.invalid".to_owned(), TOKEN.to_owned());
+        let written = format!("{:?}", super::Backend::Remote { host, token });
+        assert!(written.contains("exemple.invalid"), "{written}");
+        assert!(!written.contains(TOKEN), "{written}");
+    }
+
+    #[test]
     fn the_worker_hands_parts_over_on_their_own_channel() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
         let id = message_with_parts(&root);
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
-        let worker = Worker::start(super::Backend::Embedded(service), std::sync::Arc::default());
+        let backend = super::Backend::Embedded(service.into());
+        let worker = Worker::start(backend, std::sync::Arc::default());
         worker.ask(Request::FetchPart(preview(id, 2)));
         let started = std::time::Instant::now();
         let found = loop {
