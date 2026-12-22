@@ -5187,17 +5187,11 @@ fn fill_panel(ui: &mut egui::Ui) {
 /// écran — « Écrire », « Envoyer » —, sinon il ne désigne plus rien.
 fn primary(ui: &egui::Ui, text: &str, key: &str) -> egui::Button<'static> {
     let accent = theme::accent(ui.ctx());
-    // Le texte sur l'accent : blanc sur le bleu du thème clair, sombre sur le bleu clair du
-    // thème sombre, pour garder le contraste dans les deux.
-    let on_accent = if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(0x10, 0x15, 0x1C)
-    } else {
-        egui::Color32::WHITE
-    };
+    let on_accent = theme::on_accent(ui.visuals().dark_mode);
     // `right_text` et pas `shortcut_text` : ce dernier passe le texte en faible, c'est-à-dire
     // en gris — illisible sur l'accent. La touche prend la couleur du libellé, adoucie.
     egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent))
-        .right_text(key_hint(key).color(on_accent.gamma_multiply(0.7)))
+        .right_text(key_hint(key).color(on_accent.gamma_multiply(theme::KEY_OPACITY)))
         .fill(accent)
 }
 

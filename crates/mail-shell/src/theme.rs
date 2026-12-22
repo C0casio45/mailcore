@@ -181,6 +181,51 @@ const WARN_DARK: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB0, 0x4C);
 const OK_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x6B, 0x3A);
 const OK_DARK: egui::Color32 = egui::Color32::from_rgb(0x81, 0xC9, 0x95);
 
+/// Les gris d'un thème. Fixés ici plutôt que laissés à egui, dont le texte faible tombait à
+/// 2,89:1 en clair et 2,70:1 en sombre.
+struct Greys {
+    panel: egui::Color32,
+    field: egui::Color32,
+    hover: egui::Color32,
+    text: egui::Color32,
+    weak: egui::Color32,
+    /// Opaque : un fond translucide rendait le contraste dépendant de ce qu'il couvre.
+    selection: egui::Color32,
+}
+
+const GREYS_LIGHT: Greys = Greys {
+    panel: egui::Color32::from_rgb(0xF8, 0xF8, 0xF8),
+    field: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    hover: egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
+    text: egui::Color32::from_rgb(0x28, 0x28, 0x28),
+    weak: egui::Color32::from_rgb(0x5A, 0x5A, 0x5A),
+    selection: egui::Color32::from_rgb(0xD9, 0xE2, 0xEF),
+};
+const GREYS_DARK: Greys = Greys {
+    panel: egui::Color32::from_rgb(0x1B, 0x1B, 0x1B),
+    field: egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
+    hover: egui::Color32::from_rgb(0x30, 0x30, 0x30),
+    text: egui::Color32::from_rgb(0xC8, 0xC8, 0xC8),
+    weak: egui::Color32::from_rgb(0xA0, 0xA0, 0xA0),
+    selection: egui::Color32::from_rgb(0x27, 0x32, 0x3F),
+};
+
+/// Le plus petit texte de l'interface, en points.
+const SMALL_SIZE: f32 = 11.0;
+
+/// L'opacité de la touche écrite sur le bouton principal. À 0,7 elle restait sous AA.
+pub const KEY_OPACITY: f32 = 0.85;
+
+/// La couleur du texte posé sur l'accent : blanc sur le bleu du thème clair, sombre sur le bleu
+/// clair du thème sombre.
+pub fn on_accent(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x10, 0x15, 0x1C)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
 /// La densité et les couleurs, pour les deux thèmes.
 fn dense(ctx: &egui::Context) {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -195,7 +240,18 @@ fn dense(ctx: &egui::Context) {
 
             let dark = theme == egui::Theme::Dark;
             let accent = if dark { ACCENT_DARK } else { ACCENT_LIGHT };
-            style.visuals.selection.bg_fill = accent.gamma_multiply(0.35);
+            let greys = if dark { GREYS_DARK } else { GREYS_LIGHT };
+            style.visuals.panel_fill = greys.panel;
+            style.visuals.window_fill = greys.panel;
+            style.visuals.extreme_bg_color = greys.field;
+            style.visuals.widgets.hovered.weak_bg_fill = greys.hover;
+            style.visuals.widgets.noninteractive.fg_stroke.color = greys.text;
+            style.visuals.weak_text_color = Some(greys.weak);
+            style.visuals.selection.bg_fill = greys.selection;
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::proportional(SMALL_SIZE),
+            );
             style.visuals.selection.stroke = egui::Stroke::new(1.0, accent);
             style.visuals.hyperlink_color = accent;
             // Les couleurs d'egui pour l'erreur et l'avertissement sont **les nôtres** : une
@@ -279,6 +335,101 @@ impl Tone {
             Self::Failed => error(ctx),
             Self::Attention => warn(ctx),
             Self::Info => ctx.global_style().visuals.weak_text_color(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une couleur, éventuellement translucide (prémultipliée), posée sur un fond opaque. egui
+    /// mélange en espace gamma : sur les octets sRVB directement.
+    fn over(top: egui::Color32, under: egui::Color32) -> [f64; 3] {
+        let rest = 1.0 - f64::from(top.a()) / 255.0;
+        [
+            f64::from(top.r()) + f64::from(under.r()) * rest,
+            f64::from(top.g()) + f64::from(under.g()) * rest,
+            f64::from(top.b()) + f64::from(under.b()) * rest,
+        ]
+    }
+
+    fn luminance(colour: [f64; 3]) -> f64 {
+        let [r, g, b] = colour.map(|it| {
+            let s = it / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// Le rapport de contraste WCAG d'un texte sur un fond opaque.
+    fn ratio(text: egui::Color32, ground: egui::Color32) -> f64 {
+        let a = luminance(over(text, ground));
+        let b = luminance(over(ground, egui::Color32::BLACK));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_text_colour_reaches_aa_on_every_ground() {
+        let ctx = egui::Context::default();
+        dense(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let style = ctx.style_of(theme);
+            let visuals = &style.visuals;
+            let grounds = [
+                ("panneau", visuals.panel_fill),
+                ("fenêtre", visuals.window_fill),
+                ("champ", visuals.extreme_bg_color),
+                ("survol", visuals.widgets.hovered.weak_bg_fill),
+                ("sélection", visuals.selection.bg_fill),
+            ];
+            let texts = [
+                ("texte", visuals.widgets.noninteractive.fg_stroke.color),
+                ("faible", visuals.weak_text_color()),
+                ("fort", visuals.strong_text_color()),
+                ("liens", visuals.hyperlink_color),
+                ("accent", accent(&ctx)),
+                ("erreur", error(&ctx)),
+                ("ambre", warn(&ctx)),
+                ("vert", ok(&ctx)),
+            ];
+            for (ground_name, ground) in grounds {
+                assert_eq!(ground.a(), 255, "{ground_name} doit être opaque");
+                for (text_name, text) in texts {
+                    let found = ratio(text, ground);
+                    assert!(
+                        found >= 4.5,
+                        "{theme:?} : {text_name} sur {ground_name} = {found:.2}"
+                    );
+                }
+            }
+            // Le bouton principal : son libellé, et la touche adoucie.
+            let label = on_accent(theme == egui::Theme::Dark);
+            for text in [label, label.gamma_multiply(KEY_OPACITY)] {
+                let found = ratio(text, accent(&ctx));
+                assert!(found >= 4.5, "{theme:?} : bouton principal = {found:.2}");
+            }
+            assert!(style.text_styles[&egui::TextStyle::Small].size >= 11.0);
+        }
+    }
+
+    #[test]
+    fn the_former_colours_fail_the_same_measure() {
+        // Le contrôle négatif : le texte faible d'egui, qu'on avait avant, et la touche à 0,7.
+        for (visuals, expected) in [
+            (egui::Visuals::light(), 2.89),
+            (egui::Visuals::dark(), 2.70),
+        ] {
+            let found = ratio(visuals.weak_text_color(), visuals.panel_fill);
+            assert!((found - expected).abs() < 0.15, "{found:.2} ≠ {expected}");
+        }
+        for (dark, accent) in [(false, ACCENT_LIGHT), (true, ACCENT_DARK)] {
+            assert!(ratio(on_accent(dark).gamma_multiply(0.7), accent) < 4.5);
         }
     }
 }
