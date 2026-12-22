@@ -32,6 +32,8 @@ fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
     let mut output = BufWriter::new(output);
     // Avant la première demande : lancé d'avance, l'enfant a déjà ses polices quand elle arrive.
     let engine = Engine::default();
+    // Tous les fils existent : le moteur n'en crée pas (`StyleThreading::Sequential`).
+    mailbound::forbid_new_processes()?;
     while let Some(ask) = wire::read_header::<Ask>(&mut input)? {
         match ask {
             Ask::Render {

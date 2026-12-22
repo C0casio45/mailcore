@@ -55,6 +55,7 @@ fn main() {
         ("enfant_congedie", an_idle_child_is_dismissed_and_replaced),
         ("programme_absent", a_missing_program_is_a_failure),
         ("menteurs", lying_children_are_failures),
+        ("sans_descendance", a_child_launches_nothing),
         ("trop_long", a_child_that_never_answers_is_killed),
         ("jeton", the_environment_is_not_inherited),
     ];
@@ -425,11 +426,25 @@ fn frame(json: &str) -> Vec<u8> {
     out
 }
 
+/// Le numéro de la demande, lu dans son début ; 1 s'il n'y est pas.
+fn asked_seq(start: &[u8]) -> u64 {
+    String::from_utf8_lossy(start)
+        .split_once("\"seq\":")
+        .and_then(|(_, rest)| {
+            rest.split(|it: char| !it.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(1)
+}
+
 fn lie_as(lie: &str) {
     // La demande n'est lue qu'en partie : assez pour que le parent attende une réponse.
     let mut start = [0_u8; 64];
     let _ = std::io::stdin().read(&mut start);
-    let rendered = |seq: u32, width: u32, height: u32, links: &str| {
+    let seq = asked_seq(&start);
+    let rendered = |seq: u64, width: u32, height: u32, links: &str| {
         frame(&format!(
             r#"{{"Rendered":{{"seq":{seq},"width":{width},"height":{height},"links":[{links}],"images_missing":0,"images_remote":0,"truncated":false}}}}"#
         ))
@@ -443,12 +458,12 @@ fn lie_as(lie: &str) {
             std::hint::black_box(0);
         },
         "bavard" => vec![0xff; 1024],
-        "immense" => rendered(1, 4096, u32::MAX, ""),
-        "coupe" => rendered(1, 400, 2000, ""),
-        "ancien" => rendered(7, 400, 1, ""),
-        "etroit" => rendered(1, 10, 10, ""),
+        "immense" => rendered(seq, 4096, u32::MAX, ""),
+        "coupe" => rendered(seq, 400, 2000, ""),
+        "ancien" => rendered(seq.wrapping_add(1), 400, 1, ""),
+        "etroit" => rendered(seq, 10, 10, ""),
         "lien" => rendered(
-            1,
+            seq,
             400,
             1,
             r#"["file:///C:/x",[{"x":0,"y":0,"width":1,"height":1}]]"#,
@@ -459,7 +474,17 @@ fn lie_as(lie: &str) {
                 || std::env::var_os(ENV_ROLE).is_some();
             let failure = if leaked { "Format" } else { "Corrupt" };
             frame(&format!(
-                r#"{{"Refused":{{"seq":1,"failure":"{failure}"}}}}"#
+                r#"{{"Refused":{{"seq":{seq},"failure":"{failure}"}}}}"#
+            ))
+        }
+        "lanceur" => {
+            // Sans le drapeau d'enfant, ce même fichier rend la main aussitôt.
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .status()
+                .is_ok_and(|status| status.success());
+            let failure = if ran { "Format" } else { "Corrupt" };
+            frame(&format!(
+                r#"{{"Refused":{{"seq":{seq},"failure":"{failure}"}}}}"#
             ))
         }
         _ => return,
@@ -489,6 +514,51 @@ fn lying_children_are_failures() {
         let failure = viewer.render_html(&request("<p>x")).unwrap_err();
         assert_eq!(failure, expected, "{lie}");
     }
+}
+
+/// L'enfant ne lance aucun processus.
+#[cfg(windows)]
+fn a_child_launches_nothing() {
+    // Le contrôle d'abord : hors de l'objet de travail, ce même enfant y arrive.
+    let mut child = std::process::Command::new(liar("lanceur"))
+        .arg(mailview::CHILD_FLAG)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&[0]).unwrap();
+    let out = child.wait_with_output().unwrap().stdout;
+    assert!(String::from_utf8_lossy(&out).contains("Format"));
+
+    let failure = Viewer::new(liar("lanceur"))
+        .render_html(&request("<p>x"))
+        .unwrap_err();
+    assert_eq!(failure, Failure::Corrupt);
+}
+
+/// Sous Linux, l'enfant pose lui-même ses limites : on les relit sur le vrai, dans `/proc`. Leur
+/// effet est vérifié dans `mailbound`.
+#[cfg(target_os = "linux")]
+fn a_child_launches_nothing() {
+    let viewer = viewer();
+    viewer.render_html(&request("<p>x")).unwrap();
+    let me = std::process::id().to_string();
+    let child = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|it| Some(it.ok()?.path()))
+        .find(|path| {
+            std::fs::read_to_string(path.join("stat")).is_ok_and(|stat| {
+                let after = stat.rsplit(')').next().unwrap_or_default();
+                after.split_whitespace().nth(1) == Some(me.as_str())
+            })
+        })
+        .unwrap();
+    let limits = std::fs::read_to_string(child.join("limits")).unwrap();
+    let line = limits
+        .lines()
+        .find(|line| line.starts_with("Max processes"))
+        .unwrap();
+    assert_eq!(line.split_whitespace().nth(2), Some("0"), "{line}");
 }
 
 fn a_child_that_never_answers_is_killed() {

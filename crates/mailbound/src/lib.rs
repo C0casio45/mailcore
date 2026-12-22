@@ -29,6 +29,15 @@
 //! parent pose la borne avant de l'écrire. Ce qui précède — le démarrage de l'exécutable — est sans
 //! entrée hostile.
 
+//! ## Ce que l'enfant ne peut pas faire d'autre
+//!
+//! Il ne lance aucun processus : un enfant détourné par une entrée piégée garde les droits de
+//! l'utilisateur, fichiers compris, et il ne faut pas lui laisser en plus un interpréteur. Sous
+//! Windows, la limite est dans l'objet de travail, donc posée par [`bound`] sur tout enfant. Sous
+//! Linux, elle interdit aussi les fils : c'est l'enfant qui la pose, une fois les siens créés
+//! ([`forbid_new_processes`]). Ce n'est pas un bac à sable : rien ici ne ferme les fichiers ni le
+//! réseau.
+
 #![deny(unsafe_code)]
 
 /// La borne posée sur un enfant. **À garder en vie** tant que l'enfant travaille : sous Windows,
@@ -67,27 +76,33 @@ pub fn bound(child: &std::process::Child, bytes: usize) -> std::io::Result<Bound
     }
 }
 
+/// Appelée **par l'enfant**, ses fils créés et avant de lire quoi que ce soit : il ne pourra plus
+/// lancer ni processus ni fil. Sous Windows, ne fait rien : [`bound`] l'a déjà interdit.
+///
+/// Sous Linux, `RLIMIT_NPROC` compte tous les processus de l'utilisateur, donc un plafond utile
+/// n'existe pas — sauf zéro, qui refuse toute création quel que soit le compte, et à cet enfant
+/// seulement. Deux limites, écrites : le superutilisateur en est exempté, et `execve` reste permis —
+/// l'enfant peut se remplacer par un autre programme, sans en ajouter un.
+///
+/// # Errors
+///
+/// Si le système refuse : **l'enfant ne doit alors rien lire**.
+pub fn forbid_new_processes() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    linux::forbid_new_processes()?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    use rustix::process::{Pid, Resource, Rlimit, prlimit, setrlimit};
 
-    /// `RLIMIT_DATA` et non `RLIMIT_AS` : depuis Linux 4.7, il compte le tas et les projections
-    /// privées en écriture — ce qu'alloue un décompresseur —, sans compter les arènes réservées
-    /// jamais touchées, qui feraient échouer un enfant sain sous `RLIMIT_AS`. **La pile d'un fil
-    /// compte, et en entier dès sa création**, touchée ou non : un enfant qui en demande une grande
-    /// l'ajoute à sa borne. Seule celle du fil principal n'est pas comptée.
-    pub(super) fn bound(child: &std::process::Child, bytes: usize) -> std::io::Result<()> {
-        let pid = i32::try_from(child.id())
-            .ok()
-            .and_then(Pid::from_raw)
-            .ok_or_else(|| std::io::Error::other("identifiant de processus hors bornes"))?;
-        let limit = u64::try_from(bytes).unwrap_or(u64::MAX);
-        prlimit(
-            Some(pid),
-            Resource::Data,
+    pub(super) fn forbid_new_processes() -> std::io::Result<()> {
+        setrlimit(
+            Resource::Nproc,
             Rlimit {
-                current: Some(limit),
-                maximum: Some(limit),
+                current: Some(0),
+                maximum: Some(0),
             },
         )?;
         Ok(())
@@ -100,9 +115,10 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
 
     /// Un objet de travail, dont la poignée se ferme une fois — par `OwnedHandle`, qui se confie
@@ -123,8 +139,11 @@ mod windows {
         let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        // L'enfant, et personne d'autre.
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
         info.ProcessMemoryLimit = bytes;
         let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
             .map_err(|_| std::io::Error::other("taille de structure hors bornes"))?;
@@ -215,5 +234,66 @@ mod tests {
     fn the_same_child_lives_without_a_bound_or_under_a_high_one() {
         assert!(child_allocating(512 * 1024 * 1024, None));
         assert!(child_allocating(64 * 1024 * 1024, Some(512 * 1024 * 1024)));
+    }
+
+    /// Ce binaire dans l'un de ses rôles, l'entrée standard tenue par l'appelant.
+    fn role(test: &str, value: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                format!("tests::{test}").as_str(),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MAILBOUND_ROLE", value)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Le rôle qui lance un processus une fois la consigne reçue. Sort en échec si le système le
+    /// lui refuse.
+    #[test]
+    fn launching_child() {
+        let Ok(role) = std::env::var("MAILBOUND_ROLE") else {
+            return;
+        };
+        if role == "quitte" {
+            return;
+        }
+        if role == "interdit" {
+            super::forbid_new_processes().unwrap();
+        }
+        std::io::stdin()
+            .lock()
+            .read_line(&mut String::new())
+            .unwrap();
+        let ran = self::role("launching_child", "quitte")
+            .stdout(Stdio::null())
+            .status();
+        assert!(ran.is_ok_and(|status| status.success()));
+    }
+
+    fn can_launch(value: &str, bounded: bool) -> bool {
+        let mut child = role("launching_child", value)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _bound = bounded.then(|| super::bound(&child, 512 * 1024 * 1024).unwrap());
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        child.wait().unwrap().success()
+    }
+
+    #[test]
+    fn a_child_cannot_launch_a_process() {
+        // Le contrôle d'abord : le même enfant, sans la limite, y arrive.
+        assert!(can_launch("libre", false));
+        #[cfg(target_os = "linux")]
+        if rustix::process::getuid().is_root() {
+            println!("superutilisateur : exempté de la limite, rien à vérifier");
+            return;
+        }
+        assert!(!can_launch("interdit", true));
     }
 }

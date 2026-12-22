@@ -19,7 +19,7 @@ use anyrender_vello_cpu::VelloCpuImageRenderer;
 use base64::Engine as _;
 use blitz_dom::{
     Attribute, BULLET_FONT, BaseDocument, DocumentConfig, ElementData, FontContext, NodeId, Point,
-    QualName, UserAgentStylesheet, local_name, ns,
+    QualName, StyleThreading, UserAgentStylesheet, local_name, ns,
 };
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
@@ -146,6 +146,8 @@ impl Engine {
             // Une reprise refait tout : en mode incrémental, un élément rétréci garderait le
             // débordement de la mise en page d'avant, et la page une marge vide à droite.
             incremental: Some(false),
+            // L'enfant n'a plus le droit de créer un fil quand il met en page.
+            style_threading: StyleThreading::Sequential,
             ..DocumentConfig::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
