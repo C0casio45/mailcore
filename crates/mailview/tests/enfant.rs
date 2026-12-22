@@ -265,7 +265,13 @@ fn survives(html: String) -> Result<Rendered, Failure> {
 }
 
 fn a_hundred_thousand_divs_do_not_hang() {
+    let started = Instant::now();
     let result = survives("<div>".repeat(100_000));
+    println!(
+        "  verdict : {:?} en {:.1?}",
+        result.as_ref().err(),
+        started.elapsed()
+    );
     assert!(
         matches!(
             result,
@@ -306,7 +312,8 @@ fn an_exhausted_child_dies_and_the_next_one_serves() {
     let tight = Viewer::with_limits(
         std::env::current_exe().unwrap(),
         Limits {
-            memory: 120 * 1024 * 1024,
+            // Sous Linux, la pile réservée du fil de rendu compte dans la borne.
+            memory: if cfg!(windows) { 120 } else { 256 + 120 } * 1024 * 1024,
             ..Limits::default()
         },
     );
@@ -347,7 +354,7 @@ fn hostile_images_are_refused_and_the_child_lives() {
         decode(&good[..good.len() / 2]).unwrap_err(),
         Failure::Corrupt
     );
-    // Et toujours le même enfant, sain.
+    // L'enfant est remplacé après chaque refus ; le suivant sert.
     assert!(decode(&good).is_ok());
 }
 
