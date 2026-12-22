@@ -155,7 +155,7 @@ pub fn spawn_fallback(ctx: &egui::Context) {
 }
 
 /// L'accent, en clair puis en sombre. Un seul, pour la sélection, le non-lu, le focus et le
-/// bouton de l'action principale d'un écran — et **rien d'autre**.
+/// bouton de l'action principale d'un écran et les liens — et **rien d'autre**.
 ///
 /// ## Quatre couleurs, un sens chacune
 ///
@@ -206,7 +206,8 @@ const GREYS_DARK: Greys = Greys {
     field: egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
     hover: egui::Color32::from_rgb(0x30, 0x30, 0x30),
     text: egui::Color32::from_rgb(0xC8, 0xC8, 0xC8),
-    weak: egui::Color32::from_rgb(0xA0, 0xA0, 0xA0),
+    // Et non #A0 : la touche d'un bouton est en faible sur #3C, où #A0 donnait 4,22.
+    weak: egui::Color32::from_rgb(0xA8, 0xA8, 0xA8),
     selection: egui::Color32::from_rgb(0x27, 0x32, 0x3F),
 };
 
@@ -382,6 +383,7 @@ mod tests {
             let style = ctx.style_of(theme);
             let visuals = &style.visuals;
             let grounds = [
+                ("bouton", visuals.widgets.inactive.weak_bg_fill),
                 ("panneau", visuals.panel_fill),
                 ("fenêtre", visuals.window_fill),
                 ("champ", visuals.extreme_bg_color),

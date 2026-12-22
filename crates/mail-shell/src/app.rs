@@ -3577,7 +3577,12 @@ impl Shell {
                             ui.disable();
                         }
                         let can_send = self.default_sender().is_some();
-                        let refus = "Aucun compte n'a de serveur d'envoi configuré.";
+                        // Un bouton gelé ne doit pas accuser le compte d'envoi.
+                        let refus = if frozen {
+                            "Un autre message est en cours d'ouverture."
+                        } else {
+                            "Aucun compte n'a de serveur d'envoi configuré."
+                        };
                         if ui
                             .add_enabled(can_send, keyed("↩ Répondre", REPLY_KEY))
                             .on_hover_text("Répond à l'expéditeur")
@@ -4749,14 +4754,14 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message) {
             .show(ui, |ui| {
                 ui.add(egui::Label::new(grey(format!("à {}", message.to.join(", ")))).wrap());
             });
-        toggle(ui, "replier ▾".to_owned());
+        toggle(ui, "replier".to_owned());
     } else {
         ui.horizontal_wrapped(|ui| {
             let (line, full) = recipients_line(&message.to);
             ui.add(egui::Label::new(grey(line)).wrap())
                 .on_hover_text(full);
             if hidden > 0 {
-                toggle(ui, format!("+{} ▸", plural(hidden, "autre", "autres")));
+                toggle(ui, format!("+{}", plural(hidden, "autre", "autres")));
             }
         });
     }
@@ -5882,6 +5887,68 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_draws_in_each_state_and_asks_for_nothing() {
+        let mut shell = reading();
+        let to: Vec<String> = (0..15).map(|it| format!("a{it}@exemple.fr")).collect();
+        let message = shell.message.as_mut().unwrap();
+        message.to = to;
+        message.html = Some(dto::Html {
+            html: String::new(),
+            truncated: false,
+            csp: String::new(),
+            sandbox: String::new(),
+            blocked_images: 3,
+            remote_resources: 0,
+            trackers: vec![dto::Tracker {
+                kind: dto::TrackerKind::Pixel,
+                host: "traceur.exemple".to_owned(),
+            }],
+        });
+        shell.body = mailhtml::blocks::blocks("<p>un <b>corps</b></p><ul><li>puce</li></ul>");
+        let draw = |shell: &mut Shell| {
+            let ctx = egui::Context::default();
+            for _ in 0..2 {
+                ctx.run_ui(egui::RawInput::default(), |ui| shell.reader_pane(ui))
+                    .drop_without_applying_deltas();
+            }
+        };
+        // À l'écran, puis un autre qui s'ouvre, puis une ouverture ratée.
+        for (selected, error) in [(1, None), (2, None), (2, Some("pas de réponse"))] {
+            shell.selected = Some(selected);
+            shell.open_error = error.map(ToOwned::to_owned);
+            draw(&mut shell);
+            assert!(shell.compose.is_none());
+            assert!(shell.message.is_some(), "le message est remis en place");
+            assert!(!shell.body.is_empty());
+            assert_eq!(shell.selected, Some(selected));
+        }
+    }
+
+    #[test]
+    fn control_f_goes_to_the_search_and_forwards_nothing() {
+        let mut shell = reading();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+        ctx.run_ui(input, |ui| shell.keyboard(ui.ctx()))
+            .drop_without_applying_deltas();
+        assert!(shell.focus_search);
+        assert!(shell.compose.is_none());
+    }
+
+    #[test]
     fn a_quote_carries_an_attribution_line_and_prefixes_every_line() {
         // Sans citation, le destinataire d'une réponse ne sait pas à quoi elle répond — surtout
         // si elle arrive trois jours plus tard.
@@ -6216,8 +6283,8 @@ const VIEW_HEADER: f32 = 28.0;
 /// L'espace au-dessus d'un état vide : assez pour qu'il ne se lise pas comme un en-tête.
 const EMPTY_TOP: f32 = 48.0;
 
-/// Les colonnes d'une ligne de liste. La date tient « 09/10/25 » ; l'expéditeur, vingt-huit
-/// caractères — la coupe d'avant, gardée pour que la liste ne change pas de densité.
+/// Les colonnes d'une ligne de liste. La date tient « 09/10/25 » ; l'expéditeur suit la largeur,
+/// entre deux bornes.
 const ROW_PAD: f32 = 8.0;
 const COLUMN_GAP: f32 = 8.0;
 const UNREAD_DOT: f32 = 6.0;
