@@ -1879,6 +1879,16 @@ impl Shell {
                         .on_hover_text("Voir l'activité")
                         .clicked();
                 }
+                // Ici et pas seulement sur le bouton de la pièce : on a pu quitter son message.
+                match self.parts.saving() {
+                    0 => {}
+                    1 => {
+                        ui.weak("Enregistrement…");
+                    }
+                    many => {
+                        ui.weak(format!("Enregistrement de {many} pièces…"));
+                    }
+                }
             });
             if to_activity {
                 self.show_view(View::Activity);

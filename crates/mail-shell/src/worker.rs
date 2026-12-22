@@ -2714,6 +2714,70 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_write_holds_neither_the_previews_nor_the_order_of_the_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_parts(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let downloads = dir.path().join("recus");
+        std::fs::create_dir(&downloads).unwrap();
+        // Chaque écriture attend un feu vert, sur le fil même qui écrit : Windows qui la retient.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let at_work = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(
+            Origin::Embedded(service.api.clone()),
+            outbox,
+            {
+                let at_work = std::sync::Arc::clone(&at_work);
+                move || {
+                    at_work.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    gate.lock().unwrap().recv().ok()?;
+                    Some(downloads.clone())
+                }
+            },
+            || {},
+        );
+        // Plus d'enregistrements que de fils de lecture.
+        for part in [2, 0, 1] {
+            fetcher.ask(Order::Save {
+                id,
+                part,
+                name: Some(format!("{part}.bin")),
+                known: None,
+            });
+        }
+        let started = std::time::Instant::now();
+        while at_work.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < PATIENCE, "aucune écriture");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Quitter la pièce n'arrête pas son enregistrement, même en attente.
+        fetcher.cancel(id, Some(1));
+
+        for part in 0..3 {
+            fetcher.ask(preview(id, part));
+            let it = fetched
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("l'aperçu attend l'écriture"));
+            assert_eq!(it.part, Some(part));
+            assert!(matches!(it.outcome, Outcome::Read(_)), "{it:?}");
+        }
+        // Une écriture à la fois, et aucune n'a fini : ce qu'on vient de voir l'a bien précédée.
+        assert_eq!(at_work.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for part in [2, 0, 1] {
+            go.send(()).unwrap();
+            let it = fetched.recv_timeout(PATIENCE).unwrap();
+            assert_eq!(it.part, Some(part), "dans l'ordre demandé");
+            assert!(matches!(it.outcome, Outcome::Saved(_)), "{it:?}");
+        }
+        service.stop();
+    }
+
+    #[test]
     fn leaving_a_message_stops_its_images_and_not_its_saves() {
         let (host, seen) = mute();
         let token = TOKEN.to_owned();

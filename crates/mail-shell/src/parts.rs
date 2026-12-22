@@ -146,7 +146,6 @@ struct Item {
     reading: bool,
     /// À enregistrer dès qu'elle est lue.
     to_save: bool,
-    saving: bool,
     /// La confirmation est à l'écran.
     asking: bool,
     /// Les octets lus pour un enregistrement qui attend sa confirmation.
@@ -176,7 +175,6 @@ impl Item {
             thumb,
             reading: false,
             to_save: false,
-            saving: false,
             asking: false,
             held: None,
         }
@@ -264,6 +262,8 @@ pub struct Parts {
     /// ancien, pas la pièce.
     outdated: bool,
     orphans: Vec<Orphan>,
+    /// Les enregistrements demandés et pas finis, message par message : on peut en être parti.
+    saving: Vec<(i64, usize)>,
     /// À partir de quand lire des vignettes.
     thumbs_from: Option<Instant>,
     show_embedded: bool,
@@ -323,6 +323,11 @@ impl Parts {
     /// Vrai si l'aperçu remplace le message.
     pub fn is_previewing(&self) -> bool {
         self.preview.is_some()
+    }
+
+    /// Vrai tant que cette pièce s'enregistre, ou se lit pour l'être.
+    fn is_saving(&self, part: usize) -> bool {
+        self.saving.contains(&(self.id, part)) || self.items.get(part).is_some_and(|it| it.to_save)
     }
 
     /// Vrai si plus rien n'est attendu.
@@ -451,7 +456,7 @@ impl Parts {
         let Some(item) = self.items.get_mut(part) else {
             return;
         };
-        if item.saving || item.to_save {
+        if item.to_save || self.saving.contains(&(self.id, part)) {
             return;
         }
         if item.class.is_none() && item.feared.is_none() {
@@ -492,7 +497,7 @@ impl Parts {
             return;
         };
         item.asking = false;
-        item.saving = true;
+        self.saving.push((self.id, part));
         self.asks.push(Ask::Fetch(Order::Save {
             id: self.id,
             part,
@@ -510,6 +515,28 @@ impl Parts {
                 text.push_str(" — ce disque ne garde pas la marque « vient d'Internet »");
             }
             self.asks.push(Ask::Say(Tone::Done, text));
+        }
+        // Son échec aussi, et il se dit même si on a quitté le message.
+        let saved = match &outcome {
+            Outcome::Saved(_) => true,
+            Outcome::Failed {
+                reason,
+                saving: true,
+                message,
+            } => {
+                if *reason != Reason::Cancelled {
+                    self.asks.push(Ask::Say(Tone::Failed, message.clone()));
+                }
+                if *reason == Reason::Outdated {
+                    self.server_is_outdated();
+                }
+                true
+            }
+            _ => false,
+        };
+        if saved {
+            self.saving.retain(|it| *it != (id, part));
+            return;
         }
         if let Some(at) = self
             .orphans
@@ -535,13 +562,10 @@ impl Parts {
         }
         match outcome {
             Outcome::Read(piece) => self.was_read(part, *piece),
-            Outcome::Saved(_) => self.items[part].saving = false,
             Outcome::Failed {
-                reason,
-                saving,
-                message,
-            } => self.failed(part, reason, saving, message),
-            Outcome::Inline { .. } => {}
+                reason, message, ..
+            } => self.failed(part, reason, &message),
+            Outcome::Saved(_) | Outcome::Inline { .. } => {}
         }
     }
 
@@ -549,12 +573,15 @@ impl Parts {
         let name = pieces::safe_file_name(orphan.raw.as_deref());
         match outcome {
             Outcome::Read(piece) => match piece.class.danger {
-                None => self.asks.push(Ask::Fetch(Order::Save {
-                    id: orphan.id,
-                    part: orphan.part,
-                    name: orphan.raw,
-                    known: Some(piece.bytes),
-                })),
+                None => {
+                    self.saving.push((orphan.id, orphan.part));
+                    self.asks.push(Ask::Fetch(Order::Save {
+                        id: orphan.id,
+                        part: orphan.part,
+                        name: orphan.raw,
+                        known: Some(piece.bytes),
+                    }));
+                }
                 Some(danger) => self.asks.push(Ask::Say(
                     Tone::Attention,
                     format!(
@@ -620,26 +647,30 @@ impl Parts {
         }
     }
 
-    fn failed(&mut self, part: usize, reason: Reason, saving: bool, message: String) {
+    fn server_is_outdated(&mut self) {
+        self.outdated = true;
+        for item in &mut self.items {
+            if !matches!(item.thumb, Thumb::Ready(_)) {
+                item.thumb = Thumb::None;
+            }
+            item.asking = false;
+        }
+    }
+
+    /// Combien d'enregistrements ne sont pas finis, message quitté ou non.
+    pub fn saving(&self) -> usize {
+        self.saving.len() + self.orphans.len()
+    }
+
+    fn failed(&mut self, part: usize, reason: Reason, message: &str) {
         // Un renoncement vient de nous, et une nouvelle demande peut déjà être en route.
         if reason == Reason::Cancelled {
             return;
         }
         if reason == Reason::Outdated {
-            self.outdated = true;
-            for item in &mut self.items {
-                if !matches!(item.thumb, Thumb::Ready(_)) {
-                    item.thumb = Thumb::None;
-                }
-                item.asking = false;
-            }
+            self.server_is_outdated();
         }
         let item = &mut self.items[part];
-        if saving {
-            item.saving = false;
-            self.asks.push(Ask::Say(Tone::Failed, message));
-            return;
-        }
         item.reading = false;
         if matches!(item.thumb, Thumb::Reading) {
             item.thumb = Thumb::Broken;
@@ -855,7 +886,7 @@ impl Parts {
         ui.horizontal(|ui| {
             ui.set_height(ROW);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.save_button(ui, item, "Enregistrer").clicked() {
+                if self.save_button(ui, part, "Enregistrer").clicked() {
                     *gesture = Some(Gesture::Save(part));
                 }
                 let closed = if self.outdated {
@@ -887,8 +918,9 @@ impl Parts {
         }
     }
 
-    fn save_button(&self, ui: &mut egui::Ui, item: &Item, label: &str) -> egui::Response {
-        let busy = item.saving || item.to_save;
+    fn save_button(&self, ui: &mut egui::Ui, part: usize, label: &str) -> egui::Response {
+        let item = &self.items[part];
+        let busy = self.is_saving(part);
         let label = match (busy, item.danger()) {
             (true, _) => "Enregistrement…".to_owned(),
             // Les points : le clic ne fait pas l'enregistrement, il pose une question.
@@ -972,7 +1004,7 @@ impl Parts {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self
-                    .save_button(ui, item, "Enregistrer")
+                    .save_button(ui, part, "Enregistrer")
                     .on_hover_text(format!("Touche {}", SAVE_KEY.name()))
                     .clicked()
                 {
@@ -1652,6 +1684,42 @@ mod tests {
         assert_eq!(at(&parts), Some(2));
         parts.step(false);
         assert_eq!(at(&parts), Some(0));
+    }
+
+    #[test]
+    fn a_save_shows_until_it_ends_even_after_leaving_the_message() {
+        let failed = || Outcome::Failed {
+            reason: Reason::Refused,
+            saving: true,
+            message: "disque plein".to_owned(),
+        };
+        let notes = [attachment("notes.txt", "text/plain", 100)];
+        let mut parts = opened(&[("notes.txt", "text/plain", 100)]);
+        parts.open(0);
+        parts.arrived(1, 0, read("notes.txt", b"bonjour"));
+        parts.save_previewed();
+        assert_eq!(saves(&parts.take_asks()), 1);
+        assert!(parts.is_saving(0) && parts.saving() == 1);
+
+        // Un autre message : sa pièce de même rang ne s'enregistre pas, l'autre continue.
+        parts.reset(2, &notes, &[]);
+        assert!(!parts.is_saving(0) && parts.saving() == 1);
+        // De retour, le bouton le dit encore, et un second clic ne demande rien.
+        parts.reset(1, &notes, &[]);
+        assert!(parts.is_saving(0));
+        parts.take_asks();
+        parts.save(0);
+        assert!(parts.take_asks().is_empty());
+
+        // Son échec se dit même d'ailleurs.
+        parts.reset(2, &notes, &[]);
+        parts.take_asks();
+        parts.arrived(1, 0, failed());
+        assert_eq!(parts.saving(), 0);
+        assert!(matches!(
+            parts.take_asks().as_slice(),
+            [Ask::Say(Tone::Failed, text)] if text.contains("disque plein")
+        ));
     }
 
     #[test]

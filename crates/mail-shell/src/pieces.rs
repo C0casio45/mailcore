@@ -15,6 +15,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // ---------------------------------------------------------------------------------------------
 // Le nom
@@ -219,46 +220,103 @@ pub struct Saved {
 
 /// Écrit une pièce dans `dir`, **sans jamais rien écraser**.
 ///
-/// `name` est le nom reçu : il est assaini ici, pas par l'appelant. La création est exclusive — le
-/// système refuse un nom déjà pris, lien symbolique compris —, donc deux enregistrements simultanés
-/// ne se marchent pas dessus. Une écriture ratée ne laisse pas de fichier tronqué.
+/// `name` est le nom reçu : il est assaini ici, pas par l'appelant. Le système refuse un nom déjà
+/// pris, lien symbolique compris, donc deux enregistrements simultanés ne se marchent pas dessus.
 ///
-/// La marque de provenance est posée **avant** le contenu : le fichier n'existe jamais entier sans
-/// elle.
+/// **Le nom de la pièce n'apparaît qu'avec tout son contenu.** Jusque-là elle s'écrit sous un nom
+/// en `.partiel` : l'application fermée ou tuée au milieu laisse au pire celui-là, que rien
+/// n'ouvre. La marque de provenance est posée **avant** le contenu : le fichier n'existe jamais
+/// entier sans elle.
 ///
 /// # Errors
 ///
 /// L'erreur du système, ou `AlreadyExists` si tous les noms essayés sont pris.
 pub fn save(dir: &Path, name: Option<&str>, bytes: &[u8]) -> std::io::Result<Saved> {
-    let name = safe_file_name(name);
-    let (stem, extension) = split(&name);
+    Partial::write(dir, bytes)?.publish(name)
+}
 
-    for number in 1..=MAX_TRIES {
-        let candidate = match (number, extension) {
-            (1, _) => name.clone(),
-            (_, Some(extension)) => format!("{stem} ({number}).{extension}"),
-            (_, None) => format!("{stem} ({number})"),
-        };
-        let path = dir.join(candidate);
-        let mut file = match std::fs::File::create_new(&path) {
-            Ok(file) => file,
-            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            // Windows dit « accès refusé » quand le nom est celui d'un répertoire.
-            Err(source) => match path.symlink_metadata() {
-                Ok(_) => continue,
-                Err(_) => return Err(source),
-            },
-        };
-        let marked = mark_from_internet(&path);
-        if let Err(source) = file.write_all(bytes).and_then(|()| file.flush()) {
+/// Une pièce écrite sous un nom provisoire. Lâchée sans être publiée, elle s'efface.
+struct Partial<'a> {
+    dir: &'a Path,
+    path: PathBuf,
+    marked: bool,
+}
+
+impl<'a> Partial<'a> {
+    fn write(dir: &'a Path, bytes: &[u8]) -> std::io::Result<Self> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..MAX_TRIES {
+            let number = COUNT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("mailcore-{}-{number}.partiel", std::process::id()));
+            let mut file = match std::fs::File::create_new(&path) {
+                Ok(file) => file,
+                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(source),
+            };
+            // Le nôtre, créé à l'instant : il s'efface si la suite échoue.
+            let mut partial = Self {
+                dir,
+                path,
+                marked: false,
+            };
+            partial.marked = mark_from_internet(&partial.path);
+            let written = file.write_all(bytes).and_then(|()| file.flush());
+            // Fermé avant tout effacement : Windows garde un fichier ouvert.
             drop(file);
-            // Le nôtre, créé à l'instant : rien d'autre ne peut être effacé ici.
-            let _ = std::fs::remove_file(&path);
-            return Err(source);
+            return written.map(|()| partial);
         }
-        return Ok(Saved { path, marked });
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
-    Err(std::io::ErrorKind::AlreadyExists.into())
+
+    /// Donne son nom à la pièce, le premier qui soit libre.
+    fn publish(self, name: Option<&str>) -> std::io::Result<Saved> {
+        let name = safe_file_name(name);
+        let (stem, extension) = split(&name);
+        for number in 1..=MAX_TRIES {
+            let path = self.dir.join(match (number, extension) {
+                (1, _) => name.clone(),
+                (_, Some(extension)) => format!("{stem} ({number}).{extension}"),
+                (_, None) => format!("{stem} ({number})"),
+            });
+            // Un second nom pour le même fichier, marque comprise, puis le premier s'en va : le
+            // système refuse un nom pris, là où un renommage l'écraserait.
+            let named = std::fs::hard_link(&self.path, &path).or_else(|source| {
+                if path.symlink_metadata().is_ok() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    return Err(source);
+                }
+                move_to_free_name(&self.path, &path)
+            });
+            match named {
+                Ok(()) => {
+                    return Ok(Saved {
+                        path,
+                        marked: self.marked,
+                    });
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(source),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+impl Drop for Partial<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Sur un volume sans liens (clé USB en FAT) : le nom se réserve vide, puis le contenu prend sa
+/// place. Arrêté entre les deux, il reste un fichier **vide** sous ce nom, jamais tronqué.
+fn move_to_free_name(from: &Path, to: &Path) -> std::io::Result<()> {
+    drop(std::fs::File::create_new(to)?);
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Pose la « marque du Web » : Windows avertit alors avant d'ouvrir, et Office ouvre en lecture
@@ -267,7 +325,8 @@ pub fn save(dir: &Path, name: Option<&str>, bytes: &[u8]) -> std::io::Result<Sav
 /// `ZoneId=3` et rien d'autre : ni expéditeur, ni message — le fichier peut être transmis.
 ///
 /// **Windows peut retenir cette écriture** : quelques millisecondes d'ordinaire, vingt et une
-/// secondes relevées sur une machine saturée d'écritures. Jamais sur le fil de l'interface, donc.
+/// secondes relevées sur une machine saturée d'écritures. Jamais sur le fil de l'interface, ni sur
+/// ceux des aperçus : voir `fetching::SAVE_LANES`.
 #[cfg(windows)]
 fn mark_from_internet(path: &Path) -> bool {
     let mut stream = path.as_os_str().to_owned();
@@ -1211,6 +1270,48 @@ mod tests {
         let again = save(dir.path(), Some("sans"), b"2").unwrap();
         assert_eq!(bare.path, dir.path().join("sans"));
         assert_eq!(again.path, dir.path().join("sans (2)"));
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|it| it.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_volume_without_links_does_not_overwrite_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let [from, to] = ["x.partiel", "a.txt"].map(|it| dir.path().join(it));
+        std::fs::write(&from, b"recu").unwrap();
+        std::fs::write(&to, b"a moi").unwrap();
+        let refused = move_to_free_name(&from, &to).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"a moi");
+        std::fs::remove_file(&to).unwrap();
+        move_to_free_name(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"recu");
+        assert_eq!(names(dir.path()), ["a.txt"]);
+    }
+
+    #[test]
+    fn an_interrupted_save_never_looks_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        // Arrêtée après le dernier octet et avant son nom : le pire moment.
+        let partial = Partial::write(dir.path(), b"contenu").unwrap();
+        let left = names(dir.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(".partiel"), "{left:?}");
+        // L'application tuée n'efface rien : la suivante n'y touche pas, et prend le bon nom.
+        std::mem::forget(partial);
+        let saved = save(dir.path(), Some("a.txt"), b"autre").unwrap();
+        assert_eq!(saved.path, dir.path().join("a.txt"));
+        assert_eq!(names(dir.path()), ["a.txt", &left[0]]);
+        // Lâchée, elle s'efface.
+        drop(Partial::write(dir.path(), b"contenu").unwrap());
+        assert_eq!(names(dir.path()).len(), 2);
     }
 
     #[test]

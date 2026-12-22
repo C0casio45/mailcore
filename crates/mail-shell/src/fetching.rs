@@ -29,10 +29,20 @@ use crate::pieces::{
     self, Class, InlineWanted, Kind, MAX_INLINE, MAX_INLINE_BYTES, Saved, TextPreview,
 };
 
-/// Combien de demandes sont servies en même temps.
-///
-/// Un enregistrement peut en tenir une longtemps : voir `pieces::mark_from_internet`.
+/// Combien de lectures sont servies en même temps.
 const LANES: usize = 2;
+
+/// Les enregistrements ont leur fil, un seul, et s'y suivent dans l'ordre demandé. Windows peut
+/// retenir une écriture vingt secondes (`pieces::mark_from_internet`) : elle ne retient alors que
+/// les enregistrements d'après, jamais un aperçu.
+const SAVE_LANES: usize = 1;
+
+/// Combien d'enregistrements peuvent attendre leur tour. Au-delà, le refus est dit.
+const MAX_SAVES: usize = 256;
+
+/// Les octets déjà lus que la file garde. Au-delà, un enregistrement relit sa pièce à son tour :
+/// des dizaines de pièces lourdes en attente n'occupent pas des gigaoctets.
+const HELD_BYTES: usize = mailapi::MAX_ATTACHMENT as usize;
 
 /// Combien d'images embarquées d'un même message voyagent en même temps, en distant.
 const INLINE_LANES: usize = 3;
@@ -97,6 +107,13 @@ impl Order {
             Self::Inline { id, .. } => Key::Inline(*id),
         }
     }
+
+    const fn way(&self) -> Way {
+        match self {
+            Self::Save { .. } => Way::Save,
+            Self::Preview { .. } | Self::Inline { .. } => Way::Read,
+        }
+    }
 }
 
 impl Key {
@@ -108,15 +125,10 @@ impl Key {
         }
     }
 
-    /// Vrai si renoncer à `part` — ou au message entier, pour `None` — y renonce aussi. Quitter un
-    /// message n'arrête pas un enregistrement : il a été demandé pour plus tard.
+    /// Vrai si renoncer à `part` — ou au message entier, pour `None` — y renonce aussi.
     fn stops_with(self, id: i64, part: Option<usize>) -> bool {
         let (own_id, own_part) = self.target();
-        own_id == id
-            && match part {
-                Some(_) => own_part == part,
-                None => !matches!(self, Self::Save(..)),
-            }
+        own_id == id && (part.is_none() || own_part == part)
     }
 }
 
@@ -309,6 +321,7 @@ struct Ticket {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Une file et ses fils.
 #[derive(Default)]
 struct Queue {
     waiting: VecDeque<Ticket>,
@@ -318,17 +331,48 @@ struct Queue {
     next: u64,
 }
 
+impl Queue {
+    /// Les octets que gardent les enregistrements en attente.
+    fn held(&self) -> usize {
+        let known = |it: &Ticket| match &it.order {
+            Order::Save { known, .. } => known.as_ref().map_or(0, |it| it.0.len()),
+            _ => 0,
+        };
+        self.waiting.iter().map(known).sum()
+    }
+}
+
+/// Les deux files. Une lecture n'attend jamais une écriture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Read,
+    Save,
+}
+
+impl Way {
+    const fn lanes(self) -> usize {
+        match self {
+            Self::Read => LANES,
+            Self::Save => SAVE_LANES,
+        }
+    }
+}
+
 struct Shared {
     origin: Origin,
     downloads: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     outbox: Sender<Fetched>,
     wake: Box<dyn Fn() + Send + Sync>,
-    queue: Mutex<Queue>,
+    reads: Mutex<Queue>,
+    saves: Mutex<Queue>,
 }
 
 impl Shared {
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        locked(&self.queue)
+    fn queue(&self, way: Way) -> MutexGuard<'_, Queue> {
+        locked(match way {
+            Way::Read => &self.reads,
+            Way::Save => &self.saves,
+        })
     }
 
     fn answer(&self, key: Key, outcome: Outcome) {
@@ -428,10 +472,10 @@ impl Shared {
     }
 
     /// Le corps d'un fil : la file jusqu'à ce qu'elle soit vide.
-    fn run(&self) {
+    fn run(&self, way: Way) {
         loop {
             let (number, order, cancelled) = {
-                let mut queue = self.queue();
+                let mut queue = self.queue(way);
                 let Some(ticket) = queue.waiting.pop_front() else {
                     // Sous le même verrou que `ask` : une demande arrivée après ce constat verra
                     // un fil de moins, et en démarrera un.
@@ -458,7 +502,7 @@ impl Shared {
                 ))
             });
             // Retirée avant de répondre : qui reçoit la réponse peut redemander aussitôt.
-            self.queue().running.retain(|it| it.number != number);
+            self.queue(way).running.retain(|it| it.number != number);
             match served {
                 Ok(outcome) => self.answer(order.key(), outcome),
                 Err(failure) => self.fail(order.key(), failure),
@@ -487,17 +531,31 @@ impl Fetcher {
             downloads: Box::new(downloads),
             outbox,
             wake: Box::new(wake),
-            queue: Mutex::default(),
+            reads: Mutex::default(),
+            saves: Mutex::default(),
         }))
     }
 
     /// Met une demande en file. Rend la main aussitôt ; la réponse arrive par le canal.
-    pub fn ask(&self, order: Order) {
-        let mut queue = self.0.queue();
+    pub fn ask(&self, mut order: Order) {
+        let way = order.way();
+        let mut queue = self.0.queue(way);
         let key = order.key();
         let same = |it: &Ticket| it.order.key() == key && !it.cancelled.load(Ordering::Relaxed);
         if queue.waiting.iter().chain(&queue.running).any(same) {
             return;
+        }
+        if let Order::Save { known, .. } = &mut order {
+            if queue.waiting.len() >= MAX_SAVES {
+                drop(queue);
+                let full = "trop d'enregistrements attendent déjà".to_owned();
+                self.0.fail(key, (Reason::Refused, full));
+                return;
+            }
+            let size = known.as_ref().map_or(0, |it| it.0.len());
+            if queue.held().saturating_add(size) > HELD_BYTES {
+                *known = None;
+            }
         }
         queue.next += 1;
         let number = queue.next;
@@ -506,7 +564,7 @@ impl Fetcher {
             order,
             cancelled: Arc::default(),
         });
-        if queue.lanes >= LANES {
+        if queue.lanes >= way.lanes() {
             return;
         }
         queue.lanes += 1;
@@ -515,10 +573,10 @@ impl Fetcher {
         let shared = Arc::clone(&self.0);
         let spawned = std::thread::Builder::new()
             .name("mailcore-shell-piece".to_owned())
-            .spawn(move || shared.run());
+            .spawn(move || shared.run(way));
         if let Err(source) = spawned {
             tracing::error!(%source, "fil des pièces non démarré");
-            let mut queue = self.0.queue();
+            let mut queue = self.0.queue(way);
             queue.lanes -= 1;
             // Un autre fil la prendra s'il y en a un ; sinon elle attendrait pour toujours.
             let stranded = if queue.lanes == 0 {
@@ -539,11 +597,11 @@ impl Fetcher {
         }
     }
 
-    /// Renonce à une pièce, aperçu et enregistrement compris — ou, avec `None`, à tout ce qu'un
-    /// message montrait, ses enregistrements exceptés. Chaque demande arrêtée répond
-    /// [`Reason::Cancelled`].
+    /// Renonce à lire une pièce — ou, avec `None`, à tout ce qu'un message montrait. Chaque demande
+    /// arrêtée répond [`Reason::Cancelled`]. **Un enregistrement n'est jamais arrêté** : il a été
+    /// demandé pour plus tard, et son arrêt ne se dirait nulle part.
     pub fn cancel(&self, id: i64, part: Option<usize>) {
-        let mut queue = self.0.queue();
+        let mut queue = self.0.queue(Way::Read);
         let ours = |it: &Ticket| it.order.key().stops_with(id, part);
         for ticket in queue.running.iter().filter(|it| ours(it)) {
             ticket.cancelled.store(true, Ordering::Relaxed);
@@ -561,10 +619,12 @@ impl Fetcher {
 
 impl Drop for Fetcher {
     fn drop(&mut self) {
-        let mut queue = self.0.queue();
-        queue.waiting.clear();
-        for ticket in &queue.running {
-            ticket.cancelled.store(true, Ordering::Relaxed);
+        for way in [Way::Read, Way::Save] {
+            let mut queue = self.0.queue(way);
+            queue.waiting.clear();
+            for ticket in &queue.running {
+                ticket.cancelled.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
