@@ -241,6 +241,9 @@ pub enum Request {
     /// port — critère 7 de `docs/PHASE-3.md`. Celle-ci lit le store directement, et n'existe
     /// qu'en mode embarqué. Voir `crate::settings`.
     AccountsDetail,
+    /// Les adresses que Thunderbird connaît sur cet ordinateur. **Demandé par un clic** sur
+    /// « Ajouter un compte ».
+    KnownAccounts,
     /// Déclarer, ou redéclarer, un compte. **Décision de l'utilisateur**, et elle écrit un
     /// secret : servie localement, jamais par l'API.
     DeclareAccount(Box<crate::settings::AccountForm>),
@@ -537,6 +540,8 @@ pub enum Reply {
     },
     /// Les comptes avec leur serveur, pour la page de paramètres.
     AccountsDetail(Vec<crate::settings::AccountDetail>),
+    /// Ce que Thunderbird connaît, prêt à remplir le formulaire. Aucun secret.
+    KnownAccounts(Vec<crate::settings::Known>),
     /// L'URL de consentement, dès qu'elle est connue.
     ///
     /// Envoyée **avant** l'attente, et c'est le point : l'ouverture du navigateur peut échouer,
@@ -1100,6 +1105,13 @@ impl Link {
             security,
         };
 
+        // Lu avant d'écrire quoi que ce soit : un envoi mal décrit ne laisse pas un compte à moitié.
+        let submission = form
+            .submission
+            .as_ref()
+            .map(|it| submission_server(it, username, auth))
+            .transpose()?;
+
         let already = mailauth::session::has_secret(host, username, auth.as_str());
         let secret = form.secret.trim();
         let note = match (auth, already, secret.is_empty()) {
@@ -1145,6 +1157,11 @@ impl Link {
         writer
             .set_account_enabled(account, true)
             .map_err(|source| format!("réactivation : {source}"))?;
+        if let Some(submission) = &submission {
+            writer
+                .set_submission(account, Some(submission))
+                .map_err(|source| format!("écriture du serveur d'envoi : {source}"))?;
+        }
         writer
             .commit()
             .map_err(|source| format!("validation : {source}"))?;
@@ -1165,20 +1182,8 @@ impl Link {
     /// et la raison pour laquelle la page suggère un hôte dans un bouton plutôt que de le
     /// préremplir.
     fn set_submission(&mut self, form: &crate::settings::SubmissionForm) -> Result<String, String> {
-        use mailcore::{Security, Server};
-
-        let host = form.host.trim();
-        if host.is_empty() {
-            return Err("un serveur d'envoi, au minimum".to_owned());
-        }
-        let security = Security::parse(&form.security)
-            .map_err(|_| format!("chiffrement `{}` : attendu tls ou starttls", form.security))?;
-        let port = match form.port.trim() {
-            "" => security.submission_port(),
-            given => given
-                .parse()
-                .map_err(|_| format!("port `{given}` : attendu un nombre"))?,
-        };
+        // Avant d'ouvrir le store : une saisie fausse se dit sans rien toucher.
+        submission_server(form, "", mailcore::AuthKind::Password)?;
 
         let mailbox = self.local()?;
         let guard = mailbox
@@ -1199,13 +1204,7 @@ impl Link {
 
         // L'identifiant et le mécanisme se replient sur ceux de la lecture — c'est le cas de
         // tous les fournisseurs du corpus. Le chiffrement, jamais : voir plus haut.
-        let submission = Server {
-            host: host.to_owned(),
-            port,
-            username: reading.username.clone(),
-            auth: reading.auth,
-            security,
-        };
+        let submission = submission_server(form, &reading.username, reading.auth)?;
 
         let writer = guard
             .store()
@@ -1220,9 +1219,11 @@ impl Link {
         drop(guard);
 
         Ok(format!(
-            "Compte #{} : envoi par {host}:{port} {}. Rien n'a été envoyé.",
+            "Compte #{} : envoi par {}:{} {}. Rien n'a été envoyé.",
             form.account,
-            security.as_str(),
+            submission.host,
+            submission.port,
+            submission.security.as_str(),
         ))
     }
 
@@ -1709,6 +1710,33 @@ fn spawn_consent(
     });
 }
 
+/// Le serveur d'envoi d'un formulaire. **Le chiffrement n'est jamais deviné** : absent, il est refusé.
+fn submission_server(
+    form: &crate::settings::SubmissionForm,
+    username: &str,
+    auth: mailcore::AuthKind,
+) -> Result<mailcore::Server, String> {
+    let host = form.host.trim();
+    if host.is_empty() {
+        return Err("un serveur d'envoi, au minimum".to_owned());
+    }
+    let security = mailcore::Security::parse(&form.security)
+        .map_err(|_| format!("chiffrement `{}` : attendu tls ou starttls", form.security))?;
+    let port = match form.port.trim() {
+        "" => security.submission_port(),
+        given => given
+            .parse()
+            .map_err(|_| format!("port `{given}` : attendu un nombre"))?,
+    };
+    Ok(mailcore::Server {
+        host: host.to_owned(),
+        port,
+        username: username.to_owned(),
+        auth,
+        security,
+    })
+}
+
 /// Sert les demandes de la page de paramètres, qui ne passent pas par l'API.
 ///
 /// Rend `None` pour tout le reste, que [`serve`] traite normalement. Un `match` qui rend une
@@ -1738,6 +1766,14 @@ fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
                 transport: false,
             },
         },
+        Request::KnownAccounts => Reply::KnownAccounts(match link {
+            // Rien n'y serait déclaré : la question ne se pose pas.
+            Link::Remote { .. } => Vec::new(),
+            Link::Embedded { .. } => maild::config::thunderbird_mailboxes()
+                .into_iter()
+                .map(crate::settings::Known::from)
+                .collect(),
+        }),
         Request::DeclareAccount(form) => wrote(AccountWork::Declare, link.declare_account(form)),
         Request::SetSubmission(form) => wrote(AccountWork::Submission, link.set_submission(form)),
         Request::ForgetAccount { id } => wrote(AccountWork::Forget, link.forget_account(*id)),
@@ -1953,6 +1989,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         // avant d'arriver ici : aucune n'a de méthode, et il n'y en aura pas. Leur en donner une
         // voudrait dire faire traverser un secret par l'API — voir `crate::settings`.
         Request::AccountsDetail
+        | Request::KnownAccounts
         | Request::DeclareAccount(_)
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
@@ -2161,6 +2198,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         // Servies par `local_account_work`, qui rend déjà une `Reply` : elles ne passent
         // jamais par ici non plus.
         Request::AccountsDetail
+        | Request::KnownAccounts
         | Request::DeclareAccount(_)
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }

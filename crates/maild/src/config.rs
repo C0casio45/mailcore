@@ -231,6 +231,23 @@ pub fn discover_profiles() -> Vec<Utf8PathBuf> {
     found.sort();
     found
 }
+
+pub use mailimport::prefs::{Endpoint, Mailbox};
+
+/// Les comptes que le Thunderbird de cet ordinateur connaît, pour ne pas les faire retaper. Lecture
+/// seule, et aucun secret n'en sort.
+#[must_use]
+pub fn thunderbird_mailboxes() -> Vec<Mailbox> {
+    let mut found = Vec::new();
+    for profile in discover_profiles() {
+        for it in mailimport::prefs::mailboxes(profile.as_std_path()) {
+            if !found.contains(&it) {
+                found.push(it);
+            }
+        }
+    }
+    found
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

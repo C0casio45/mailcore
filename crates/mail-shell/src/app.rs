@@ -1366,6 +1366,11 @@ impl Shell {
                         page.accounts = found;
                     }
                 }
+                Reply::KnownAccounts(known) => {
+                    if let Some(page) = &mut self.settings {
+                        page.known = known;
+                    }
+                }
                 Reply::ConsentUrl(url) => {
                     if let Some(page) = &mut self.settings {
                         // Le formulaire cède la place à l'attente : garder les deux ferait

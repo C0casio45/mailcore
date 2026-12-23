@@ -74,22 +74,26 @@ impl Account {
 /// ce qui était le comportement avant ce module.
 #[must_use]
 pub fn accounts(profile: &Path) -> HashMap<String, Account> {
+    read(profile).map_or_else(HashMap::new, |it| accounts_from(&it))
+}
+
+/// Le contenu de `prefs.js`, borné et en lecture seule.
+fn read(profile: &Path) -> Option<String> {
     let path = profile.join("prefs.js");
     let Ok(meta) = std::fs::metadata(&path) else {
         tracing::debug!("prefs.js absent : les comptes garderont leur nom de répertoire");
-        return HashMap::new();
+        return None;
     };
     if meta.len() > MAX_PREFS {
         tracing::warn!(octets = meta.len(), "prefs.js anormalement gros, ignoré");
-        return HashMap::new();
+        return None;
     }
     let Ok(text) = std::fs::read_to_string(&path) else {
         // Encodage inattendu, verrou, permissions : on continue sans.
         tracing::debug!("prefs.js illisible : les comptes garderont leur nom de répertoire");
-        return HashMap::new();
+        return None;
     };
-
-    accounts_from(&text)
+    Some(text)
 }
 
 /// Extrait les comptes d'un contenu de `prefs.js`.
@@ -184,6 +188,121 @@ pub fn accounts_from(text: &str) -> HashMap<String, Account> {
     out
 }
 
+/// Un serveur, tel que Thunderbird le décrit. **`security` est à `None` quand il n'est pas chiffré** :
+/// ce mode-là n'est pas repris.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Le nom d'hôte.
+    pub host: String,
+    /// Le port, quand il n'est pas celui d'usage.
+    pub port: Option<u16>,
+    /// `tls` ou `starttls`.
+    pub security: Option<&'static str>,
+}
+
+/// De quoi redéclarer un compte IMAP sans rien retaper que son mot de passe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mailbox {
+    /// L'adresse.
+    pub address: String,
+    /// L'identifiant présenté au serveur.
+    pub username: String,
+    /// Connexion par le navigateur, et non par mot de passe.
+    pub oauth: bool,
+    /// Le serveur de réception.
+    pub reading: Endpoint,
+    /// Le serveur d'envoi **que Thunderbird nomme** pour cette adresse, jamais déduit de l'autre.
+    /// `None` aussi quand il n'est pas chiffré, ou qu'il demande un autre identifiant.
+    pub sending: Option<Endpoint>,
+}
+
+/// Les comptes IMAP d'un profil. Vide si `prefs.js` ne se lit pas, comme [`accounts`].
+#[must_use]
+pub fn mailboxes(profile: &Path) -> Vec<Mailbox> {
+    read(profile).map_or_else(Vec::new, |it| mailboxes_from(&it))
+}
+
+/// Les comptes IMAP d'un contenu de `prefs.js`, dans l'ordre de Thunderbird. Rien d'autre n'en sort :
+/// ni mot de passe, ni jeton.
+#[must_use]
+pub fn mailboxes_from(text: &str) -> Vec<Mailbox> {
+    let prefs = pairs(text, true);
+    let get = |key: String| {
+        prefs
+            .get(&key)
+            .map(|it| it.trim())
+            .filter(|it| !it.is_empty())
+    };
+    // Une valeur va dans une adresse, un nom d'hôte ou une ligne d'écran.
+    let clean = |it: &str| !it.contains(|c: char| c.is_control() || c.is_whitespace());
+    let port = |key: String| {
+        get(key)
+            .and_then(|it| it.parse().ok())
+            .filter(|it| *it != 0)
+    };
+
+    let mut out: Vec<Mailbox> = Vec::new();
+    let declared = prefs.get("mail.accountmanager.accounts");
+    for account in declared.iter().flat_map(|it| it.split(',')).map(str::trim) {
+        let Some(server) = get(format!("mail.account.{account}.server")) else {
+            continue;
+        };
+        let of = |key: &str| get(format!("mail.server.{server}.{key}"));
+        if of("type") != Some("imap") {
+            continue;
+        }
+        let Some((host, username)) = of("hostname").zip(of("userName")) else {
+            continue;
+        };
+        let identity = get(format!("mail.account.{account}.identities"))
+            .and_then(|it| it.split(',').map(str::trim).find(|it| !it.is_empty()));
+        let address = identity
+            .and_then(|it| get(format!("mail.identity.{it}.useremail")))
+            .unwrap_or(username);
+        if ![host, username, address].into_iter().all(clean) || !address.contains('@') {
+            continue;
+        }
+
+        let smtp = identity
+            .and_then(|it| get(format!("mail.identity.{it}.smtpServer")))
+            .or_else(|| get("mail.smtp.defaultserver".to_owned()));
+        let sending = smtp.and_then(|smtp| {
+            let of = |key: &str| get(format!("mail.smtpserver.{smtp}.{key}"));
+            let security = match of("try_ssl") {
+                Some("3") => "tls",
+                Some("2") => "starttls",
+                _ => return None,
+            };
+            let same = of("username").is_none_or(|it| it == username);
+            let host = of("hostname").filter(|it| same && clean(it))?;
+            Some(Endpoint {
+                host: host.to_owned(),
+                port: port(format!("mail.smtpserver.{smtp}.port")),
+                security: Some(security),
+            })
+        });
+        let found = Mailbox {
+            address: address.to_owned(),
+            username: username.to_owned(),
+            oauth: of("authMethod") == Some("10"),
+            reading: Endpoint {
+                host: host.to_owned(),
+                port: port(format!("mail.server.{server}.port")),
+                security: match of("socketType") {
+                    Some("3") => Some("tls"),
+                    Some("2") => Some("starttls"),
+                    _ => None,
+                },
+            },
+            sending,
+        };
+        if !out.contains(&found) {
+            out.push(found);
+        }
+    }
+    out
+}
+
 /// Le dernier segment d'un chemin, quel que soit le séparateur.
 ///
 /// `directory-rel` utilise `/` même sur Windows, mais `directory` — qu'on pourrait vouloir
@@ -194,11 +313,15 @@ fn last_segment(path: &str) -> Option<String> {
     (!segment.is_empty()).then(|| segment.to_owned())
 }
 
-/// Les paires `user_pref("clé", "valeur")` d'un `prefs.js`, valeurs de chaîne seulement.
-///
-/// Les nombres et les booléens sont ignorés : rien de ce qu'on cherche n'en est un, et les
-/// accepter demanderait de décider quoi en faire.
+/// Les paires `user_pref("clé", "valeur")` d'un `prefs.js`, valeurs de chaîne seulement : rien de ce
+/// que [`accounts_from`] cherche n'est un nombre.
 fn parse(text: &str) -> HashMap<String, String> {
+    pairs(text, false)
+}
+
+/// Les mêmes, avec les nombres tels qu'écrits — un port, un mode de chiffrement. Les booléens restent
+/// ignorés.
+fn pairs(text: &str, numbers: bool) -> HashMap<String, String> {
     let mut out = HashMap::new();
 
     for line in text.lines() {
@@ -214,10 +337,15 @@ fn parse(text: &str) -> HashMap<String, String> {
         let Some(rest) = rest.strip_prefix(',') else {
             continue;
         };
-        let Some((value, _)) = quoted(rest.trim_start()) else {
-            continue;
-        };
-        out.insert(key, value);
+        let rest = rest.trim_start();
+        let digits = rest.find(|it: char| !it.is_ascii_digit()).unwrap_or(0);
+        if digits > 0 {
+            if numbers {
+                out.insert(key, rest[..digits].to_owned());
+            }
+        } else if let Some((value, _)) = quoted(rest) {
+            out.insert(key, value);
+        }
     }
 
     out
@@ -288,6 +416,68 @@ user_pref("mail.server.server3.type", "none");
 user_pref("mail.server.server1.port", 993);
 user_pref("mail.server.server1.login_at_startup", true);
 "#;
+
+    /// Tout sauf le mot de passe se reprend, et seulement ce qui est chiffré et écrit en toutes
+    /// lettres.
+    #[test]
+    fn a_mailbox_comes_with_its_two_servers_and_never_in_the_clear() {
+        let text = |ssl: &str, socket: &str| {
+            format!(
+                r#"
+user_pref("mail.accountmanager.accounts", "account1,account2,account3");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.chorale.invalid");
+user_pref("mail.server.server1.userName", "dominique@chorale.invalid");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.socketType", {socket});
+user_pref("mail.server.server1.authMethod", 3);
+user_pref("mail.identity.id1.useremail", "dominique@chorale.invalid");
+user_pref("mail.identity.id1.smtpServer", "smtp1");
+user_pref("mail.smtpserver.smtp1.hostname", "envoi.chorale.invalid");
+user_pref("mail.smtpserver.smtp1.port", 587);
+user_pref("mail.smtpserver.smtp1.try_ssl", {ssl});
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.server.server2.type", "none");
+user_pref("mail.server.server2.hostname", "Local Folders");
+user_pref("mail.server.server2.userName", "nobody");
+user_pref("mail.account.account3.server", "server3");
+user_pref("mail.server.server3.type", "imap");
+user_pref("mail.server.server3.hostname", "imap.piege.invalid\nautre");
+user_pref("mail.server.server3.userName", "x@piege.invalid");
+"#
+            )
+        };
+        let found = mailboxes_from(&text("2", "3"));
+        let expected = Mailbox {
+            address: "dominique@chorale.invalid".to_owned(),
+            username: "dominique@chorale.invalid".to_owned(),
+            oauth: false,
+            reading: Endpoint {
+                host: "imap.chorale.invalid".to_owned(),
+                port: Some(993),
+                security: Some("tls"),
+            },
+            sending: Some(Endpoint {
+                host: "envoi.chorale.invalid".to_owned(),
+                port: Some(587),
+                security: Some("starttls"),
+            }),
+        };
+        assert_eq!(found, [expected]);
+        // En clair, ou « si possible » : l'envoi n'est pas repris, et la réception dit qu'elle ne
+        // sait pas.
+        for clear in ["0", "1"] {
+            let found = mailboxes_from(&text(clear, clear));
+            assert_eq!(found[0].sending, None);
+            assert_eq!(found[0].reading.security, None);
+        }
+        // Un envoi qui demande un autre identifiant ne marcherait pas avec le nôtre.
+        let other = text("2", "3") + "user_pref(\"mail.smtpserver.smtp1.username\", \"relais\");\n";
+        assert_eq!(mailboxes_from(&other)[0].sending, None);
+        assert!(mailboxes_from("user_pref(\"mail.server.s.port\", ").is_empty());
+    }
 
     #[test]
     fn the_address_replaces_the_server_directory_name() {

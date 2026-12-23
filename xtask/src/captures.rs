@@ -194,6 +194,12 @@ fn accounts_series() -> Vec<Shot> {
         shot("d4-petite-parametres", "list")
             .sized("800x500")
             .staged("menu"),
+        shot("d5-ajouter-un-compte", "settings").staged("new-account"),
+        shot("d6-mot-de-passe", "settings").staged("password"),
+        shot("d7-nouveau-filtre", "filters").staged("new-filter"),
+        shot("d8-sombre-nouveau-filtre", "filters")
+            .staged("new-filter")
+            .dark(),
         shot("c0-reponse", "message:1/reply"),
         shot("c1-sombre-nouveau-message", "compose").dark(),
         shot("c2-petite-reponse", "message:1/reply").sized("800x500"),

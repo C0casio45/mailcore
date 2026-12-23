@@ -97,6 +97,12 @@ pub enum Staged {
     PickedChoosing,
     /// La liste a été refusée.
     Refused,
+    /// Un filtre s'écrit.
+    NewFilter,
+    /// Un compte s'ajoute, et Thunderbird en connaît un.
+    NewAccount,
+    /// Il ne manque que le mot de passe.
+    Password,
 }
 
 impl Staged {
@@ -112,6 +118,9 @@ impl Staged {
             "choosing" => Self::Choosing,
             "outdated" => Self::Outdated,
             "picked" => Self::Picked,
+            "new-filter" => Self::NewFilter,
+            "new-account" => Self::NewAccount,
+            "password" => Self::Password,
             "picked-choosing" => Self::PickedChoosing,
             "refused" => Self::Refused,
             _ => return None,
@@ -551,6 +560,36 @@ impl Shell {
                     "Message pour Claire Fontaine mis en file.",
                 );
                 self.cancellable = Some(0);
+            }
+            Staged::NewFilter => {
+                let account = self.filters.as_ref().and_then(|it| it.account);
+                let place =
+                    |it: &&mailapi::dto::Folder| it.kind == "other" && it.account_id == account;
+                let target = self.folders.iter().find(place).map(|it| it.id);
+                if let Some((page, account)) = self.filters.as_mut().zip(account) {
+                    let mut form = crate::filters::Form::new(account);
+                    form.conditions[0].value = "Gazette du quartier".to_owned();
+                    form.sender_changed("");
+                    form.target = target;
+                    page.editing = Some(form);
+                }
+            }
+            Staged::NewAccount | Staged::Password => {
+                if let Some(page) = &mut self.settings {
+                    let end = |host: &str, security| maild::config::Endpoint {
+                        host: host.to_owned(),
+                        port: None,
+                        security: Some(security),
+                    };
+                    let known = maild::config::Mailbox {
+                        address: "dominique@chorale.invalid".to_owned(),
+                        username: "dominique@chorale.invalid".to_owned(),
+                        oauth: false,
+                        reading: end("imap.chorale.invalid", "tls"),
+                        sending: Some(end("smtp.chorale.invalid", "starttls")),
+                    };
+                    page.stage_new(known.into(), staged == Staged::Password);
+                }
             }
             Staged::Refused => {
                 self.rows.clear();

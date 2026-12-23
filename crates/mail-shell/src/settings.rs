@@ -29,6 +29,9 @@
 //! demander quoi que ce soit à l'utilisateur, et un compte dont le secret est là se réadopte
 //! sans qu'on lui demande rien.
 
+/// La largeur d'un champ seul sur sa ligne.
+const FIELD: f32 = 420.0;
+
 /// Un compte, tel que la page a besoin de le voir.
 ///
 /// Local, et sans équivalent dans `mailapi::dto` : voir l'en-tête du module.
@@ -78,6 +81,9 @@ pub struct AccountForm {
     pub auth: String,
     /// Le secret, **seulement s'il faut l'écrire**. Vide quand le trousseau en a déjà un.
     pub secret: String,
+    /// Le serveur d'envoi **que Thunderbird nomme** pour cette adresse, écrit avec le compte. Jamais
+    /// déduit du serveur de réception ; `None` : rien n'est écrit, il se choisit après.
+    pub submission: Option<SubmissionForm>,
 }
 
 impl std::fmt::Debug for AccountForm {
@@ -89,6 +95,7 @@ impl std::fmt::Debug for AccountForm {
             .field("username", &self.username)
             .field("security", &self.security)
             .field("auth", &self.auth)
+            .field("submission", &self.submission)
             .field(
                 "secret",
                 &if self.secret.is_empty() {
@@ -162,7 +169,7 @@ impl std::fmt::Debug for ConsentForm {
 ///
 /// Pas de secret ici, et c'est le point : celui de l'envoi est celui de la lecture, déjà dans le
 /// trousseau. `Debug` peut donc être dérivé, contrairement à [`AccountForm`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubmissionForm {
     /// Le compte concerné.
     pub account: i64,
@@ -174,6 +181,57 @@ pub struct SubmissionForm {
     pub security: String,
 }
 
+/// Un compte que Thunderbird connaît, prêt à remplir le formulaire.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub address: String,
+    pub form: AccountForm,
+}
+
+impl From<maild::config::Mailbox> for Known {
+    fn from(it: maild::config::Mailbox) -> Self {
+        // Pas chiffré là-bas : ici si, au port d'usage. Au pire la connexion échoue, et le dit.
+        let secured = it.reading.security.is_some();
+        let security = it.reading.security.unwrap_or("tls");
+        let port = it.reading.port.filter(|_| secured).map(|it| it.to_string());
+        let port = port.filter(|it| *it != reading_port(security));
+        Self {
+            address: it.address,
+            form: AccountForm {
+                host: it.reading.host,
+                port: port.unwrap_or_default(),
+                username: it.username,
+                security: security.to_owned(),
+                auth: if it.oauth { "oauth2" } else { "password" }.to_owned(),
+                secret: String::new(),
+                submission: it.sending.and_then(|it| {
+                    Some(SubmissionForm {
+                        account: 0,
+                        host: it.host,
+                        port: it.port.map_or_else(String::new, |it| it.to_string()),
+                        security: it.security?.to_owned(),
+                    })
+                }),
+            },
+        }
+    }
+}
+
+/// Où en est l'ajout d'un compte, à côté de ce qui est tapé.
+#[derive(Debug, Default)]
+pub struct Entry {
+    /// On demande d'abord l'adresse.
+    address: bool,
+    /// Le compte est neuf : « Retour » y ramène.
+    adding: bool,
+    /// Repris de Thunderbird, et dit.
+    known: bool,
+    /// Les serveurs sont à l'écran. Collant : un champ ne disparaît pas sous la main.
+    servers: bool,
+    /// Le mot de passe se lit.
+    visible: bool,
+}
+
 /// Ce que la page relève pendant le dessin, et que l'interface exécute après.
 ///
 /// Le même motif que `Pending` dans la fenêtre de rédaction : la page reçoit de quoi dessiner,
@@ -183,6 +241,8 @@ pub enum Outcome {
     /// Rien à faire.
     #[default]
     Idle,
+    /// Demander ce que Thunderbird connaît : l'ajout d'un compte vient de s'ouvrir.
+    Adding,
     /// Déclarer, ou redéclarer, un compte.
     Declare(Box<AccountForm>),
     /// Écrire le serveur de soumission d'un compte.
@@ -216,6 +276,10 @@ pub struct Page {
     pub accounts: Vec<AccountDetail>,
     /// Le formulaire de déclaration, quand il est ouvert.
     pub declaring: Option<AccountForm>,
+    /// Les comptes de Thunderbird, une fois « Ajouter un compte » ouvert.
+    pub known: Vec<Known>,
+    /// Où en est ce formulaire.
+    pub entry: Entry,
     /// Le formulaire de soumission, quand il est ouvert.
     pub submitting: Option<SubmissionForm>,
     /// Le formulaire de consentement OAuth2, quand il est ouvert.
@@ -321,7 +385,9 @@ impl Page {
     pub fn unsaved(&self) -> bool {
         let typed = |it: &str| !it.trim().is_empty();
         self.declaring.as_ref().is_some_and(|form| {
-            *form != AccountForm::new() && !self.accounts.iter().any(|it| form_of(it) == *form)
+            *form != AccountForm::new()
+                && !self.known.iter().any(|it| it.form == *form)
+                && !self.accounts.iter().any(|it| form_of(it) == *form)
         }) || self
             .submitting
             .as_ref()
@@ -526,8 +592,44 @@ impl Page {
         }
 
         if !self.remote && ui.button("＋ Ajouter un compte…").clicked() {
-            self.declaring = Some(AccountForm::new());
+            self.add();
+            *outcome = Outcome::Adding;
         }
+    }
+
+    /// Commence un compte neuf, par son adresse.
+    fn add(&mut self) {
+        self.declaring = Some(AccountForm::new());
+        self.message = None;
+        self.entry = Entry {
+            address: true,
+            adding: true,
+            ..Entry::default()
+        };
+    }
+
+    /// Une adresse connue, comme après « Reprendre cette adresse ».
+    fn take(&mut self, form: AccountForm) {
+        self.declaring = Some(form);
+        self.entry.known = true;
+        self.entry.address = false;
+    }
+
+    /// Les deux temps de l'ajout, pour les captures. Rien n'est lu ni demandé.
+    pub fn stage_new(&mut self, known: Known, password: bool) {
+        self.add();
+        if password {
+            self.take(known.form);
+        } else {
+            self.known = vec![known];
+        }
+    }
+
+    /// Reprend un compte déclaré : il ne manque que son mot de passe.
+    fn again(&mut self, account: &AccountDetail) {
+        self.declaring = Some(form_of(account));
+        self.message = None;
+        self.entry = Entry::default();
     }
 
     /// Un compte : son nom, ce qui l'empêche de marcher, et ses boutons.
@@ -611,7 +713,7 @@ impl Page {
                         .on_hover_text("Enregistre ce compte à nouveau, ce qui le réactive.")
                         .clicked()
                     {
-                        self.declaring = Some(form_of(account));
+                        self.again(account);
                     }
                 } else if !oauth
                     && ui
@@ -619,7 +721,7 @@ impl Page {
                         .on_hover_text("Si votre fournisseur refuse celui qui est enregistré.")
                         .clicked()
                 {
-                    self.declaring = Some(form_of(account));
+                    self.again(account);
                 }
                 if account.submission.is_none() && ui.button("Serveur d'envoi…").clicked() {
                     self.submitting = Some(submission_of(account.id));
@@ -685,81 +787,22 @@ impl Page {
             return;
         };
 
-        ui.strong("Ajouter ou reconnecter un compte");
-        ui.add_space(6.0);
-        egui::Grid::new("mailcore-account-form")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Adresse e-mail");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"),
-                )
-                .on_hover_text("Ou l'identifiant que votre fournisseur vous a donné.");
-                ui.end_row();
+        if self.entry.address {
+            self.address(ui);
+            return;
+        }
+        let entry = &mut self.entry;
+        // Un serveur à taper, ou un réglage inhabituel, ne se replie pas.
+        entry.servers |= form.host.trim().is_empty() || is_unusual(form) && !entry.known;
 
-                ui.label("Mot de passe");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.secret)
-                        .password(true)
-                        .hint_text("vide s'il est déjà enregistré"),
-                );
-                ui.end_row();
-
-                ui.label("Serveur de réception");
-                ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"));
-                ui.end_row();
-            });
-        ui.weak("Le mot de passe va dans le coffre du système, jamais dans un fichier.");
-
-        let oauth = form.auth == "oauth2";
-        // Ce que les réglages repliés valent se lit dans leur titre : rien n'est décidé en
-        // cachette.
-        let title = format!(
-            "Réglages avancés ({}, port {}, {})",
-            security_label(&form.security),
-            port_label(&form.port, &reading_port(&form.security)),
-            if oauth {
-                "par le navigateur"
-            } else {
-                "mot de passe"
-            },
-        );
-        let unusual = oauth || form.security != "tls" || !form.port.trim().is_empty();
-        advanced(ui, "mailcore-account-avance", &title, unusual, |ui| {
-            egui::Grid::new("mailcore-account-avance-grille")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Chiffrement");
-                    // Pas de mode en clair dans la liste : un IMAP non chiffré transporte le mot
-                    // de passe sur le réseau, et il n'existe pas de configuration où on
-                    // l'accepterait. L'absence est la garantie.
-                    security_choice(ui, &mut form.security);
-                    ui.end_row();
-
-                    ui.label("Port");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.port)
-                            .hint_text(reading_port(&form.security)),
-                    );
-                    ui.end_row();
-
-                    ui.label("Connexion");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.auth, "password".to_owned(), "mot de passe");
-                        ui.selectable_value(
-                            &mut form.auth,
-                            "oauth2".to_owned(),
-                            "par le navigateur (OAuth2)",
-                        );
-                    });
-                    ui.end_row();
-                });
+        ui.heading(if entry.adding {
+            "Ajouter un compte"
+        } else {
+            "Reconnecter un compte"
         });
-
+        ui.add_space(10.0);
         if form.auth == "oauth2" {
-            ui.add_space(4.0);
+            ui.label(&form.username);
             // Dit **avant** le clic, et pas en refus après : la page ne sait pas encore si le
             // trousseau a le jeton, mais elle sait qu'elle ne saura pas en obtenir un.
             ui.weak(
@@ -767,28 +810,159 @@ impl Page {
                  cet ordinateur. mailcore ne sait pas encore demander la toute première depuis \
                  cette page.",
             );
+        } else {
+            ui.label(match form.username.trim() {
+                "" => "Mot de passe".to_owned(),
+                name => format!("Mot de passe de {name}"),
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut form.secret)
+                    .password(!entry.visible)
+                    .desired_width(FIELD)
+                    .hint_text("vide s'il est déjà enregistré"),
+            );
+            ui.checkbox(&mut entry.visible, "Montrer le mot de passe");
+            ui.weak("Il va dans le coffre du système, jamais dans un fichier.");
+            ui.add_space(6.0);
+            ui.label(
+                "Refusé ? Certains fournisseurs demandent un mot de passe spécial pour les \
+                 logiciels de courrier. Il se crée sur leur site, à la page « Sécurité ».",
+            );
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        if entry.servers {
+            servers(ui, form);
+        } else {
+            entry.servers = told(ui, form, entry.known);
         }
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         // Le drapeau est relevé pendant le dessin et appliqué après : la fermeture emprunte
         // `form`, qui vit dans `self.declaring`, et effacer le champ pendant qu'on le dessine
         // n'est pas plus permis ici qu'ailleurs. Le même motif que `Pending`.
+        let adding = entry.adding;
+        let (save, leave) = if adding {
+            ("Ajouter ce compte", "Retour")
+        } else {
+            ("Enregistrer", "Annuler")
+        };
         let mut cancel = false;
         ui.horizontal(|ui| {
             let ready = !form.host.trim().is_empty() && !form.username.trim().is_empty();
             if ui
-                .add_enabled(ready, main_button(ui, "Enregistrer"))
+                .add_enabled(ready, main_button(ui, save))
                 .on_disabled_hover_text("Une adresse et un serveur, au minimum.")
                 .clicked()
             {
                 *outcome = Outcome::Declare(Box::new(form.clone()));
             }
-            cancel = ui.button("Annuler").clicked();
+            cancel = ui.add(crate::theme::link(ui, leave)).clicked();
             if !ready {
                 ui.weak("Une adresse et un serveur, au minimum.");
             }
         });
-        if cancel {
+        if cancel && adding {
+            // L'adresse reste, le mot de passe tapé pour elle non.
+            form.secret.clear();
+            self.entry = Entry {
+                address: true,
+                adding: true,
+                ..Entry::default()
+            };
+        } else if cancel {
+            self.declaring = None;
+        }
+    }
+
+    /// L'adresse d'abord : celles de Thunderbird en un clic, ou une autre.
+    fn address(&mut self, ui: &mut egui::Ui) {
+        let Some(form) = &mut self.declaring else {
+            return;
+        };
+        ui.heading("Ajouter un compte");
+        ui.add_space(10.0);
+        // Un compte importé, lui, n'a pas de serveur : il reste à déclarer.
+        let declared = |it: &Known| {
+            let same = |known: &AccountDetail| {
+                !known.auth.is_empty() && known.username.eq_ignore_ascii_case(&it.form.username)
+            };
+            self.accounts.iter().any(same)
+        };
+        let known: Vec<&Known> = self.known.iter().filter(|it| !declared(it)).collect();
+        let mut taken = None;
+        if !known.is_empty() {
+            ui.label(egui::RichText::new("Thunderbird est déjà sur cet ordinateur").strong());
+            ui.weak(match known.len() {
+                1 => "Il connaît une adresse de plus. Rien n'y sera modifié.".to_owned(),
+                n => format!("Il connaît {n} adresses de plus. Rien n'y sera modifié."),
+            });
+            ui.add_space(6.0);
+            for (rank, it) in known.iter().enumerate() {
+                ui.push_id(rank, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&it.address);
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| {
+                            // Un seul bouton plein par écran.
+                            let label = "Reprendre cette adresse";
+                            let button = if rank == 0 {
+                                main_button(ui, label)
+                            } else {
+                                egui::Button::new(label)
+                            };
+                            if ui.add(button).clicked() {
+                                taken = Some(it.form.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            ui.add_space(6.0);
+        }
+
+        ui.label(if known.is_empty() {
+            "Adresse e-mail"
+        } else {
+            "Ou une autre adresse"
+        });
+        let field = egui::TextEdit::singleline(&mut form.username)
+            .desired_width(FIELD)
+            .hint_text("marie@exemple.fr");
+        let field = ui.add(field);
+        ui.add_space(8.0);
+        let ready = !form.username.trim().is_empty();
+        let entered = field.lost_focus() && ui.input(|it| it.key_pressed(egui::Key::Enter));
+        let (mut go, mut cancel) = (entered && ready, false);
+        ui.horizontal(|ui| {
+            let button = if known.is_empty() {
+                main_button(ui, "Continuer")
+            } else {
+                egui::Button::new("Continuer")
+            };
+            go |= ui.add_enabled(ready, button).clicked();
+            cancel = ui.add(crate::theme::link(ui, "Annuler")).clicked();
+        });
+        if go {
+            // Tapée à la main, mais Thunderbird la connaît : autant ne pas faire chercher.
+            let typed = form.username.trim();
+            let same = known
+                .iter()
+                .find(|it| it.address.eq_ignore_ascii_case(typed));
+            taken = same.map(|it| it.form.clone());
+        }
+        if let Some(taken) = taken {
+            self.take(taken);
+        } else if go {
+            // Une autre adresse prise puis quittée laisserait ses serveurs.
+            *form = AccountForm {
+                username: form.username.trim().to_owned(),
+                ..AccountForm::new()
+            };
+            self.entry.address = false;
+        } else if cancel {
             self.declaring = None;
         }
     }
@@ -863,6 +1037,129 @@ impl Page {
     }
 }
 
+/// Vrai si l'un des réglages avancés n'est pas celui d'usage.
+fn is_unusual(form: &AccountForm) -> bool {
+    form.auth == "oauth2" || form.security != "tls" || !form.port.trim().is_empty()
+}
+
+/// Les serveurs, en une phrase. Vrai quand « Modifier » les demande.
+fn told(ui: &mut egui::Ui, form: &AccountForm, known: bool) -> bool {
+    let end = |host: &str, security: &str, port: &str| {
+        format!("{host} ({}, port {port})", security_label(security))
+    };
+    let port = reading_port(&form.security);
+    let reading = end(&form.host, &form.security, port_label(&form.port, &port));
+    let mut said = if known {
+        "Serveurs repris de Thunderbird, connexion chiffrée :".to_owned()
+    } else {
+        "Serveur, connexion chiffrée :".to_owned()
+    };
+    said.push_str(&format!("\nréception {reading}"));
+    if let Some(it) = &form.submission {
+        let port = sending_port(&it.security);
+        let sending = end(&it.host, &it.security, port_label(&it.port, &port));
+        said.push_str(&format!("\nenvoi {sending}"));
+    } else if known {
+        said.push_str("\nenvoi : à choisir ensuite, sur la ligne du compte");
+    }
+    let mut asked = false;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 90.0).max(0.0));
+            ui.weak(said);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            asked = ui.add(crate::theme::link(ui, "Modifier")).clicked();
+        });
+    });
+    asked
+}
+
+/// Les serveurs, à taper ou à corriger.
+fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
+    egui::Grid::new("mailcore-account-form")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Serveur de réception");
+            ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"));
+            ui.end_row();
+
+            ui.label("Identifiant");
+            ui.add(egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"))
+                .on_hover_text("L'adresse, ou ce que votre fournisseur vous a donné.");
+            ui.end_row();
+        });
+    let mut without = false;
+    if let Some(it) = &form.submission {
+        ui.horizontal_wrapped(|ui| {
+            let port = sending_port(&it.security);
+            ui.label(format!(
+                "Envoi, repris de Thunderbird : {} ({}, port {})",
+                it.host,
+                security_label(&it.security),
+                port_label(&it.port, &port)
+            ));
+            without = ui
+                .add(crate::theme::link(ui, "Ne pas le reprendre"))
+                .clicked();
+        });
+    }
+    if without {
+        form.submission = None;
+    }
+    let oauth = form.auth == "oauth2";
+    // Ce que les réglages repliés valent se lit dans leur titre : rien n'est décidé en
+    // cachette.
+    let title = format!(
+        "Réglages avancés ({}, port {}, {})",
+        security_label(&form.security),
+        port_label(&form.port, &reading_port(&form.security)),
+        if oauth {
+            "par le navigateur"
+        } else {
+            "mot de passe"
+        },
+    );
+    advanced(
+        ui,
+        "mailcore-account-avance",
+        &title,
+        is_unusual(form),
+        |ui| {
+            egui::Grid::new("mailcore-account-avance-grille")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Chiffrement");
+                    // Pas de mode en clair dans la liste : un IMAP non chiffré transporte le mot
+                    // de passe sur le réseau, et il n'existe pas de configuration où on
+                    // l'accepterait. L'absence est la garantie.
+                    security_choice(ui, &mut form.security);
+                    ui.end_row();
+
+                    ui.label("Port");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.port)
+                            .hint_text(reading_port(&form.security)),
+                    );
+                    ui.end_row();
+
+                    ui.label("Connexion");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut form.auth, "password".to_owned(), "mot de passe");
+                        ui.selectable_value(
+                            &mut form.auth,
+                            "oauth2".to_owned(),
+                            "par le navigateur (OAuth2)",
+                        );
+                    });
+                    ui.end_row();
+                });
+        },
+    );
+}
+
 /// Une section repliée de réglages rares. **Elle s'ouvre d'office quand l'un d'eux n'est pas à sa
 /// valeur ordinaire** : un réglage inhabituel ne se cache pas.
 fn advanced(
@@ -933,6 +1230,7 @@ fn form_of(account: &AccountDetail) -> AccountForm {
         security: account.security.clone(),
         auth: account.auth.clone(),
         secret: String::new(),
+        submission: None,
     }
 }
 
@@ -992,6 +1290,7 @@ mod tests {
             security: "tls".to_owned(),
             auth: "password".to_owned(),
             secret: "correct-cheval-pile-agrafe".to_owned(),
+            submission: None,
         };
         let shown = format!("{form:?}");
         assert!(!shown.contains("correct-cheval-pile-agrafe"));
@@ -1305,6 +1604,105 @@ mod tests {
         let mut page = with(an_account());
         after(&mut page, &["＋ Ajouter un compte…"]);
         assert!(page.declaring.is_some());
+    }
+
+    fn from_thunderbird(security: Option<&'static str>) -> Known {
+        Known::from(maild::config::Mailbox {
+            address: "dominique@chorale.invalid".to_owned(),
+            username: "dominique@chorale.invalid".to_owned(),
+            oauth: false,
+            reading: maild::config::Endpoint {
+                host: "imap.chorale.invalid".to_owned(),
+                port: Some(if security.is_some() { 993 } else { 143 }),
+                security,
+            },
+            sending: Some(maild::config::Endpoint {
+                host: "envoi.chorale.invalid".to_owned(),
+                port: Some(587),
+                security: Some("starttls"),
+            }),
+        })
+    }
+
+    /// Une adresse que Thunderbird connaît ne demande que son mot de passe, et ses serveurs se
+    /// lisent avant d'être écrits.
+    #[test]
+    fn an_address_thunderbird_knows_only_needs_its_password() {
+        let mut page = with(an_account());
+        let (asked, said) = after(&mut page, &["＋ Ajouter un compte…"]);
+        assert!(matches!(asked, Outcome::Adding), "{asked:?}");
+        assert!(!said.contains("Thunderbird"), "{said}");
+        page.known = vec![from_thunderbird(Some("tls"))];
+        let (asked, said) = after(&mut page, &["Reprendre cette adresse"]);
+        assert!(matches!(asked, Outcome::Idle));
+        for shown in [
+            "Mot de passe de dominique@chorale.invalid",
+            "réception imap.chorale.invalid (TLS, port 993)",
+            "envoi envoi.chorale.invalid (STARTTLS, port 587)",
+        ] {
+            assert!(said.contains(shown), "{shown} manque : {said}");
+        }
+        assert!(!page.unsaved(), "rien de tapé");
+        page.declaring.as_mut().unwrap().secret = "Fougere".to_owned();
+        assert!(page.unsaved());
+        // Masqué tant qu'on ne demande pas à le lire.
+        assert!(!after(&mut page, &[]).1.contains("Fougere"));
+        assert!(
+            after(&mut page, &["Montrer le mot de passe"])
+                .1
+                .contains("Fougere")
+        );
+        let Outcome::Declare(form) = after(&mut page, &["Ajouter ce compte"]).0 else {
+            panic!("rien d'enregistré");
+        };
+        let sending = form.submission.as_ref().unwrap();
+        assert_eq!(
+            (sending.host.as_str(), sending.security.as_str()),
+            ("envoi.chorale.invalid", "starttls")
+        );
+        // Et l'envoi se refuse.
+        after(&mut page, &["Modifier", "Ne pas le reprendre"]);
+        assert_eq!(page.declaring.as_ref().unwrap().submission, None);
+        // « Retour » garde l'adresse, pas le mot de passe.
+        after(&mut page, &["Retour"]);
+        let form = page.declaring.as_ref().unwrap();
+        assert_eq!(
+            (form.username.as_str(), form.secret.as_str()),
+            ("dominique@chorale.invalid", "")
+        );
+
+        // En clair là-bas, chiffré ici.
+        let clear = from_thunderbird(None).form;
+        assert_eq!((clear.security.as_str(), clear.port.as_str()), ("tls", ""));
+        // Un compte déjà déclaré ne se propose pas.
+        let mut page = with(AccountDetail {
+            username: "Dominique@chorale.invalid".to_owned(),
+            ..an_account()
+        });
+        page.known = vec![from_thunderbird(Some("tls"))];
+        let (_, said) = after(&mut page, &["＋ Ajouter un compte…"]);
+        assert!(!said.contains("Reprendre"), "{said}");
+    }
+
+    /// Une adresse inconnue demande son serveur, sans rien en deviner.
+    #[test]
+    fn an_unknown_address_asks_for_its_server() {
+        let mut page = Page::default();
+        after(&mut page, &["＋ Ajouter un compte…"]);
+        assert!(matches!(after(&mut page, &["Continuer"]).0, Outcome::Idle));
+        assert!(page.entry.address, "sans adresse, rien n'avance");
+        page.declaring.as_mut().unwrap().username = " paul@exemple.fr ".to_owned();
+        let (_, said) = after(&mut page, &["Continuer"]);
+        assert!(said.contains("Serveur de réception"), "{said}");
+        let form = page.declaring.as_ref().unwrap();
+        assert_eq!(
+            (form.username.as_str(), form.host.as_str()),
+            ("paul@exemple.fr", "")
+        );
+        assert_eq!(form.submission, None);
+        // Le champ reste sous la main une fois rempli.
+        page.declaring.as_mut().unwrap().host = "imap.exemple.fr".to_owned();
+        assert!(after(&mut page, &[]).1.contains("Serveur de réception"));
     }
 
     #[test]

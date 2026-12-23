@@ -115,6 +115,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::Complete { .. }
         | Reply::Source { .. }
         | Reply::AccountsDetail(_)
+        | Reply::KnownAccounts(_)
         | Reply::ConsentUrl(_)
         | Reply::Moves(_)
         | Reply::Drafts { .. }

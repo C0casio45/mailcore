@@ -243,6 +243,7 @@ impl Shell {
             return;
         }
         match page.show(ui) {
+            Outcome::Adding => self.worker.ask(Request::KnownAccounts),
             Outcome::Declare(form) => self.worker.ask(Request::DeclareAccount(form)),
             Outcome::Submission(form) => self.worker.ask(Request::SetSubmission(form)),
             Outcome::Forget(id) => self.worker.ask(Request::ForgetAccount { id }),
