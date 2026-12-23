@@ -389,6 +389,53 @@ fn defer(
     Ok(Outcome::Deferred)
 }
 
+/// La réponse complète que le serveur a donnée après le point final, s'il en a donné une.
+///
+/// Elle remplace la phrase de la famille du refus : celle-là dit « renvoyez le message », et sur un
+/// doute c'est le conseil qui fait un doublon. L'état ne change pas pour autant — critère 2.
+fn said_after_the_message(failure: &Error) -> Option<String> {
+    match failure {
+        Error::Transient {
+            stage: Stage::Committing,
+            code,
+            reason,
+        }
+        | Error::Rejected {
+            stage: Stage::Committing,
+            code,
+            reason,
+        } => Some(format!(
+            "{}{code} {}",
+            mailcore::SERVER_SAID,
+            displayable(reason)
+        )),
+        _ => None,
+    }
+}
+
+/// Le texte d'un serveur, tel qu'on peut le montrer : une seule ligne, bornée, sans rien qui efface
+/// l'écran ou change le sens de lecture.
+fn displayable(text: &str) -> String {
+    /// Assez pour une phrase et une adresse de page d'aide.
+    const SHOWN: usize = 300;
+
+    let hidden = |it: char| {
+        matches!(it, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let visible: String = text
+        .chars()
+        .filter(|it| !hidden(*it))
+        .map(|it| if it.is_control() { ' ' } else { it })
+        .collect();
+    let words = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut shown: String = words.chars().take(SHOWN).collect();
+    if shown.len() < words.len() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// Écrit ce qu'un échec veut dire, et rend le verdict.
 ///
 /// ## Le doute est lu sur l'étape, pas sur le code
@@ -410,7 +457,8 @@ fn settle(store: &Store, job: &Outgoing, now: i64, failure: &Error) -> Result<Ou
     let retrying = !failure.may_have_been_sent()
         && failure.retryable()
         && (failure.is_outage() || attempts < MAX_ATTEMPTS);
-    let text = message_for_user(failure, retrying, attempts);
+    let text = said_after_the_message(failure)
+        .unwrap_or_else(|| message_for_user(failure, retrying, attempts));
     // Le bit que l'interface consulte avant d'offrir « Renvoyer ». Il n'a de sens que sur une
     // ligne finie : tant que la file réessaie, il n'y a rien à renvoyer à la main.
     let resendable = !retrying && failure.worth_resending();
@@ -855,6 +903,60 @@ mod tests {
             "un envoi douteux est remis automatiquement"
         );
         assert_eq!(store.doubtful().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reply_after_the_final_dot_is_shown_and_decides_nothing() {
+        for code in [451, 554] {
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            let hostile = format!(
+                "5.7.1 refus\u{e9}\u{1b}[2J\r\nX\u{202e}y\u{200b}z {}",
+                "w".repeat(5_000)
+            );
+            let failure = if code < 500 {
+                Error::Transient {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            } else {
+                Error::Rejected {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            };
+            let outcome =
+                deliver_one(&store, &mut Scripted::failing(failure, true), &job, 2_000).unwrap();
+
+            // Rien n'a bougé : en doute, hors de la file, sans « Renvoyer ».
+            assert_eq!(outcome, Outcome::Doubtful);
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.state, SendState::Committing);
+            assert!(!line.resendable);
+            assert!(line.retry_after.is_none());
+            assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+
+            let said = line.server_reply().unwrap();
+            assert!(
+                said.starts_with(&format!("{code} 5.7.1 refusé [2J Xyz www")),
+                "{said}"
+            );
+            assert!(said.chars().count() <= 310 && said.ends_with('…'), "{said}");
+            assert!(!line.last_error.unwrap().contains("envoyez"));
+        }
+
+        // Le contrôle : une coupure n'a pas de réponse à montrer.
+        let (_dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let mut cut = Scripted::failing(outage(Stage::Committing), true);
+        deliver_one(&store, &mut cut, &job, 2_000).unwrap();
+        let line = store.outgoing(job.id).unwrap().unwrap();
+        assert_eq!(
+            (line.state, line.server_reply()),
+            (SendState::Committing, None)
+        );
     }
 
     #[test]

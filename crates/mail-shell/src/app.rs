@@ -3376,11 +3376,7 @@ impl Shell {
                 // regarder ses messages envoyés chez son fournisseur.
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
-                    ui.weak(
-                        "La coupure est tombée entre la fin de l'envoi et la réponse du \
-                         serveur : il a peut-être le message. Vérifier dans les messages \
-                         envoyés du fournisseur, puis :",
-                    );
+                    ui.weak(doubt_explained(line));
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
@@ -6183,10 +6179,49 @@ fn civil(unix: i64) -> (i64, u32, u32, u32, u32) {
     (year, month, day, hour, minute)
 }
 
+/// Pourquoi un envoi est en doute, avec ce que le serveur a répondu s'il a répondu.
+///
+/// La réponse informe celui qui va vérifier. Elle ne tranche pas : les deux gestes restent les mêmes.
+fn doubt_explained(line: &dto::Outgoing) -> String {
+    let what = match &line.server_reply {
+        Some(said) => format!(
+            "Après avoir reçu le message entier, le serveur a répondu : « {said} ». Il l'a \
+             peut-être gardé quand même."
+        ),
+        None => "La coupure est tombée entre la fin de l'envoi et la réponse du serveur : il a \
+                 peut-être le message."
+            .to_owned(),
+    };
+    format!("{what} Vérifier dans les messages envoyés du fournisseur, puis :")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_doubt_shows_what_the_server_said_and_never_calls_it_a_cut() {
+        let mut line: dto::Outgoing = serde_json::from_value(serde_json::json!({
+            "id": 1, "account": 1, "sender": "a@exemple.fr", "recipients": ["b@exemple.fr"],
+            "state": "committing", "doubtful": true, "attempts": 1, "queued_at": 1,
+            "last_error": "Corrigez, puis renvoyez le message.", "resendable": false,
+        }))
+        .unwrap();
+        // Un service d'avant n'a pas le champ, et sa phrase conseille de renvoyer : elle reste tue.
+        let before = doubt_explained(&line);
+        assert!(
+            before.contains("coupure") && !before.contains("renvoyez"),
+            "{before}"
+        );
+        line.server_reply = Some("554 5.7.1 non".to_owned());
+        let said = doubt_explained(&line);
+        assert!(said.contains("« 554 5.7.1 non »"), "{said}");
+        assert!(
+            !said.contains("coupure") && said.contains("Vérifier"),
+            "{said}"
+        );
+    }
 
     /// Un message ouvert, tel que le service le rend.
     pub(super) fn opened(from: &str, name: Option<&str>, to: &[&str], body: &str) -> dto::Message {
