@@ -2979,12 +2979,22 @@ mod tests {
         }
         raw.extend_from_slice(b"--f--\r\n");
 
-        for rank in 0..3 {
-            let (name, bytes) = attachment_bytes(&raw, rank).unwrap();
-            assert_eq!(name, "a.csv");
-            assert_eq!(bytes, b"caf\xe9;1\r\n", "rang {rank}");
+        // Un en-tête trop cher à lire est coupé dans une copie : les pièces viennent quand même du
+        // message lui-même, à la même place.
+        let cut = [
+            format!("Keywords:{}\r\n", " =?aa?q?".repeat(20_000)).as_bytes(),
+            &raw,
+        ]
+        .concat();
+        assert!(crate::mime::headers_and_type(&cut).1);
+        for raw in [raw, cut] {
+            for rank in 0..3 {
+                let (name, bytes) = attachment_bytes(&raw, rank).unwrap();
+                assert_eq!(name, "a.csv");
+                assert_eq!(bytes, b"caf\xe9;1\r\n", "rang {rank}");
+            }
+            assert!(attachment_bytes(&raw, 3).is_none());
         }
-        assert!(attachment_bytes(&raw, 3).is_none());
     }
 
     #[test]
