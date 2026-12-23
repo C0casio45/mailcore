@@ -100,6 +100,11 @@ impl Names {
         (full != it.short).then_some(full)
     }
 
+    /// L'adresse de ce compte. Jamais le nom de son serveur.
+    pub fn address(&self, id: i64) -> Option<&str> {
+        self.find(Some(id), "")?.address.as_deref()
+    }
+
     /// Le compte dont c'est l'adresse.
     pub fn own(&self, address: &str) -> Option<&str> {
         let mine = |it: &&Named| {

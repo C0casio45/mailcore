@@ -338,7 +338,7 @@ impl Page {
     ///
     /// Un formulaire ouvert prend toute la page : une seule chose à faire à la fois. L'attente du
     /// navigateur, elle, laisse la liste : elle peut durer cinq minutes.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Outcome {
+    pub fn show(&mut self, ui: &mut egui::Ui, names: &crate::names::Names) -> Outcome {
         let mut outcome = Outcome::Idle;
 
         if self.remote {
@@ -370,10 +370,10 @@ impl Page {
             self.declaring.is_some() || self.submitting.is_some() || self.consenting.is_some();
         if writing {
             self.declaration(ui, &mut outcome);
-            self.submission(ui, &mut outcome);
+            self.submission(ui, &mut outcome, names);
             self.consent(ui, &mut outcome);
         } else {
-            self.list(ui, &mut outcome);
+            self.list(ui, &mut outcome, names);
             ui.add_space(12.0);
             self.journal(ui);
         }
@@ -581,7 +581,7 @@ impl Page {
     }
 
     /// La liste des comptes et ce qu'on peut en faire.
-    fn list(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
+    fn list(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome, names: &crate::names::Names) {
         // À distance la liste est toujours vide : dire « aucun compte » serait faux.
         if self.accounts.is_empty() && !self.remote {
             ui.label("Aucun compte pour l'instant.");
@@ -590,7 +590,10 @@ impl Page {
 
         let rows = self.accounts.clone();
         for account in &rows {
-            ui.push_id(account.id, |ui| self.account(ui, account, outcome));
+            ui.push_id(account.id, |ui| {
+                named(ui, account, names);
+                self.account(ui, account, outcome);
+            });
             ui.separator();
         }
 
@@ -635,9 +638,8 @@ impl Page {
         self.entry = Entry::default();
     }
 
-    /// Un compte : son nom, ce qui l'empêche de marcher, et ses boutons.
+    /// Un compte : ce qui l'empêche de marcher, et ses boutons.
     fn account(&mut self, ui: &mut egui::Ui, account: &AccountDetail, outcome: &mut Outcome) {
-        ui.strong(&account.name);
         if account.auth.is_empty() {
             // Ni serveur ni mot de passe à lui donner : le service refuserait chaque geste.
             ui.weak("Courrier importé : ce compte ne reçoit rien de nouveau et n'envoie pas.");
@@ -972,7 +974,12 @@ impl Page {
     }
 
     /// Le formulaire du serveur de soumission.
-    fn submission(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
+    fn submission(
+        &mut self,
+        ui: &mut egui::Ui,
+        outcome: &mut Outcome,
+        names: &crate::names::Names,
+    ) {
         let Some(form) = &mut self.submitting else {
             return;
         };
@@ -980,7 +987,7 @@ impl Page {
 
         ui.strong(known.map_or_else(
             || format!("Serveur d'envoi du compte #{}", form.account),
-            |it| format!("Serveur d'envoi de {}", it.name),
+            |it| format!("Serveur d'envoi de {}", names.short(Some(it.id), &it.name)),
         ));
         ui.add_space(6.0);
 
@@ -1190,6 +1197,22 @@ fn advanced(
         .show(ui, draw);
 }
 
+/// Un compte se nomme comme dans la colonne de gauche, son adresse en dessous. Son serveur, lui, est
+/// dans « Plus » — et au survol pour un compte importé, qui n'a pas ce menu.
+fn named(ui: &mut egui::Ui, account: &AccountDetail, names: &crate::names::Names) {
+    let short = names.short(Some(account.id), &account.name);
+    let title = ui.strong(short);
+    if account.auth.is_empty() && short != account.name {
+        title.on_hover_text(&account.name);
+    }
+    let own = Some(account.username.as_str()).filter(|it| it.contains('@'));
+    if let Some(address) = names.address(account.id).or(own)
+        && address != short
+    {
+        ui.weak(address);
+    }
+}
+
 /// Ce qu'un compte a de technique, au bas de son menu « Plus ».
 fn details(ui: &mut egui::Ui, account: &AccountDetail) {
     ui.weak(format!("Compte n° {}", account.id));
@@ -1394,7 +1417,7 @@ mod tests {
     fn draw(page: &mut Page) -> Outcome {
         let mut outcome = Outcome::Idle;
         egui::__run_test_ui(|ui| {
-            outcome = page.show(ui);
+            outcome = page.show(ui, &Names::default());
         });
         outcome
     }
@@ -1543,13 +1566,18 @@ mod tests {
     // Ce qui est caché reste atteignable.
     // ------------------------------------------------------------------
 
+    use crate::names::Names;
     use crate::settle::tests::{Screen, click_through, settled};
 
     /// Joue ces clics et rend ce que la page a demandé en chemin.
     fn after(page: &mut Page, path: &[&str]) -> (Outcome, String) {
+        after_named(page, &Names::default(), path)
+    }
+
+    fn after_named(page: &mut Page, names: &Names, path: &[&str]) -> (Outcome, String) {
         let mut screen = Screen::new();
         let mut asked = Outcome::Idle;
-        let mut draw = |ui: &mut egui::Ui| match page.show(ui) {
+        let mut draw = |ui: &mut egui::Ui| match page.show(ui, names) {
             Outcome::Idle => {}
             other => asked = other,
         };
@@ -1697,6 +1725,63 @@ mod tests {
         page.known = vec![from_thunderbird(Some("tls"))];
         let (_, said) = after(&mut page, &["＋ Ajouter un compte…"]);
         assert!(!said.contains("Reprendre"), "{said}");
+    }
+
+    /// La liste dit « Atelier », comme la colonne de gauche ; le serveur est dans « Plus ».
+    #[test]
+    fn an_account_is_named_as_in_the_column() {
+        let names = Names::of(
+            &[],
+            &[mailapi::dto::Account {
+                id: 1,
+                name: "imap.atelier.invalid".to_owned(),
+                address: Some("dominique@atelier.invalid".to_owned()),
+                can_send: true,
+                enabled: true,
+            }],
+        );
+        let account = AccountDetail {
+            name: "imap.atelier.invalid".to_owned(),
+            server: "imap.atelier.invalid:993".to_owned(),
+            username: "dominique".to_owned(),
+            ..an_account()
+        };
+        let lines = |page: &mut Page, names: &Names, path: &[&str]| -> Vec<String> {
+            let said = after_named(page, names, path).1;
+            said.lines().map(ToOwned::to_owned).collect()
+        };
+        let said = lines(&mut with(account.clone()), &names, &[]);
+        assert_eq!(said[..2], ["Atelier", "dominique@atelier.invalid"]);
+        assert!(!said.iter().any(|it| it.contains("imap.")), "{said:?}");
+        let more = lines(&mut with(account.clone()), &names, &["Plus"]);
+        assert!(
+            more.iter()
+                .any(|it| it.contains("imap.atelier.invalid:993"))
+        );
+
+        // Importé, sans adresse connue : le nom seul, et pas l'hôte à la place de l'adresse.
+        let imported = AccountDetail {
+            auth: String::new(),
+            username: String::new(),
+            ..account
+        };
+        let column = Names::of(
+            &[],
+            &[mailapi::dto::Account {
+                id: 1,
+                name: "imap.atelier.invalid".to_owned(),
+                address: None,
+                can_send: false,
+                enabled: true,
+            }],
+        );
+        let said = lines(&mut with(imported), &column, &[]);
+        assert_eq!(said[0], "Atelier");
+        assert!(said[1].starts_with("Courrier importé"), "{said:?}");
+        // Le contrôle : sans les noms de la colonne, l'hôte revient.
+        let said = lines(&mut with(an_account()), &Names::default(), &[]);
+        assert_eq!(said[0], "marie@exemple.fr");
+        assert_ne!(said[1], "marie@exemple.fr", "l'adresse deux fois");
     }
 
     /// Une adresse inconnue demande son serveur, sans rien en deviner.

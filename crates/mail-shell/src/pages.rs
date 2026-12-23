@@ -242,7 +242,7 @@ impl Shell {
             self.leave_page();
             return;
         }
-        match page.show(ui) {
+        match page.show(ui, &self.names) {
             Outcome::Adding => self.worker.ask(Request::KnownAccounts),
             Outcome::Declare(form) => self.worker.ask(Request::DeclareAccount(form)),
             Outcome::Submission(form) => self.worker.ask(Request::SetSubmission(form)),
