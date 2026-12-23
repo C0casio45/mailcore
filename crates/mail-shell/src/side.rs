@@ -112,6 +112,16 @@ pub fn label(folder: &dto::Folder, folders: &[dto::Folder]) -> String {
     leaf.to_owned()
 }
 
+/// « Clients / Fontaine » : deux dossiers du même nom se distinguent.
+pub fn full_name(folder: &dto::Folder, folders: &[dto::Folder]) -> String {
+    let named = label(folder, folders);
+    if folder.kind != "other" {
+        return named;
+    }
+    let path = folder.path.strip_prefix("INBOX/").unwrap_or(&folder.path);
+    path.replace('/', " / ")
+}
+
 /// Le compte d'un dossier. Deux comptes peuvent porter le même nom.
 fn owner(folder: &dto::Folder) -> (Option<i64>, &str) {
     (folder.account_id, &folder.account)

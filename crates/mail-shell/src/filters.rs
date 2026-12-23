@@ -22,6 +22,9 @@ use crate::names::Names;
 use mailapi::dto;
 use mailcore::store::filters::{Field, Operator};
 
+/// La place des gestes, à droite d'un filtre.
+const GESTURES: f32 = 200.0;
+
 /// Les champs qu'une condition regarde, dans l'ordre du menu.
 const FIELDS: [(Field, &str); 3] = [
     (Field::From, "Expéditeur"),
@@ -53,6 +56,45 @@ fn operator_label(operator: Operator) -> &'static str {
         .iter()
         .find(|it| it.0 == operator)
         .map_or("?", |it| it.1)
+}
+
+/// Un dossier où ranger : son numéro, et son nom à l'écran.
+type Target = (i64, String);
+
+/// La comparaison qu'une saisie appelle. Le formulaire simple ne la demande pas, il dit laquelle.
+fn deduced(value: &str) -> Operator {
+    let value = value.trim();
+    if value.starts_with('@') {
+        Operator::EndsWith
+    } else if value.contains('@') && !value.contains(char::is_whitespace) {
+        Operator::Is
+    } else {
+        Operator::Contains
+    }
+}
+
+/// Le seul expéditeur que ce filtre regarde, s'il n'a que cette condition.
+fn sender(conditions: &[dto::FilterCondition]) -> Option<&dto::FilterCondition> {
+    match conditions {
+        [only] if only.field == Field::From => Some(only),
+        _ => None,
+    }
+}
+
+/// Du texte dont une partie est en gras : `(texte, gras)`.
+fn phrase(ui: &egui::Ui, parts: &[(&str, bool)]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for (text, strong) in parts {
+        let (font, ink) = if *strong {
+            let font = crate::theme::strong_font(ui.ctx(), crate::theme::BODY_SIZE);
+            (font, ui.visuals().strong_text_color())
+        } else {
+            let font = egui::FontId::proportional(crate::theme::BODY_SIZE);
+            (font, ui.visuals().text_color())
+        };
+        job.append(text, 0.0, egui::TextFormat::simple(font, ink));
+    }
+    job
 }
 
 /// Le formulaire d'un filtre, neuf ou existant.
@@ -104,6 +146,25 @@ impl Form {
             match_all: filter.match_all,
             conditions: filter.conditions.clone(),
             target: filter.target,
+        }
+    }
+
+    /// Tient dans « ce qui vient de … va dans … » : rien d'autre à montrer. Un filtre désactivé n'y
+    /// tient pas, il faut le voir ; une comparaison qu'on n'aurait pas choisie non plus.
+    fn is_simple(&self) -> bool {
+        self.enabled
+            && sender(&self.conditions)
+                .is_some_and(|it| it.value.trim().is_empty() || it.operator == deduced(&it.value))
+    }
+
+    /// L'expéditeur change : la comparaison suit, et le nom aussi si personne n'en a choisi un.
+    pub fn sender_changed(&mut self, before: &str) {
+        let Some(condition) = self.conditions.first_mut() else {
+            return;
+        };
+        condition.operator = deduced(&condition.value);
+        if self.name.trim().is_empty() || self.name == before {
+            self.name.clone_from(&condition.value);
         }
     }
 }
@@ -174,6 +235,8 @@ pub struct Page {
     pub filters: Option<Vec<dto::Filter>>,
     /// Le formulaire ouvert.
     pub editing: Option<Form>,
+    /// Le formulaire montre tout, à la demande ou parce que ce filtre ne tient pas dans une phrase.
+    pub detailed: bool,
     /// Le filtre dont la suppression attend sa confirmation.
     pub deleting: Option<i64>,
     /// L'essai à blanc qui attend sa confirmation.
@@ -283,9 +346,10 @@ impl Page {
             ui.weak("Aucun compte : il n'y a rien à filtrer.");
             return outcome;
         };
-        let targets: Vec<&dto::Folder> = folders
+        let targets: Vec<Target> = folders
             .iter()
             .filter(|it| is_target(it) && belongs(it, account, accounts))
+            .map(|it| (it.id, crate::side::full_name(it, folders)))
             .collect();
 
         if self.editing.is_some() {
@@ -294,6 +358,13 @@ impl Page {
         }
         self.list(ui, account, &targets, &mut outcome);
         outcome
+    }
+
+    /// Ouvre le formulaire sur ce filtre.
+    fn open(&mut self, form: Form) {
+        self.editing = Some(form);
+        self.detailed = false;
+        self.message = None;
     }
 
     /// Le choix du compte : un clic, donc une lecture demandée.
@@ -338,13 +409,7 @@ impl Page {
         ui.add_space(6.0);
     }
 
-    fn list(
-        &mut self,
-        ui: &mut egui::Ui,
-        account: i64,
-        targets: &[&dto::Folder],
-        outcome: &mut Outcome,
-    ) {
+    fn list(&mut self, ui: &mut egui::Ui, account: i64, targets: &[Target], outcome: &mut Outcome) {
         // Une copie : le dessin écrit dans la page pendant qu'il parcourt la liste. Il y a peu
         // de filtres, et la liste ne vit qu'une image.
         let Some(filters) = self.filters.clone() else {
@@ -374,8 +439,7 @@ impl Page {
             )
             .clicked()
         {
-            self.editing = Some(Form::new(account));
-            self.message = None;
+            self.open(Form::new(account));
         }
         ui.add_space(8.0);
         egui::CollapsingHeader::new("Comment ça marche ?")
@@ -401,21 +465,36 @@ impl Page {
         filter: &dto::Filter,
         (rank, ids): (usize, &[i64]),
         account: i64,
-        targets: &[&dto::Folder],
+        targets: &[Target],
         outcome: &mut Outcome,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(&filter.name).strong());
-            if !filter.enabled {
-                ui.colored_label(crate::theme::warn(ui.ctx()), "désactivé");
-            }
-            ui.weak(match filter.moved {
-                0 => "rien rangé pour l'instant".to_owned(),
-                1 => "1 message rangé".to_owned(),
-                n => format!("{n} messages rangés"),
+        let asking = self.deleting == Some(filter.id)
+            || self.preview.as_ref().map(|it| it.filter) == Some(filter.id);
+        ui.horizontal_top(|ui| {
+            // Les gestes à droite, et la phrase passe à la ligne avant eux.
+            let room = (ui.available_width() - GESTURES).max(0.0);
+            ui.vertical(|ui| {
+                ui.set_width(room);
+                self.said(ui, filter, targets);
             });
+            if !asking {
+                let line = egui::Layout::right_to_left(egui::Align::TOP);
+                ui.with_layout(line, |ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    let more = crate::theme::link(ui, "Plus");
+                    egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        self.rare(ui, filter, (rank, ids), account, outcome);
+                    });
+                    if ui.add(crate::theme::link(ui, "Retirer")).clicked() {
+                        self.deleting = Some(filter.id);
+                    }
+                    if ui.add(crate::theme::link(ui, "Modifier")).clicked() {
+                        self.open(Form::of(filter));
+                    }
+                });
+            }
         });
-        ui.label(summary(filter, targets));
         if filter.target.is_none() {
             ui.colored_label(
                 crate::theme::warn(ui.ctx()),
@@ -449,33 +528,47 @@ impl Page {
         }
         if self.deleting == Some(filter.id) {
             ui.label(
-                "Supprimer ce filtre ? Ce qu'il a déjà demandé de déplacer le sera quand même.",
+                "Retirer ce filtre ? Ce qu'il a déjà demandé de déplacer le sera quand même, et le \
+                 courrier rangé reste où il est.",
             );
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Supprimer"))
+                    .add_enabled(!self.busy, egui::Button::new("Retirer"))
                     .clicked()
                 {
                     self.busy = true;
                     self.deleting = None;
                     *outcome = Outcome::Delete(filter.id);
                 }
-                if ui.button("Garder").clicked() {
+                if ui.add(crate::theme::link(ui, "Garder")).clicked() {
                     self.deleting = None;
                 }
             });
-            return;
         }
-        ui.horizontal(|ui| {
-            if ui.button("Modifier…").clicked() {
-                self.editing = Some(Form::of(filter));
-                self.message = None;
+    }
+
+    /// Ce que fait un filtre, en une phrase.
+    fn said(&self, ui: &mut egui::Ui, filter: &dto::Filter, targets: &[Target]) {
+        let place = target_name(filter.target, targets);
+        if let Some(from) = sender(&filter.conditions) {
+            let from = from.value.trim();
+            let parts = [
+                ("Ce qui vient de ", false),
+                (from, true),
+                (" va dans ", false),
+                (&place, true),
+            ];
+            ui.label(phrase(ui, &parts));
+            if filter.name.trim() != from {
+                ui.weak(&filter.name);
             }
-            ui.menu_button("Plus", |ui| {
-                ui.set_min_width(180.0);
-                self.rare(ui, filter, (rank, ids), account, outcome);
-            });
-        });
+        } else {
+            ui.label(phrase(ui, &[(&filter.name, true)]));
+            ui.label(summary(filter, targets));
+        }
+        if !filter.enabled {
+            ui.colored_label(crate::theme::warn(ui.ctx()), "Ce filtre est désactivé.");
+        }
     }
 
     /// Les gestes rares d'un filtre, dans son menu « Plus ». Une question qu'ils posent se
@@ -531,10 +624,11 @@ impl Page {
             }
         }
         ui.separator();
-        if ui.button("Supprimer…").clicked() {
-            self.deleting = Some(filter.id);
-            ui.close();
-        }
+        ui.weak(match filter.moved {
+            0 => "Rien rangé pour l'instant".to_owned(),
+            1 => "1 message rangé".to_owned(),
+            n => format!("{n} messages rangés"),
+        });
     }
 
     /// Ce qu'un essai à blanc a compté, et le second clic.
@@ -542,7 +636,7 @@ impl Page {
         &mut self,
         ui: &mut egui::Ui,
         filter: &dto::Filter,
-        targets: &[&dto::Folder],
+        targets: &[Target],
         outcome: &mut Outcome,
     ) {
         let Some(preview) = self.preview.clone() else {
@@ -597,112 +691,26 @@ impl Page {
         });
     }
 
-    fn form(&mut self, ui: &mut egui::Ui, targets: &[&dto::Folder], outcome: &mut Outcome) {
+    fn form(&mut self, ui: &mut egui::Ui, targets: &[Target], outcome: &mut Outcome) {
         let busy = self.busy;
         let Some(form) = &mut self.editing else {
             return;
         };
         let mut close = false;
-        ui.label(
-            egui::RichText::new(if form.id.is_some() {
-                "Modifier le filtre"
-            } else {
-                "Nouveau filtre"
-            })
-            .strong(),
-        );
-        ui.add_space(4.0);
-        if form.id.is_none() {
-            ui.weak(THUNDERBIRD);
-            ui.add_space(4.0);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Nom");
-            ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"));
-        });
-        ui.add_space(8.0);
-
-        let single = form.conditions.len() == 1;
-        ui.horizontal(|ui| {
-            ui.label("Quand un message arrive et que");
-            // Avec une seule condition, « toutes » et « l'une » disent la même chose.
-            if !single {
-                ui.radio_value(&mut form.match_all, true, "toutes ces conditions");
-                ui.radio_value(&mut form.match_all, false, "l'une de ces conditions");
-            }
-        });
-        let mut removed = None;
-        for (rank, condition) in form.conditions.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt(("filtre-champ", rank))
-                    .selected_text(field_label(condition.field))
-                    .show_ui(ui, |ui| {
-                        for (field, label) in FIELDS {
-                            ui.selectable_value(&mut condition.field, field, label);
-                        }
-                    });
-                egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
-                    .selected_text(operator_label(condition.operator))
-                    .show_ui(ui, |ui| {
-                        for (operator, label) in OPERATORS {
-                            ui.selectable_value(&mut condition.operator, operator, label);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut condition.value)
-                        .desired_width(260.0)
-                        .hint_text(match condition.field {
-                            Field::Subject => "un mot du sujet",
-                            _ => "adresse, domaine ou nom",
-                        }),
-                );
-                if !single
-                    && ui
-                        .small_button("✕")
-                        .on_hover_text("Retirer cette condition")
-                        .clicked()
-                {
-                    removed = Some(rank);
-                }
-            });
-        }
-        if let Some(rank) = removed {
-            form.conditions.remove(rank);
-        }
-        if ui.button("＋ Autre condition").clicked() {
-            form.conditions.push(dto::FilterCondition {
-                field: Field::From,
-                operator: Operator::Is,
-                value: String::new(),
-            });
-        }
-        if form
-            .conditions
-            .iter()
-            .any(|it| it.operator == Operator::EndsWith && it.field != Field::Subject)
-        {
-            // Le point 7 de la conception : le suffixe est celui de Thunderbird, et l'écran le
-            // dit plutôt que de laisser découvrir le cas de `nonexemple.fr`.
-            ui.weak(
-                "« finit par » compare la fin de l'adresse : « @exemple.fr » désigne le \
-                 domaine ; « exemple.fr » prend aussi « nonexemple.fr ».",
-            );
-        }
+        // Collant : un formulaire ouvert en entier ne se replie pas sous la main.
+        self.detailed |= !form.is_simple();
+        let title = if form.id.is_some() {
+            "Modifier le filtre"
+        } else {
+            "Nouveau filtre"
+        };
+        ui.label(phrase(ui, &[(title, true)]));
         ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label("le ranger dans");
-            egui::ComboBox::from_id_salt("filtre-cible")
-                .selected_text(match form.target {
-                    Some(_) => target_name(form.target, targets),
-                    None => "choisir un dossier".to_owned(),
-                })
-                .show_ui(ui, |ui| {
-                    for folder in targets {
-                        ui.selectable_value(&mut form.target, Some(folder.id), &folder.path);
-                    }
-                });
-        });
+        if self.detailed {
+            detailed(ui, form, targets);
+        } else {
+            self.detailed = simple(ui, form, targets);
+        }
         if targets.is_empty() {
             ui.colored_label(
                 crate::theme::warn(ui.ctx()),
@@ -710,22 +718,30 @@ impl Page {
                  ou créez le dossier dans votre messagerie.",
             );
         }
-        ui.add_space(8.0);
-        ui.checkbox(&mut form.enabled, "Filtre actif");
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.weak("Le courrier déjà reçu ne bouge pas.");
+        if form.id.is_none() {
+            ui.weak(THUNDERBIRD);
+        }
+        ui.add_space(10.0);
+        let save = if form.id.is_some() {
+            "Enregistrer"
+        } else {
+            "Créer le filtre"
+        };
 
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     form.target.is_some() && !busy,
-                    crate::settings::main_button(ui, "Enregistrer"),
+                    crate::settings::main_button(ui, save),
                 )
                 .on_disabled_hover_text("Choisissez le dossier où ranger.")
                 .clicked()
             {
                 *outcome = Outcome::Save(Box::new(form.clone()));
             }
-            if ui.button("Annuler").clicked() {
+            if ui.add(crate::theme::link(ui, "Annuler")).clicked() {
                 close = true;
             }
             if form.target.is_none() {
@@ -877,6 +893,139 @@ impl Page {
     }
 }
 
+/// Un filtre en une phrase. Vrai quand tous les réglages sont demandés.
+fn simple(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) -> bool {
+    let mut value = sender(&form.conditions).map_or_else(String::new, |it| it.value.clone());
+    let before = value.clone();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Ce qui vient de");
+        let field = egui::TextEdit::singleline(&mut value)
+            .desired_width(210.0)
+            .hint_text("adresse, domaine ou nom");
+        ui.add(field);
+        ui.label("va dans");
+        target_choice(ui, &mut form.target, targets);
+    });
+    if value != before
+        && let Some(it) = form.conditions.first_mut()
+    {
+        it.value.clone_from(&value);
+        form.sender_changed(&before);
+    }
+    ui.add_space(4.0);
+    let typed = value.trim();
+    if !typed.is_empty() {
+        // La comparaison n'est pas demandée, donc elle se dit.
+        ui.weak(match deduced(typed) {
+            Operator::Is => "Seulement le courrier de cette adresse.".to_owned(),
+            Operator::EndsWith => format!("Toutes les adresses qui finissent par « {typed} »."),
+            Operator::Contains => {
+                format!("Tout expéditeur dont le nom ou l'adresse contient « {typed} ».")
+            }
+        });
+    }
+    ui.add(crate::theme::link(ui, "Plus de réglages"))
+        .on_hover_text("Le destinataire, le sujet, plusieurs conditions, le nom du filtre")
+        .clicked()
+}
+
+/// Le choix du dossier.
+fn target_choice(ui: &mut egui::Ui, target: &mut Option<i64>, targets: &[Target]) {
+    egui::ComboBox::from_id_salt("filtre-cible")
+        .selected_text(match target {
+            Some(_) => target_name(*target, targets),
+            None => "choisir un dossier".to_owned(),
+        })
+        .show_ui(ui, |ui| {
+            for (id, name) in targets {
+                ui.selectable_value(target, Some(*id), name);
+            }
+        });
+}
+
+/// Tous les réglages d'un filtre.
+fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
+    ui.horizontal(|ui| {
+        ui.label("Nom");
+        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"));
+    });
+    ui.add_space(8.0);
+
+    let single = form.conditions.len() == 1;
+    ui.horizontal(|ui| {
+        ui.label("Quand un message arrive et que");
+        // Avec une seule condition, « toutes » et « l'une » disent la même chose.
+        if !single {
+            ui.radio_value(&mut form.match_all, true, "toutes ces conditions");
+            ui.radio_value(&mut form.match_all, false, "l'une de ces conditions");
+        }
+    });
+    let mut removed = None;
+    for (rank, condition) in form.conditions.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("filtre-champ", rank))
+                .selected_text(field_label(condition.field))
+                .show_ui(ui, |ui| {
+                    for (field, label) in FIELDS {
+                        ui.selectable_value(&mut condition.field, field, label);
+                    }
+                });
+            egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
+                .selected_text(operator_label(condition.operator))
+                .show_ui(ui, |ui| {
+                    for (operator, label) in OPERATORS {
+                        ui.selectable_value(&mut condition.operator, operator, label);
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut condition.value)
+                    .desired_width(260.0)
+                    .hint_text(match condition.field {
+                        Field::Subject => "un mot du sujet",
+                        _ => "adresse, domaine ou nom",
+                    }),
+            );
+            if !single
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("Retirer cette condition")
+                    .clicked()
+            {
+                removed = Some(rank);
+            }
+        });
+    }
+    if let Some(rank) = removed {
+        form.conditions.remove(rank);
+    }
+    if ui.button("＋ Autre condition").clicked() {
+        form.conditions.push(dto::FilterCondition {
+            field: Field::From,
+            operator: Operator::Is,
+            value: String::new(),
+        });
+    }
+    if form
+        .conditions
+        .iter()
+        .any(|it| it.operator == Operator::EndsWith && it.field != Field::Subject)
+    {
+        // Le point 7 de la conception : le suffixe est celui de Thunderbird, et l'écran le
+        // dit plutôt que de laisser découvrir le cas de `nonexemple.fr`.
+        ui.weak(
+            "« finit par » compare la fin de l'adresse : « @exemple.fr » désigne le \
+                 domaine ; « exemple.fr » prend aussi « nonexemple.fr ».",
+        );
+    }
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        ui.label("le ranger dans");
+        target_choice(ui, &mut form.target, targets);
+    });
+    ui.checkbox(&mut form.enabled, "Filtre actif");
+}
+
 /// Un dossier qu'un filtre peut viser : ni la boîte de réception, ni ce que le fournisseur vide
 /// — le démon refuserait, et l'écran ne propose pas ce qui serait refusé.
 fn is_target(folder: &dto::Folder) -> bool {
@@ -895,18 +1044,18 @@ fn belongs(folder: &dto::Folder, account: i64, accounts: &[dto::Account]) -> boo
 }
 
 /// Le dossier cible, par son chemin, ou ce qu'on en sait.
-fn target_name(target: Option<i64>, targets: &[&dto::Folder]) -> String {
+fn target_name(target: Option<i64>, targets: &[Target]) -> String {
     match target {
         None => "aucun dossier".to_owned(),
         Some(id) => targets
             .iter()
-            .find(|it| it.id == id)
-            .map_or_else(|| format!("dossier #{id}"), |it| it.path.clone()),
+            .find(|it| it.0 == id)
+            .map_or_else(|| "un dossier disparu".to_owned(), |it| it.1.clone()),
     }
 }
 
 /// Une phrase pour un filtre : ses conditions, et où il range.
-fn summary(filter: &dto::Filter, targets: &[&dto::Folder]) -> String {
+fn summary(filter: &dto::Filter, targets: &[Target]) -> String {
     let joint = if filter.match_all { " et " } else { " ou " };
     let conditions: Vec<String> = filter
         .conditions
@@ -946,7 +1095,12 @@ mod tests {
     fn folder(id: i64, path: &str, kind: &str, account: Option<i64>) -> dto::Folder {
         dto::Folder {
             id,
-            account: if account == Some(2) { "Travail" } else { "Perso" }.to_owned(),
+            account: if account == Some(2) {
+                "Travail"
+            } else {
+                "Perso"
+            }
+            .to_owned(),
             account_id: account,
             path: path.to_owned(),
             kind: kind.to_owned(),
@@ -1283,7 +1437,7 @@ mod tests {
     fn every_hidden_gesture_of_a_filter_is_reachable() {
         let (asked, said) = after(&mut two(), &["Plus"]);
         assert_eq!(asked, Outcome::Idle, "ouvrir un menu a agi");
-        for label in ["Monter", "Descendre", "Supprimer…"] {
+        for label in ["Monter", "Descendre", "3 messages rangés"] {
             assert!(said.contains(label), "{label} manque : {said}");
         }
 
@@ -1297,13 +1451,13 @@ mod tests {
 
         // La question survit à la fermeture du menu, et seul le second clic supprime.
         let mut page = two();
-        let (asked, said) = after(&mut page, &["Plus", "Supprimer…"]);
+        let (asked, said) = after(&mut page, &["Retirer"]);
         assert_eq!(asked, Outcome::Idle, "supprimé sans confirmation");
-        assert!(said.contains("Supprimer ce filtre ?"), "{said}");
-        assert_eq!(after(&mut page, &["Supprimer"]).0, Outcome::Delete(7));
+        assert!(said.contains("Retirer ce filtre ?"), "{said}");
+        assert_eq!(after(&mut page, &["Retirer"]).0, Outcome::Delete(7));
 
         let mut page = two();
-        after(&mut page, &["Modifier…"]);
+        after(&mut page, &["Modifier"]);
         assert_eq!(page.editing.as_ref().and_then(|it| it.id), Some(7));
     }
 
@@ -1339,12 +1493,14 @@ mod tests {
         let (asked, said) = after(&mut page, &["＋ Nouveau filtre"]);
         assert_eq!(asked, Outcome::Idle);
         assert!(!said.contains("l'une de ces conditions"), "{said}");
-        for expected in ["Thunderbird", "Filtre actif", "Choisissez le dossier"] {
+        assert!(!said.contains("Filtre actif"), "{said}");
+        for expected in ["Ce qui vient de", "Thunderbird", "Choisissez le dossier"] {
             assert!(said.contains(expected), "{expected} manque : {said}");
         }
         after(
             &mut page,
             &[
+                "Plus de réglages",
                 "＋ Autre condition",
                 "l'une de ces conditions",
                 "Filtre actif",
@@ -1354,14 +1510,91 @@ mod tests {
         assert_eq!(form.conditions.len(), 2);
         assert!(!form.match_all && !form.enabled);
         // Sans dossier, rien ne s'enregistre ; avec, si.
-        assert_eq!(after(&mut page, &["Enregistrer"]).0, Outcome::Idle);
+        assert_eq!(after(&mut page, &["Créer le filtre"]).0, Outcome::Idle);
         page.editing.as_mut().unwrap().target = Some(2);
-        let (asked, _) = after(&mut page, &["✕", "Enregistrer"]);
+        let (asked, _) = after(&mut page, &["✕", "Créer le filtre"]);
         let Outcome::Save(saved) = asked else {
             panic!("{asked:?}");
         };
         assert_eq!(saved.conditions.len(), 1);
         assert!(!saved.match_all, "retirer une condition a changé la règle");
+    }
+
+    /// Une phrase à remplir suffit : la comparaison et le nom suivent la saisie, et se disent.
+    #[test]
+    fn a_sender_and_a_folder_are_enough() {
+        for (typed, operator, says) in [
+            (
+                "marie@exemple.fr",
+                Operator::Is,
+                "Seulement le courrier de cette adresse",
+            ),
+            (
+                "@exemple.fr",
+                Operator::EndsWith,
+                "finissent par « @exemple.fr »",
+            ),
+            ("Gazette", Operator::Contains, "contient « Gazette »"),
+            (
+                "Marie <marie@exemple.fr>",
+                Operator::Contains,
+                "contient « Marie",
+            ),
+        ] {
+            let mut page = listing(Vec::new());
+            after(&mut page, &["＋ Nouveau filtre"]);
+            let form = page.editing.as_mut().unwrap();
+            form.conditions[0].value = typed.to_owned();
+            form.sender_changed("");
+            let (_, said) = after(&mut page, &["choisir un dossier", "Lettres"]);
+            assert!(said.contains(says), "{said}");
+            let Outcome::Save(saved) = after(&mut page, &["Créer le filtre"]).0 else {
+                panic!("rien d'enregistré");
+            };
+            assert_eq!(saved.conditions[0].operator, operator);
+            assert_eq!((saved.name.as_str(), saved.target), (typed, Some(2)));
+        }
+        // Un nom choisi ne suit pas.
+        let mut form = Form {
+            name: "à moi".to_owned(),
+            ..Form::new(1)
+        };
+        form.conditions[0].value = "x".to_owned();
+        form.sender_changed("");
+        assert_eq!(form.name, "à moi");
+    }
+
+    /// Ce qui ne tient pas dans la phrase se montre en entier : rien n'est changé dans le dos.
+    #[test]
+    fn a_filter_the_phrase_cannot_tell_opens_in_full() {
+        let only = |operator, value: &str| dto::Filter {
+            conditions: vec![dto::FilterCondition {
+                field: Field::From,
+                operator,
+                value: value.to_owned(),
+            }],
+            ..a_filter()
+        };
+        let plain = only(Operator::Is, "marie@exemple.fr");
+        let mut page = listing(vec![plain.clone()]);
+        let (_, said) = after(&mut page, &[]);
+        assert!(
+            said.contains("Ce qui vient de marie@exemple.fr va dans Lettres"),
+            "{said}"
+        );
+        assert!(said.contains("lettres\n"), "le nom choisi : {said}");
+        assert!(!after(&mut page, &["Modifier"]).1.contains("Filtre actif"));
+        for odd in [
+            a_filter(),
+            only(Operator::Contains, "marie@exemple.fr"),
+            dto::Filter {
+                enabled: false,
+                ..plain
+            },
+        ] {
+            let (_, said) = after(&mut listing(vec![odd]), &["Modifier"]);
+            assert!(said.contains("Filtre actif"), "{said}");
+        }
     }
 
     #[test]

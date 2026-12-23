@@ -29,6 +29,7 @@ use mailcore::store::filing::FILE_LIMIT;
 
 use super::{Shell, View, dates::list_date, elide, section, with_key};
 use crate::filing::{Answer, Ask};
+use crate::side;
 use crate::theme::{self, Tone};
 use crate::worker::{HOME, Request};
 
@@ -281,16 +282,6 @@ fn is_gmail_archive(folder: &dto::Folder) -> bool {
     folder.kind == "archive" && is_gmail_view(folder)
 }
 
-/// « Clients / Fontaine » : deux dossiers du même nom se distinguent.
-fn full_name(folder: &dto::Folder, folders: &[dto::Folder]) -> String {
-    let named = crate::side::label(folder, folders);
-    if folder.kind != "other" {
-        return named;
-    }
-    let path = folder.path.strip_prefix("INBOX/").unwrap_or(&folder.path);
-    path.replace('/', " / ")
-}
-
 fn is_at(receipt: &Receipt, places: &[Place]) -> bool {
     places
         .iter()
@@ -493,7 +484,7 @@ impl Shell {
     fn destinations(&self, ids: &[i64]) -> Vec<(i64, String)> {
         self.reachable_from(&self.homes_of(ids))
             .into_iter()
-            .map(|it| (it.id, full_name(it, &self.folders)))
+            .map(|it| (it.id, side::full_name(it, &self.folders)))
             .collect()
     }
 
@@ -1236,7 +1227,7 @@ impl Shell {
         for it in &self.moving.attention {
             let name = |id: i64| {
                 self.folder_by_id(id)
-                    .map_or_else(|| "?".to_owned(), |it| full_name(it, &self.folders))
+                    .map_or_else(|| "?".to_owned(), |it| side::full_name(it, &self.folders))
             };
             let from = name(it.row.folder);
             let to = match (it.row.target, &it.row.create) {
@@ -1371,7 +1362,7 @@ impl Shell {
         }
 
         let mine = |it: &&dto::Folder| it.account_id == Some(undecided.account);
-        let named = |it: &dto::Folder| (it.id, full_name(it, &self.folders));
+        let named = |it: &dto::Folder| (it.id, side::full_name(it, &self.folders));
         let mut places: Vec<(i64, String)> = undecided
             .candidates
             .iter()
