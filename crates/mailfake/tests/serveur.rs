@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use mailfake::{Config, Fault, Mailbox, Message, Server};
+use mailfake::{Config, Fault, Mailbox, Message, Omission, Server};
 
 /// Un client IMAP minimal, écrit pour ces tests seulement.
 struct Client {
@@ -1068,4 +1068,238 @@ fn body_marks_seen_under_select_but_peek_and_examine_do_not() {
     let tag = client.send("UID FETCH 3 (UID BODY[])");
     client.collect(&tag);
     assert!(seen(&server, 3), "BODY[] sous SELECT doit marquer lu");
+}
+
+// ---------------------------------------------------------------------------
+// Aussi strict qu'un vrai serveur. Chaque panne a son contrôle : sans elle, la
+// même commande reçoit la réponse conforme.
+// ---------------------------------------------------------------------------
+
+/// Envoie une commande et rend ses morceaux.
+fn ask(client: &mut Client, command: &str) -> Vec<Piece> {
+    let tag = client.send(command);
+    client.collect(&tag)
+}
+
+#[test]
+fn a_fetch_returns_only_what_was_asked() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    assert_eq!(
+        fetch_heads(&ask(&mut client, "UID FETCH 1 (UID)")),
+        vec!["* 1 FETCH (UID 1)"]
+    );
+    assert_eq!(
+        fetch_heads(&ask(&mut client, "UID FETCH 1 (UID FLAGS)")),
+        vec!["* 1 FETCH (UID 1 FLAGS ())"]
+    );
+    let sized = fetch_heads(&ask(&mut client, "UID FETCH 1 (UID RFC822.SIZE)"));
+    assert!(sized[0].contains("RFC822.SIZE"), "{sized:?}");
+    assert!(!sized[0].contains("FLAGS"), "{sized:?}");
+    // `CHANGEDSINCE` demande le `MODSEQ` implicitement.
+    let since = fetch_heads(&ask(
+        &mut client,
+        "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 2)",
+    ));
+    assert_eq!(since, vec!["* 3 FETCH (UID 3 FLAGS () MODSEQ (3))"]);
+}
+
+#[test]
+fn enable_is_refused_once_a_mailbox_is_selected() {
+    let server = Server::start(Config::with_qresync()).expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    assert!(has(&ask(&mut client, "ENABLE QRESYNC"), "* ENABLED"));
+    ask(&mut client, "EXAMINE INBOX");
+    let late = ask(&mut client, "ENABLE QRESYNC");
+    assert!(has(&late, "BAD"), "{:?}", lines(&late));
+}
+
+#[test]
+fn changed_since_is_refused_without_condstore() {
+    let server = Server::start(Config::without_condstore()).expect("démarrage");
+    let mut client = selected(&server);
+    let refused = ask(&mut client, "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 1)");
+    assert!(has(&refused, "BAD"), "{:?}", lines(&refused));
+    assert!(fetch_heads(&refused).is_empty());
+}
+
+#[test]
+fn a_silent_store_raises_the_modseq_and_says_so_under_condstore_only() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut plain = selected(&server);
+    // Sans `ENABLE`, le silence est le silence — et le `MODSEQ` monte quand même.
+    let reply = ask(&mut plain, "UID STORE 1 +FLAGS.SILENT (\\Seen)");
+    assert!(fetch_heads(&reply).is_empty(), "{:?}", lines(&reply));
+    assert_eq!(server.mailbox("INBOX").unwrap().messages[0].modseq, 4);
+
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    ask(&mut client, "ENABLE CONDSTORE");
+    ask(&mut client, "SELECT INBOX");
+    let reply = ask(&mut client, "UID STORE 2 +FLAGS.SILENT (\\Seen)");
+    assert_eq!(
+        fetch_heads(&reply),
+        vec!["* 2 FETCH (UID 2 MODSEQ (5))"],
+        "{:?}",
+        lines(&reply)
+    );
+    // Rien n'a changé : le `MODSEQ` ne bouge pas, et rien n'est dit.
+    let again = ask(&mut client, "UID STORE 2 +FLAGS.SILENT (\\Seen)");
+    assert!(fetch_heads(&again).is_empty(), "{:?}", lines(&again));
+    assert_eq!(server.mailbox("INBOX").unwrap().highest_modseq(), 5);
+}
+
+#[test]
+fn a_body_that_marks_seen_raises_the_modseq() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    ask(&mut client, "UID FETCH 1 (UID BODY.PEEK[])");
+    assert_eq!(server.mailbox("INBOX").unwrap().highest_modseq(), 3);
+    let reply = ask(&mut client, "UID FETCH 1 (UID BODY[])");
+    assert!(has(&reply, "FLAGS (\\Seen)"), "{:?}", lines(&reply));
+    assert_eq!(server.mailbox("INBOX").unwrap().highest_modseq(), 4);
+}
+
+#[test]
+fn a_command_line_too_long_is_refused_and_not_executed() {
+    let server = Server::start(Config::with_inbox()).expect("démarrage");
+    let mut client = selected(&server);
+    let command = |length: usize| {
+        let fixed = "a2 UID STORE 1 +FLAGS.SILENT (\\Seen)".len();
+        let padding = ",1".repeat((length - fixed) / 2);
+        format!("UID STORE 1{padding} +FLAGS.SILENT (\\Seen)")
+    };
+    let refused = ask(&mut client, &command(mailfake::LINE_MAX + 10));
+    assert!(has(&refused, "BAD"), "{:?}", lines(&refused));
+    assert!(
+        server.mailbox("INBOX").unwrap().messages[0]
+            .flags
+            .is_empty()
+    );
+    // Juste en dessous, elle passe : c'est la longueur qui était refusée.
+    let accepted = ask(&mut client, &command(mailfake::LINE_MAX - 10));
+    assert!(has(&accepted, "OK"), "{:?}", lines(&accepted));
+}
+
+#[test]
+fn a_server_may_speak_of_its_own_accord_before_answering() {
+    let interjected = || {
+        Config::with_inbox()
+            .with_fault(Fault::Interjects {
+                command: "UID FETCH".to_owned(),
+                lines: vec![
+                    "* 2 FETCH (FLAGS (\\Seen))".to_owned(),
+                    "* 4 EXISTS".to_owned(),
+                ],
+            })
+            .with_fault(Fault::Interjects {
+                command: "IDLE".to_owned(),
+                lines: vec!["* 5 EXISTS".to_owned()],
+            })
+    };
+    let server = Server::start(interjected()).expect("démarrage");
+    let mut client = selected(&server);
+    let reply = lines(&ask(&mut client, "UID FETCH 1 (UID)"));
+    assert_eq!(
+        reply[..3],
+        [
+            "* 2 FETCH (FLAGS (\\Seen))",
+            "* 4 EXISTS",
+            "* 1 FETCH (UID 1)"
+        ]
+    );
+    // Avant le `+`, qui vient quand même.
+    client.send("IDLE");
+    assert_eq!(client.line().unwrap(), "* 5 EXISTS");
+    assert!(client.line().unwrap().starts_with('+'));
+}
+
+#[test]
+fn a_body_may_be_omitted_in_three_ways_and_come_back() {
+    for (how, expected) in [
+        (Omission::Nil, Some("* 2 FETCH (UID 2 BODY[] NIL)")),
+        (Omission::Empty, Some("* 2 FETCH (UID 2 BODY[] \"\")")),
+        (Omission::Absent, None),
+    ] {
+        let server = Server::start(Config::with_inbox().with_fault(Fault::OmitsBody {
+            uid: 2,
+            how,
+            once: true,
+        }))
+        .expect("démarrage");
+        let mut client = selected(&server);
+        let reply = ask(&mut client, "UID FETCH 1:3 (UID BODY.PEEK[])");
+        assert_eq!(literals(&reply).len(), 2, "{how:?}");
+        assert!(has(&reply, "OK UID FETCH"), "{how:?}");
+        match expected {
+            Some(line) => assert!(has(&reply, line), "{:?}", lines(&reply)),
+            None => assert!(!has(&reply, "UID 2"), "{:?}", lines(&reply)),
+        }
+        // Une seule fois.
+        let again = ask(&mut client, "UID FETCH 2 (UID BODY.PEEK[])");
+        assert_eq!(literals(&again).len(), 1, "{how:?}");
+    }
+}
+
+#[test]
+fn one_message_may_be_refused_while_the_others_are_served() {
+    let server = Server::start(Config::with_inbox().with_fault(Fault::RefusesFetchOf {
+        uid: 2,
+        text: "[SERVERBUG] message illisible".to_owned(),
+    }))
+    .expect("démarrage");
+    let mut client = selected(&server);
+    let reply = ask(&mut client, "UID FETCH 1:3 (UID BODY.PEEK[])");
+    assert_eq!(literals(&reply).len(), 1, "le premier part avant le refus");
+    assert!(has(&reply, "NO [SERVERBUG]"), "{:?}", lines(&reply));
+    // Ni les autres messages, ni les demandes sans corps.
+    assert_eq!(
+        literals(&ask(&mut client, "UID FETCH 3 (UID BODY.PEEK[])")).len(),
+        1
+    );
+    assert_eq!(
+        fetch_heads(&ask(&mut client, "UID FETCH 1:* (UID)")).len(),
+        3
+    );
+}
+
+#[test]
+fn a_body_may_come_as_a_quoted_string() {
+    let mut config = Config::with_inbox().with_fault(Fault::QuotesBody { uid: 1 });
+    config.mailboxes[0].messages[0].body = b"Subject: un \"mot\"".to_vec();
+    let server = Server::start(config).expect("démarrage");
+    let mut client = selected(&server);
+    let reply = ask(&mut client, "UID FETCH 1 (UID BODY.PEEK[])");
+    assert!(
+        has(&reply, "BODY[] \"Subject: un \\\"mot\\\"\")"),
+        "{:?}",
+        lines(&reply)
+    );
+    assert!(literals(&reply).is_empty());
+}
+
+#[test]
+fn a_list_name_may_be_a_literal() {
+    let server = Server::start(Config::with_inbox().with_fault(Fault::ListsNamesAsLiterals))
+        .expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let reply = ask(&mut client, "LIST \"\" \"*\"");
+    assert_eq!(literals(&reply), vec![b"INBOX".to_vec()]);
+}
+
+#[test]
+fn the_highest_modseq_may_go_back() {
+    let server =
+        Server::start(Config::with_inbox().with_fault(Fault::AnnouncesModseq { value: 1 }))
+            .expect("démarrage");
+    let mut client = Client::connect(&server);
+    client.line();
+    client.login();
+    let reply = ask(&mut client, "SELECT INBOX");
+    assert!(has(&reply, "[HIGHESTMODSEQ 1]"), "{:?}", lines(&reply));
 }

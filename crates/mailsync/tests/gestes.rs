@@ -11,7 +11,7 @@ use std::net::TcpStream;
 
 use mailcore::store::filing::{Filed, HOLD, Origin, RefusalCode, Role, Target, Undone};
 use mailcore::{AccountId, FolderId, MessageId, Store};
-use mailfake::{Config, Fault, Mailbox, Message, Server};
+use mailfake::{Config, Fault, Mailbox, Message, Omission, Server};
 use mailsync::client::Client;
 
 fn empty_store() -> (tempfile::TempDir, Store) {
@@ -602,4 +602,117 @@ fn a_large_batch_leaves_and_comes_back_whole() {
     sync(&server, &store).unwrap();
     assert_eq!(on_server(&server, "INBOX").len(), 300);
     intact(&server, &ALL, 300);
+}
+
+// --- un message récupéré après coup ------------------------------------------------------------
+
+/// Une retenue qu'aucune machine lente n'épuise pendant le test, et que la poussée respecte encore :
+/// au-delà d'une minute, elle tient l'heure pour celle d'une horloge qui a reculé.
+const LONG: i64 = 45;
+
+/// Le serveur ne rend pas ce corps.
+fn without_body(config: Config, uid: u32) -> Config {
+    config.with_fault(Fault::OmitsBody {
+        uid,
+        how: Omission::Absent,
+        once: false,
+    })
+}
+
+/// La réception **renumérotée** : l'ancien numéro de « facture » est maintenant celui de « devis ».
+fn renumbered(mut config: Config) -> Config {
+    config.mailboxes[0] = Mailbox::new(
+        "INBOX",
+        1_001,
+        vec![
+            renamed(1, 2, "devis"),
+            renamed(2, 3, "relance"),
+            renamed(3, 1, "facture"),
+        ],
+    );
+    config
+}
+
+/// Le message né sous l'UID `born`, sous un autre numéro : les **mêmes octets**.
+fn renamed(uid: u32, born: u32, subject: &str) -> Message {
+    Message {
+        uid,
+        ..Message::simple(born, subject)
+    }
+}
+
+/// Le geste échu ne touche que cet UID, et « facture » finit aux archives, seule et une fois.
+fn only_the_invoice_leaves(server: &Server, store: &Store, held: &Filed, uid: &str) {
+    assert_eq!(undo(store, held).restored.len(), 1);
+    file(store, "facture", Role::Archive, now() - HOLD);
+    sync(server, store).unwrap();
+    sync(server, store).unwrap();
+    let sent = changes(server);
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter()
+            .all(|it| it.split_whitespace().nth(2) == Some(uid)),
+        "un autre message a été touché : {sent:?}"
+    );
+    assert_eq!(on_server(server, "Archives"), ["facture"]);
+    assert_eq!(on_server(server, "INBOX"), ["devis", "relance"]);
+    intact(server, &ALL, 3);
+}
+
+#[test]
+fn a_message_recovered_late_leaves_a_held_gesture_alone() {
+    for config in both() {
+        let (_server, _dir, store) = world(without_body(config.clone(), 2));
+        assert_eq!(listed(&store, "INBOX"), ["facture", "relance"]);
+        let held = file(&store, "facture", Role::Archive, now() + LONG);
+
+        let server = Server::start(config).unwrap();
+        assert_eq!(sync(&server, &store).unwrap().moved, 0);
+
+        assert_eq!(listed(&store, "INBOX"), ["devis", "relance"]);
+        assert_eq!(changes(&server), Vec::<String>::new());
+        assert_eq!(store.all_moves().unwrap().len(), 1, "le geste a été perdu");
+        only_the_invoice_leaves(&server, &store, &held, "1");
+    }
+}
+
+#[test]
+fn a_message_recovered_by_a_renumbering_does_not_inherit_a_held_gesture() {
+    for config in both() {
+        let (_server, _dir, store) = world(without_body(config.clone(), 2));
+        let held = file(&store, "facture", Role::Archive, now() + LONG);
+
+        let server = Server::start(renumbered(config)).unwrap();
+        assert_eq!(sync(&server, &store).unwrap().moved, 0);
+
+        assert_eq!(listed(&store, "INBOX"), ["devis", "relance"]);
+        assert_eq!(changes(&server), Vec::<String>::new());
+        let rows = store.all_moves().unwrap();
+        assert_eq!(rows.len(), 1, "le geste a été perdu");
+        assert_eq!((rows[0].uid, rows[0].uidvalidity), (3, 1_001));
+        only_the_invoice_leaves(&server, &store, &held, "3");
+    }
+}
+
+#[test]
+fn a_held_message_the_renumbering_does_not_give_back_moves_nothing_in_its_place() {
+    // Le message du geste est celui qui manque : le geste n'a plus où s'accrocher, et il se perd.
+    // Ce qui compte est qu'il ne tombe sur personne d'autre, et que le message revienne à sa place.
+    for config in both() {
+        let (_server, _dir, store) = world(config.clone());
+        file(&store, "facture", Role::Archive, now() + LONG);
+        let config = renumbered(config);
+
+        let server = Server::start(without_body(config.clone(), 3)).unwrap();
+        let report = sync(&server, &store).unwrap();
+        assert_eq!(report.missing, [("INBOX".to_owned(), 1)]);
+        assert_eq!(changes(&server), Vec::<String>::new());
+
+        let server = Server::start(config).unwrap();
+        sync(&server, &store).unwrap();
+        sync(&server, &store).unwrap();
+        assert_eq!(changes(&server), Vec::<String>::new());
+        assert_eq!(listed(&store, "INBOX"), ["devis", "facture", "relance"]);
+        intact(&server, &ALL, 3);
+    }
 }

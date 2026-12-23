@@ -40,7 +40,7 @@ pub const NO_DATE: i64 = 0;
 /// analyseur qui échouerait un jour, mais un message indéchiffrable rend une description
 /// pauvre plutôt qu'une erreur. **C'est le comportement voulu** — perdre un message parce que
 /// son `Subject` ne décode pas serait perdre du courrier.
-pub fn parse(rfc822: &[u8]) -> Result<NewMessage<'static>> {
+pub fn parse(rfc822: &[u8]) -> Result<Described> {
     parse_with_pdf(rfc822).map(|(message, _)| message)
 }
 
@@ -55,7 +55,7 @@ pub fn parse(rfc822: &[u8]) -> Result<NewMessage<'static>> {
 /// # Errors
 ///
 /// Comme [`parse`] : aucune en pratique.
-pub fn parse_with_pdf(rfc822: &[u8]) -> Result<(NewMessage<'static>, bool)> {
+pub fn parse_with_pdf(rfc822: &[u8]) -> Result<(Described, bool)> {
     let parsed = mailcore::mime::parse(rfc822);
     let carries_pdf = parsed.as_ref().is_none_or(|it| {
         mailcore::attachtext::pieces(it)
@@ -68,8 +68,52 @@ pub fn parse_with_pdf(rfc822: &[u8]) -> Result<(NewMessage<'static>, bool)> {
     Ok((message, carries_pdf))
 }
 
+/// Un message décrit, **propriétaire** de ses chaînes.
+///
+/// `NewMessage` emprunte ses champs — le bon choix pour l'import mbox, dont les tranches pointent
+/// dans un tampon de lecture. La moisson, elle, fabrique ces chaînes en décodant des en-têtes : il
+/// leur faut un endroit où vivre le temps de l'insertion. Elles étaient fuitées pour la durée du
+/// processus, à chaque corps analysé, donc encore à chaque remoisson d'un démon qui vit des
+/// semaines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Described {
+    /// Le contenu.
+    pub blob: mailcore::BlobHash,
+    /// Le `Message-ID`, sans chevrons.
+    pub rfc822_id: Option<String>,
+    /// La date, ou [`NO_DATE`].
+    pub date: i64,
+    /// L'adresse de l'expéditeur, vide si le `From:` n'en porte pas.
+    pub from_addr: String,
+    /// Son nom.
+    pub from_name: Option<String>,
+    /// Le sujet, décodé.
+    pub subject: String,
+    /// La taille en octets.
+    pub size: u64,
+    /// Vrai si le message porte au moins une pièce jointe.
+    pub has_attachments: bool,
+}
+
+impl Described {
+    /// La forme que le store insère.
+    #[must_use]
+    pub fn as_new(&self) -> NewMessage<'_> {
+        NewMessage {
+            blob: self.blob,
+            rfc822_id: self.rfc822_id.as_deref(),
+            date: self.date,
+            from_addr: &self.from_addr,
+            from_name: self.from_name.as_deref(),
+            subject: &self.subject,
+            size: self.size,
+            has_attachments: self.has_attachments,
+        }
+    }
+}
+
 /// La description d'un message déjà analysé.
-fn describe(rfc822: &[u8], parsed: Option<&mail_parser::Message<'_>>) -> NewMessage<'static> {
+fn describe(rfc822: &[u8], parsed: Option<&mail_parser::Message<'_>>) -> Described {
     let (from_addr, from_name) = parsed
         .as_ref()
         .and_then(|it| it.from())
@@ -112,16 +156,13 @@ fn describe(rfc822: &[u8], parsed: Option<&mail_parser::Message<'_>>) -> NewMess
 
     let has_attachments = parsed.as_ref().is_some_and(|it| it.attachment_count() > 0);
 
-    NewMessage {
+    Described {
         blob: mailcore::BlobHash::of(rfc822),
-        // Les champs textuels sont fuités volontairement : `NewMessage` emprunte, et la
-        // moisson les garde le temps d'une transaction. Un `String` par message, libéré au
-        // `commit` — mais `NewMessage<'a>` ne sait pas emprunter à une valeur locale.
-        rfc822_id: rfc822_id.map(leak),
+        rfc822_id,
         date: date(rfc822),
-        from_addr: leak(from_addr),
-        from_name: from_name.map(leak),
-        subject: leak(subject),
+        from_addr,
+        from_name,
+        subject,
         size: rfc822.len() as u64,
         has_attachments,
     }
@@ -135,31 +176,6 @@ pub fn date(rfc822: &[u8]) -> i64 {
         .as_ref()
         .and_then(|it| it.date())
         .map_or(NO_DATE, |it| it.to_timestamp())
-}
-
-/// Prolonge la vie d'une chaîne pour la durée du processus.
-///
-/// ## Pourquoi c'est acceptable ici, et où est la limite
-///
-/// `NewMessage<'a>` emprunte ses champs, ce qui est le bon choix pour l'import mbox : les
-/// tranches pointent dans un tampon de lecture qui vit plus longtemps que l'insertion. La
-/// moisson IMAP, elle, **fabrique** ces chaînes en décodant des en-têtes, et elles n'ont
-/// nulle part à vivre.
-///
-/// Trois options : changer `NewMessage` en type possédant — et faire payer une allocation par
-/// champ aux 100 000 messages de l'import mbox, qui n'en a pas besoin ; le rendre génrique sur
-/// la propriété — et compliquer un type public pour un seul appelant ; ou fuiter.
-///
-/// **Ce qui rend la fuite bornée** : quatre chaînes courtes par message moissonné, et un
-/// message n'est moissonné qu'une fois — la deuxième synchronisation le trouve déjà connu par
-/// son UID et ne repasse pas ici. Sur les 102 760 messages du corpus, c'est de l'ordre de
-/// quelques mégaoctets, une seule fois.
-///
-/// **Où est la limite** : si un jour la moisson repassait ici à chaque cycle, cette fuite
-/// deviendrait une fuite au sens propre. Le test `un_message_deja_connu_ne_repasse_pas` de
-/// `tests/moisson.rs` est ce qui garde cette hypothèse honnête.
-fn leak(value: String) -> &'static str {
-    Box::leak(value.into_boxed_str())
 }
 
 #[cfg(test)]
@@ -178,9 +194,9 @@ mod tests {
     fn a_clean_message_is_described_fully() {
         let described = parse(CLEAN).unwrap();
         assert_eq!(described.from_addr, "marie@exemple.fr");
-        assert_eq!(described.from_name, Some("Marie"));
+        assert_eq!(described.from_name.as_deref(), Some("Marie"));
         assert_eq!(described.subject, "facture");
-        assert_eq!(described.rfc822_id, Some("abc@exemple.fr"));
+        assert_eq!(described.rfc822_id.as_deref(), Some("abc@exemple.fr"));
         assert!(described.date > 0);
         assert!(!described.has_attachments);
     }
@@ -324,7 +340,10 @@ mod tests {
                         corps\r\n";
         let described = parse(message).unwrap();
         assert_eq!(described.from_addr, "");
-        assert_eq!(described.from_name, Some("Service de notifications"));
+        assert_eq!(
+            described.from_name.as_deref(),
+            Some("Service de notifications")
+        );
 
         // Une vraie adresse n'est pas touchée, nom compris.
         let message = b"From: Marie <marie@exemple.fr>\r\n\
@@ -333,6 +352,6 @@ mod tests {
                         corps\r\n";
         let described = parse(message).unwrap();
         assert_eq!(described.from_addr, "marie@exemple.fr");
-        assert_eq!(described.from_name, Some("Marie"));
+        assert_eq!(described.from_name.as_deref(), Some("Marie"));
     }
 }

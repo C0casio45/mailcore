@@ -1899,6 +1899,29 @@ mod attachment_tests {
     }
 
     #[test]
+    fn what_is_written_has_only_the_line_ends_of_the_protocol() {
+        // Le blob est ce que `outbox.source` montre, ce que `DATA` envoie et ce que la copie dans
+        // « Envoyés » dépose : une fin de ligne nue y ferait trois messages différents.
+        let bytes = b"brut\nun\rdeux\r\n\xff\0";
+        for text in ["ligne\nseule\rfin", "accents \u{e9}\nseule\r\nfin\n"] {
+            let mut it = draft();
+            it.text = text.to_owned();
+            it.html = Some(format!("<p>\n{text}\n</p>"));
+            it.attachments.push(attached("brut.txt", 16));
+            let out = written(&it, bytes);
+            assert!(out.contains("ligne") || out.contains("accents"));
+            let bare = out.replace("\r\n", "");
+            assert!(!bare.contains(['\r', '\n']), "{out:?}");
+
+            // La pièce jointe, elle, garde ses octets : la conversion est celle du message.
+            let parsed = mail_parser::MessageParser::default()
+                .parse(out.as_bytes())
+                .unwrap();
+            assert_eq!(parsed.attachment(0).unwrap().contents(), bytes);
+        }
+    }
+
+    #[test]
     fn an_attachment_wraps_the_body_in_a_mixed_part() {
         let mut it = draft();
         it.attachments.push(attached("facture.pdf", 9));

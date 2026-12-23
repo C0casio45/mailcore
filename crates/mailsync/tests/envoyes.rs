@@ -262,18 +262,50 @@ fn a_refused_append_is_counted_given_up_at_the_last_refusal_and_never_stops_rece
 }
 
 #[test]
-fn a_line_that_starts_with_a_dot_and_bare_line_feeds_are_filed_as_they_left() {
-    // Le doublement des points est l'affaire de SMTP : déposé, un point reste un point.
+fn a_line_that_starts_with_a_dot_is_filed_undoubled_and_bare_line_ends_as_they_left() {
+    // Le doublement des points est l'affaire de SMTP : déposé, un point reste un point. Les fins de
+    // ligne nues, elles, sont parties en `CRLF` — le `DATA` les convertit —, et la copie aussi.
     let rfc822 = composed(
         "points.7@exemple.fr",
-        ".\r\n..double\r\n.caché\r\nune ligne nue\nfin sans retour",
+        ".\r\n..double\r\n.caché\r\nune ligne nue\nun retour seul\rfin sans retour",
     );
+    let as_sent = composed(
+        "points.7@exemple.fr",
+        ".\r\n..double\r\n.caché\r\nune ligne nue\r\nun retour seul\r\nfin sans retour",
+    );
+    // La taille en file est celle du blob, ou zéro pour les lignes d'avant la v7.
+    for size in [rfc822.len() as u64, 0] {
+        let server = Server::start(with_sent(Vec::new())).unwrap();
+        let (_dir, store, account) = store();
+        let id = sent_line(&store, account, &rfc822, size);
+        let before = store.outgoing(id).unwrap().unwrap().blob;
+
+        sync(&server, &store, account).unwrap();
+        assert_eq!(on_server(&server, "Sent")[0].body, as_sent);
+        assert_eq!(store.filing(id).unwrap(), Some(Filing::Filed));
+        // Le message en file n'est pas réécrit : même empreinte, mêmes octets.
+        assert_eq!(store.outgoing(id).unwrap().unwrap().blob, before);
+        assert_eq!(store.blobs().read(before).unwrap(), rfc822);
+    }
+}
+
+#[test]
+fn an_old_message_whose_size_is_wrong_is_still_never_written_past_what_is_announced() {
+    // La conversion allonge le message : elle ne doit pas rouvrir la règle de la taille.
+    let head = composed("taille.10@exemple.fr", "une\ndeux");
+    let mut longer = head.clone();
+    longer.extend_from_slice(b"\nm99 NOOP\n");
     let server = Server::start(with_sent(Vec::new())).unwrap();
     let (_dir, store, account) = store();
-    sent(&store, account, &rfc822);
+    let id = sent_line(&store, account, &longer, head.len() as u64);
 
-    sync(&server, &store, account).unwrap();
-    assert_eq!(on_server(&server, "Sent")[0].body, rfc822);
+    let error = sync(&server, &store, account).unwrap_err();
+    assert!(
+        matches!(error, mailsync::Error::SizeMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(store.filing(id).unwrap(), Some(Filing::Refused));
+    assert!(on_server(&server, "Sent").is_empty());
 }
 
 #[test]
@@ -447,5 +479,64 @@ fn nothing_is_written_after_an_append_broken_mid_literal_not_even_a_logout() {
             on_server(&server, "Sent").is_empty(),
             "manque de {missing} octets"
         );
+    }
+}
+
+#[test]
+fn a_connection_cut_during_the_search_counts_no_refusal() {
+    // Une coupure ne dit rien du serveur. Comptée comme un refus, elle faisait abandonner la copie
+    // au bout de cinq synchronisations sur un mauvais réseau.
+    let (_dir, store, account) = store();
+    sent(
+        &store,
+        account,
+        &composed("coupe@exemple.fr", "Bonjour.\r\n"),
+    );
+    for _ in 0..=mailcore::store::outbox::FILING_REFUSALS {
+        let server = Server::start(with_sent(Vec::new()).with_fault(Fault::CutAfterExecuting {
+            command: "UID SEARCH".to_owned(),
+        }))
+        .unwrap();
+        let error = sync(&server, &store, account).expect_err("la coupure doit remonter");
+        assert!(error.retryable(), "{error:?}");
+    }
+
+    let server = Server::start(with_sent(Vec::new())).unwrap();
+    let report = sync(&server, &store, account).unwrap();
+
+    assert_eq!(report.filed.appended, 1, "la copie a été abandonnée");
+    assert_eq!(on_server(&server, "Sent").len(), 1);
+}
+
+#[test]
+fn a_mailbox_at_gmail_with_another_submission_server_gets_its_copy() {
+    // Gmail ne range que ce qui passe par son propre serveur d'envoi.
+    let submit = |store: &Store, account, host: &str| {
+        let writer = store.writer().unwrap();
+        writer
+            .set_submission(
+                account,
+                Some(&mailcore::Server {
+                    host: host.to_owned(),
+                    port: 465,
+                    username: "marie@exemple.fr".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                }),
+            )
+            .unwrap();
+        writer.commit().unwrap();
+    };
+    for (host, appended) in [("smtp.exemple.fr", 1), ("SMTP.gmail.com", 0)] {
+        let server = Server::start(with_sent(Vec::new()).as_gmail()).unwrap();
+        let (_dir, store, account) = store();
+        submit(&store, account, host);
+        sent(&store, account, &composed("ailleurs@exemple.fr", "x\r\n"));
+
+        let report = sync(&server, &store, account).unwrap();
+
+        assert_eq!(report.filed.appended, appended, "{host}");
+        assert_eq!(report.filed.server, 1 - appended, "{host}");
+        assert_eq!(on_server(&server, "Sent").len(), appended, "{host}");
     }
 }
