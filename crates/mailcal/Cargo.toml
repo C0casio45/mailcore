@@ -14,5 +14,9 @@ publish.workspace      = true
 # une requête pourrait sortir.
 [dependencies]
 
+[dev-dependencies]
+# Pour les tests seulement, donc hors de ce qui précède : le temps processeur du fil.
+mailbound.workspace = true
+
 [lints]
 workspace = true

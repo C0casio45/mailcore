@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use mailcore::{Progress, Store};
 use mailvec::pass::Encoder;
 
@@ -513,7 +513,7 @@ fn report(r: &Reading) {
 ///
 /// La copie n'est un instantané que si personne n'écrit pendant : c'est le cas d'un store dont
 /// l'application est fermée, et c'est ce que les bancs supposent déjà.
-pub(crate) fn copy_index(from: &Utf8PathBuf, to: &Utf8PathBuf) -> Result<()> {
+pub(crate) fn copy_index(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     let source = from.join("index.sqlite");
     anyhow::ensure!(source.is_file(), "pas de store à {source}");
     std::fs::copy(&source, to.join("index.sqlite"))
@@ -658,11 +658,25 @@ fn junction(from: &Utf8PathBuf, to: &Utf8PathBuf) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Copie l'index plein texte d'un store : celui d'aujourd'hui, celui des programmes d'avant, ou les
+/// deux — la réplique répond et se met à jour comme l'original.
+pub(crate) fn copy_search(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
+    let mut copied = false;
+    for name in ["search", "search-2"] {
+        if from.join(name).exists() {
+            copy_tree(&from.join(name), &to.join(name))?;
+            copied = true;
+        }
+    }
+    anyhow::ensure!(copied, "aucun index plein texte dans {from}");
+    Ok(())
+}
+
 /// Copie récursive, pour le repli de [`link_blobs`].
 ///
 /// `create_dir` et non `create_dir_all` : la copie refuse un répertoire qui existe déjà — un lien
 /// resté là la ferait écrire ailleurs que dans la copie.
-pub(crate) fn copy_tree(from: &Utf8PathBuf, to: &Utf8PathBuf) -> Result<()> {
+pub(crate) fn copy_tree(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     std::fs::create_dir(to.as_std_path()).with_context(|| format!("création de {to}"))?;
     for entry in
         std::fs::read_dir(from.as_std_path()).with_context(|| format!("lecture de {from}"))?

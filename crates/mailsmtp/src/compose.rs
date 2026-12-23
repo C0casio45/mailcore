@@ -1096,6 +1096,16 @@ mod tests {
     }
 
     #[test]
+    fn a_control_character_in_a_name_is_refused_even_at_its_edge() {
+        for control in (0..=0x9f_u8).map(char::from).filter(|it| it.is_control()) {
+            assert!(Address::parse("jean@exemple.fr", Some(&format!("Je{control}an"))).is_err());
+            let edge = format!("Jean{control}<ailleurs@encore.fr>");
+            assert!(Address::mailbox(&edge).is_err(), "{edge:?}");
+        }
+        assert!(Address::mailbox("Jean <jean@exemple.fr>").is_ok());
+    }
+
+    #[test]
     fn an_address_the_envelope_cannot_carry_is_refused_with_its_reason() {
         for bad in [
             "éloïse@exemple.fr",
@@ -1886,6 +1896,29 @@ mod attachment_tests {
         );
         assert!(!out.contains("multipart/mixed"), "{out}");
         assert!(out.ends_with("Bonjour.\r\n"), "{out}");
+    }
+
+    #[test]
+    fn what_is_written_has_only_the_line_ends_of_the_protocol() {
+        // Le blob est ce que `outbox.source` montre, ce que `DATA` envoie et ce que la copie dans
+        // « Envoyés » dépose : une fin de ligne nue y ferait trois messages différents.
+        let bytes = b"brut\nun\rdeux\r\n\xff\0";
+        for text in ["ligne\nseule\rfin", "accents \u{e9}\nseule\r\nfin\n"] {
+            let mut it = draft();
+            it.text = text.to_owned();
+            it.html = Some(format!("<p>\n{text}\n</p>"));
+            it.attachments.push(attached("brut.txt", 16));
+            let out = written(&it, bytes);
+            assert!(out.contains("ligne") || out.contains("accents"));
+            let bare = out.replace("\r\n", "");
+            assert!(!bare.contains(['\r', '\n']), "{out:?}");
+
+            // La pièce jointe, elle, garde ses octets : la conversion est celle du message.
+            let parsed = mail_parser::MessageParser::default()
+                .parse(out.as_bytes())
+                .unwrap();
+            assert_eq!(parsed.attachment(0).unwrap().contents(), bytes);
+        }
     }
 
     #[test]

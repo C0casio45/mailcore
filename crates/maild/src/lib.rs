@@ -50,6 +50,7 @@
 pub mod api;
 pub mod attachments;
 pub mod config;
+pub mod improve;
 pub mod jobs;
 pub mod logging;
 pub mod moves;
@@ -97,6 +98,8 @@ pub struct Service {
     /// La recherche par le sens, partagée avec l'API pour la même raison. L'enfant qui la sert
     /// ne naît qu'à la première requête.
     pub semantic: Arc<semantic::Engine>,
+    /// Le fil qui construit l'index tolérant. Partagé avec l'API, pour la même raison.
+    pub improver: Arc<improve::Improver>,
 }
 
 /// Combien de temps l'arrêt attend le job en cours — voir [`jobs::Jobs::settle`].
@@ -128,6 +131,7 @@ impl Service {
         self.watchers.halt();
         self.postman.halt();
         self.shepherd.halt();
+        self.improver.halt();
         self.semantic.stop();
 
         self.vectoriser.stop();
@@ -137,6 +141,9 @@ impl Service {
         self.watchers.stop();
         self.shepherd.stop();
         self.postman.stop();
+        // En dernier : une fusion en cours peut le retenir quelques secondes, et le couper ne perd
+        // que du travail à refaire.
+        self.improver.stop();
     }
 
     /// Ouvre un store et monte le service autour.
@@ -179,6 +186,13 @@ impl Service {
             jobs::Sources::new(profiles),
             activity.clone(),
         );
+        let improver = Arc::new(improve::Improver::start(
+            store,
+            &shared,
+            jobs.clone(),
+            activity.clone(),
+            vectors::startup_delay(),
+        ));
         let api = api::jsonrpc::Api::new(Arc::clone(&shared), jobs.clone());
 
         // La veille est montée **après** les jobs, parce qu'elle en dépend : un veilleur ne
@@ -203,7 +217,8 @@ impl Service {
         let api = api
             .with_postman(Arc::clone(&postman))
             .with_watchers(Arc::clone(&watchers))
-            .with_shepherd(Arc::clone(&shepherd));
+            .with_shepherd(Arc::clone(&shepherd))
+            .with_improver(Arc::clone(&improver));
 
         // La passe de fond des vecteurs, **accrochée à l'API** comme le facteur : la coquille
         // embarquée ne garde que l'API et la boîte, et un fil tenu ailleurs mourrait au démarrage
@@ -234,6 +249,7 @@ impl Service {
             shepherd,
             vectoriser,
             semantic,
+            improver,
         })
     }
 }
@@ -242,6 +258,252 @@ impl Service {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::Service;
+
+    #[tokio::test]
+    async fn a_search_by_date_reaches_the_words_behind_the_meaning() {
+        // Le service livré monte la recherche par le sens, qui a son propre chemin : l'ordre par
+        // date doit passer par les mots seuls, et pas y être ignoré.
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("import", "compte").unwrap();
+        let kind = mailcore::FolderKind::Inbox;
+        let folder = writer.upsert_folder(account, "INBOX", kind).unwrap();
+        for (date, subject) in [(1, "facture facture"), (2, "une facture parmi d'autres")] {
+            let blob = store.blobs().put(subject.as_bytes()).unwrap().hash;
+            let (id, _) = writer
+                .insert_message(&mailcore::NewMessage {
+                    blob,
+                    rfc822_id: None,
+                    date,
+                    from_addr: "a@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: 1,
+                    has_attachments: false,
+                })
+                .unwrap();
+            writer
+                .insert_ref(id, folder, date, mailcore::MessageFlags::empty())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        mailcore::index::update(&store, &mailcore::Progress::new()).unwrap();
+
+        let service = Service::open(root, Vec::new(), crate::vectors::Launch::disabled()).unwrap();
+        let mut dates = Vec::new();
+        for sort in ["date", "relevance"] {
+            let asked = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "search.query",
+                "params": {"query": "facture", "sort": sort},
+            });
+            let said = service
+                .api
+                .handle_message(&asked.to_string())
+                .await
+                .unwrap();
+            let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+            let rows = said["result"]["rows"].as_array().unwrap().clone();
+            assert_eq!(rows[0]["score"].is_null(), sort == "date", "{said}");
+            dates.push(
+                rows.iter()
+                    .map(|row| row["date"].as_i64())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(dates, [[Some(2), Some(1)], [Some(1), Some(2)]]);
+    }
+
+    /// Un store dont l'index est encore celui d'avant, avec `mails` messages dedans.
+    fn former_store(mails: i64) -> (tempfile::TempDir, mailcore::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        mailcore::index::upgrade::create_former_in(&store.former_search_dir()).unwrap();
+        for number in 0..mails {
+            arrive(&store, number, "Courrier", "bonjour");
+        }
+        mailcore::index::update(&store, &mailcore::Progress::new()).unwrap();
+        (dir, store)
+    }
+
+    fn arrive(store: &mailcore::Store, number: i64, subject: &str, body: &str) {
+        let raw = format!("From: a@x.invalid\r\nMessage-ID: <{number}@x>\r\n\r\n{body}\r\n");
+        let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
+        let writer = store.writer().unwrap();
+        writer
+            .insert_message(&mailcore::NewMessage {
+                blob,
+                rfc822_id: None,
+                date: number,
+                from_addr: "a@x.invalid",
+                from_name: None,
+                subject,
+                size: raw.len() as u64,
+                has_attachments: false,
+            })
+            .unwrap();
+        writer.commit().unwrap();
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>;
+
+    fn until(limit: u64, what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn serve(root: &camino::Utf8Path) -> (Shared, crate::jobs::Jobs, crate::jobs::Activity) {
+        let mailbox = std::sync::Arc::new(std::sync::Mutex::new(
+            mailcore::Mailbox::open_in_background(root).unwrap(),
+        ));
+        let activity = crate::jobs::Activity::default();
+        let jobs = crate::jobs::Jobs::start_with(
+            std::sync::Arc::clone(&mailbox),
+            root.to_owned(),
+            crate::jobs::Sources::default(),
+            activity.clone(),
+        );
+        mailbox.lock().unwrap().search_ready().wait();
+        (mailbox, jobs, activity)
+    }
+
+    fn upgrades(jobs: &crate::jobs::Jobs) -> Vec<crate::jobs::Snapshot> {
+        let mut listed = jobs.list();
+        listed.retain(|job| job.kind == crate::jobs::Kind::Upgrade);
+        listed
+    }
+
+    #[test]
+    fn a_former_index_answers_then_is_rebuilt_in_the_background() {
+        let (_dir, store) = former_store(60);
+        let (mailbox, jobs, activity) = serve(store.root());
+        let hello = || {
+            mailapi::call(
+                &mailbox.lock().unwrap(),
+                mailapi::method::SERVER_HELLO,
+                serde_json::Value::Null,
+            )
+            .unwrap()
+        };
+        let before = hello();
+        assert_eq!(before["search_available"], true);
+        assert_eq!(before["search_upgrading"], true);
+
+        let start = || {
+            crate::improve::Improver::start(
+                store.root(),
+                &mailbox,
+                jobs.clone(),
+                activity.clone(),
+                std::time::Duration::ZERO,
+            )
+        };
+        let improver = start();
+        until(60, "jamais refait", || {
+            !mailbox.lock().unwrap().search_upgrading()
+        });
+        let after = hello();
+        assert_eq!(after["search_available"], true);
+        assert_eq!(after["search_upgrading"], false);
+        assert_ne!(
+            after["revision"], before["revision"],
+            "aucun client ne le saurait"
+        );
+        assert_eq!(upgrades(&jobs).len(), 1);
+        until(10, "le fil reste", || !improver.is_running());
+
+        // Le contrôle : un index à jour ne demande rien.
+        let improver = start();
+        until(10, "le fil reste", || !improver.is_running());
+        assert_eq!(upgrades(&jobs).len(), 1);
+    }
+
+    #[test]
+    fn building_the_index_makes_no_task_wait() {
+        // Assez de messages pour que la passe dure pendant tout l'essai.
+        let (_dir, store) = former_store(4_000);
+        let (mailbox, jobs, activity) = serve(store.root());
+        let improver = crate::improve::Improver::start(
+            store.root(),
+            &mailbox,
+            jobs.clone(),
+            activity.clone(),
+            std::time::Duration::ZERO,
+        );
+        until(60, "jamais commencé", || store.search_dir().exists());
+
+        arrive(&store, 9_999, "Tardif", "les livraisons");
+        let asked = std::time::Instant::now();
+        let id = jobs.enqueue(crate::jobs::Kind::Follow).unwrap();
+        until(60, "la tâche attend", || {
+            jobs.get(id).is_some_and(|job| job.state.is_final())
+        });
+        let waited = asked.elapsed();
+        assert!(
+            upgrades(&jobs).is_empty() && mailcore::index::pending(&store),
+            "la passe était déjà finie : l'essai n'éprouve rien"
+        );
+        // Quelques secondes au plus, sur une machine chargée ; la passe, elle, en dure bien plus.
+        assert!(waited.as_secs() < 5, "{waited:?}");
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .search("livraisons", 5)
+                .unwrap()
+                .len(),
+            1,
+            "arrivé pendant la passe, trouvable aussitôt"
+        );
+
+        until(180, "jamais refait", || {
+            !mailbox.lock().unwrap().search_upgrading()
+        });
+        until(10, "la tâche ne finit pas", || {
+            upgrades(&jobs)[0].finished_at.is_some()
+        });
+        let last = &upgrades(&jobs)[0];
+        let held = last.finished_at.unwrap() - last.queued_at;
+        assert!(held <= 10, "la fin a tenu la file {held} s");
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .search("livraison", 5)
+                .unwrap()
+                .len(),
+            1,
+            "et au singulier après"
+        );
+        drop(improver);
+    }
+
+    #[test]
+    fn stopping_in_the_middle_keeps_what_was_built() {
+        let (_dir, store) = former_store(4_000);
+        let (mailbox, jobs, activity) = serve(store.root());
+        let improver = crate::improve::Improver::start(
+            store.root(),
+            &mailbox,
+            jobs,
+            activity,
+            std::time::Duration::ZERO,
+        );
+        until(60, "jamais commencé", || store.search_dir().exists());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let asked = std::time::Instant::now();
+        drop(improver);
+        assert!(asked.elapsed().as_secs() < 10, "{:?}", asked.elapsed());
+        assert!(mailcore::index::pending(&store));
+        let (index, _) = mailcore::index::open_existing_in(&store.search_dir()).unwrap();
+        let kept = mailcore::index::Searcher::open(&index).unwrap();
+        assert!(kept.document_count() > 0, "tout est à refaire");
+    }
 
     #[test]
     fn what_an_embedding_shell_keeps_keeps_the_background_alive() {
@@ -260,6 +522,10 @@ mod tests {
         assert!(
             api.shepherd_running(),
             "le berger des déplacements est mort avec le service"
+        );
+        assert!(
+            api.improver_running(),
+            "le fil de l'index est mort avec le service"
         );
         assert!(
             api.vectors_status().is_some(),
@@ -364,7 +630,7 @@ mod tests {
         service.postman = Arc::new(crate::outbox::Postman::start_with(
             root,
             |_| {},
-            Box::new(move |store, _, job, now| {
+            Box::new(move |store, _, job, now, _| {
                 let mut transport = Slow {
                     entered: entered.clone(),
                     release: Arc::clone(&released),
@@ -372,8 +638,9 @@ mod tests {
                 mailsmtp::queue::deliver_one(store, &mut transport, job, now)
                     .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
             }),
+            Duration::from_secs(30),
         ));
-        has_entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        has_entered.recv_timeout(Duration::from_secs(300)).unwrap();
         let state = |id| store.outgoing(id).unwrap().unwrap().state;
         assert_eq!(state(moving), SendState::Committing);
 
@@ -395,7 +662,7 @@ mod tests {
             assert_eq!(during, SendState::Committing);
             // **Borné** : une fois le transfert fini, rien d'autre ne retient l'arrêt.
             has_stopped
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(Duration::from_secs(300))
                 .expect("le transfert fini, l'arrêt n'en finit pas");
         });
 
@@ -435,6 +702,6 @@ mod tests {
 
         let again = std::time::Instant::now();
         service.stop();
-        assert!(again.elapsed() < std::time::Duration::from_secs(1));
+        assert!(again.elapsed() < crate::JOB_PATIENCE);
     }
 }

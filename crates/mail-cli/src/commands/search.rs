@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::index::{Searcher, open_existing_in};
+use mailcore::index::{Order, Searcher, answering_dir, open_existing_in};
 
 use mailapi::human;
 
@@ -17,13 +17,13 @@ pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Resul
     let root = crate::store_root(store_root)?;
     let store = super::open_reader(Some(&root))?;
     // Sans index, « aucun résultat » serait faux : rien n'a été cherché.
-    let (index, _) = open_existing_in(&store.search_dir())
+    let (index, _) = open_existing_in(&answering_dir(&store))
         .context("aucun index plein texte utilisable dans ce store — `mail index` le construit")?;
     let searcher = Searcher::open(&index).context("ouverture du chercheur")?;
 
     let started = std::time::Instant::now();
     let hits = searcher
-        .search_in(&store, query, limit)
+        .search_by(Some(&store), query, limit, Order::Relevance)
         .context("recherche")?;
     let elapsed = started.elapsed();
 

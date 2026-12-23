@@ -37,7 +37,7 @@ use mailcore::{Progress, Store};
 use crate::measure::{RssSampler, build_queries, run_once};
 use crate::model::{current_rss, mib};
 use crate::semantic::{percentile, query_texts, release_only};
-use crate::vectors::{copy_index, copy_tree, link_blobs, work_dir_in};
+use crate::vectors::{copy_index, copy_search, link_blobs, work_dir_in};
 
 /// Ce qu'un index dit de ses segments : leur nombre, et combien sont petits.
 pub(crate) struct Segments {
@@ -61,7 +61,7 @@ fn replica(store: &Utf8PathBuf, dir: &std::path::Path) -> Result<Utf8PathBuf> {
     let root = Utf8PathBuf::from_path_buf(dir.to_path_buf())
         .map_err(|path| anyhow::anyhow!("chemin non UTF-8 : {}", path.display()))?;
     copy_index(store, &root)?;
-    copy_tree(&store.join("search"), &root.join("search"))?;
+    copy_search(store, &root)?;
     Ok(root)
 }
 
@@ -83,10 +83,12 @@ pub(crate) fn segments(store: &Store) -> Result<Segments> {
 
 /// Combien de fichiers porte le répertoire de l'index : chaque segment en a plusieurs, et chacun
 /// s'ouvre quand un `Searcher` se monte.
-fn files(root: &Utf8PathBuf) -> Result<usize> {
-    Ok(std::fs::read_dir(root.join("search").as_std_path())
-        .context("répertoire de l'index")?
-        .count())
+fn files(store: &Store) -> Result<usize> {
+    Ok(
+        std::fs::read_dir(mailcore::index::answering_dir(store).as_std_path())
+            .context("répertoire de l'index")?
+            .count(),
+    )
 }
 
 /// Ce que `Mailbox::open` et `Mailbox::reload_search` font de l'index, et rien d'autre.
@@ -140,7 +142,7 @@ pub(crate) fn merge_to_one(store: &Store) -> Result<()> {
 /// pas pu être effacé compterait.
 pub(crate) fn index_size(store: &Store) -> Result<u64> {
     let (index, _) = mailcore::index::open_or_create(store).context("ouverture de l'index")?;
-    let dir = store.root().join("search");
+    let dir = mailcore::index::answering_dir(store);
     let size = |name: &std::path::Path| {
         std::fs::metadata(dir.as_std_path().join(name)).map_or(0, |meta| meta.len())
     };
@@ -314,8 +316,8 @@ pub fn measure(
     );
     println!(
         "                  avant ({} fichiers)   après ({})",
-        files(&before_root)?,
-        files(&after_root)?
+        files(&before)?,
+        files(&after)?
     );
     for (label, q) in [("p50", 0.5), ("p95", 0.95), ("max", 1.0)] {
         println!(

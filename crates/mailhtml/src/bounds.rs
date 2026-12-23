@@ -791,7 +791,7 @@ mod tests {
         for (name, shape) in shapes {
             assert!(within(&shape(20)), "{name}, ordinaire");
             let large = shape(300_000);
-            let start = std::time::Instant::now();
+            let start = mailbound::ThreadClock::start();
             // Par son compte, pas par le temps : une machine lente ne doit pas cacher un oubli.
             let cost = measure_for(&large, Duration::MAX);
             assert!(!cost.within(), "{name}, {cost:?}");

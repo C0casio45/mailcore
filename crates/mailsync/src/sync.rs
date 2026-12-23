@@ -55,12 +55,12 @@
 //! corps retéléchargés pour trouver 2 messages nouveaux. L'effacement est maintenant réservé au
 //! seul cas qui l'exige — un `UIDVALIDITY` changé, où les UID ne désignent plus rien.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use mailcore::{
-    Account, AccountId, AuthKind, FolderId, FolderKind, MessageFlags, Progress, RemoteCopy, Store,
-    SyncState,
+    Account, AccountId, AuthKind, FolderId, FolderKind, MessageFlags, MessageId, Progress,
+    RemoteCopy, Store, SyncState,
 };
 
 use mailcore::store::flags::PendingSeen;
@@ -168,6 +168,9 @@ pub struct Report {
     pub reflagged: usize,
     /// Vrai si la moisson a été complète.
     pub full: bool,
+    /// Messages que le serveur annonce et qu'on n'a pas obtenus : refusés, rendus sans corps, ou
+    /// au-dessus du plafond. Ils sont redemandés à chaque passage.
+    pub missing: usize,
 }
 
 impl Report {
@@ -211,8 +214,14 @@ pub fn plan(
         && let (Some(local_modseq), Some(remote_modseq)) =
             (local.highest_modseq, remote.highest_modseq)
     {
+        // Un `MODSEQ` qui **recule** sous la même validité est un compteur reconstruit : ce qu'on
+        // sait des drapeaux ne se compare plus à rien. Les corps restent bons, les drapeaux se
+        // relisent tous, et le nouveau nombre remplace l'ancien.
+        if remote_modseq < local_modseq {
+            return (Plan::Rescan { new_from }, None);
+        }
         let nothing_new = remote.uidnext.is_none_or(|it| it <= new_from);
-        if remote_modseq <= local_modseq && nothing_new {
+        if remote_modseq == local_modseq && nothing_new {
             return (Plan::UpToDate, None);
         }
         return (
@@ -286,6 +295,18 @@ pub fn discover<S: Read + Write>(
     let mut out = Vec::with_capacity(listed.len());
     let mut skipped = 0_usize;
 
+    // Ce que le store sait déjà : le nom distant de chaque dossier du compte, et son chemin.
+    let mut owned: Vec<(Vec<u8>, String)> = Vec::new();
+    for folder in store.folders()? {
+        if folder.account == account {
+            let name = store.sync_state(folder.id)?.remote_name;
+            if !name.is_empty() {
+                owned.push((name, folder.path));
+            }
+        }
+    }
+    let mut taken: HashSet<String> = HashSet::new();
+
     let writer = store.writer()?;
     for mailbox in &listed {
         if !mailbox.selectable() {
@@ -302,8 +323,36 @@ pub fn discover<S: Read + Write>(
             continue;
         }
 
-        let path = display_path(mailbox);
-        let kind = mailbox.kind(&path);
+        let shown = display_path(mailbox);
+        let kind = mailbox.kind(&shown);
+        // **Un dossier local par boîte du serveur.** `folders.path` est la clé du store, et le
+        // décodage peut donner le même chemin à deux boîtes : `a.b` et `a/b` sous un séparateur
+        // `.`, un nom et sa forme UTF-7. Réunies, leurs UID se mélangeaient — des messages jamais
+        // demandés, et une marque de lecture poussée dans la mauvaise boîte. La boîte garde donc
+        // le chemin sous lequel le store la connaît, et la seconde venue en reçoit un à elle.
+        let path = match owned.iter().find(|(name, _)| *name == mailbox.name) {
+            Some((_, path)) => path.clone(),
+            None => {
+                let mut path = shown.clone();
+                let mut rank = 2;
+                while taken.contains(&path)
+                    || owned
+                        .iter()
+                        .any(|(name, it)| *it == path && listed.iter().any(|l| l.name == *name))
+                {
+                    path = format!("{shown} ({rank})");
+                    rank += 1;
+                }
+                if path != shown {
+                    tracing::warn!(account = account.0, "deux boîtes au même chemin affiché");
+                }
+                path
+            }
+        };
+        if !taken.insert(path.clone()) {
+            // La même boîte annoncée deux fois.
+            continue;
+        }
         let folder = writer.upsert_folder(account, &path, kind)?;
         // Le nom du serveur est écrit tout de suite, **sans toucher aux compteurs** : c'est
         // `harvest` qui les remplira. Un `set_sync_state` complet ici remettrait à zéro
@@ -342,8 +391,8 @@ pub fn discover<S: Read + Write>(
 /// corbeille, et l'arborescence s'afficherait à plat.
 ///
 /// Un `/` **déjà présent dans un nom** dont le séparateur est autre chose devient donc un
-/// faux niveau de hiérarchie. C'est un cas rare et sans dégât — un dossier au mauvais endroit
-/// dans l'arbre affiché — alors que l'inverse, ne pas normaliser, casse la détection de rôle
+/// faux niveau de hiérarchie, et peut retomber sur le chemin d'une autre boîte : [`discover`]
+/// donne alors un chemin distinct à la seconde. L'inverse, ne pas normaliser, casse la détection de rôle
 /// sur tous les serveurs qui n'utilisent pas `/`.
 fn display_path(mailbox: &crate::client::Listed) -> String {
     display_path_of(&mailbox.name, mailbox.delimiter)
@@ -387,8 +436,21 @@ pub struct AccountReport {
     /// remontent ici plutôt qu'en `Err`, parce que « neuf dossiers sur dix » est un résultat et
     /// pas une erreur.
     pub failures: Vec<String>,
+    /// Dossiers non relevés : en échec, ou jamais atteints parce que la connexion s'est perdue.
+    pub unread: usize,
+    /// Vrai si l'un de ces échecs est passager — voir [`crate::Error::retryable`]. C'est à
+    /// l'appelant de relancer : ce passage-ci est fini.
+    pub retryable: bool,
+    /// Les dossiers auxquels il manque des messages, et combien — voir [`Report::missing`].
+    ///
+    /// **Pas un échec** : le reste du dossier est arrivé. Mais l'utilisateur doit pouvoir savoir
+    /// que son serveur a un message que l'application ne montre pas.
+    pub missing: Vec<(String, usize)>,
     /// Déplacements terminés par ce passage : la source n'a plus la copie.
     pub moved: usize,
+    /// Déplacements clos parce qu'un autre client avait déjà retiré le message de la source — voir
+    /// [`crate::MovesReport::elsewhere`].
+    pub moved_elsewhere: usize,
     /// Déplacements refusés avant toute écriture — la phrase est sur la ligne.
     pub moves_refused: usize,
     /// Déplacements laissés en attente, une erreur rangée sur la ligne.
@@ -400,6 +462,17 @@ pub struct AccountReport {
 }
 
 impl AccountReport {
+    /// Vrai si **aucun** dossier n'a pu être relevé : la connexion au compte a réussi, et rien n'est
+    /// entré. Un disque plein, une boîte verrouillée. L'annoncer comme un passage terminé serait
+    /// faux.
+    ///
+    /// Un dossier sauté **est** relevé : le serveur vient de dire qu'il n'a rien de neuf. Et un
+    /// dossier jamais essayé, parce que la connexion s'est perdue avant lui, ne l'est pas.
+    #[must_use]
+    pub const fn nothing_read(&self) -> bool {
+        self.folders > 0 && self.unread >= self.folders
+    }
+
     /// La part du reçu qui était déjà dans le store, en pourcentage.
     ///
     /// Le pari de la phase 1, affiché à chaque passage. Rend `None` quand rien n'a été reçu :
@@ -488,6 +561,7 @@ pub fn sync_account_over<S: Read + Write>(
         folders: folders.len(),
         filed,
         moved: moved.finished,
+        moved_elsewhere: moved.elsewhere,
         moves_refused: moved.refused,
         moves_waiting: moved.waiting,
         ..AccountReport::default()
@@ -504,14 +578,14 @@ pub fn sync_account_over<S: Read + Write>(
     // nombres passent par la même fonction [`plan`], et le raccourci n'est pris que là où elle
     // répond `UpToDate`. C'est une économie d'aller-retour, pas une règle de synchronisation
     // en plus.
-    let statuses = statuses(client, enabled);
+    let statuses = statuses(client, enabled)?;
 
     // Les dossiers sautés gardent leur état, mais pas leur date : `synced_at` doit dire quand
     // on a **vérifié**, pas quand on a écrit pour la dernière fois. Toutes les dates partent
     // dans une seule transaction à la fin, pour ne pas payer une écriture par dossier évité.
     let mut touched: Vec<(FolderId, SyncState)> = Vec::new();
 
-    for folder in &folders {
+    for (rank, folder) in folders.iter().enumerate() {
         if progress.is_cancelled() {
             report.cancelled = true;
             tracing::info!(account = account.0, "synchronisation annulée");
@@ -536,7 +610,7 @@ pub fn sync_account_over<S: Read + Write>(
             // laquelle du courrier n'arrive pas.
             Err(source) => tracing::warn!(
                 folder = folder.folder.0,
-                %source,
+                source = %source.for_log(),
                 "état local illisible avant le raccourci : moisson normale"
             ),
         }
@@ -554,13 +628,38 @@ pub fn sync_account_over<S: Read + Write>(
                 report.stored += one.stored;
                 report.duplicates += one.duplicates;
                 report.vanished += one.vanished;
+                if one.missing > 0 {
+                    report.missing.push((folder.path.clone(), one.missing));
+                }
             }
             Err(source) => {
                 // Le numéro du dossier, pas son nom : un nom de dossier est écrit par
                 // l'utilisateur, et ce journal va sur disque — `docs/PRIVACY.md` §8. Le nom
                 // reste dans le rapport, que l'écran affiche.
-                tracing::warn!(dossier = folder.folder.0, %source, "dossier en échec");
+                tracing::warn!(dossier = folder.folder.0, source = %source.for_log(), "dossier en échec");
                 report.failures.push(format!("{} : {source}", folder.path));
+                report.unread += 1;
+                report.retryable |= source.retryable();
+                // **Seule une connexion saine sert au dossier suivant.** Après un refus ou une
+                // erreur du store, elle l'est. Après une réponse abandonnée en chemin, ce qui
+                // reste dans le tuyau peut être un corps de message, et l'`EXAMINE` suivant y
+                // lirait une validité choisie par l'expéditeur : ce passage s'arrête là, et le
+                // suivant repart d'une connexion neuve.
+                if !client.is_usable() {
+                    let left = folders.len() - rank - 1;
+                    report.unread += left;
+                    if left > 0 {
+                        report.failures.push(format!(
+                            "connexion perdue : {left} dossier(s) non relevé(s) à ce passage"
+                        ));
+                    }
+                    tracing::warn!(
+                        account = account.0,
+                        restants = left,
+                        "connexion inutilisable : le passage s'arrête"
+                    );
+                    break;
+                }
             }
         }
     }
@@ -587,7 +686,8 @@ pub fn sync_account_over<S: Read + Write>(
 ///
 /// ## Un échec ici ne coûte rien
 ///
-/// Trois façons de ne rien obtenir, et toutes les trois se terminent pareil — par une carte
+/// Trois façons de ne rien obtenir **sans que la connexion en souffre**, et toutes les trois se
+/// terminent pareil — par une carte
 /// vide, donc par le chemin d'avant, dossier par dossier :
 ///
 /// - le serveur n'annonce pas `LIST-STATUS` ;
@@ -603,9 +703,9 @@ pub fn sync_account_over<S: Read + Write>(
 fn statuses<S: Read + Write>(
     client: &mut Client<S>,
     enabled: Enabled,
-) -> HashMap<Vec<u8>, crate::Selected> {
+) -> Result<HashMap<Vec<u8>, crate::Selected>> {
     if !client.has("LIST-STATUS") {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
     // `HIGHESTMODSEQ` seulement si `CONDSTORE` a été **activé**, pas seulement annoncé : le
@@ -624,11 +724,14 @@ fn statuses<S: Read + Write>(
                 .filter_map(|it| Some((it.name.clone(), it.as_selected()?)))
                 .collect();
             tracing::info!(boites = out.len(), "état des boîtes en une commande");
-            out
+            Ok(out)
         }
+        // Une réponse abandonnée en chemin n'est pas un refus : la commande suivante lirait sa
+        // suite. Elle remonte.
+        Err(source) if !source.is_refusal() => Err(source),
         Err(source) => {
-            tracing::info!(%source, "LIST-STATUS annoncé mais inutilisable : moisson dossier par dossier");
-            HashMap::new()
+            tracing::info!(source = %source.for_log(), "LIST-STATUS annoncé mais inutilisable : moisson dossier par dossier");
+            Ok(HashMap::new())
         }
     }
 }
@@ -887,8 +990,8 @@ pub fn harvest<S: Read + Write>(
 ///
 /// # Errors
 ///
-/// [`Error::Store`] si la file est illisible. Un refus du serveur est **journalisé, pas
-/// propagé** : voir ci-dessus.
+/// [`Error::Store`] si la file est illisible, et toute erreur du serveur qui n'est pas un refus :
+/// la connexion n'est plus lisible. Un refus est **journalisé, pas propagé** : voir ci-dessus.
 pub fn push_seen<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
@@ -904,10 +1007,11 @@ pub fn push_seen<S: Read + Write>(
     // la poussée en attente et rend la main.
     let selected = match client.select(mailbox) {
         Ok(selected) => selected,
+        Err(source) if !source.is_refusal() => return Err(source),
         Err(source) => {
             tracing::warn!(
                 folder = folder.0,
-                %source,
+                source = %source.for_log(),
                 "dossier non ouvrable en écriture : les marques restent en attente"
             );
             return Ok(0);
@@ -944,21 +1048,28 @@ pub fn push_seen<S: Read + Write>(
             .filter(|it| it.seen == seen)
             .copied()
             .collect();
-        let uids: Vec<u32> = pushed.iter().map(|it| it.uid).collect();
-        let Some(set) = uid_set(&uids) else {
-            continue;
-        };
-        if let Err(source) = client.store_seen(&set, seen) {
-            tracing::warn!(
-                folder = folder.0,
-                %source,
-                seen,
-                pending = uids.len(),
-                "poussée du drapeau lu refusée : les marques restent en attente"
-            );
-            continue;
+        // Par lots, comme les déplacements : des milliers d'UID dispersés font une ligne que le
+        // serveur refuse, et le même refus revenait à chaque passage.
+        for pushed in pushed.chunks(BATCH) {
+            let uids: Vec<u32> = pushed.iter().map(|it| it.uid).collect();
+            let Some(set) = uid_set(&uids) else {
+                continue;
+            };
+            if let Err(source) = client.store_seen(&set, seen) {
+                if !source.is_refusal() {
+                    return Err(source);
+                }
+                tracing::warn!(
+                    folder = folder.0,
+                    source = %source.for_log(),
+                    seen,
+                    pending = uids.len(),
+                    "poussée du drapeau lu refusée : les marques restent en attente"
+                );
+                continue;
+            }
+            forgotten += store.forget_pending_seen(folder, pushed)?;
         }
-        forgotten += store.forget_pending_seen(folder, &pushed)?;
     }
     tracing::info!(folder = folder.0, pushed = forgotten, "drapeau lu poussé");
     Ok(forgotten)
@@ -999,6 +1110,53 @@ pub fn harvest_watched<S: Read + Write>(
     // n'ouvre rien en écriture — voir [`push_seen`].
     push_seen(client, store, folder, mailbox)?;
 
+    // **Les gestes relus avant une renumérotation se reposent quoi qu'il arrive.** Leur
+    // effacement en base est validé avant de retélécharger le dossier entier, l'endroit où une
+    // coupure est la plus probable : une sortie en erreur les perdait tous. Reposés ici, ceux
+    // dont le message est déjà revenu survivent ; les autres n'ont pas encore de copie où
+    // s'accrocher, et leur perte est dite au journal.
+    let mut carried = Carried::default();
+    let outcome = resync(
+        client,
+        store,
+        folder,
+        mailbox,
+        enabled,
+        progress,
+        &mut carried,
+    );
+    if outcome.is_err() && !(carried.marks.is_empty() && carried.moves.is_empty()) {
+        tracing::warn!(
+            folder = folder.0,
+            marques = carried.marks.len(),
+            deplacements = carried.moves.len(),
+            "remoisson coupée après une renumérotation : seuls les gestes des messages déjà \
+             revenus sont reposés"
+        );
+    }
+    remark(store, folder, &carried.marks);
+    reattach(store, folder, &carried.moves);
+    outcome
+}
+
+/// Ce qu'une renumérotation oblige à relire **par message** avant d'effacer les copies.
+#[derive(Default)]
+struct Carried {
+    marks: Vec<(MessageId, bool)>,
+    moves: Vec<mailcore::store::moves::Carried>,
+}
+
+/// Le corps de [`harvest_watched`], une fois les marques poussées. `carried` reçoit les gestes
+/// qu'une renumérotation oblige à reposer : c'est l'appelant qui les repose, sur tous les chemins.
+fn resync<S: Read + Write>(
+    client: &mut Client<S>,
+    store: &Store,
+    folder: FolderId,
+    mailbox: &[u8],
+    enabled: Enabled,
+    progress: &Progress,
+    carried: &mut Carried,
+) -> Result<Report> {
     let local = store.sync_state(folder)?;
 
     // **Le chemin `QRESYNC`.** Il demande l'`UIDVALIDITY` et le `MODSEQ` qu'on connaît déjà ;
@@ -1020,7 +1178,10 @@ pub fn harvest_watched<S: Read + Write>(
     // une conclusion fausse. Et sur une moisson complète, ce qu'il a pu dire des purges
     // d'avant ne veut plus rien dire, puisqu'on efface tout.
     let resynced = resync.filter(|resynced| {
-        plan != Plan::Full && resynced.selected.uidvalidity == local.uidvalidity
+        // Un `Rescan` ici veut dire que notre `MODSEQ` ne vaut plus rien : ce qui a « changé
+        // depuis » lui non plus.
+        matches!(plan, Plan::Incremental { .. } | Plan::UpToDate)
+            && resynced.selected.uidvalidity == local.uidvalidity
     });
 
     tracing::info!(
@@ -1032,6 +1193,20 @@ pub fn harvest_watched<S: Read + Write>(
         exists = remote.exists,
         "plan de moisson"
     );
+
+    // Un dossier dont le passage précédent est allé au bout. Sinon, les drapeaux des références
+    // sont peut-être restés en arrière de ceux des copies : ils se recalculent à la fin.
+    let settled = local.uidnext.is_some() && plan != Plan::Full;
+    let mut bodies = Bodies {
+        folder,
+        settled,
+        report: Report {
+            full: plan == Plan::Full,
+            ..Report::default()
+        },
+        missing: Vec::new(),
+        barren: 0,
+    };
 
     // **On n'efface que si les UID connus sont devenus faux.**
     //
@@ -1054,66 +1229,25 @@ pub fn harvest_watched<S: Read + Write>(
     // **Les déplacements aussi**, pour la même raison et de la même façon : relus par message
     // avant l'effacement — qui les emporte avec les copies —, reposés sur les nouveaux UID **en
     // gardant leur état**. Le message qui a hérité de l'ancien UID n'est jamais touché.
-    let (carried, carried_moves) = if matches!(
+    //
+    // **Et la liste des messages qui avaient une copie**, pour la même raison : l'effacement
+    // laisse leurs références, que la remoisson repose. Un message supprimé pendant la
+    // renumérotation ne reviendra pas, et sans cette liste rien ne distinguerait sa référence de
+    // celle d'un message importé, qui n'a jamais eu de copie et doit rester.
+    let had_copies = if matches!(
         reason,
         Some(FullReason::UidvalidityChanged | FullReason::NoUidvalidity)
     ) {
-        let carried = store.pending_seen_by_message(folder)?;
-        let carried_moves = store.pending_moves_by_message(folder)?;
+        let gestures = Carried {
+            marks: store.pending_seen_by_message(folder)?,
+            moves: store.pending_moves_by_message(folder)?,
+        };
+        let had_copies = store.messages_with_copies(folder)?;
         forget_folder(store, folder)?;
-        (carried, carried_moves)
+        *carried = gestures;
+        had_copies
     } else {
-        (Vec::new(), Vec::new())
-    };
-
-    let outcome = harvest_opened(
-        client,
-        store,
-        folder,
-        mailbox,
-        Opened {
-            local,
-            remote,
-            plan,
-            resynced,
-        },
-        progress,
-    );
-    // **Même quand la moisson a échoué.** Les gestes relus ne vivent plus qu'ici, et une coupure
-    // est probable justement à ce passage, qui retélécharge le dossier : les perdre avec l'erreur
-    // jetait aussi ceux des messages déjà revenus. Ceux des autres restent perdus, comme sur une
-    // annulation — il faudrait les ranger dans le store.
-    remark(store, folder, &carried);
-    reattach(store, folder, &carried_moves);
-    outcome
-}
-
-/// Un dossier ouvert, et ce que [`harvest_watched`] a décidé d'y faire.
-struct Opened {
-    local: SyncState,
-    remote: crate::Selected,
-    plan: Plan,
-    resynced: Option<crate::client::Resynced>,
-}
-
-/// La moisson d'un dossier dont le plan est fait : les corps, les drapeaux, les disparus, l'état.
-fn harvest_opened<S: Read + Write>(
-    client: &mut Client<S>,
-    store: &Store,
-    folder: FolderId,
-    mailbox: &[u8],
-    opened: Opened,
-    progress: &Progress,
-) -> Result<Report> {
-    let Opened {
-        local,
-        remote,
-        plan,
-        resynced,
-    } = opened;
-    let mut report = Report {
-        full: plan == Plan::Full,
-        ..Report::default()
+        Vec::new()
     };
 
     // **Le témoin de reprise.** Écrit *avant* de télécharger quoi que ce soit, il laisse une
@@ -1180,7 +1314,7 @@ fn harvest_opened<S: Read + Write>(
         //
         // C'est ce qui transforme une reprise après coupure en reprise réelle : le dossier
         // coupé de Gmail redemandait ses 18 300 corps, il ne redemandera plus que ce qui manque.
-        let known: std::collections::HashSet<u32> = store.known_uids(folder)?.into_iter().collect();
+        let known: HashSet<u32> = store.known_uids(folder)?.into_iter().collect();
         let before = wanted.len();
         wanted.retain(|uid| !known.contains(uid));
         skipped = before - wanted.len();
@@ -1193,34 +1327,18 @@ fn harvest_opened<S: Read + Write>(
             );
         }
 
-        // Le total est **découvert** ici, dossier par dossier, comme celui de l'import est
-        // découvert fichier par fichier. Il augmente donc pendant le job, et c'est plus
-        // honnête qu'un total inventé au départ.
-        progress.set_total(progress.total().saturating_add(wanted.len() as u64));
-
-        // Le découpage est journalisé : une borne écrite dans une constante est une intention,
-        // un nombre de lots dans un journal est une vérification. C'est ce qui permettra de
-        // voir, sur un compte à grosses pièces jointes, que les lots se sont bien resserrés.
-        let planned = batches(&wanted, &announced);
-        tracing::debug!(
-            folder = folder.0,
-            lots = planned.len(),
-            plus_gros = planned.iter().map(Vec::len).max().unwrap_or(0),
-            tailles_annoncees = announced.len(),
-            "lots de corps"
-        );
-        for chunk in planned {
-            if progress.is_cancelled() {
-                tracing::info!(folder = folder.0, "moisson interrompue entre deux lots");
-                // **On sort sans écrire l'état de synchronisation.** C'est ce qui fait qu'un
-                // passage interrompu se reprend au lieu de se croire fini : le témoin n'a pas
-                // avancé, donc la prochaine moisson redemandera ce qui manque.
-                return Ok(report);
-            }
-            report = fetch_bodies(client, store, folder, &chunk, report)?;
-            progress.advance(chunk.len() as u64);
+        if !bodies.fetch(client, store, wanted, &announced, progress)? {
+            // **On sort sans écrire l'état de synchronisation.** C'est ce qui fait qu'un
+            // passage interrompu se reprend au lieu de se croire fini : le témoin n'a pas
+            // avancé, donc la prochaine moisson redemandera ce qui manque.
+            return Ok(bodies.report);
         }
     }
+    let Bodies {
+        mut report,
+        mut missing,
+        ..
+    } = bodies;
 
     // --- les drapeaux ---
     let flags_set = match &plan {
@@ -1244,7 +1362,7 @@ fn harvest_opened<S: Read + Write>(
             None => "UID FLAGS".to_owned(),
         };
         let fetched = client.uid_fetch(&set, &items)?;
-        report.copies += apply_flags(store, folder, &fetched)?;
+        apply_flags(store, folder, &fetched, &mut report)?;
     }
 
     // --- ce qui a disparu ---
@@ -1253,76 +1371,143 @@ fn harvest_opened<S: Read + Write>(
     // passage, qu'il se soit passé quelque chose ou non : 51 496 lignes pour le plus gros
     // compte du corpus réel, mesurées à 67 s le 2026-09-08 sur une synchronisation où rien
     // n'avait changé. `VANISHED` rend la même information en une ligne, ou en aucune.
-    report.vanished += match &resynced {
-        Some(resynced) => {
-            report.copies += apply_flags(store, folder, &resynced.changed)?;
-            forget_uids(store, folder, &resynced.vanished)?
-        }
-        // **La porte de sortie pour les serveurs sans `QRESYNC`, et c'est le cas commun.**
-        //
-        // Gmail ne l'annonce pas, et c'est quatre comptes du corpus sur cinq. La première
-        // version de ce commentaire disait « ni Gmail ni Dovecot » : c'était faux pour le
-        // Dovecot, qui l'annonce **une fois authentifié** et à qui on demandait ses capacités
-        // trop tôt. Le relevé n'était pas mauvais, la question était posée au mauvais moment —
-        // voir `Client::refresh_capabilities_if_silent`.
-        //
-        // Le balayage reste donc le chemin normal chez Gmail, avec son coût d'une ligne par
-        // message et par passage.
-        //
-        // `EXISTS` répond gratuitement à la question qui compte : **le serveur en a-t-il autant
-        // que nous ?**
-        //
-        // ## Le compte suffit, et la première version en demandait trop
-        //
-        // Elle exigeait aussi `Plan::UpToDate`, avec cet argument : « un message purgé et un
-        // message reçu laissent `EXISTS` inchangé ». L'argument porte sur `EXISTS` comparé à
-        // lui-même d'un passage à l'autre. Il ne porte pas sur la comparaison qui est faite
-        // ici, et qui est plus forte.
-        //
-        // Soit `K` l'ensemble des UID qu'on connaît **après ce passage** — donc y compris ceux
-        // qu'on vient d'apprendre, puisque le passage des corps a énuméré tout ce qui est
-        // au-delà de notre `UIDNEXT`. Soit `S` celui du serveur, dont `EXISTS` donne le
-        // cardinal. Les UID appris sont dans `S` par construction ; les purgés sont dans `K` et
-        // pas dans `S`. Donc `|K| − |S|` **est** le nombre de purges, et `|K| = EXISTS`
-        // implique qu'il n'y en a aucune.
-        //
-        // Le contre-exemple de la première version se résout tout seul : purger l'UID 3 et
-        // recevoir l'UID 11 laisse `EXISTS` à 10, mais `K` en compte 11 — l'inégalité apparaît,
-        // et le balayage a lieu.
-        //
-        // ## Ce que ça a coûté de trop demander
-        //
-        // Mesuré le 2026-09-09 : chez Gmail, le `MODSEQ` est celui du **compte**, donc une
-        // seule arrivée sort **tous** les dossiers du compte de `UpToDate`. Le balayage
-        // reprenait alors partout, à une ligne par message : 2 min 21 s pour trente-six
-        // messages arrivés sur le corpus réel, dont l'essentiel en `UID FETCH 1:* (UID)` sur
-        // des dossiers de vingt-cinq mille messages qui n'avaient rien perdu.
-        //
-        // ## Ce que la condition ne couvre pas, et qui est borné
-        //
-        // `EXISTS` a été lu à l'`EXAMINE`, donc avant la moisson. Une purge survenue **après**
-        // cette lecture peut laisser les comptes égaux et passer inaperçue jusqu'au passage
-        // suivant, où `EXISTS` sera frais. C'est une exposition d'un passage, elle se corrige
-        // toute seule, et la version d'avant l'avait exactement la même.
-        None if u64::from(remote.exists) == store.copies_in(folder)? => {
-            tracing::debug!(
+    if let Some(resynced) = &resynced {
+        apply_flags(store, folder, &resynced.changed, &mut report)?;
+        forget_uids(store, folder, &resynced.vanished, &mut report)?;
+    }
+    // **La porte de sortie pour les serveurs sans `QRESYNC`, et c'est le cas commun.**
+    //
+    // Gmail ne l'annonce pas, et c'est quatre comptes du corpus sur cinq. La première
+    // version de ce commentaire disait « ni Gmail ni Dovecot » : c'était faux pour le
+    // Dovecot, qui l'annonce **une fois authentifié** et à qui on demandait ses capacités
+    // trop tôt. Le relevé n'était pas mauvais, la question était posée au mauvais moment —
+    // voir `Client::refresh_capabilities_if_silent`.
+    //
+    // Le balayage reste donc le chemin normal chez Gmail, avec son coût d'une ligne par
+    // message et par passage.
+    //
+    // `EXISTS` répond gratuitement à la question qui compte : **le serveur en a-t-il autant
+    // que nous ?**
+    //
+    // ## Le compte suffit, et la première version en demandait trop
+    //
+    // Elle exigeait aussi `Plan::UpToDate`, avec cet argument : « un message purgé et un
+    // message reçu laissent `EXISTS` inchangé ». L'argument porte sur `EXISTS` comparé à
+    // lui-même d'un passage à l'autre. Il ne porte pas sur la comparaison qui est faite
+    // ici, et qui est plus forte.
+    //
+    // Soit `K` l'ensemble des UID qu'on connaît **après ce passage** — donc y compris ceux
+    // qu'on vient d'apprendre, puisque le passage des corps a énuméré tout ce qui est
+    // au-delà de notre `UIDNEXT`. Soit `S` celui du serveur, dont `EXISTS` donne le
+    // cardinal. Les UID appris sont dans `S` par construction ; les purgés sont dans `K` et
+    // pas dans `S`. Donc `|K| − |S|` **est** le nombre de purges, et `|K| = EXISTS`
+    // implique qu'il n'y en a aucune.
+    //
+    // Le contre-exemple de la première version se résout tout seul : purger l'UID 3 et
+    // recevoir l'UID 11 laisse `EXISTS` à 10, mais `K` en compte 11 — l'inégalité apparaît,
+    // et le balayage a lieu.
+    //
+    // ## Ce que ça a coûté de trop demander
+    //
+    // Mesuré le 2026-09-09 : chez Gmail, le `MODSEQ` est celui du **compte**, donc une
+    // seule arrivée sort **tous** les dossiers du compte de `UpToDate`. Le balayage
+    // reprenait alors partout, à une ligne par message : 2 min 21 s pour trente-six
+    // messages arrivés sur le corpus réel, dont l'essentiel en `UID FETCH 1:* (UID)` sur
+    // des dossiers de vingt-cinq mille messages qui n'avaient rien perdu.
+    //
+    // ## Ce que la condition ne couvre pas, et qui est borné
+    //
+    // `EXISTS` a été lu à l'`EXAMINE`, donc avant la moisson. Une purge survenue **après**
+    // cette lecture peut laisser les comptes égaux et passer inaperçue jusqu'au passage
+    // suivant, où `EXISTS` sera frais. C'est une exposition d'un passage, elle se corrige
+    // toute seule, et la version d'avant l'avait exactement la même.
+    //
+    // ## Les manquants comptent, et la question vaut aussi sous `QRESYNC`
+    //
+    // `K` suppose que l'énumération a tout appris. Un message annoncé et non rendu est dans
+    // `S` et pas dans `K` : il s'ajoute, sinon il ferait balayer à chaque passage — ou
+    // cacherait une purge. Et `VANISHED` peut être incomplet : le client lui-même ignore une
+    // plage démesurée, alors que le `MODSEQ` avance et que le serveur ne la redira pas.
+    let held = store.copies_in(folder)? + missing.len() as u64;
+    if u64::from(remote.exists) == held {
+        tracing::debug!(
+            folder = folder.0,
+            exists = remote.exists,
+            "le compte tombe juste : balayage évité"
+        );
+    } else {
+        tracing::debug!(
+            folder = folder.0,
+            exists = remote.exists,
+            connues = held,
+            ?plan,
+            "balayage"
+        );
+        let present = sweep(client, store, folder, &mut report)?;
+        // **Et dans l'autre sens** : ce que le serveur a et qu'on n'a pas. Un message manqué un
+        // jour — par une version qui avançait `UIDNEXT` par-dessus lui — est sous le témoin, donc
+        // plus jamais énuméré par les corps. Au-delà d'`UIDNEXT`, c'est une arrivée survenue
+        // pendant ce passage : le suivant la prendra.
+        let known: HashSet<u32> = store.known_uids(folder)?.into_iter().collect();
+        let absent: Vec<u32> = present
+            .into_iter()
+            .filter(|uid| !known.contains(uid) && !missing.contains(uid))
+            .filter(|uid| remote.uidnext.is_none_or(|next| *uid < next))
+            .collect();
+        if !absent.is_empty() {
+            tracing::info!(
                 folder = folder.0,
-                exists = remote.exists,
-                "le compte tombe juste : balayage évité"
+                messages = absent.len(),
+                "messages du serveur absents du store : redemandés"
             );
-            0
+            let mut announced = HashMap::new();
+            for chunk in absent.chunks(BATCH) {
+                if let Some(set) = uid_set(chunk) {
+                    announced.extend(
+                        client
+                            .uid_fetch(&set, "UID RFC822.SIZE")?
+                            .iter()
+                            .filter_map(|it| it.size.map(|size| (it.uid, size))),
+                    );
+                }
+            }
+            let mut late = Bodies {
+                folder,
+                settled,
+                report,
+                missing,
+                barren: 0,
+            };
+            let finished = late.fetch(client, store, absent, &announced, progress)?;
+            report = late.report;
+            missing = late.missing;
+            if !finished {
+                return Ok(report);
+            }
         }
-        None => {
-            tracing::debug!(
-                folder = folder.0,
-                exists = remote.exists,
-                connues = store.copies_in(folder)?,
-                ?plan,
-                "balayage"
-            );
-            sweep(client, store, folder)?
+    }
+
+    // --- ce qui n'est pas revenu d'une renumérotation ---
+    //
+    // **Seulement au bout d'une moisson à laquelle rien ne manque** : un message dont le corps
+    // n'est pas venu est encore chez le serveur, et rien ne dit lequel c'est.
+    if !had_copies.is_empty()
+        && missing.is_empty()
+        && store.copies_in(folder)? >= u64::from(remote.exists)
+    {
+        let back: HashSet<i64> = store
+            .messages_with_copies(folder)?
+            .into_iter()
+            .map(|it| it.0)
+            .collect();
+        let writer = store.writer()?;
+        for message in had_copies.iter().filter(|it| !back.contains(&it.0)) {
+            if writer.remove_ref(*message, folder)? {
+                report.vanished += 1;
+            }
         }
-    };
+        writer.commit()?;
+    }
 
     // --- les drapeaux des références, puis l'état ---
     //
@@ -1334,24 +1519,56 @@ fn harvest_opened<S: Read + Write>(
     // toujours tout : une sous-requête corrélée par référence, soit 9 671 lignes pour une seule
     // boîte du corpus réel. Mesuré à ~0,8 s par dossier sur une synchronisation où il ne se
     // passait rien, c'est-à-dire l'essentiel de ce qui restait du critère 3.
-    if report.stored > 0 || report.copies > 0 || report.vanished > 0 {
+    //
+    // **Et tant qu'aucun passage n'est allé au bout** : une coupure entre l'écriture des copies et
+    // ce recalcul laissait la liste sur l'ancien drapeau, et le passage suivant, qui trouvait les
+    // copies à jour, n'y touchait plus. Un dossier déjà posé recalcule dans la transaction même
+    // qui écrit ses copies ; un dossier en cours de première moisson le fait ici, une fois.
+    if !settled || report.stored > 0 || report.copies > 0 || report.vanished > 0 {
         let writer = store.writer()?;
-        report.reflagged = writer.refresh_ref_flags(folder)?;
+        report.reflagged += writer.refresh_ref_flags(folder)?;
         writer.commit()?;
     }
 
+    // **La première moisson n'est « allée au bout » que si rien ne manque au-dessus de ce qu'on a.**
+    // Les filtres tiennent pour une arrivée ce qui dépasse le plus grand UID connu à cette date :
+    // une fin d'historique que le serveur a refusée ce jour-là serait rangée comme du courrier
+    // neuf à son retour. Un manque plus bas ne gêne pas, il reste sous leur repère — et l'attendre
+    // priverait de filtres une boîte dont un seul message ne se lit pas.
+    let tail_missing = match missing.iter().max() {
+        Some(last) => store.highest_uid(folder)?.is_none_or(|it| it < *last),
+        None => false,
+    };
     let state = SyncState {
         remote_name: mailbox.to_vec(),
         uidvalidity: remote.uidvalidity,
-        uidnext: remote.uidnext,
+        // **Jamais au-delà d'un message qu'on n'a pas eu** : `UIDNEXT` veut dire « tout ce qui est
+        // en dessous est acquis ». Le passage suivant repart du premier manquant, et ce qui est
+        // déjà là n'est pas redemandé.
+        uidnext: match (remote.uidnext, missing.iter().min()) {
+            (Some(next), Some(first)) => Some(next.min(*first)),
+            (next, _) => next,
+        },
         highest_modseq: remote.highest_modseq,
-        synced_at: Some(now()),
+        synced_at: if tail_missing {
+            local.synced_at
+        } else {
+            Some(now())
+        },
         subscribed: local.subscribed,
     };
     let writer = store.writer()?;
     writer.set_sync_state(folder, &state)?;
     writer.commit()?;
 
+    report.missing = missing.len();
+    if report.missing > 0 {
+        tracing::warn!(
+            folder = folder.0,
+            messages = report.missing,
+            "messages annoncés et non obtenus : redemandés au prochain passage"
+        );
+    }
     tracing::info!(folder = folder.0, ?report, "moisson terminée");
     Ok(report)
 }
@@ -1378,7 +1595,7 @@ fn reattach(store: &Store, folder: FolderId, carried: &[mailcore::store::moves::
 /// la poussée. Un message dont la copie n'est pas encore revenue — moisson interrompue — garde
 /// la marque localement, sans poussée : la relecture suivante des drapeaux du serveur la
 /// remplacera, ce qui perd un geste plutôt que d'en écrire un au hasard.
-fn remark(store: &Store, folder: FolderId, carried: &[(mailcore::MessageId, bool)]) {
+fn remark(store: &Store, folder: FolderId, carried: &[(MessageId, bool)]) {
     let now = now();
     for (message, seen) in carried {
         let marked = if *seen {
@@ -1404,30 +1621,182 @@ fn remark(store: &Store, folder: FolderId, carried: &[(mailcore::MessageId, bool
     }
 }
 
-/// Télécharge et écrit les corps d'un lot d'UID.
+/// Questions sans réponse utile, d'affilée, au-delà desquelles on n'isole plus rien dans ce passage.
 ///
-/// Chaque lot est **une transaction**. Une coupure au milieu perd ce lot et rien d'autre.
-fn fetch_bodies<S: Read + Write>(
+/// Trouver un message fautif parmi cent en demande une quinzaine. Au-delà de quarante sans un seul
+/// corps, ce n'est plus un message qui coince, c'est un serveur qui refuse tout — une boîte
+/// verrouillée, un quota de requêtes — et insister l'aggraverait.
+const BARREN_LIMIT: usize = 40;
+
+/// Le téléchargement des corps d'un dossier : ce qui est arrivé, et ce qui manque.
+struct Bodies {
+    folder: FolderId,
+    /// Vrai si un passage précédent est allé au bout — voir [`store_bodies`].
+    settled: bool,
+    report: Report,
+    /// Annoncés par le serveur, demandés, et pas obtenus.
+    missing: Vec<u32>,
+    /// Questions d'affilée qui n'ont rendu aucun corps.
+    barren: usize,
+}
+
+impl Bodies {
+    /// Télécharge et range les corps de `wanted`, lot par lot. `false` si on l'a interrompu.
+    fn fetch<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        mut wanted: Vec<u32>,
+        announced: &HashMap<u32, u64>,
+        progress: &Progress,
+    ) -> Result<bool> {
+        // Le total est **découvert** ici, dossier par dossier, comme celui de l'import est
+        // découvert fichier par fichier. Il augmente donc pendant le job, et c'est plus
+        // honnête qu'un total inventé au départ.
+        progress.set_total(progress.total().saturating_add(wanted.len() as u64));
+
+        // Un message annoncé au-dessus du plafond ne se demande pas : son littéral ferait
+        // abandonner la connexion, donc tout ce qui suit dans le dossier, à chaque passage.
+        let limit = client.message_limit() as u64;
+        wanted.retain(|uid| {
+            let fits = announced.get(uid).is_none_or(|size| *size <= limit);
+            if !fits {
+                tracing::warn!(
+                    folder = self.folder.0,
+                    uid,
+                    "message au-dessus du plafond : écarté"
+                );
+                self.missing.push(*uid);
+                progress.advance(1);
+            }
+            fits
+        });
+
+        // Le découpage est journalisé : une borne écrite dans une constante est une intention,
+        // un nombre de lots dans un journal est une vérification. C'est ce qui permettra de
+        // voir, sur un compte à grosses pièces jointes, que les lots se sont bien resserrés.
+        let planned = batches(&wanted, announced);
+        tracing::debug!(
+            folder = self.folder.0,
+            lots = planned.len(),
+            plus_gros = planned.iter().map(Vec::len).max().unwrap_or(0),
+            tailles_annoncees = announced.len(),
+            "lots de corps"
+        );
+        for chunk in planned {
+            if progress.is_cancelled() {
+                tracing::info!(
+                    folder = self.folder.0,
+                    "moisson interrompue entre deux lots"
+                );
+                return Ok(false);
+            }
+            let asked = chunk.len() as u64;
+            self.fetch_batch(client, store, chunk)?;
+            progress.advance(asked);
+        }
+        Ok(true)
+    }
+
+    /// Un lot, et l'isolement de ce qui n'en revient pas.
+    ///
+    /// ## Pourquoi couper en deux
+    ///
+    /// Un serveur a le droit de répondre `NO` à tout un `FETCH` parce qu'il ne sait pas lire **un**
+    /// message (RFC 3501 §6.4.5), et rien dans son refus ne dit lequel. Le lot était alors jeté, et
+    /// redemandé au même endroit à chaque passage : plus rien n'arrivait jamais dans ce dossier.
+    /// Ce qui est arrivé avant le refus est rangé, le reste est redemandé par moitiés, et le
+    /// message seul en cause finit dans `missing`.
+    ///
+    /// Un message **omis** — répondu `OK` sans son corps — suit le même chemin : il est redemandé
+    /// seul une fois, puis compté manquant.
+    fn fetch_batch<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        chunk: Vec<u32>,
+    ) -> Result<()> {
+        let mut groups = vec![chunk];
+        let mut first = true;
+        while let Some(group) = groups.pop() {
+            if !first && self.barren >= BARREN_LIMIT {
+                self.missing.extend(group);
+                continue;
+            }
+            let batch = ask_bodies(client, self.folder, &group)?;
+            let got: HashSet<u32> = batch.iter().map(|it| it.uid).collect();
+            store_bodies(store, self.folder, &batch, self.settled, &mut self.report)?;
+            self.barren = if got.is_empty() { self.barren + 1 } else { 0 };
+
+            let mut rest: Vec<u32> = group
+                .iter()
+                .copied()
+                .filter(|it| !got.contains(it))
+                .collect();
+            if rest.len() == 1 && !first {
+                self.missing.append(&mut rest);
+            } else if !rest.is_empty() {
+                // Les plus anciens d'abord : `pop` prend le dernier.
+                let later = rest.split_off(rest.len().div_ceil(2));
+                if !later.is_empty() {
+                    groups.push(later);
+                }
+                groups.push(rest);
+            }
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+/// Demande les corps d'un ensemble d'UID, et rend ceux qui sont venus, chacun une fois. Un refus
+/// n'est pas une erreur : ce qui est arrivé avant lui est bon.
+fn ask_bodies<S: Read + Write>(
     client: &mut Client<S>,
-    store: &Store,
     folder: FolderId,
     uids: &[u32],
-    mut report: Report,
-) -> Result<Report> {
+) -> Result<Vec<Fetched>> {
     let Some(set) = uid_set(uids) else {
-        return Ok(report);
+        return Ok(Vec::new());
     };
-
     // Collecté par lot, puis écrit : la lecture est streamante côté client, et un lot de cent
     // messages tient en mémoire. Écrire dans la fermeture demanderait de tenir la transaction
     // ouverte pendant le réseau, ce qui bloquerait les lecteurs du store pour la durée du
     // téléchargement.
     let mut batch: Vec<Fetched> = Vec::with_capacity(uids.len());
-    client.uid_fetch_each(&set, "UID FLAGS BODY[]", &mut |fetched| {
-        batch.push(fetched);
+    let asked = client.uid_fetch_each(&set, "UID FLAGS BODY[]", &mut |fetched| {
+        if fetched.body.is_some() {
+            batch.push(fetched);
+        }
         Ok(())
-    })?;
+    });
+    match asked {
+        Ok(()) => {}
+        Err(source) if source.is_refusal() => tracing::warn!(
+            folder = folder.0,
+            demandes = uids.len(),
+            recus = batch.len(),
+            source = %source.for_log(),
+            "corps refusés"
+        ),
+        Err(source) => return Err(source),
+    }
+    Ok(batch)
+}
 
+/// Écrit les corps d'un lot.
+///
+/// Chaque lot est **une transaction**. Une coupure au milieu perd ce lot et rien d'autre.
+fn store_bodies(
+    store: &Store,
+    folder: FolderId,
+    batch: &[Fetched],
+    settled: bool,
+    report: &mut Report,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
     // **Les blobs sont écrits avant d'ouvrir la transaction**, et c'est un correctif.
     //
     // Ils l'étaient dedans, ce qui tenait le verrou d'écriture de l'index pendant cent
@@ -1451,11 +1820,8 @@ fn fetch_bodies<S: Read + Write>(
     // sans ses lignes — un `ROLLBACK` n'efface pas un fichier — mais il le rend un peu plus
     // probable, et c'est une raison de plus de le combler.
     let mut prepared = Vec::with_capacity(batch.len());
-    for fetched in &batch {
+    for fetched in batch {
         let Some(body) = fetched.body.as_deref() else {
-            // Un `FETCH` sans corps là où on en demandait un : le serveur n'a pas répondu à
-            // la question. Compté, pas inventé.
-            tracing::warn!(uid = fetched.uid, "réponse FETCH sans corps");
             continue;
         };
         report.fetched += 1;
@@ -1470,16 +1836,18 @@ fn fetch_bodies<S: Read + Write>(
     }
 
     let writer = store.writer()?;
+    // Une référence déjà là a des drapeaux d'avant cette copie.
+    let mut stale_refs = false;
     for (fetched, body, _) in prepared {
-        let (new, carries_pdf) = crate::headers::parse_with_pdf(body)?;
-        let (message, created) = writer.insert_message(&new)?;
+        let (described, carries_pdf) = crate::headers::parse_with_pdf(body)?;
+        let (message, created) = writer.insert_message(&described.as_new())?;
         // La porte des PDF : un message neuf sans PDF n'a rien à faire lire à l'enfant extracteur —
         // `SCHEMA_V17`. Un message déjà connu garde l'état que sa première insertion lui a donné.
         if created && !carries_pdf {
             writer.mark_without_pdf(message)?;
         }
-        let flags = flags_of(&fetched.flags);
-        writer.insert_ref(message, folder, date_of(body), flags)?;
+        let flags = flags_of(fetched.flags.as_deref().unwrap_or_default());
+        stale_refs |= !writer.insert_ref(message, folder, date_of(body), flags)?;
         if writer.record_copy(&RemoteCopy {
             folder,
             uid: fetched.uid,
@@ -1490,19 +1858,32 @@ fn fetch_bodies<S: Read + Write>(
             report.copies += 1;
         }
     }
+    // Dans la **même** transaction que les copies : une coupure plus loin laisserait la liste sur
+    // l'ancien drapeau, et plus rien n'aurait changé au passage suivant. Un dossier qui n'est
+    // jamais allé au bout attend la fin du passage — le recalcul lit tout le dossier, et le
+    // refaire à chaque lot d'une remoisson coûterait plus que le téléchargement.
+    if settled && stale_refs {
+        report.reflagged += writer.refresh_ref_flags(folder)?;
+    }
     writer.commit()?;
-    Ok(report)
+    Ok(())
 }
 
 /// Applique des drapeaux à des copies déjà connues.
 ///
 /// Une copie inconnue est **ignorée** et non créée : sans corps, on n'a pas de contenu à quoi
-/// la rattacher. Elle sera prise au prochain passage, par le chemin des corps.
-fn apply_flags(store: &Store, folder: FolderId, fetched: &[Fetched]) -> Result<usize> {
+/// la rattacher. Au-delà du témoin, le chemin des corps la prendra ; en dessous, c'est la
+/// comparaison d'`EXISTS` aux copies qui la fait redemander.
+fn apply_flags(
+    store: &Store,
+    folder: FolderId,
+    fetched: &[Fetched],
+    report: &mut Report,
+) -> Result<()> {
     // Le cas de la plupart des passages : rien n'a changé. Ne pas prendre le verrou d'écriture
     // pour rien, ni l'attendre.
     if fetched.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let known = store.known_uids(folder)?;
     let writer = store.writer()?;
@@ -1513,6 +1894,10 @@ fn apply_flags(store: &Store, folder: FolderId, fetched: &[Fetched]) -> Result<u
         if known.binary_search(&item.uid).is_err() {
             continue;
         }
+        // Une réponse sans `FLAGS` ne dit pas « aucun drapeau ».
+        let Some(flags) = item.flags.as_deref() else {
+            continue;
+        };
         let Some(message) = store.copy_message(folder, item.uid)? else {
             continue;
         };
@@ -1523,31 +1908,31 @@ fn apply_flags(store: &Store, folder: FolderId, fetched: &[Fetched]) -> Result<u
             folder,
             uid: item.uid,
             message,
-            flags: flags_of(&item.flags),
+            flags: flags_of(flags),
             modseq: item.modseq,
         })? {
             count += 1;
         }
     }
+    // Dans la même transaction que les copies : voir `store_bodies`.
+    if count > 0 {
+        report.reflagged += writer.refresh_ref_flags(folder)?;
+    }
     writer.commit()?;
-    Ok(count)
+    report.copies += count;
+    Ok(())
 }
 
-/// Trouve ce qui a disparu côté serveur, et l'oublie.
-///
-/// Voir le module : `CONDSTORE` seul ne signale pas les purges, donc le balayage est le seul
-/// moyen. Il ne demande que des UID — pas de corps, une réponse.
 /// Retire les copies d'une liste d'UID, et les références devenues orphelines.
 ///
 /// Partagé par le balayage et par `VANISHED` : les deux répondent à la même question — quels
 /// UID ne sont plus là — et la réponse doit être appliquée de la même façon, sinon les deux
 /// chemins divergent sur ce qui est le cœur du modèle de données.
-fn forget_uids(store: &Store, folder: FolderId, gone: &[u32]) -> Result<usize> {
+fn forget_uids(store: &Store, folder: FolderId, gone: &[u32], report: &mut Report) -> Result<()> {
     if gone.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let writer = store.writer()?;
-    let mut count = 0;
     for &uid in gone {
         // **La valeur rendue est ce qui empêche le bug que `remote_uids` existe pour éviter.**
         // Une copie disparue ne retire la référence que si c'était la dernière ; tant qu'une
@@ -1559,13 +1944,16 @@ fn forget_uids(store: &Store, folder: FolderId, gone: &[u32]) -> Result<usize> {
         match writer.forget_copy(folder, uid)? {
             Some(message) => {
                 writer.remove_ref(message, folder)?;
-                count += 1;
+                report.vanished += 1;
             }
             None => continue,
         }
     }
+    // Une copie de moins sans disparition — il en reste une autre — change aussi les drapeaux du
+    // message : l'exemplaire purgé était peut-être le seul lu. Recalculé ici, dans la transaction.
+    report.reflagged += writer.refresh_ref_flags(folder)?;
     writer.commit()?;
-    Ok(count)
+    Ok(())
 }
 
 /// Ce que le serveur a accepté d'activer sur cette connexion.
@@ -1605,11 +1993,16 @@ pub fn enable<S: Read + Write>(client: &mut Client<S>) -> Result<Enabled> {
     })
 }
 
+/// Trouve ce qui a disparu côté serveur, l'oublie, et rend tous les UID que le serveur a.
+///
+/// Voir le module : `CONDSTORE` seul ne signale pas les purges, donc le balayage est le seul
+/// moyen. Il ne demande que des UID — pas de corps, une réponse.
 fn sweep<S: Read + Write>(
     client: &mut Client<S>,
     store: &Store,
     folder: FolderId,
-) -> Result<usize> {
+    report: &mut Report,
+) -> Result<Vec<u32>> {
     // **Un ensemble, pas un `Vec`.** La première version faisait `present.contains(it)` dans
     // une boucle sur les UID connus : O(n²). Sur le plus gros compte du corpus réel — 51 496
     // références — ça fait 2,6 milliards de comparaisons par passage, et c'est ce qui rendait
@@ -1617,7 +2010,7 @@ fn sweep<S: Read + Write>(
     //
     // Mesuré le 2026-09-08 : 67 s pour ce compte, contre 1,1 s pour un compte de 2 800
     // messages. Le coût suivait le carré du nombre de messages, pas le nombre de dossiers.
-    let present: std::collections::HashSet<u32> = client
+    let present: HashSet<u32> = client
         .uid_fetch("1:*", "UID")?
         .iter()
         .map(|it| it.uid)
@@ -1627,7 +2020,10 @@ fn sweep<S: Read + Write>(
         .into_iter()
         .filter(|it| !present.contains(it))
         .collect();
-    forget_uids(store, folder, &gone)
+    forget_uids(store, folder, &gone, report)?;
+    let mut present: Vec<u32> = present.into_iter().collect();
+    present.sort_unstable();
+    Ok(present)
 }
 
 /// Oublie tout ce qu'on savait d'un dossier côté serveur.

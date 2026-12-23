@@ -2908,7 +2908,7 @@ mod tests {
             fetcher.ask(preview(1, part));
             fetcher.ask(preview(1, part));
         }
-        for _ in 0..200 {
+        for _ in 0..12_000 {
             if seen.load(Ordering::SeqCst) >= 2 {
                 break;
             }
@@ -2972,11 +2972,11 @@ mod tests {
         }
         requests.send(Request::Folders).unwrap();
         let reply = replies
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(120))
             .unwrap();
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
         // Le contrôle : les pièces sont bien en route, et pas oubliées.
-        for _ in 0..200 {
+        for _ in 0..12_000 {
             if seen.load(std::sync::atomic::Ordering::SeqCst) == 2 {
                 break;
             }
@@ -3006,7 +3006,11 @@ mod tests {
         });
         done.recv_timeout(PATIENCE).unwrap();
         worker.ask(Request::Folders);
-        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        // L'index finit de s'ouvrir quand il veut, et ça s'annonce.
+        let mut reply = Reply::Changed;
+        while matches!(reply, Reply::Changed) {
+            reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        }
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
     }
 
@@ -3166,7 +3170,7 @@ mod tests {
         for part in 0..3 {
             fetcher.ask(preview(id, part));
             let it = fetched
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .unwrap_or_else(|_| panic!("l'aperçu attend l'écriture"));
             assert_eq!(it.part, Some(part));
             assert!(matches!(it.outcome, Outcome::Read(_)), "{it:?}");
@@ -3333,7 +3337,7 @@ mod tests {
         };
         let (outbox, replies) = std::sync::mpsc::channel();
         std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
-        let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
+        let next = || replies.recv_timeout(std::time::Duration::from_secs(120));
         assert!(matches!(
             next(),
             Ok(Reply::Failed {

@@ -15,6 +15,7 @@ blake3.workspace      = true
 zstd.workspace        = true
 rusqlite.workspace    = true
 tantivy.workspace     = true
+fs4.workspace         = true
 mail-parser.workspace = true
 # La recherche de frontières de `mime`, à la vitesse de l'analyseur qu'elle borne.
 memchr.workspace      = true
@@ -29,6 +30,10 @@ thiserror.workspace   = true
 tracing.workspace     = true
 serde.workspace       = true
 serde_json.workspace  = true
+
+[dev-dependencies]
+# Le temps processeur du fil, pour les tests dont le coût est le sujet.
+mailbound.workspace = true
 
 [features]
 # Expose `store::migrations::apply_up_to` aux tests d'un autre crate : un vrai store d'un schéma

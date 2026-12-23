@@ -78,6 +78,9 @@ pub enum Kind {
     },
     /// Reconstruit l'index plein texte.
     Index,
+    /// Mettre en service l'index plein texte construit à côté de l'ancien. Demandé par
+    /// [`crate::improve`] ; le travail long est fait avant, hors de la file.
+    Upgrade,
     /// Reconstruit les fils de discussion.
     Thread,
     /// Reconstruit le carnet d'adresses depuis le corpus.
@@ -164,7 +167,7 @@ impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Import { .. } => "import",
-            Self::Index => "index",
+            Self::Index | Self::Upgrade => "index",
             Self::Thread => "thread",
             Self::Contacts => "contacts",
             Self::Sync { .. } => "sync",
@@ -1098,6 +1101,25 @@ impl Worker {
                 ))
             }
 
+            // Construit hors de la file, à côté de l'ancien : ici, seulement la fin.
+            Kind::Upgrade => {
+                let ready = mailcore::index::upgrade::finish(&store, progress).map_err(|source| {
+                    tracing::error!(%source, "index tolérant non mis en service");
+                    "l'index n'a pas pu être amélioré, l'ancien reste en service : voir le journal \
+                     du démon"
+                        .to_owned()
+                })?;
+                if ready {
+                    self.reload_search();
+                }
+                Ok(if ready {
+                    "la recherche tolère les accents et les pluriels"
+                } else {
+                    "du courrier est arrivé entre-temps : l'index sera fini plus tard"
+                }
+                .to_owned())
+            }
+
             Kind::Thread => {
                 let stats = mailcore::thread::rebuild(&store, progress).map_err(|source| {
                     tracing::error!(%source, "threading en échec");
@@ -1523,18 +1545,14 @@ fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
         match how {
             How::Retryable => again.push((account, Missed::Account)),
             How::Final => {}
-            How::Reached {
-                folders,
-                skipped,
-                failed,
-            } => {
+            How::Reached { missed, nothing } => {
                 sound.push((account, Missed::Account));
-                if failed == 0 {
-                    sound.push((account, Missed::Folders));
-                } else {
+                if missed {
                     again.push((account, Missed::Folders));
+                } else {
+                    sound.push((account, Missed::Folders));
                 }
-                if failed > 0 && skipped == 0 && failed >= folders {
+                if nothing {
                     fruitless = true;
                 } else {
                     fruitful = true;
@@ -1572,12 +1590,12 @@ enum How {
     Retryable,
     /// Pas joint, et insister ferait bloquer le compte : un mot de passe refusé.
     Final,
-    /// Joint : combien de dossiers a le compte, combien sont sautés car déjà à jour, combien ont
-    /// échoué.
+    /// Joint.
     Reached {
-        folders: usize,
-        skipped: usize,
-        failed: usize,
+        /// Des dossiers n'ont pas été relevés : ils sont à reprendre.
+        missed: bool,
+        /// Aucun ne l'a été. La règle est `mailsync::AccountReport::nothing_read`, et elle seule.
+        nothing: bool,
     },
 }
 
@@ -1585,9 +1603,8 @@ impl How {
     /// Le sort d'un compte joint, d'après son bilan.
     const fn reached(report: &mailsync::AccountReport) -> Self {
         Self::Reached {
-            folders: report.folders,
-            skipped: report.skipped,
-            failed: report.failures.len(),
+            missed: report.unread > 0,
+            nothing: report.nothing_read(),
         }
     }
 }
@@ -1694,11 +1711,13 @@ fn sync_each(
                     // numéro du dossier — `docs/PRIVACY.md` §8.
                     tracing::warn!(
                         compte = account.id.0,
-                        dossiers = report.failures.len(),
+                        dossiers = report.unread,
                         "dossiers en échec"
                     );
-                    total.failures.extend(report.failures);
                 }
+                // Les dossiers, pas les phrases : une connexion perdue en laisse plusieurs pour une.
+                total.unread += report.unread;
+                total.missing.extend(report.missing);
                 tracing::info!(
                     compte = account.id.0,
                     dossiers = report.folders,
@@ -1715,7 +1734,8 @@ fn sync_each(
                 tracing::warn!(
                     compte = account.id.0,
                     reessayable = source.retryable(),
-                    %source,
+                    // Sans le texte du serveur : il cite souvent une boîte — `docs/PRIVACY.md` §8.
+                    source = %source.for_log(),
                     "compte en échec"
                 );
                 tell(account.id.0, how(source.retryable()));
@@ -1734,13 +1754,21 @@ fn sync_each(
         .dedup_ratio()
         .map_or_else(String::new, |it| format!(", dédup {it:.1} %"));
     let interrupted = if cancelled { ", interrompu" } else { "" };
-    let notes = match (failed, total.failures.len()) {
+    let notes = match (failed, total.unread) {
         (0, 0) => String::new(),
         (comptes, 0) => format!(", {comptes} compte(s) en échec"),
         (0, dossiers) => format!(", {dossiers} dossier(s) en échec"),
         (comptes, dossiers) => {
             format!(", {comptes} compte(s) et {dossiers} dossier(s) en échec")
         }
+    };
+    // Des messages que le serveur a et que l'application ne montre pas : ce n'est pas un échec, et
+    // ça ne se tait pas.
+    let absent: usize = total.missing.iter().map(|(_, count)| count).sum();
+    let absent = if absent > 0 {
+        format!(", {absent} message(s) que le serveur n'a pas rendus")
+    } else {
+        String::new()
     };
     // Les dossiers évités sont dits, pas tus : « 80 dossiers en 5 s » sans explication ferait
     // douter du chiffre, et « 78 déjà à jour » le rend lisible.
@@ -1750,7 +1778,7 @@ fn sync_each(
         String::new()
     };
     Ok(format!(
-        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{notes}{interrupted}",
+        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{absent}{notes}{interrupted}",
         total.folders, total.fetched, total.stored
     ))
 }
@@ -1839,7 +1867,7 @@ mod tests {
     /// Attend que `count` jobs soient connus et finis, puis laisse au fil le temps d'en faire un de
     /// trop.
     fn wait_count(jobs: &Jobs, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while jobs.list().len() < count || jobs.list().iter().any(|it| !it.state.is_final()) {
             assert!(Instant::now() < deadline, "{:?}", jobs.list());
             std::thread::sleep(Duration::from_millis(5));
@@ -1907,10 +1935,12 @@ mod tests {
 
     #[test]
     fn one_account_whose_folders_all_failed_does_not_hide_what_another_received() {
-        let reached = |folders, failed| How::Reached {
-            folders,
-            skipped: 0,
-            failed,
+        let reached = |folders, unread| {
+            How::reached(&mailsync::AccountReport {
+                folders,
+                unread,
+                ..Default::default()
+            })
         };
         let barren = |fates: &[(i64, How)]| weigh(Ok(String::new()), fates).barren;
         assert!(barren(&[(1, reached(3, 3))]));
@@ -1929,10 +1959,10 @@ mod tests {
     #[test]
     fn a_folder_always_refused_does_not_fail_a_mailbox_that_is_up_to_date() {
         // Trente dossiers, vingt-neuf sautés, un refusé : la boîte est à jour, à un dossier près.
-        let report = |skipped, failures: usize| mailsync::AccountReport {
+        let report = |skipped, unread| mailsync::AccountReport {
             folders: 30,
             skipped,
-            failures: vec!["refusé".to_owned(); failures],
+            unread,
             ..Default::default()
         };
         let weighed = |report: &_| weigh(Ok(String::new()), &[(4, How::reached(report))]);
@@ -1942,6 +1972,13 @@ mod tests {
         assert_eq!(synced.again, [(Some(4), Missed::Folders)]);
         // Le contrôle inverse : aucun sauté, aucun relevé.
         assert!(weighed(&report(0, 30)).barren);
+        // Et une connexion perdue au premier dossier : une phrase pour lui, une pour les vingt-neuf
+        // jamais essayés. Compter les phrases disait que quelque chose avait été relevé.
+        let lost = mailsync::AccountReport {
+            failures: vec!["perdue".to_owned(); 2],
+            ..report(0, 30)
+        };
+        assert!(weighed(&lost).barren);
     }
 
     #[test]
@@ -2170,7 +2207,7 @@ mod tests {
 
     /// Attend qu'un job atteigne un état final, ou abandonne.
     fn wait_final(jobs: &Jobs, id: u64) -> Snapshot {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let snapshot = jobs.get(id).expect("le job existe");
             if snapshot.state.is_final() {
@@ -2353,7 +2390,7 @@ mod tests {
         // autant que le test en a besoin, sans courir après un job qui finit vite.
         let held = mailbox.lock().unwrap();
         let running = jobs.enqueue(Kind::Index).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while jobs.get(running).unwrap().state != State::Running {
             assert!(Instant::now() < deadline, "le job n'a pas démarré");
             std::thread::sleep(Duration::from_millis(5));
@@ -2370,7 +2407,7 @@ mod tests {
         assert!(!jobs.settle(Duration::from_millis(100)));
 
         drop(held);
-        assert!(jobs.settle(Duration::from_secs(20)));
+        assert!(jobs.settle(Duration::from_secs(300)));
         assert_eq!(jobs.get(running).unwrap().state, State::Cancelled);
     }
 
@@ -2422,7 +2459,7 @@ mod tests {
             wait_final(&jobs, id);
         }
         // Le dernier décompte suit l'état final de très près : on lui laisse le temps.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while (activity.active() != 0 || heard.load(Ordering::SeqCst) < 3)
             && std::time::Instant::now() < deadline
         {

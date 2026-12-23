@@ -1840,7 +1840,7 @@ mod tests {
         let text = format!(
             "BEGIN:VEVENT\r\nURL:https://exemple.invalid/000001\r\nDESCRIPTION:{links}\r\nEND:VEVENT\r\n"
         );
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         let it = read(&text);
         // L'ordre de rencontre est gardé, et un lien donné deux fois ne compte qu'une.
         assert_eq!(it.urls.len(), MAX_URLS);

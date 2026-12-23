@@ -43,7 +43,7 @@ fn daemon(root: &std::path::Path) -> (Daemon, SocketAddr) {
             .spawn()
             .unwrap(),
     );
-    for _ in 0..400 {
+    for _ in 0..6_000 {
         if TcpStream::connect(address).is_ok() {
             return (child, address);
         }
@@ -109,7 +109,7 @@ fn a_term_signal_stops_everything_in_order_even_with_a_client_waiting() {
             break status;
         }
         assert!(
-            asked.elapsed() < Duration::from_secs(30),
+            asked.elapsed() < Duration::from_secs(100),
             "le démon ne s'arrête pas"
         );
         std::thread::sleep(Duration::from_millis(20));

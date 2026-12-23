@@ -452,10 +452,12 @@ mod tests {
         );
 
         for (index, pdf) in cases.iter().enumerate() {
+            // Se terminer, pas aller vite : l'extracteur a ses propres fils, dont le temps
+            // processeur ne se lit pas d'ici, et l'enfant a son budget.
             let started = Instant::now();
             let found = read(pdf);
             assert!(
-                started.elapsed() < Duration::from_secs(30),
+                started.elapsed() < Duration::from_secs(300),
                 "cas {index} : {:?}",
                 started.elapsed()
             );

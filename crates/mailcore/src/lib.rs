@@ -32,7 +32,7 @@ pub use error::{Error, Result};
 pub use model::{
     Account, AccountId, AccountKind, AuthKind, BlobHash, Filing, Folder, FolderId, FolderKind,
     Message, MessageFlags, MessageId, MessageRef, OutboxId, Outgoing, RemoteCopy, Rfc822MessageId,
-    Security, SendState, Server, SyncState, Thread, ThreadId, Unfiled,
+    SERVER_SAID, Security, SendState, Server, SyncState, Thread, ThreadId, Unfiled,
 };
 pub use progress::Progress;
 pub use query::{

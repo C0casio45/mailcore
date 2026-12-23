@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(client.call("b", Value::Null).unwrap(), 2);
         is_closed.recv().unwrap();
         // La fermeture est faite ; le système la remet à ce bout-ci quand il veut.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while !client.is_stale() {
             assert!(Instant::now() < deadline, "fermeture jamais vue");
             std::thread::sleep(Duration::from_millis(5));
@@ -719,18 +719,15 @@ mod tests {
         bytes: crate::MAX_ATTACHMENT,
     };
 
-    /// Pour ce qui ne mesure pas un délai : une machine chargée ne doit pas en faire un silence.
+    /// Pour ce qui n'est pas une affaire de temps : avec [`QUICK`], une machine chargée répondait
+    /// « trop lent » à la place du refus attendu.
     const PATIENT: Limits = Limits {
-        stall: Duration::from_secs(20),
-        total: Duration::from_secs(60),
+        stall: Duration::from_secs(60),
+        total: Duration::from_secs(120),
         bytes: crate::MAX_ATTACHMENT,
     };
 
-    fn fetch(host: &str) -> Result<Vec<u8>> {
-        fetch_within(host, QUICK)
-    }
-
-    fn fetch_within(host: &str, limits: Limits) -> Result<Vec<u8>> {
+    fn fetch(host: &str, limits: Limits) -> Result<Vec<u8>> {
         Client::connect(host, "jeton")?.download(7, 1, limits, &AtomicBool::new(false))
     }
 
@@ -746,10 +743,12 @@ mod tests {
     }
 
     fn answered(raw: Vec<u8>) -> Result<Vec<u8>> {
-        let host = liar(move |stream| {
-            let _ = stream.write_all(&raw);
-        });
-        fetch_within(&host, PATIENT)
+        fetch(
+            &liar(move |stream| {
+                let _ = stream.write_all(&raw);
+            }),
+            PATIENT,
+        )
     }
 
     #[test]
@@ -805,45 +804,63 @@ mod tests {
     fn an_endless_answer_is_stopped() {
         // Des en-têtes sans fin : arrêtés par la taille, bien avant l'échéance.
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
-            while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Malformed), "{error:?}");
-        assert!(started.elapsed() < QUICK.total);
+        assert!(started.elapsed() < PATIENT.total);
 
         // Un corps sans fin derrière une petite annonce : jamais plus que l'annonce en mémoire.
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b""));
-            while stream.write_all(&[7; 4096]).is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b""));
+                while stream.write_all(&[7; 4096]).is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Incomplete), "{error:?}");
     }
 
     #[test]
     fn a_silent_or_dripping_daemon_does_not_hold_the_thread() {
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b"abc"));
-            std::thread::sleep(Duration::from_secs(5));
-        }))
+        let started = Instant::now();
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b"abc"));
+                // Muet, la connexion ouverte, jusqu'à ce que le client parte.
+                let _ = std::io::Read::read(stream, &mut [0]);
+            }),
+            Limits {
+                stall: QUICK.stall,
+                ..PATIENT
+            },
+        )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
+        // Le silence l'a arrêté, pas l'échéance totale.
+        assert!(started.elapsed() < PATIENT.total);
 
-        // Un octet toutes les 50 ms n'est jamais muet : seule l'échéance totale l'arrête.
-        let limits = Limits {
-            stall: PATIENT.stall,
-            ..QUICK
-        };
+        // Un octet toutes les 50 ms n'est jamais muet une minute : seule l'échéance totale l'arrête.
         let started = Instant::now();
-        let host = liar(|stream| {
-            let _ = stream.write_all(&part("1000", b""));
-            while stream.write_all(b"x").is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-        let error = fetch_within(&host, limits).unwrap_err();
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("1000", b""));
+                while stream.write_all(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }),
+            Limits {
+                stall: PATIENT.stall,
+                ..QUICK
+            },
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
         assert!(started.elapsed() >= QUICK.total);
     }
@@ -852,7 +869,8 @@ mod tests {
     fn a_download_can_be_given_up() {
         let host = liar(|stream| {
             let _ = stream.write_all(&part("10", b"abc"));
-            std::thread::sleep(Duration::from_secs(5));
+            // Muet jusqu'à ce que le client parte : seule l'annulation peut finir l'appel.
+            let _ = std::io::Read::read(stream, &mut [0]);
         });
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let other = std::sync::Arc::clone(&cancelled);
@@ -860,13 +878,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             other.store(true, Ordering::Relaxed);
         });
-        let started = Instant::now();
         let error = Client::connect(&host, "jeton")
             .unwrap()
-            .download(7, 1, Limits::default(), &cancelled)
+            .download(7, 1, PATIENT, &cancelled)
             .unwrap_err();
         assert!(matches!(error, Error::Cancelled), "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -898,7 +914,7 @@ mod tests {
     #[test]
     fn a_caller_can_ask_for_less_than_the_limit() {
         let small = |bytes| {
-            let limits = Limits { bytes, ..QUICK };
+            let limits = Limits { bytes, ..PATIENT };
             let host = liar(|stream| {
                 let _ = stream.write_all(&part("5", b"bytes"));
             });

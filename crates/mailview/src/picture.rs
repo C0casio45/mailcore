@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn dimensions_are_refused_before_a_pixel_is_allocated() {
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         for (width, height) in [
             (60_000, 60_000),
             (30_000, 30_000),

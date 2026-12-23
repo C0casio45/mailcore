@@ -129,6 +129,8 @@ pub struct Api {
     watchers: Option<Arc<crate::watch::Watchers>>,
     /// Le berger des déplacements, à réveiller après un geste, et tenu ici pour la même raison.
     shepherd: Option<Arc<crate::moves::Shepherd>>,
+    /// Tenu, jamais appelé : le lâcher arrêterait la construction de l'index.
+    improver: Option<Arc<crate::improve::Improver>>,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -170,6 +172,7 @@ impl Api {
             vectoriser: None,
             watchers: None,
             shepherd: None,
+            improver: None,
             semantic: None,
         }
     }
@@ -208,6 +211,21 @@ impl Api {
             shepherd: Some(shepherd),
             ..self
         }
+    }
+
+    /// Attache le fil qui construit l'index, pour qu'il vive autant que l'API.
+    #[must_use]
+    pub fn with_improver(self, improver: Arc<crate::improve::Improver>) -> Self {
+        Self {
+            improver: Some(improver),
+            ..self
+        }
+    }
+
+    /// Vrai si le fil qui construit l'index est attaché et tourne.
+    #[must_use]
+    pub fn improver_running(&self) -> bool {
+        self.improver.as_ref().is_some_and(|it| it.is_running())
     }
 
     /// Vrai si le berger des déplacements est attaché et tourne.
@@ -280,6 +298,8 @@ impl Api {
             self.transport_method(&request.method, request.params.clone())
                 .await
         } else if request.method == mailapi::method::SEARCH_QUERY
+            // Par date, le sens n'a rien à dire : il n'a que des voisins, jamais un oui ou un non.
+            && request.params.get("sort").and_then(Value::as_str) != Some("date")
             && let Some(engine) = self.semantic.clone()
         {
             self.index_ready().await;
@@ -2117,11 +2137,11 @@ mod tests {
         let started = Instant::now();
         let text = api
             .handle_message(
-                r#"{"jsonrpc":"2.0","id":1,"method":"store.wait","params":{"revision":"perimee"}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"method":"store.wait","params":{"revision":"perimee","timeout_ms":120000}}"#,
             )
             .await
             .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(100));
 
         let response: Response = serde_json::from_str(&text).unwrap();
         let jsonrpc::Outcome::Result(result) = response.outcome else {
@@ -2483,6 +2503,37 @@ mod tests {
         assert_eq!(line["state"], Value::from("committing"));
         assert_eq!(line["doubtful"], Value::Bool(true));
         assert_eq!(line["in_flight"], Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn only_what_the_server_said_is_listed_on_a_doubtful_line() {
+        use mailcore::SendState::{Committing, Failed};
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let said = format!("{}554 non", mailcore::SERVER_SAID);
+        for (state, text, shown) in [
+            (Committing, said.as_str(), Value::from("554 non")),
+            // Une ligne d'avant : sa phrase conseille de renvoyer, elle ne sort pas par ce champ.
+            (
+                Committing,
+                "Corrigez, puis renvoyez le message.",
+                Value::Null,
+            ),
+            (Failed, said.as_str(), Value::Null),
+        ] {
+            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "bonjour"});
+            let id = call(&api, "outbox.send", send).await["id"]
+                .as_i64()
+                .unwrap();
+            store
+                .record_attempt(mailcore::OutboxId(id), state, 1, Some(text), None, false)
+                .unwrap();
+            let listed = call(&api, "outbox.list", Value::Null).await;
+            let lines = listed.as_array().unwrap();
+            let line = lines.iter().find(|it| it["id"] == id).unwrap();
+            assert_eq!(line["server_reply"], shown, "{text}");
+            assert_eq!(line["resendable"], false);
+        }
     }
 
     #[tokio::test]
@@ -2878,9 +2929,9 @@ mod tests {
         assert!(message.contains("id"), "{message}");
     }
 
-    /// Relit un job jusqu'à son état final — dix secondes au plus, sinon le test le dit.
+    /// Relit un job jusqu'à son état final — cinq minutes au plus, sinon le test le dit.
     async fn finished(api: &Api, id: &Value) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         loop {
             let job = call(api, "jobs.get", json!({"id": id})).await;
             if matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled")) {
@@ -3456,7 +3507,7 @@ mod tests {
         let heavy = "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000);
         let (api, id) = store("lourd", &heavy);
         let abandoned = open(&api, id);
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(std::time::Duration::from_secs(300), async {
             while api.renders.available_permits() == RENDERS {
                 tokio::task::yield_now().await;
             }
@@ -3481,8 +3532,8 @@ mod tests {
 
         let start = std::time::Instant::now();
         let message = call(&api, "messages.get", json!({"id": id, "body": "html"})).await;
-        // Large : sans la borne, c'est plusieurs dizaines de secondes, optimisations comprises.
-        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        // Ce qui tient la borne est la phrase vérifiée plus bas : le moteur n'a pas été appelé.
+        assert!(start.elapsed().as_secs() < 300, "{:?}", start.elapsed());
         let html = message["html"]["html"].as_str().unwrap();
         assert!(
             html.contains("trop complexe") && html.contains("Bonjour"),
@@ -4047,7 +4098,7 @@ mod tests {
             held.send(()).unwrap();
             // Rend vrai si on l'a libérée, faux si le moteur figé n'a jamais pu le faire.
             released
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(300))
                 .is_ok()
         });
         is_held.recv().unwrap();

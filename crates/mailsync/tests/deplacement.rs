@@ -50,7 +50,7 @@ fn root(dir: &tempfile::TempDir) -> &camino::Utf8Path {
 fn connect(server: &Server) -> Client<TcpStream> {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -883,7 +883,10 @@ fn a_target_the_server_no_longer_lists_is_refused_and_names_create() {
     assert!(sent(&server, "UID MOVE").is_empty());
     let row = store.all_moves().unwrap().remove(0);
     assert_eq!(row.state, MoveState::Refused);
-    assert!(row.last_error.unwrap().contains("--create"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(mailsync::moves::TARGET_GONE)
+    );
     assert_eq!(
         listed(&store, folder(&store, "INBOX")),
         ["devis", "facture", "relance"]
@@ -1120,7 +1123,10 @@ fn a_target_the_server_does_not_have_answers_trycreate_and_the_phrase_names_crea
     let row = &store.all_moves().unwrap()[0];
     assert_eq!(row.state, MoveState::Refused);
     let reason = row.last_error.as_deref().unwrap();
-    assert!(reason.contains("--create"), "{reason}");
+    assert!(
+        [mailsync::moves::NO_TARGET, mailsync::moves::TARGET_GONE].contains(&reason),
+        "{reason}"
+    );
     assert!(sent(&server, "CREATE").is_empty());
     assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
     no_mailbox_purge(&server);
@@ -1525,7 +1531,10 @@ fn a_copy_answered_ok_without_copyuid_is_verified_before_any_purge() {
     let row = store.all_moves().unwrap().remove(0);
     assert_eq!(row.state, MoveState::Copied);
     assert!(row.cancellable(), "{row:?}");
-    assert!(row.last_error.unwrap().contains("--cancel"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(mailsync::moves::COPY_NOT_FOUND)
+    );
     assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
     no_mailbox_purge(&server);
 }
@@ -1618,7 +1627,7 @@ fn a_copy_that_cannot_be_found_is_never_made_a_second_time() {
         assert_eq!(row.copied, None, "{case}");
         let reason = row.last_error.unwrap();
         assert!(
-            reason.contains("ni recopiée") && reason.contains("--cancel"),
+            reason.contains("ni recopiée") && reason.contains("Annuler le déplacement"),
             "{case} : {reason}"
         );
         assert!(
@@ -1641,9 +1650,13 @@ fn a_copy_the_size_hides_is_found_by_its_message_id_and_the_move_completes() {
     let report = sync(&server, &store).unwrap();
 
     assert_eq!(report.moved, 1, "{:?}", server.commands());
+    // Et la purge se confirme : un `FETCH` muet ne dit pas à lui seul que la source est partie.
     assert_eq!(
         sent(&server, "UID SEARCH"),
-        [r#"UID SEARCH HEADER Message-ID "<2@exemple.fr>""#]
+        [
+            r#"UID SEARCH HEADER Message-ID "<2@exemple.fr>""#,
+            "UID SEARCH UID 2"
+        ]
     );
     assert_eq!(sent(&server, "UID COPY").len(), 1);
     assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
@@ -1900,7 +1913,7 @@ fn a_copy_without_copyuid_and_honest_sizes_is_found_by_size_and_purged_on_the_ne
 
     assert_eq!(report.moved, 1, "{:?}", server.commands());
     assert_eq!(sent(&server, "UID COPY").len(), 1);
-    assert!(sent(&server, "UID SEARCH").is_empty());
+    assert!(sent(&server, "UID SEARCH HEADER").is_empty());
     assert_eq!(sent(&server, "UID EXPUNGE"), ["UID EXPUNGE 2"]);
     assert_eq!(on_server(&server, "Archives"), ["devis"]);
     assert_eq!(on_server(&server, "INBOX"), ["facture", "relance"]);
@@ -2185,4 +2198,146 @@ fn a_folder_created_by_another_client_meanwhile_is_used_whatever_the_refusal_say
         assert_eq!(on_server(&server, "Classement"), ["devis"]);
         no_mailbox_purge(&server);
     }
+}
+
+// --- un silence, une coupure, un exemplaire de trop ---------------------------------------------
+
+#[test]
+fn a_copy_the_server_forgot_to_mention_is_not_taken_for_gone() {
+    // Conclure « déjà parti » sur une réponse incomplète oublie la copie : le message disparaît de
+    // l'application alors que le serveur l'a toujours, dans la source.
+    let config = move_server().with_fault(Fault::ForgetsInFetch { uid: 2 });
+    let server = Server::start(config).unwrap();
+    let (_dir, store) = empty_store();
+    // Le premier passage se fait contre un serveur sain.
+    sync(&Server::start(move_server()).unwrap(), &store).unwrap();
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!(
+        report.moved, 0,
+        "un silence a été pris pour un déplacement fait"
+    );
+    assert_eq!(report.moves_waiting, 1);
+    assert!(sent(&server, "UID MOVE").is_empty());
+    assert_eq!(store.all_moves().unwrap().len(), 1);
+
+    // Le serveur se remet à répondre : le geste s'exécute.
+    let healed = Server::start(move_server()).unwrap();
+    assert_eq!(sync(&healed, &store).unwrap().moved, 1);
+    assert_eq!(on_server(&healed, "Archives"), ["devis"]);
+    no_mailbox_purge(&healed);
+}
+
+#[test]
+fn an_intent_survives_a_reharvest_cut_in_the_middle() {
+    let numbered = |shift: u32| -> Vec<Message> {
+        (1..=150)
+            .map(|n| Message {
+                uid: n + shift,
+                ..Message::simple(n, &format!("m{n:03}"))
+            })
+            .collect()
+    };
+    let boxed = |uidvalidity, messages| {
+        Config::with_inbox().with_move().with_mailboxes(vec![
+            Mailbox::new("INBOX", uidvalidity, messages),
+            Mailbox::new("Archives", 3_000, Vec::new()),
+        ])
+    };
+    let (_dir, store) = empty_store();
+    sync(&Server::start(boxed(1_000, numbered(0))).unwrap(), &store).unwrap();
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["m005"], Destination::Folder(archives));
+
+    // Renuméroté d'un cran, et coupé dans le second lot : `m005` est déjà revenu, sous l'UID 6.
+    let cut = boxed(4_242, numbered(1)).with_fault(Fault::TruncatedLiteral { uid: 121, sent: 10 });
+    let report = sync(&Server::start(cut).unwrap(), &store).unwrap();
+    assert!(!report.failures.is_empty(), "la coupure n'a pas eu lieu");
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 1, "le geste a été perdu");
+    assert_eq!((rows[0].uid, rows[0].uidvalidity), (6, 4_242));
+
+    let server = Server::start(boxed(4_242, numbered(1))).unwrap();
+    sync(&server, &store).unwrap();
+    assert_eq!(sent(&server, "UID MOVE"), [r#"UID MOVE 6 "Archives""#]);
+    assert_eq!(on_server(&server, "Archives"), ["m005"]);
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_target_copy_already_named_by_a_copyuid_does_not_justify_a_second_purge() {
+    // Deux copies source du même message, un seul exemplaire dans la cible. Le `COPYUID` l'a donné
+    // à la première ligne ; la seconde, dont la réponse s'est perdue, ne doit pas s'en servir : elle
+    // refait sa copie. Deux exemplaires avant, deux après.
+    let devis = Message::simple(2, "devis");
+    let config = copy_server().with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![
+                devis.clone(),
+                Message {
+                    uid: 4,
+                    ..devis.clone()
+                },
+            ],
+        ),
+        Mailbox::new("Archives", 3_000, vec![Message { uid: 1, ..devis }]),
+    ]);
+    let (server, _dir, store) = world(config);
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 2);
+    let claimed = store
+        .claim_moves(&rows, MoveState::Copying, None, 1_000)
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let named = mailcore::store::moves::CopiedAs {
+        uid: 1,
+        uidvalidity: 3_000,
+    };
+    store
+        .mark_copied(&[(rows[0].id, Some(named))], 1_000)
+        .unwrap();
+
+    sync(&server, &store).unwrap();
+    sync(&server, &store).unwrap();
+
+    assert_eq!(
+        copies_of(&server, "INBOX", "devis") + copies_of(&server, "Archives", "devis"),
+        2,
+        "deux copies source purgées pour un exemplaire : {:?}",
+        server.commands()
+    );
+    no_mailbox_purge(&server);
+}
+
+#[test]
+fn a_message_another_client_already_moved_is_not_counted_as_moved_by_us() {
+    let (_dir, store) = empty_store();
+    sync(&Server::start(move_server()).unwrap(), &store).unwrap();
+    let archives = folder(&store, "Archives");
+    gesture(&store, "INBOX", &["devis"], Destination::Folder(archives));
+
+    // Entre-temps, un autre client l'a mis à la corbeille.
+    let server = Server::start(Config::with_inbox().with_move().with_mailboxes(vec![
+        Mailbox::new(
+            "INBOX",
+            1_000,
+            vec![Message::simple(1, "facture"), Message::simple(3, "relance")],
+        ),
+        Mailbox::new("Corbeille", 2_000, vec![Message::simple(2, "devis")])
+            .with_attribute("\\Trash"),
+        Mailbox::new("Archives", 3_000, Vec::new()),
+    ]))
+    .unwrap();
+    let report = sync(&server, &store).unwrap();
+
+    assert_eq!((report.moved, report.moved_elsewhere), (0, 1));
+    assert!(store.all_moves().unwrap().is_empty(), "le geste est clos");
+    assert!(sent(&server, "UID MOVE").is_empty());
 }

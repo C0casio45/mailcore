@@ -101,7 +101,7 @@ pub fn file_sent<S: Read + Write>(
         return Ok(filed);
     }
 
-    if client.has(GMAIL) {
+    if client.has(GMAIL) && sends_through_gmail(store, account)? {
         for line in &pending {
             if store.record_filing(line.id, Filing::Server)? {
                 filed.server += 1;
@@ -188,7 +188,7 @@ pub fn file_sent<S: Read + Write>(
                 }
                 Error::SizeMismatch { .. } => {
                     store.record_filing(line.id, Filing::Refused)?;
-                    tracing::warn!(job = line.id.0, %error, "copie abandonnée");
+                    tracing::warn!(job = line.id.0, error = %error.for_log(), "copie abandonnée");
                     return Err(error);
                 }
                 Error::Unreadable { .. } => {
@@ -202,7 +202,7 @@ pub fn file_sent<S: Read + Write>(
                 }
                 Error::Malformed { .. } => {
                     let gave_up = store.refuse_filing(line.id)?;
-                    tracing::warn!(job = line.id.0, %error, gave_up, "dépôt hors protocole");
+                    tracing::warn!(job = line.id.0, error = %error.for_log(), gave_up, "dépôt hors protocole");
                     return Err(error);
                 }
                 other => return Err(other),
@@ -210,6 +210,25 @@ pub fn file_sent<S: Read + Write>(
         }
     }
     Ok(filed)
+}
+
+/// Vrai si le compte envoie par Gmail, ou si son serveur d'envoi n'est plus connu.
+///
+/// Gmail ne range la copie que de ce qui passe par **son** serveur d'envoi. Lire chez lui et envoyer
+/// ailleurs laissait le message sans copie nulle part, et la ligne disait « rangée par le serveur ».
+/// Le relais d'entreprise, `smtp-relay.gmail.com`, ne range rien non plus.
+fn sends_through_gmail(store: &Store, account: AccountId) -> Result<bool> {
+    let submission = store
+        .full_accounts()?
+        .into_iter()
+        .find(|it| it.id == account)
+        .and_then(|it| it.submission);
+    Ok(submission.is_none_or(|it| {
+        let host = it.host.trim_end_matches('.');
+        ["smtp.gmail.com", "smtp.googlemail.com"]
+            .iter()
+            .any(|gmail| host.eq_ignore_ascii_case(gmail))
+    }))
 }
 
 /// Ce que le dépôt d'une ligne a fait.
@@ -246,25 +265,85 @@ fn file_one<S: Read + Write>(
         Some(found) if !found.is_empty() => return Ok(Outcome::Found),
         Some(_) => {}
     }
-    let size = match line.size {
-        0 => match measure(store, line.blob) {
-            Some(size) => size,
-            None => return Ok(Outcome::Unreadable),
-        },
-        known => known,
-    };
-    let Ok(mut body) = store.blobs().open(line.blob) else {
+    let Some((stored, filed)) = measure(store, line.blob) else {
         return Ok(Outcome::Unreadable);
     };
-    client.append(mailbox, size, &mut body)?;
+    // Une taille en file qui n'est pas celle du blob reste une faute : l'écart passe dans l'annonce,
+    // et `append` refuse, comme pour un message qui n'a rien à convertir.
+    let size = match line.size {
+        0 => filed,
+        known => known.saturating_add(filed.saturating_sub(stored)),
+    };
+    let Ok(body) = store.blobs().open(line.blob) else {
+        return Ok(Outcome::Unreadable);
+    };
+    client.append(mailbox, size, &mut WireLines::new(body))?;
     Ok(Outcome::Appended)
 }
 
-/// La taille d'un blob dont la file ne la connaît pas, comptée en le lisant par morceaux. `None`
-/// s'il ne se lit pas.
-fn measure(store: &Store, blob: BlobHash) -> Option<u64> {
-    let mut reader = store.blobs().open(blob).ok()?;
-    std::io::copy(&mut reader, &mut std::io::sink()).ok()
+/// La taille d'un blob, puis celle de sa copie une fois ses fins de ligne converties, comptées en le
+/// lisant par morceaux. `None` s'il ne se lit pas.
+fn measure(store: &Store, blob: BlobHash) -> Option<(u64, u64)> {
+    let mut lines = WireLines::new(store.blobs().open(blob).ok()?);
+    let filed = std::io::copy(&mut lines, &mut std::io::sink()).ok()?;
+    Some((lines.taken, filed))
+}
+
+/// Un message lu avec les fins de ligne du protocole : `\n` nu et `\r` seul y deviennent `CRLF`.
+///
+/// Un message écrit avant que le compositeur ne pose ses `CRLF` a des `\n` nus dans son texte. Le
+/// `DATA` les convertit en l'envoyant ; sans la même conversion ici, la copie n'était pas ce qui est
+/// parti, et un serveur strict pouvait la refuser. Le blob, lui, n'est pas réécrit : son empreinte
+/// est ce que la file désigne. Un message qui a déjà ses `CRLF` ressort à l'octet près.
+struct WireLines<R> {
+    inner: R,
+    /// Ce qui a été lu de `inner`.
+    taken: u64,
+    /// Le dernier octet lu était un `\r`, déjà rendu en `CRLF` : un `\n` qui suit en fait partie.
+    after_cr: bool,
+    ready: Vec<u8>,
+    served: usize,
+}
+
+impl<R: Read> WireLines<R> {
+    const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            taken: 0,
+            after_cr: false,
+            ready: Vec::new(),
+            served: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for WireLines<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        // Une boucle : un bloc fait du seul `\n` d'un `CRLF` déjà rendu ne donne rien, et rendre
+        // zéro voudrait dire que le message est fini.
+        while self.served == self.ready.len() {
+            let mut chunk = [0_u8; 8 * 1024];
+            let read = self.inner.read(&mut chunk)?;
+            if read == 0 {
+                return Ok(0);
+            }
+            self.taken += read as u64;
+            self.ready.clear();
+            self.served = 0;
+            for &byte in &chunk[..read] {
+                match byte {
+                    b'\n' if self.after_cr => {}
+                    b'\r' | b'\n' => self.ready.extend_from_slice(b"\r\n"),
+                    other => self.ready.push(other),
+                }
+                self.after_cr = byte == b'\r';
+            }
+        }
+        let count = buffer.len().min(self.ready.len() - self.served);
+        buffer[..count].copy_from_slice(&self.ready[self.served..self.served + count]);
+        self.served += count;
+        Ok(count)
+    }
 }
 
 /// Le `Message-ID` d'un message, chevrons compris, lu dans ses seuls en-têtes.
@@ -329,7 +408,8 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::message_id;
+    use super::{WireLines, message_id};
+    use std::io::Read;
 
     fn id(text: &[u8]) -> Option<String> {
         message_id(&mut &text[..]).unwrap()
@@ -383,5 +463,34 @@ mod tests {
         assert!(text.len() > super::HEADER_LIMIT);
         // Lu avant la limite : trouvé, sans lire la suite.
         assert_eq!(id(&text), Some("<loin@b.fr>".to_owned()));
+    }
+
+    #[test]
+    fn line_ends_are_converted_the_same_wherever_the_reads_fall() {
+        /// Rend `size` octets à la fois : un `CRLF` tombe à cheval sur deux lectures.
+        struct Slow<'a>(&'a [u8], usize);
+        impl Read for Slow<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.1.min(buffer.len()).min(self.0.len());
+                buffer[..count].copy_from_slice(&self.0[..count]);
+                self.0 = &self.0[count..];
+                Ok(count)
+            }
+        }
+        let stored = b"a\r\nb\nc\rd\r\r\n\n\r\n\xff\0fin\r";
+        let expected = b"a\r\nb\r\nc\r\nd\r\n\r\n\r\n\r\n\xff\0fin\r\n";
+        for size in 1..=stored.len() {
+            let mut lines = WireLines::new(Slow(stored, size));
+            let mut out = Vec::new();
+            lines.read_to_end(&mut out).unwrap();
+            assert_eq!(out, expected, "lectures de {size}");
+            assert_eq!(lines.taken, stored.len() as u64);
+            // Déjà conforme : rien ne change.
+            let mut again = Vec::new();
+            WireLines::new(Slow(expected, size))
+                .read_to_end(&mut again)
+                .unwrap();
+            assert_eq!(again, expected);
+        }
     }
 }

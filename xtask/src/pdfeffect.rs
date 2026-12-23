@@ -46,7 +46,7 @@ use crate::merge::{Compared, index_size, merge_to_one, open_searcher, segments};
 use crate::model::current_rss;
 use crate::recall::{StateComparison, check_coverage, compare_states, same_rows};
 use crate::semantic::{Replica, Sources, query_texts, release_only};
-use crate::vectors::{Linked, copy_index, copy_tree, link_blobs, work_dir_in};
+use crate::vectors::{Linked, copy_index, copy_search, link_blobs, work_dir_in};
 
 /// Des octets en Mio, pour l'affichage.
 fn mib(bytes: u64) -> String {
@@ -761,7 +761,7 @@ fn control_of(
     copy_index(from, &root)?;
     // **Avant** `Store::open`, qui créerait un `blobs/` vide : voir `link_blobs`.
     let linked = link_blobs(blobs, &root.join("blobs"))?;
-    copy_tree(&from.join("search"), &root.join("search"))?;
+    copy_search(from, &root)?;
     std::fs::copy(
         Store::vectors_path_in(from).as_std_path(),
         Store::vectors_path_in(&root).as_std_path(),

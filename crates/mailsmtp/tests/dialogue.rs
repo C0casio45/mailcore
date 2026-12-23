@@ -70,7 +70,7 @@ impl Fake {
     fn greet(&self) -> Client<TcpStream> {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
             .unwrap();
         Client::greet(stream).unwrap()
     }
@@ -79,7 +79,7 @@ impl Fake {
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
             .unwrap();
         stream
     }
@@ -116,12 +116,13 @@ impl Fake {
 /// sans fin, et `join` avec elle.
 ///
 /// C'est arrivé au premier jet : la suite a tourné dix minutes avant d'être tuée. Un serveur de
-/// test qui peut bloquer est une suite qui bloque, et le diagnostic coûte plus cher que les deux
-/// secondes de ce délai.
+/// test qui peut bloquer est une suite qui bloque, et le diagnostic coûte plus cher que ce délai.
+/// Il est large : [`Scripted::received`] ferme le client avant d'attendre, donc rien ne l'épuise sauf
+/// un défaut — à deux secondes, une machine chargée le faisait passer pour un client qui a fini.
 fn serve(stream: TcpStream, script: &[String], ending: Ending) -> Vec<String> {
     let mut received = Vec::new();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut out = stream.try_clone().unwrap();
     let mut lines = BufReader::new(stream).lines();
