@@ -148,6 +148,11 @@ La même procédure vaut si la construction n'était pas finie.
 l'ancien a reçu sans lui, remet `search/` en réponse le temps de le rattraper — quelques secondes
 pour quelques messages —, puis reprend `search-2/`.
 
+**Il ne le voit qu'une minute environ après son démarrage** (`vectors::startup_delay`, soixante
+secondes). D'ici là, la recherche ne rend pas ce qui est arrivé sous l'ancien programme ; la liste,
+elle, le montre. C'est accepté : cela n'arrive qu'après un retour en arrière, et relire tous les
+identifiants plus tôt alourdirait chaque démarrage ordinaire.
+
 Deux cas à part :
 
 - **`search/` a été effacé, ou le store est né avec le programme d'aujourd'hui** : l'ancien crée un
@@ -162,7 +167,7 @@ Deux cas à part :
 ### Relevé du 2026-12-23
 
 `mail` et la bibliothèque de `bcb4fd3`, compilés à part, sur des boîtes inventées et sans compte. Le
-démon d'avant n'a pas été lancé : il appelle la même bibliothèque.
+vrai `maild` d'avant est joué par `cargo xtask essai-reel`, famille `retour`.
 
 | Ce qui a été joué | Ce qui a été trouvé |
 |---|---|

@@ -191,9 +191,10 @@ fn sending(tools: &Tools, root: &Utf8Path, sabotage: Option<Sabotage>) -> Result
                 (line["in_flight"].as_bool(), line["doubtful"].as_bool()),
                 (Some(true), Some(false)),
             );
-            println!(
-                "  mail outbox, pendant le transfert : {}",
-                shown(tools, root, id)?.unwrap_or_default()
+            verdict.same(
+                "mail outbox, pendant le transfert",
+                shown(tools, root, id)?.as_deref(),
+                Some("en cours d'envoi"),
             );
             daemon = Some(started);
         }
