@@ -298,9 +298,9 @@ where
         Ok(Ok(value)) => Ok(value),
         Ok(Err(source)) => {
             // Le message d'erreur part vers un modèle : il dit ce qui a échoué, jamais
-            // un chemin de fichier ni un fragment de message.
+            // un chemin de fichier ni un fragment de message. La cause reste au journal.
             tracing::warn!(%source, "outil MCP en échec");
-            Err(ErrorData::internal_error(source.to_string(), None))
+            Err(ErrorData::internal_error(source.for_client(), None))
         }
         Err(source) => {
             tracing::error!(%source, "tâche d'outil interrompue");
@@ -610,6 +610,24 @@ mod tests {
             .unwrap_or_else(|it| panic!("{it:?}"));
         let message = opened.0.message.unwrap_or_else(|| panic!("absent"));
         assert_eq!(message.origin, FROM_OTHERS);
+    }
+
+    /// Le chemin du store porte souvent le nom de session, et un modèle peut être ailleurs.
+    #[tokio::test]
+    async fn a_failure_does_not_tell_the_model_where_the_store_is() {
+        let (dir, mailbox) = a_mailbox();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let blob = mailbox.store().message(MessageId(1)).unwrap().unwrap().blob;
+        let path = mailcore::store::blobs::FsBlobStore::open_reader(root).path_of(blob);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let opened = MailServer::new(mailbox)
+            .get_message(Parameters(MessageParams { message_id: 1 }))
+            .await;
+        let Err(error) = opened else {
+            panic!("le cas n'est pas posé");
+        };
+        assert_eq!(error.message, "le store est illisible");
     }
 
     #[test]

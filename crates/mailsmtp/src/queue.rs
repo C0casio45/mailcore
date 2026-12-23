@@ -207,12 +207,12 @@ pub fn deliver_one(
 ) -> Result<Outcome> {
     // **Un seul remettant à la fois**, tenu jusqu'au retour de cette fonction : la ligne est
     // relue, prise, remise et consignée sous le même verrou.
-    let lock = store.lock_delivery().map_err(|source| Error::Unsendable {
-        reason: format!("le verrou de remise n'a pas pu être pris : {source}"),
-    })?;
-    let fresh = store.outgoing(job.id).map_err(|source| Error::Unsendable {
-        reason: format!("la file n'a pas pu être relue : {source}"),
-    })?;
+    let lock = store
+        .lock_delivery()
+        .map_err(unavailable("le verrou de remise n'a pas pu être pris"))?;
+    let fresh = store
+        .outgoing(job.id)
+        .map_err(unavailable("la file n'a pas pu être relue"))?;
     let Some(fresh) = fresh else {
         tracing::info!(job = job.id.0, "ligne disparue avant la remise : annulée");
         return Ok(Outcome::NoLongerDue);
@@ -233,9 +233,7 @@ pub fn deliver_one(
     let present = store
         .blobs()
         .contains(job.blob)
-        .map_err(|source| Error::Unsendable {
-            reason: format!("magasin de blobs illisible : {source}"),
-        })?;
+        .map_err(unavailable("magasin de blobs illisible"))?;
     if !present {
         return Err(Error::Unsendable {
             reason: "corps absent du magasin de blobs".to_owned(),
@@ -246,18 +244,14 @@ pub fn deliver_one(
     let mut body = store
         .blobs()
         .open(job.blob)
-        .map_err(|source| Error::Unsendable {
-            reason: format!("corps illisible dans le magasin de blobs : {source}"),
-        })?;
+        .map_err(unavailable("corps illisible dans le magasin de blobs"))?;
 
     // **Avant tout octet réseau.** Une coupure ici laisse la ligne en `sending`, donc
     // remettable — ce qui est exact, puisque rien n'est parti. Et la prise est conditionnelle :
     // une annulation arrivée entre la relecture et ici la fait échouer, et rien ne part.
     let claimed = store
         .claim_outgoing(job.id, job.state)
-        .map_err(|source| Error::Unsendable {
-            reason: format!("la file n'a pas pu être marquée avant l'envoi : {source}"),
-        })?;
+        .map_err(unavailable("la file n'a pas pu être marquée avant l'envoi"))?;
     if !claimed {
         tracing::info!(
             job = job.id.0,
@@ -279,7 +273,15 @@ pub fn deliver_one(
             let unwritten = match store.cross_frontier(job.id) {
                 Ok(true) => return Ok(()),
                 Ok(false) => None,
-                Err(source) => Some(source.to_string()),
+                Err(source) => {
+                    tracing::warn!(job = job.id.0, %source, "frontière du doute non écrite");
+                    let said = if source.is_locked() {
+                        "la base était occupée"
+                    } else {
+                        source.for_client()
+                    };
+                    Some(said.to_owned())
+                }
             };
             let reason = match &unwritten {
                 None => "la ligne n'était plus en cours d'envoi au moment du corps".to_owned(),
@@ -303,9 +305,7 @@ pub fn deliver_one(
             // file, et le message — qui vient de partir — repartirait.
             store
                 .record_attempt(job.id, SendState::Sent, now, None, None, false)
-                .map_err(|source| Error::Unsendable {
-                    reason: format!("envoi réussi, écriture de l'état impossible : {source}"),
-                })?;
+                .map_err(unavailable("envoi réussi, écriture de l'état impossible"))?;
             tracing::info!(job = job.id.0, "message remis");
             Ok(Outcome::Sent)
         }
@@ -324,6 +324,17 @@ pub fn deliver_one(
                 Ok(Outcome::NoLongerDue)
             }
         },
+    }
+}
+
+/// Une panne de **notre** store, sans son chemin : la phrase va dans la file et chez le client, qui
+/// peut être une autre machine. La cause est au journal.
+fn unavailable(what: &'static str) -> impl FnOnce(mailcore::Error) -> Error {
+    move |source| {
+        tracing::warn!(%source, "{what}");
+        Error::Unsendable {
+            reason: what.to_owned(),
+        }
     }
 }
 
@@ -382,9 +393,7 @@ fn defer(
             Some(now.saturating_add(delay)),
             false,
         )
-        .map_err(|source| Error::Unsendable {
-            reason: format!("report non consigné : {source}"),
-        })?;
+        .map_err(unavailable("report non consigné"))?;
     tracing::info!(job = job.id.0, attempts, delay, "envoi reporté");
     Ok(Outcome::Deferred)
 }
@@ -424,9 +433,7 @@ fn settle(store: &Store, job: &Outgoing, now: i64, failure: &Error) -> Result<Ou
             // `Store::resolve_doubt`, qui demande d'avoir vérifié chez le fournisseur — c'est le
             // critère 2, et c'est la seule décision du projet qu'on ne raccourcit pas.
             .record_attempt(job.id, SendState::Committing, now, Some(&text), None, false)
-            .map_err(|source| Error::Unsendable {
-                reason: format!("doute non consigné : {source}"),
-            })?;
+            .map_err(unavailable("doute non consigné"))?;
         tracing::warn!(
             job = job.id.0,
             stage = %Stage::Committing,
@@ -455,9 +462,7 @@ fn settle(store: &Store, job: &Outgoing, now: i64, failure: &Error) -> Result<Ou
             None,
             resendable,
         )
-        .map_err(|source| Error::Unsendable {
-            reason: format!("échec non consigné : {source}"),
-        })?;
+        .map_err(unavailable("échec non consigné"))?;
     tracing::warn!(job = job.id.0, attempts, "envoi abandonné");
     Ok(Outcome::Failed)
 }
@@ -582,9 +587,7 @@ pub fn stage(
     let mut sink = store
         .blobs()
         .put_writer()
-        .map_err(|source| Error::Unsendable {
-            reason: format!("le magasin de blobs n'accepte pas d'écriture : {source}"),
-        })?;
+        .map_err(unavailable("le magasin de blobs n'accepte pas d'écriture"))?;
     // Le compteur enveloppe le puits : la taille du message n'est connue qu'en l'écrivant, et
     // `SIZE` en a besoin. La compter en relisant le blob demanderait de le décompresser en
     // entier — voir la migration v7 du store.
@@ -596,18 +599,14 @@ pub fn stage(
         store
             .blobs()
             .open(hash)
-            .map_err(|source| Error::Unsendable {
-                reason: format!("pièce jointe introuvable : {source}"),
-            })
+            .map_err(unavailable("pièce jointe introuvable"))
             .map(|it| Box::new(it) as Box<dyn std::io::Read>)
     })?;
     let size = counting.written;
 
     let blob = sink
         .finish()
-        .map_err(|source| Error::Unsendable {
-            reason: format!("le message n'a pas pu être rangé : {source}"),
-        })?
+        .map_err(unavailable("le message n'a pas pu être rangé"))?
         .hash;
     let not_before = (hold > 0).then(|| now.saturating_add(hold));
     let id = store
@@ -620,9 +619,7 @@ pub fn stage(
             now,
             not_before,
         )
-        .map_err(|source| Error::Unsendable {
-            reason: format!("mise en file impossible : {source}"),
-        })?;
+        .map_err(unavailable("mise en file impossible"))?;
     tracing::info!(job = id.0, size, hold, "message mis en file");
     Ok((id, size))
 }

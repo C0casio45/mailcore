@@ -3801,6 +3801,19 @@ mod tests {
         assert!(store.outbox().unwrap().is_empty());
     }
 
+    /// La phrase d'un envoi refusé va au client, qui peut être une autre machine.
+    #[tokio::test]
+    async fn a_send_the_store_refuses_does_not_say_where_the_store_is() {
+        let (_dir, api, root) = api_that_can_send();
+        std::fs::remove_dir_all(root.join("tmp")).unwrap();
+        std::fs::write(root.join("tmp"), b"").unwrap();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
+        let refused = refusal(&api, "outbox.send", send).await;
+        assert!(refused.contains("magasin"), "{refused}");
+        let place = root.file_name().unwrap();
+        assert!(!refused.contains(place), "{refused}");
+    }
+
     /// Le nom vient d'un tiers : il ne fait jamais un destinataire de plus.
     #[tokio::test]
     async fn a_named_recipient_is_one_recipient_whatever_the_name() {
