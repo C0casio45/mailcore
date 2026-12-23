@@ -100,26 +100,61 @@ et 217 s pour le même travail. À refaire au repos, par `cargo xtask measure-to
 
 ## 4. Le passage d'un ancien index
 
-tantivy n'ajoute pas de champ à un index. Un index d'avant **continue de répondre, exactement comme
-avant**, et se refait en tâche de fond (`index::upgrade`), une minute après le démarrage du démon ou
-de la coquille :
+tantivy n'ajoute pas de champ à un index : il se refait, depuis les blobs. Le démon et la coquille le
+font d'eux-mêmes, une minute après leur démarrage, **sans que rien n'attende**.
 
-- le nouveau se construit dans `search-neuf/`, puis ses segments sont copiés dans `search/` et son
-  `meta.json` prend la place de l'ancien — le remplacement atomique d'une validation ordinaire. Aucun
-  répertoire n'est renommé : Windows le refuse dès qu'un lecteur en projette un fichier ;
-- **aucune migration SQLite.** Le verrou d'écriture de l'index est tenu du début à la fin, donc
-  aucun drapeau `indexed` ne bouge pendant ce temps ;
-- une coupure, une annulation ou un échec laissent l'ancien index en service. Un index illisible
-  n'est ni effacé ni remplacé : « Reconstruire l'index » reste le geste qui répare ;
-- `server.hello` le dit (`search_upgrading`), et la coquille l'affiche ;
-- **le courrier qui arrive pendant ce temps attend** : les tâches se servent une à une, et une
-  synchronisation passe après.
+- **Deux répertoires** (`index::place`). `search/` est l'index d'avant, `search-2/` celui
+  d'aujourd'hui. Un store neuf n'a que le second. Un store d'avant garde le premier, qui répond
+  pendant la construction **et continue ensuite de recevoir le courrier** ;
+- **le drapeau `indexed` veut dire « dans tous les index en service »** : l'ancien seul pendant la
+  construction, les deux après. Un message n'est marqué qu'une fois validé dans chacun ;
+- **le travail long est hors de la file des tâches** (`maild::improve`, `index::upgrade::advance`). Il
+  ne fait que lire SQLite, sur un fil, et s'arrête entre deux messages dès qu'une tâche est en file ;
+- **seule la fin est une tâche** (`Kind::Upgrade`) : au plus deux cents messages, puis la mise en
+  service, sous le verrou d'écriture de l'ancien index pour qu'aucun message ne soit marqué entre les
+  deux sans être dans le neuf ;
+- **où on en est se lit dans l'index.** Chaque document porte une empreinte du contenu du message et
+  de la révision de ses pièces. Un message arrivé, effacé, ou dont un PDF vient d'être lu est une
+  différence avec le store, comme un message pas encore fait. L'identifiant ne suffirait pas : SQLite
+  redonne celui d'un message effacé ;
+- **une coupure ne perd que dix secondes de travail**, et un arrêt ordonné rien : la passe reprend où
+  elle en était. Un message n'y est repris que trois fois : elle finit toujours ;
+- **pas sans la place** : trois fois la taille de `search/`, plus 100 Mo, moins ce qui est déjà
+  construit. Sinon rien ne commence, le journal le dit, et l'ancien reste en service ;
+- **un seul constructeur**, tous processus confondus (`search-2.lock`) : personne d'autre n'efface ni
+  ne vide `search-2/`. Le serveur MCP, qui ne fait que lire, ne construit rien ;
+- `server.hello` le dit (`search_upgrading`), et la coquille l'affiche. `mail index` refait les deux
+  index, et met donc aussi le neuf en service.
 
-Règles à ne pas défaire : un champ nouveau s'ajoute **en dernier** — les anciens gardent leur
-numéro, ce qui permet à un lecteur déjà ouvert de lire les nouveaux segments ; et toute retouche des
-racines ou des mots-outils change le numéro de l'analyseur (`mailcore-racine-1`), ce qui fait refaire
-l'index.
+**Aucune migration SQLite.** Une retouche des racines ou des mots-outils change le numéro de
+l'analyseur (`mailcore-racine-1`) et demande, comme tout changement de forme, **un autre répertoire**.
 
-**Revenir à un binaire d'avant** : il lit le nouvel index, mais ne sait pas y écrire — le courrier
-neuf n'y entre plus, et « Reconstruire l'index » y échoue après l'avoir vidé. Il faut effacer
-`search/`, puis reconstruire. Aucun courrier n'est en jeu : l'index se refait depuis les blobs.
+Ce que ça coûte : les deux index sur le disque, et chaque arrivée écrite deux fois, tant que
+`search/` existe. `search/` ne sert plus à rien le jour où plus personne ne reviendra en arrière :
+programme arrêté, on l'efface. Il ne sera pas recréé.
+
+## 5. Revenir au programme d'avant
+
+Vérifié avec un binaire de `bcb4fd3`, sur une boîte inventée — voir le relevé plus bas. Le schéma
+SQLite est le même (V20) : **aucune restauration de base n'est nécessaire**.
+
+1. Arrêter le démon ou la coquille d'aujourd'hui — `docker stop`, ou `SIGTERM` — et attendre sa fin.
+2. Démarrer l'image d'avant sur **le même répertoire**. C'est tout : elle ouvre `search/`, à jour, et
+   ignore `search-2/`.
+
+La même procédure vaut si la construction n'était pas finie.
+
+**Repasser ensuite au programme d'aujourd'hui** : l'arrêter, démarrer le nouveau. Il voit ce que
+l'ancien a reçu sans lui, remet `search/` en réponse le temps de le rattraper — quelques secondes
+pour quelques messages —, puis reprend `search-2/`.
+
+Deux cas à part :
+
+- **`search/` a été effacé, ou le store est né avec le programme d'aujourd'hui** : l'ancien crée un
+  index vide, s'aperçoit que le store se dit indexé, et réindexe tout **dans sa file**, courrier en
+  attente derrière, comme il l'a toujours fait. Au retour, si cette réindexation n'était pas finie,
+  le programme d'aujourd'hui la finirait dans sa propre file : effacer `search/` avant de le
+  relancer ;
+- **un schéma SQLite plus récent.** Cette procédure tient parce que rien d'autre ne change. Une image
+  qui porte une migration ne se défait pas ainsi : l'ancien programme refuse le store, et il faut la
+  sauvegarde d'avant.

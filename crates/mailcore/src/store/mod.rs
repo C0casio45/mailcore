@@ -238,9 +238,16 @@ impl Store {
         &self.root
     }
 
-    /// Le répertoire de l'index plein texte tantivy.
+    /// Le répertoire de l'index plein texte d'aujourd'hui. Celui qui **répond** peut être l'ancien :
+    /// voir [`crate::index::answering_dir`].
     #[must_use]
     pub fn search_dir(&self) -> Utf8PathBuf {
+        self.root.join("search-2")
+    }
+
+    /// Le répertoire de l'index des programmes d'avant la recherche tolérante, qui peut manquer.
+    #[must_use]
+    pub fn former_search_dir(&self) -> Utf8PathBuf {
         self.root.join("search")
     }
 

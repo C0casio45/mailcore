@@ -36,9 +36,23 @@ pub struct Fields {
     /// La date, en secondes Unix. `FAST` pour pouvoir trier et filtrer sans lire le document.
     pub date: tantivy::schema::Field,
     /// Les doubles tolérants, ou `None` pour un index écrit avant eux — ou par d'autres règles que
-    /// les nôtres. Un tel index se lit et s'écrit comme avant : il répond, sans tolérance, jusqu'à
-    /// ce que [`super::upgrade`] l'ait refait.
+    /// les nôtres. L'index d'avant se lit et s'écrit comme avant ; il répond, sans tolérance, jusqu'à
+    /// ce que [`super::upgrade`] ait construit celui d'aujourd'hui.
     pub tolerant: Option<Tolerant>,
+    /// L'empreinte de ce qui a été indexé ([`stamp`]). `None` dans un index d'avant.
+    pub stamp: Option<Field>,
+}
+
+/// Le nom du champ de [`Fields::stamp`].
+pub(super) const STAMP: &str = "empreinte";
+
+/// Ce qui distingue un document à jour d'un document à refaire : le contenu du message, et la
+/// révision du texte de ses pièces. L'identifiant ne suffit pas — SQLite redonne celui d'un message
+/// effacé.
+pub(crate) fn stamp(blob: crate::model::BlobHash, revision: i64) -> i64 {
+    let mut head = [0; 8];
+    head.copy_from_slice(&blob.as_bytes()[..8]);
+    i64::from_le_bytes(head).wrapping_add(revision)
 }
 
 /// Les champs tolérants : les quatre champs interrogés, sans accents, et réduits à leur racine pour
@@ -125,18 +139,23 @@ impl Fields {
     pub const fn searched(&self) -> [tantivy::schema::Field; 4] {
         [self.subject, self.body, self.from, self.to]
     }
+
+    /// Vrai pour un index de la forme d'aujourd'hui.
+    #[must_use]
+    pub const fn is_current(&self) -> bool {
+        self.tolerant.is_some() && self.stamp.is_some()
+    }
 }
 
 /// Construit le schéma et ses accesseurs.
 ///
-/// **Les champs tolérants viennent en dernier, et tout champ futur après eux** : tantivy range un
-/// champ par son numéro. Les sept premiers gardent donc le leur, et un lecteur ouvert sur l'ancien
-/// index — le serveur MCP d'une session en cours — lit les segments du nouveau sans se tromper de
-/// champ quand [`super::upgrade`] les met à la place.
+/// **Une autre forme demande un autre répertoire**, et devient l'index d'avant de la suivante : voir
+/// [`super::place`].
 #[must_use]
 pub fn build() -> (Schema, Fields) {
     let (mut builder, mut fields) = exact();
     fields.tolerant = Some(Tolerant::build(&mut builder));
+    fields.stamp = Some(builder.add_i64_field(STAMP, FAST));
     (builder.build(), fields)
 }
 
@@ -173,6 +192,7 @@ fn exact() -> (SchemaBuilder, Fields) {
             folder,
             date,
             tolerant: None,
+            stamp: None,
         },
     )
 }
@@ -195,6 +215,7 @@ pub fn resolve(schema: &Schema) -> crate::Result<Fields> {
         folder: schema.get_field("folder")?,
         date: schema.get_field("date")?,
         tolerant: Tolerant::resolve(schema),
+        stamp: schema.get_field(STAMP).ok(),
     })
 }
 
@@ -221,18 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn a_former_index_resolves_without_its_tolerant_fields_and_keeps_its_numbers() {
-        let (former, old) = build_former();
+    fn a_former_index_resolves_and_says_it_is_not_ours() {
+        let (former, _) = build_former();
         let resolved = resolve(&former).expect("un index d'avant se lit encore");
-        assert!(resolved.tolerant.is_none());
-
-        // Ce qui permet à un lecteur ouvert sur l'ancien index de lire les segments du nouveau.
-        let (_, new) = build();
-        assert_eq!(old.searched(), new.searched());
-        assert_eq!(
-            [old.id, old.folder, old.date],
-            [new.id, new.folder, new.date]
-        );
+        assert!(resolved.tolerant.is_none() && !resolved.is_current());
+        assert!(resolve(&build().0).unwrap().is_current());
     }
 
     #[test]

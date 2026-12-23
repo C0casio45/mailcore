@@ -139,7 +139,7 @@ pub fn cost(work: &Utf8Path, messages: usize, rounds: usize) -> Result<()> {
                 drop(searcher);
                 let at = Instant::now();
                 let done = mailcore::index::upgrade(&store, &Progress::new())?;
-                anyhow::ensure!(done.is_some(), "l'ancien index n'a pas été refait");
+                anyhow::ensure!(done, "l'ancien index n'a pas été refait");
                 println!(
                     "  passage de l'ancien au nouveau : {:.0} ms",
                     ms(at.elapsed())
@@ -206,7 +206,7 @@ impl Arm {
     fn build(root: &Utf8Path, mails: &[Mail], former: bool) -> Result<Self> {
         let store = Store::open(root).context("store jetable")?;
         if former {
-            mailcore::index::upgrade::create_former_in(&store.search_dir())?;
+            mailcore::index::upgrade::create_former_in(&store.former_search_dir())?;
         }
         let ids = fill(&store, mails)?;
         let at = Instant::now();
@@ -215,7 +215,7 @@ impl Arm {
         anyhow::ensure!(stats.indexed == mails.len() as u64, "indexation incomplète");
         let (index, _) = mailcore::index::open_or_create(&store)?;
         let searcher = Searcher::open(&index)?;
-        let bytes = size_of(&store.search_dir())?;
+        let bytes = size_of(&mailcore::index::answering_dir(&store))?;
         Ok(Self {
             store,
             searcher,

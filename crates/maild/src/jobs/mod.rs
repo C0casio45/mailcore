@@ -78,8 +78,8 @@ pub enum Kind {
     },
     /// Reconstruit l'index plein texte.
     Index,
-    /// Passer l'index plein texte à la forme d'aujourd'hui. Le démon le demande de lui-même, une
-    /// fois, quand il en trouve un ancien : voir `Service::open`.
+    /// Mettre en service l'index plein texte construit à côté de l'ancien. Demandé par
+    /// [`crate::improve`] ; le travail long est fait avant, hors de la file.
     Upgrade,
     /// Reconstruit les fils de discussion.
     Thread,
@@ -1101,24 +1101,23 @@ impl Worker {
                 ))
             }
 
-            // Refait à côté pendant que l'ancien répond : voir `mailcore::index::upgrade`.
+            // Construit hors de la file, à côté de l'ancien : ici, seulement la fin.
             Kind::Upgrade => {
-                let upgraded = mailcore::index::upgrade(&store, progress).map_err(|source| {
-                    tracing::error!(%source, "index non passé à la forme tolérante");
+                let ready = mailcore::index::upgrade::finish(&store, progress).map_err(|source| {
+                    tracing::error!(%source, "index tolérant non mis en service");
                     "l'index n'a pas pu être amélioré, l'ancien reste en service : voir le journal \
                      du démon"
                         .to_owned()
                 })?;
-                if upgraded.is_some() {
+                if ready {
                     self.reload_search();
                 }
-                Ok(match upgraded {
-                    Some(stats) => format!(
-                        "{} messages réindexés : la recherche tolère les accents et les pluriels",
-                        stats.indexed
-                    ),
-                    None => "index déjà à jour, ou travail interrompu".to_owned(),
-                })
+                Ok(if ready {
+                    "la recherche tolère les accents et les pluriels"
+                } else {
+                    "du courrier est arrivé entre-temps : l'index sera fini plus tard"
+                }
+                .to_owned())
             }
 
             Kind::Thread => {

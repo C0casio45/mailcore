@@ -15,6 +15,7 @@ blake3.workspace      = true
 zstd.workspace        = true
 rusqlite.workspace    = true
 tantivy.workspace     = true
+fs4.workspace         = true
 mail-parser.workspace = true
 # La recherche de frontières de `mime`, à la vitesse de l'analyseur qu'elle borne.
 memchr.workspace      = true

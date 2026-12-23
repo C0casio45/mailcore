@@ -69,6 +69,8 @@ zstd        = "0.13"
 memchr      = "2.8"
 rusqlite    = { version = "0.40", features = ["bundled"] }
 tantivy     = "0.26"
+# Déjà tiré par tantivy : la place libre d'un disque, que la bibliothèque standard ne dit pas.
+fs4         = "0.13"
 mail-parser = "0.11"
 ammonia     = "4.1"
 # L'analyseur d'`ammonia`, à la version qu'`ammonia` emploie : voir `mailhtml::bounds`.

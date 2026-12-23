@@ -9,6 +9,7 @@
 
 pub mod coverage;
 pub(crate) mod directory;
+mod place;
 mod plan;
 pub mod schema;
 pub mod searcher;
@@ -17,6 +18,7 @@ pub mod upgrade;
 pub mod writer;
 
 pub use coverage::Coverage;
+pub use place::{answering_dir, pending};
 pub use plan::uses_operators;
 pub use schema::Fields;
 pub use searcher::{Hit, Order, Searcher, open_existing_in};
