@@ -32,6 +32,7 @@ mod columns;
 mod drawing;
 #[doc(hidden)]
 pub mod engine;
+mod legacy;
 mod parent;
 mod picture;
 mod wire;

@@ -27,7 +27,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::fontique::Script;
 
 use crate::wire::{LINKS_CAP, RECTS_CAP, URLS_CAP, acceptable_url, canvas_width};
-use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, picture};
+use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, legacy, picture};
 
 /// L'imbrication la plus profonde rendue. Le moteur descend l'arbre par récursion : c'est ce
 /// plafond, avec la pile de l'enfant, qui l'empêche de déborder.
@@ -47,7 +47,8 @@ const PART_TYPE: &str = "image/x-mailview-part";
 /// voit, sans rien demander à personne.
 const HOUSE_CSS: &str =
     "html { background-color: #fff; font-family: 'Segoe UI', system-ui, sans-serif; }
-img:not([src]) { background-color: #eceef1; }";
+img:not([src]) { background-color: #eceef1; }
+hr:not([color]):not([noshade]) { border-style: solid; border-color: #9a9a9a #eee #eee #9a9a9a; }";
 
 /// Que faire de la `height` d'une cellule de tableau, que le moteur prend pour une hauteur exacte
 /// là où CSS 2.1 §17.5.3 en fait un minimum.
@@ -157,8 +158,21 @@ impl Engine {
         settle_background_colors(&mut doc);
         color_fonts(&mut doc);
         mend_tables(&mut doc);
+        legacy::directions(&mut doc);
+        legacy::numbering(&mut doc);
+        legacy::align(&mut doc);
+        legacy::tabs(&mut doc);
+        let families = std::cell::RefCell::new(self.fonts.collection.clone());
+        legacy::font_aliases(&mut doc, |name| {
+            families.borrow_mut().family_id(name).is_some()
+        });
+        legacy::borders(&mut doc);
+        legacy::spanned_grids(&mut doc);
         separate_borders(&mut doc);
+        let titles = legacy::captions(&mut doc);
+        legacy::inline_backgrounds(&mut doc, &captions);
         settle_boxes(&mut doc);
+        legacy::inline_buttons(&mut doc, &captions);
         relax_cell_heights(&mut doc, self.cells);
         doc.resolve(0.0);
         // La première mise en page mesure ce que chaque colonne demande ; la seconde l'applique.
@@ -171,6 +185,10 @@ impl Engine {
             doc.resolve(0.0);
         }
         if canvas(&doc, asked, scale).0 > asked && compress(&mut doc, &captions) {
+            doc.resolve(0.0);
+        }
+        if !titles.is_empty() {
+            legacy::fit_captions(&mut doc, &titles);
             doc.resolve(0.0);
         }
 
@@ -611,6 +629,13 @@ impl Caption {
         }
         // Dans le texte du style : `compress` l'y relit.
         let mut whole = style.to_owned();
+        if let Some(side) = element
+            .attr(local_name!("align"))
+            .map(|it| it.trim().to_ascii_lowercase())
+            .filter(|it| (it == "left" || it == "right") && declaration(style, "float").is_none())
+        {
+            whole.push_str(&format!(";float:{side}"));
+        }
         for (name, raw) in [("width", width), ("height", height)] {
             if declaration(style, name).is_none()
                 && let Some(raw) = raw.map(str::trim)
@@ -1136,10 +1161,38 @@ fn canvas(doc: &BaseDocument, asked: u32, scale: f32) -> (u32, u32, bool) {
             }
         }
     }
+    right = right.max((text_right(doc) * f64::from(scale)).ceil());
     let width = pixels(right, MAX_WIDTH).max(asked);
     let wanted = pixels(content.y1.ceil(), u32::MAX).max(1);
     let most = u32::try_from(MAX_PIXELS / u64::from(width)).unwrap_or(u32::MAX);
     (width, wanted.min(most), wanted > most)
+}
+
+/// Le bord droit des lignes qui dépassent leur bloc — un `<pre>` trop long —, que le moteur ne compte
+/// pas dans son débordement : elles étaient coupées au bord de l'image. Zéro si rien ne dépasse.
+fn text_right(doc: &BaseDocument) -> f64 {
+    let mut right = 0.0_f64;
+    for id in elements(doc, |_| true) {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let Some(text) = node
+            .element_data()
+            .and_then(|it| it.inline_layout_data.as_deref())
+        else {
+            continue;
+        };
+        let own = node.unrounded_layout();
+        let left = own.border.left + own.padding.left;
+        let room = own.size.width - left - own.border.right - own.padding.right;
+        let long = text.layout.width() / text.layout.scale();
+        if long > room + 1.0
+            && let Some(at) = doc.get_client_bounding_rect(id)
+        {
+            right = right.max(at.x + f64::from(left + long));
+        }
+    }
+    right
 }
 
 /// Les images d'un élément — ou ce qui les remplace — quand il ne contient rien d'autre à lire.
@@ -1877,6 +1930,114 @@ mod tests {
         let nested = format!("{}x{}", "<table><tr><td>".repeat(60), "</table>".repeat(60));
         assert!(page(&nested).width >= 400);
     }
+
+    #[test]
+    fn a_table_is_centred_by_its_align() {
+        for align in ["center", "CENTER", " middle "] {
+            let html = format!(
+                "<table align='{align}' width=100 cellspacing=0 cellpadding=0 bgcolor=#ff0000>\
+                 <tr><td>{BAR}</td></tr></table>"
+            );
+            assert_eq!(columns(&mut page(&html), RED), Some((150, 100)), "{align}");
+        }
+        // Le contrôle : sans `align`, à gauche ; et une marge écrite l'emporte.
+        let html = format!("<table width=100 bgcolor=#ff0000><tr><td>{BAR}</table>");
+        assert_eq!(columns(&mut page(&html), RED), Some((8, 100)));
+        let html = format!(
+            "<table align=center style='margin:0 0 0 20px' width=100 bgcolor=#ff0000><tr><td>{BAR}</table>"
+        );
+        assert_eq!(columns(&mut page(&html), RED), Some((28, 100)));
+    }
+
+    #[test]
+    fn a_table_border_is_drawn() {
+        let grey = [0x54, 0x54, 0x54];
+        let table = |attributes: &str, cell: &str| {
+            format!("<table {attributes} width=100><tr><td style='{cell}'>{BAR}</table>")
+        };
+        assert!(rows(&mut page(&table("border=1", "")), grey).is_some());
+        assert!(rows(&mut page(&table("border", "")), grey).is_some());
+        assert!(rows(&mut page(&table("border=0", "")), grey).is_none());
+        assert!(rows(&mut page(&table("", "")), grey).is_none());
+        // Le style de la cellule l'emporte.
+        let mut own = page(&table("border=1", "border:2px solid #ff0000"));
+        assert!(rows(&mut own, RED).is_some());
+        let mut merged = page(&table("border=1 style='border-collapse:collapse'", ""));
+        assert!(rows(&mut merged, grey).is_some());
+    }
+
+    /// Le texte d'une légende était perdu.
+    #[test]
+    fn a_caption_is_shown_above_its_table() {
+        let table = |style: &str| {
+            format!(
+                "<table align=center width=200 cellspacing=0 cellpadding=0>\
+                 <caption style='{style}'><div style='height:12px;background-color:#ff0000'>\
+                 </div></caption><tr><td bgcolor=#0000ff>{BAR}</td></tr></table>"
+            )
+        };
+        let mut above = page(&table(""));
+        let (red, blue) = (
+            rows(&mut above, RED).unwrap(),
+            rows(&mut above, BLUE).unwrap(),
+        );
+        assert!(red.1 < blue.0, "{red:?} {blue:?}");
+        assert_eq!(columns(&mut above, RED), Some((100, 200)));
+        let mut below = page(&table("caption-side:bottom"));
+        let (red, blue) = (
+            rows(&mut below, RED).unwrap(),
+            rows(&mut below, BLUE).unwrap(),
+        );
+        assert!(blue.1 < red.0, "{red:?} {blue:?}");
+        assert!(rows(&mut page(&table("display:none")), RED).is_none());
+    }
+
+    /// Du texte blanc sur le fond de son lien : le fond disparaissait dès qu'une balise s'interposait.
+    #[test]
+    fn a_background_reaches_the_text_it_carries() {
+        let html = "<p><a style='background-color:#ff0000;color:#fff'><b>Payer <i>ici</i></b></a>";
+        assert!(rows(&mut page(html), RED).is_some());
+        // Un fond plus proche du texte reste le sien.
+        let html = "<p><span style='background-color:#ff0000'>\
+            <b style='background-color:#0000ff'>x</b></span>";
+        assert!(rows(&mut page(html), RED).is_none());
+    }
+
+    /// La marge intérieure d'un bouton en ligne se voit, sans écarter les lignes.
+    #[test]
+    fn an_inline_button_keeps_its_padding() {
+        let html = |style: &str| {
+            format!(
+                "<p style='line-height:20px'>avant <a style='background-color:#ff0000;{style}'>x</a><br>après"
+            )
+        };
+        let mut plain = page(&html(""));
+        let mut padded = page(&html("padding:10px 24px"));
+        let (narrow, wide) = (
+            columns(&mut plain, RED).unwrap(),
+            columns(&mut padded, RED).unwrap(),
+        );
+        assert!(wide.1.abs_diff(narrow.1 + 48) <= 1, "{wide:?} {narrow:?}");
+        // À l'arrondi près.
+        assert!(plain.height.abs_diff(padded.height) <= 1);
+        let high = |it: (usize, usize)| it.1 - it.0 + 1;
+        let (tall, short) = (
+            rows(&mut padded, RED).unwrap(),
+            rows(&mut plain, RED).unwrap(),
+        );
+        assert!(
+            high(tall).abs_diff(high(short) + 20) <= 1,
+            "{tall:?} {short:?}"
+        );
+    }
+
+    #[test]
+    fn an_aligned_image_floats() {
+        let html = "<img align=right alt='un titre' width=100 height=40><p>texte";
+        let mut page = page(html);
+        assert_eq!(columns(&mut page, [0xec, 0xee, 0xf1]), Some((292, 100)));
+        assert!(page.height < 80);
+    }
     /// Un caractère chinois simplifié que la police japonaise n'a pas : un carré vide.
     #[test]
     fn simplified_chinese_is_not_a_row_of_boxes() {
@@ -1894,6 +2055,25 @@ mod tests {
         assert_ne!(drawn("顾"), drawn("设"));
         assert_ne!(drawn("顾"), drawn("\u{10ffff}"));
     }
+
+    #[test]
+    fn an_automatic_direction_follows_the_text() {
+        let left = |html: &str| columns(&mut page(html), RED).unwrap().0;
+        let box_ = "<span style='display:inline-block;width:20px;height:9px;background-color:#ff0000'></span>";
+        assert!(left(&format!("<p dir=auto>שלום {box_}")) > 300);
+        assert!(left(&format!("<p dir=AUTO>12 bonjour שלום {box_}")) < 200);
+    }
+    /// La fin d'une ligne insécable plus large que le volet était coupée.
+    #[test]
+    fn a_long_preformatted_line_widens_the_page() {
+        let html = |tag: &str| format!("<{tag}>{}</{tag}>", "mot ".repeat(200));
+        let page_of = |tag: &str| page(&html(tag)).width;
+        if rows(&mut page("<p style='font-size:40px'>MMM"), [0, 0, 0]).is_some() {
+            assert!(page_of("pre") > 2_000);
+        }
+        assert_eq!(page_of("p"), 400);
+    }
+
     /// Un `<font>` autour d'un tableau à 100 % ne le réduit pas à son contenu.
     #[test]
     fn a_table_in_a_font_keeps_its_share() {
@@ -1903,5 +2083,79 @@ mod tests {
              <td bgcolor=#ff0000>{BAR}</td></tr></table></font></td></tr></table>"
         );
         assert_eq!(columns(&mut page(&html), RED), Some((34, 358)));
+    }
+    /// Un trait de la grille barrait la cellule qui couvre deux lignes.
+    #[test]
+    fn a_grid_line_does_not_cross_a_spanning_cell() {
+        let html = format!(
+            "<table width=200 style='border-collapse:collapse'><tr>
+             <td rowspan=2 width=100 style='border:1px solid #ff0000'>{BAR}</td>
+             <td style='border:1px solid #ff0000'>{BAR}</td></tr>
+             <tr><td style='border:1px solid #ff0000'>{BAR}</td></tr></table>"
+        );
+        let mut page = page(&html);
+        let width = page.width as usize;
+        let rgba = painted(&mut page, 2048);
+        let red_rows = |x: usize| {
+            rgba.chunks_exact(4)
+                .skip(x)
+                .step_by(width)
+                .filter(|it| it[..3] == RED)
+                .count()
+        };
+        assert_eq!(red_rows(40), 2, "le haut et le bas");
+        assert_eq!(red_rows(170), 3, "le haut, le milieu et le bas");
+    }
+
+    /// Une tabulation d'Apple Mail se dessinait comme un carré vide.
+    #[test]
+    fn a_kept_tab_is_blank() {
+        let html = |inner: &str| {
+            format!("<p style='font-size:20px'>a<span style='white-space:pre'>{inner}</span>b")
+        };
+        let tab = painted(&mut page(&html("\t")), 2048);
+        assert!(tab == painted(&mut page(&html("        ")), 2048));
+    }
+
+    /// `Helvetica`, que Windows n'a pas, y est l'Arial de tous les navigateurs.
+    #[test]
+    fn helvetica_is_replaced_like_everywhere() {
+        let engine = Engine::default();
+        let mut families = engine.fonts.collection.clone();
+        if families.family_id("Helvetica").is_some() || families.family_id("Arial").is_none() {
+            eprintln!("Helvetica présente ou Arial absente : test sauté");
+            return;
+        }
+        let drawn = |style: &str| painted(&mut page(&format!("<p style='{style}'>Gwenola")), 2048);
+        let arial = drawn("font-family:Arial");
+        assert!(arial != drawn("font-family:Times New Roman"));
+        for style in [
+            "font-family:Helvetica",
+            "font-family:\"Helvetica Neue\",Helvetica",
+            "font:16px Helvetica",
+        ] {
+            assert!(arial == drawn(style), "{style}");
+        }
+        let font =
+            |face: &str| painted(&mut page(&format!("<p><font face='{face}'>Gwenola")), 2048);
+        assert!(font("Helvetica") == font("Arial"));
+    }
+
+    /// Le fond d'un bouton en ligne ne prend pas l'interligne de sa phrase.
+    #[test]
+    fn an_inline_button_ignores_the_line_height() {
+        let html =
+            "<p style='line-height:90px'><a style='background-color:#ff0000;padding:5px'>x</a>";
+        let (top, bottom) = rows(&mut page(html), RED).unwrap();
+        assert!(bottom - top < 50, "{top} {bottom}");
+    }
+
+    /// Des chiffres romains étaient tous le même carré.
+    #[test]
+    fn a_roman_list_is_numbered() {
+        let first = |list: &str| painted(&mut page(&format!("{list}<li>x</ol>")), 2048);
+        assert!(first("<ol type=i>") != first("<ol type=i start=5>"));
+        assert!(first("<ol type=a>") != first("<ol>"));
+        assert!(first("<ol type=I>") != first("<ol type=i>"));
     }
 }
