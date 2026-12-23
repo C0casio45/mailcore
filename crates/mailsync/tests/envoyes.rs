@@ -449,3 +449,62 @@ fn nothing_is_written_after_an_append_broken_mid_literal_not_even_a_logout() {
         );
     }
 }
+
+#[test]
+fn a_connection_cut_during_the_search_counts_no_refusal() {
+    // Une coupure ne dit rien du serveur. Comptée comme un refus, elle faisait abandonner la copie
+    // au bout de cinq synchronisations sur un mauvais réseau.
+    let (_dir, store, account) = store();
+    sent(
+        &store,
+        account,
+        &composed("coupe@exemple.fr", "Bonjour.\r\n"),
+    );
+    for _ in 0..=mailcore::store::outbox::FILING_REFUSALS {
+        let server = Server::start(with_sent(Vec::new()).with_fault(Fault::CutAfterExecuting {
+            command: "UID SEARCH".to_owned(),
+        }))
+        .unwrap();
+        let error = sync(&server, &store, account).expect_err("la coupure doit remonter");
+        assert!(error.retryable(), "{error:?}");
+    }
+
+    let server = Server::start(with_sent(Vec::new())).unwrap();
+    let report = sync(&server, &store, account).unwrap();
+
+    assert_eq!(report.filed.appended, 1, "la copie a été abandonnée");
+    assert_eq!(on_server(&server, "Sent").len(), 1);
+}
+
+#[test]
+fn a_mailbox_at_gmail_with_another_submission_server_gets_its_copy() {
+    // Gmail ne range que ce qui passe par son propre serveur d'envoi.
+    let submit = |store: &Store, account, host: &str| {
+        let writer = store.writer().unwrap();
+        writer
+            .set_submission(
+                account,
+                Some(&mailcore::Server {
+                    host: host.to_owned(),
+                    port: 465,
+                    username: "marie@exemple.fr".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                }),
+            )
+            .unwrap();
+        writer.commit().unwrap();
+    };
+    for (host, appended) in [("smtp.exemple.fr", 1), ("SMTP.gmail.com", 0)] {
+        let server = Server::start(with_sent(Vec::new()).as_gmail()).unwrap();
+        let (_dir, store, account) = store();
+        submit(&store, account, host);
+        sent(&store, account, &composed("ailleurs@exemple.fr", "x\r\n"));
+
+        let report = sync(&server, &store, account).unwrap();
+
+        assert_eq!(report.filed.appended, appended, "{host}");
+        assert_eq!(report.filed.server, 1 - appended, "{host}");
+        assert_eq!(on_server(&server, "Sent").len(), appended, "{host}");
+    }
+}

@@ -101,7 +101,7 @@ pub fn file_sent<S: Read + Write>(
         return Ok(filed);
     }
 
-    if client.has(GMAIL) {
+    if client.has(GMAIL) && sends_through_gmail(store, account)? {
         for line in &pending {
             if store.record_filing(line.id, Filing::Server)? {
                 filed.server += 1;
@@ -188,7 +188,7 @@ pub fn file_sent<S: Read + Write>(
                 }
                 Error::SizeMismatch { .. } => {
                     store.record_filing(line.id, Filing::Refused)?;
-                    tracing::warn!(job = line.id.0, %error, "copie abandonnée");
+                    tracing::warn!(job = line.id.0, error = %error.for_log(), "copie abandonnée");
                     return Err(error);
                 }
                 Error::Unreadable { .. } => {
@@ -202,7 +202,7 @@ pub fn file_sent<S: Read + Write>(
                 }
                 Error::Malformed { .. } => {
                     let gave_up = store.refuse_filing(line.id)?;
-                    tracing::warn!(job = line.id.0, %error, gave_up, "dépôt hors protocole");
+                    tracing::warn!(job = line.id.0, error = %error.for_log(), gave_up, "dépôt hors protocole");
                     return Err(error);
                 }
                 other => return Err(other),
@@ -210,6 +210,25 @@ pub fn file_sent<S: Read + Write>(
         }
     }
     Ok(filed)
+}
+
+/// Vrai si le compte envoie par Gmail, ou si son serveur d'envoi n'est plus connu.
+///
+/// Gmail ne range la copie que de ce qui passe par **son** serveur d'envoi. Lire chez lui et envoyer
+/// ailleurs laissait le message sans copie nulle part, et la ligne disait « rangée par le serveur ».
+/// Le relais d'entreprise, `smtp-relay.gmail.com`, ne range rien non plus.
+fn sends_through_gmail(store: &Store, account: AccountId) -> Result<bool> {
+    let submission = store
+        .full_accounts()?
+        .into_iter()
+        .find(|it| it.id == account)
+        .and_then(|it| it.submission);
+    Ok(submission.is_none_or(|it| {
+        let host = it.host.trim_end_matches('.');
+        ["smtp.gmail.com", "smtp.googlemail.com"]
+            .iter()
+            .any(|gmail| host.eq_ignore_ascii_case(gmail))
+    }))
 }
 
 /// Ce que le dépôt d'une ligne a fait.

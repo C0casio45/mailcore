@@ -448,6 +448,9 @@ pub struct AccountReport {
     pub missing: Vec<(String, usize)>,
     /// Déplacements terminés par ce passage : la source n'a plus la copie.
     pub moved: usize,
+    /// Déplacements clos parce qu'un autre client avait déjà retiré le message de la source — voir
+    /// [`crate::MovesReport::elsewhere`].
+    pub moved_elsewhere: usize,
     /// Déplacements refusés avant toute écriture — la phrase est sur la ligne.
     pub moves_refused: usize,
     /// Déplacements laissés en attente, une erreur rangée sur la ligne.
@@ -555,6 +558,7 @@ pub fn sync_account_over<S: Read + Write>(
         folders: folders.len(),
         filed,
         moved: moved.finished,
+        moved_elsewhere: moved.elsewhere,
         moves_refused: moved.refused,
         moves_waiting: moved.waiting,
         ..AccountReport::default()
