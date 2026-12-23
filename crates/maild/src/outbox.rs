@@ -38,7 +38,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use camino::{Utf8Path, Utf8PathBuf};
 use mailcore::{Account, AccountId, Outgoing, SendState, Store};
 use mailsmtp::client::Credential;
-use mailsmtp::queue::{Outcome, deliver_one};
+use mailsmtp::queue::{Outcome, deliver_one_until};
 use mailsmtp::submit::Submitter;
 
 /// Le filet : à quelle fréquence regarder la file sans avoir été réveillé.
@@ -266,7 +266,7 @@ fn round(store: &Store, stop: &AtomicBool, clock: &dyn Fn() -> i64) -> Vec<Accou
         // jeton : l'heure du début du lot le faisait croire encore bon, et datait les reculs dans
         // le passé.
         let now = clock();
-        if deliver(store, &accounts, &job, now) {
+        if deliver(store, &accounts, &job, now, stop) {
             sent.push(job.account);
         }
     }
@@ -277,7 +277,13 @@ fn round(store: &Store, stop: &AtomicBool, clock: &dyn Fn() -> i64) -> Vec<Accou
 ///
 /// Les échecs sont journalisés et **écrits dans la file** par `deliver_one` : c'est là que
 /// l'utilisateur les lira, pas dans le journal du démon.
-fn deliver(store: &Store, accounts: &[Account], job: &Outgoing, now: i64) -> bool {
+fn deliver(
+    store: &Store,
+    accounts: &[Account],
+    job: &Outgoing,
+    now: i64,
+    stop: &AtomicBool,
+) -> bool {
     let Some(account) = accounts.iter().find(|it| it.id == job.account) else {
         // Un compte supprimé emporte sa file par cascade, donc ce cas veut dire qu'un compte
         // existe sans être lisible. Le laisser en file plutôt que l'abandonner : le corriger
@@ -336,7 +342,10 @@ fn deliver(store: &Store, accounts: &[Account], job: &Outgoing, now: i64) -> boo
     };
     let mut transport = Submitter::new(submission, Credential::for_auth(submission.auth, &secret))
         .renewing(&mut renew);
-    let outcome = deliver_one(store, &mut transport, job, now);
+    // L'arrêt ne coupe pas une remise : il borne l'attente d'une base occupée après l'accord du serveur.
+    let outcome = deliver_one_until(store, &mut transport, job, now, &|| {
+        stop.load(Ordering::Relaxed)
+    });
     settled(store, job, now, outcome)
 }
 

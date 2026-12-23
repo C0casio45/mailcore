@@ -44,6 +44,7 @@
 //! `maild` fournit le transport et la boucle ; il ne décide de rien.
 
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use mailcore::{Outgoing, SendState, Store};
 
@@ -88,6 +89,20 @@ const MAX_ATTEMPTS: u32 = 6;
 /// change rien — `docs/PHASE-3.md` refusait « un envoi qui part quand l'application se ferme »,
 /// et le facteur du démon rend cette objection sans objet.
 pub const HOLD: i64 = 10;
+
+/// Combien de temps réessayer d'écrire qu'un message est parti.
+///
+/// Un import tient la base une douzaine de secondes par lot et la reprend aussitôt : les cinq
+/// secondes de `busy_timeout` n'y suffisent pas. Rien d'autre ne peut s'écrire pendant ce temps, donc
+/// attendre ne retarde aucun autre envoi.
+const SENT_PATIENCE: Duration = Duration::from_secs(300);
+
+/// La même attente, une fois l'arrêt demandé : celle que l'arrêt laisse au job en cours, qui est le
+/// plus souvent celui qui tient la base.
+const SENT_PATIENCE_STOPPING: Duration = Duration::from_secs(20);
+
+/// Le temps entre deux essais, pour une erreur rendue sans attendre.
+const SENT_PAUSE: Duration = Duration::from_millis(250);
 
 /// Ce que la file a besoin de savoir faire pour remettre un message.
 ///
@@ -205,6 +220,24 @@ pub fn deliver_one(
     job: &Outgoing,
     now: i64,
 ) -> Result<Outcome> {
+    deliver_one_until(store, transport, job, now, &|| false)
+}
+
+/// [`deliver_one`], pour un appelant qui peut être arrêté.
+///
+/// `stopping` ne coupe jamais une remise. Il raccourcit une seule attente : celle d'une base occupée,
+/// au moment d'écrire que le message est parti.
+///
+/// # Errors
+///
+/// Les mêmes que [`deliver_one`].
+pub fn deliver_one_until(
+    store: &Store,
+    transport: &mut dyn Transport,
+    job: &Outgoing,
+    now: i64,
+    stopping: &dyn Fn() -> bool,
+) -> Result<Outcome> {
     // **Un seul remettant à la fois**, tenu jusqu'au retour de cette fonction : la ligne est
     // relue, prise, remise et consignée sous le même verrou.
     let lock = store.lock_delivery().map_err(|source| Error::Unsendable {
@@ -301,11 +334,7 @@ pub fn deliver_one(
             // vers le doute, et l'utilisateur peut alors trancher. S'il a cliqué « Renvoyer », une
             // écriture conditionnée à `committing` ne s'appliquerait pas : la ligne resterait en
             // file, et le message — qui vient de partir — repartirait.
-            store
-                .record_attempt(job.id, SendState::Sent, now, None, None, false)
-                .map_err(|source| Error::Unsendable {
-                    reason: format!("envoi réussi, écriture de l'état impossible : {source}"),
-                })?;
+            record_sent(store, job, now, stopping)?;
             tracing::info!(job = job.id.0, "message remis");
             Ok(Outcome::Sent)
         }
@@ -387,6 +416,35 @@ fn defer(
         })?;
     tracing::info!(job = job.id.0, attempts, delay, "envoi reporté");
     Ok(Outcome::Deferred)
+}
+
+/// Écrit qu'un message est parti, en réessayant tant que la base est occupée.
+///
+/// **La seule écriture dont l'échec fait croire à un doute** : le serveur a le message, et la ligne
+/// resterait `committing` sans remettant. L'utilisateur pourrait la « renvoyer », et le destinataire
+/// recevrait deux fois. L'appelant tient le verrou de remise pendant toute l'attente : la ligne est
+/// donc montrée « en cours », et personne ne peut la trancher. Le serveur n'est jamais rappelé.
+fn record_sent(store: &Store, job: &Outgoing, now: i64, stopping: &dyn Fn() -> bool) -> Result<()> {
+    let started = Instant::now();
+    let mut stopped: Option<Instant> = None;
+    loop {
+        let source = match store.record_attempt(job.id, SendState::Sent, now, None, None, false) {
+            Ok(()) => return Ok(()),
+            Err(source) => source,
+        };
+        if stopped.is_none() && stopping() {
+            stopped = Some(Instant::now());
+        }
+        let over = started.elapsed() >= SENT_PATIENCE
+            || stopped.is_some_and(|it| it.elapsed() >= SENT_PATIENCE_STOPPING);
+        if over {
+            return Err(Error::Unsendable {
+                reason: format!("envoi réussi, écriture de l'état impossible : {source}"),
+            });
+        }
+        tracing::warn!(job = job.id.0, %source, "message parti, base occupée : l'écriture est réessayée");
+        std::thread::sleep(SENT_PAUSE);
+    }
 }
 
 /// La réponse complète que le serveur a donnée après le point final, s'il en a donné une.
