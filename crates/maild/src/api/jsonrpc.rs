@@ -135,6 +135,25 @@ impl std::fmt::Debug for Api {
     }
 }
 
+/// Les méthodes servies ici qui **n'écrivent pas** dans le store.
+///
+/// Toutes les autres demandent d'abord si le store est encore au schéma de ce binaire. La liste
+/// nomme les lectures et non les écritures : une méthode ajoutée sans y penser est contrôlée.
+const READS: &[&str] = &[
+    mailapi::method::STORE_WAIT,
+    mailapi::method::SEMANTIC_STATUS,
+    mailapi::method::JOBS_SOURCES,
+    mailapi::method::JOBS_LIST,
+    mailapi::method::JOBS_GET,
+    mailapi::method::JOBS_CANCEL,
+    mailapi::method::ACCOUNTS_LIST,
+    mailapi::method::ACCOUNTS_SIGNATURE,
+    mailapi::method::DRAFTS_LIST,
+    mailapi::method::OUTBOX_LIST,
+    mailapi::method::MOVES_LIST,
+    mailapi::method::FILTERS_LIST,
+];
+
 impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
@@ -291,6 +310,16 @@ impl Api {
     /// qui passe pour `store.wait`, le registre des tâches de fond pour les autres.
     async fn transport_method(&self, method: &str, params: Value) -> Result<Value, Error> {
         use mailapi::method as m;
+
+        if !READS.contains(&method) {
+            self.read(|mailbox| match mailbox.store().require_current() {
+                Err(source) if source.is_newer_schema() => {
+                    Err(Error::new(jsonrpc::INTERNAL_ERROR, crate::UPDATED))
+                }
+                _ => Ok(()),
+            })
+            .await?;
+        }
 
         match method {
             m::STORE_WAIT => self.wait(params).await,
@@ -592,12 +621,17 @@ impl Api {
     /// sinon sous le verrou, et toutes les autres lectures avec elle : la liste d'un dossier,
     /// l'abonnement d'une coquille. La règle du sens, ci-dessus, appliquée au plein texte.
     async fn index_ready(&self) {
-        let ready = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .search_ready();
-        let _ = tokio::task::spawn_blocking(move || ready.wait()).await;
+        // Le verrou aussi se prend sur un fil qui peut attendre : tenu par un long travail, il
+        // immobilisait ici un fil du moteur par recherche, et avec eux toutes les connexions.
+        let mailbox = Arc::clone(&self.mailbox);
+        let _ = tokio::task::spawn_blocking(move || {
+            let ready = mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search_ready();
+            ready.wait();
+        })
+        .await;
     }
 
     /// Exécute une lecture sur la boîte, hors du fil du runtime.
@@ -1020,7 +1054,7 @@ impl Api {
                 )));
             }
 
-            let draft = draft_from(&params, account)?;
+            let draft = draft_from(mailbox.store(), &params, account)?;
             if draft.is_empty() {
                 // Vide : on jette ce qui existait, et on ne crée rien. Le client reçoit `null`,
                 // qui est la réponse honnête à « enregistre ceci » quand il n'y a rien.
@@ -1795,6 +1829,7 @@ fn draft_dto(draft: &mailcore::Draft) -> mailapi::dto::Draft {
 /// nommerait un contenu absent produirait, au moment de l'envoi, un message dont une pièce
 /// manque — découvert par le destinataire. Mieux vaut refuser l'enregistrement et le dire.
 fn draft_from(
+    store: &mailcore::Store,
     params: &mailapi::dto::Draft,
     account: mailcore::AccountId,
 ) -> Result<mailcore::Draft, Error> {
@@ -1803,6 +1838,16 @@ fn draft_from(
         let blob = mailcore::BlobHash::from_hex(&piece.blob).map_err(|source| {
             Error::invalid_params(format!("pièce jointe {:?} : {source}", piece.filename))
         })?;
+        let present = store
+            .blobs()
+            .contains(blob)
+            .map_err(mailapi::dispatch::opaque)?;
+        if !present {
+            return Err(Error::invalid_params(format!(
+                "pièce jointe {:?} : son contenu n'est pas dans le magasin, joignez-la de nouveau",
+                piece.filename
+            )));
+        }
         attachments.push(mailcore::DraftAttachment {
             blob,
             filename: piece.filename.clone(),
@@ -3620,17 +3665,89 @@ mod tests {
         // Un brouillon qui nommerait un contenu absent produirait, à l'envoi, un message dont
         // une pièce manque — découvert par le destinataire.
         let (_dir, api, _root) = api_that_can_send();
-        let refusal = refusal(
-            &api,
-            "drafts.save",
-            json!({
-                "account": 1,
-                "body": "avec pièce",
-                "attachments": [{"filename": "x.pdf", "blob": "pas du hex", "size": 10}],
-            }),
-        )
-        .await;
-        assert!(refusal.contains("x.pdf"), "{refusal}");
+        // Illisible, puis bien écrite mais désignant un contenu que personne n'a rangé.
+        for blob in ["pas du hex".to_owned(), "0".repeat(64)] {
+            let refusal = refusal(
+                &api,
+                "drafts.save",
+                json!({
+                    "account": 1,
+                    "body": "avec pièce",
+                    "attachments": [{"filename": "x.pdf", "blob": blob, "size": 10}],
+                }),
+            )
+            .await;
+            assert!(refusal.contains("x.pdf"), "{refusal}");
+            assert!(!refusal.contains(&"0".repeat(64)), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_migrated_by_a_newer_binary_refuses_writes_and_names_the_update() {
+        let (_dir, api, root) = api_that_can_send();
+        let newer = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+        let ours: u32 = newer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let draft = json!({"account": 1, "body": "bonjour"});
+
+        newer.pragma_update(None, "user_version", ours + 1).unwrap();
+        for method in mailapi::method::SERVED_BY_TRANSPORT {
+            if super::READS.contains(method) {
+                continue;
+            }
+            let said = refusal(&api, method, draft.clone()).await;
+            assert!(said.contains("mis à jour"), "{method} : {said}");
+        }
+        assert!(
+            api.mailbox
+                .lock()
+                .unwrap()
+                .store()
+                .drafts()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Contrôle inverse : au bon schéma, le même brouillon s'enregistre.
+        newer.pragma_update(None, "user_version", ours).unwrap();
+        api.transport_method("drafts.save", draft).await.unwrap();
+        assert_eq!(
+            api.mailbox.lock().unwrap().store().drafts().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_waiting_for_the_mailbox_does_not_hold_the_runtime() {
+        // Un moteur à un seul fil, et la boîte tenue par un long travail : la recherche attend,
+        // tout le reste doit continuer. Prise sur ce fil, l'attente figeait le moteur entier.
+        let (_dir, api, _root) = api_that_can_send();
+        let mailbox = Arc::clone(&api.mailbox);
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = mailbox.lock().unwrap();
+            held.send(()).unwrap();
+            // Rend vrai si on l'a libérée, faux si le moteur figé n'a jamais pu le faire.
+            released
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        is_held.recv().unwrap();
+        let search = tokio::spawn(async move {
+            api.handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"search.query","params":{"query":"x"}}"#,
+            )
+            .await
+        });
+        // Laisse la recherche prendre la main, jusqu'à son attente.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let _ = release.send(());
+        assert!(holder.join().unwrap(), "la recherche a figé le moteur");
+        assert!(search.await.unwrap().is_some());
     }
 
     /// Un message à deux pièces jointes distinctes, pour que l'ordre soit vérifiable.
