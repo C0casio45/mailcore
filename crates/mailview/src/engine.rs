@@ -943,7 +943,7 @@ pub(crate) fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
 /// La place d'un élément dans un tableau, telle que son style ou sa balise la donne. L'assainisseur
 /// ayant retiré les feuilles de style, les deux suffisent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Table,
     Group,
     Row,
@@ -955,7 +955,7 @@ enum Role {
     Flow,
 }
 
-fn role(element: &ElementData) -> Role {
+pub(crate) fn role(element: &ElementData) -> Role {
     let style = element.attr(local_name!("style")).unwrap_or_default();
     match declaration(style, "display").as_deref() {
         Some("none") => Role::Hidden,
@@ -1988,6 +1988,36 @@ mod tests {
             "<table><tr>{}</table>",
             "<td>".repeat(300)
         )));
+    }
+
+    /// Le style fait un tableau de n'importe quel élément, et efface ceux qui séparent deux tableaux.
+    #[test]
+    fn tables_made_by_style_are_bounded_too() {
+        let refused = |html: &str| {
+            Engine::default()
+                .lay_out(html, Vec::new(), 400, 1.0)
+                .is_err()
+        };
+        let row = |count: usize| {
+            let cells = "<div style='display:table-cell'>".to_owned() + "</div>";
+            format!(
+                "<div style='display:table'><div style='display:table-row'>{}</div></div>",
+                cells.repeat(count)
+            )
+        };
+        assert!(refused(&row(70_000)));
+        assert!(!refused(&row(300)));
+        // Des légendes changées en cellules sont sorties du tableau avant : il suffit que rien n'arrête.
+        let captions = "<caption style='display:table-cell'></caption>".repeat(70_000);
+        let _ = refused(&format!("<table>{captions}</table>"));
+
+        // Quarante tableaux effacés dans la même ligne : chacun est raisonnable, leur somme non.
+        let gone = "style='display:contents'";
+        let inner = format!(
+            "<td {gone}><table {gone}><tbody {gone}><tr {gone}><td colspan=1000>a<td colspan=1000>b</table>"
+        );
+        let html = format!("<table><tr>{}</table>", inner.repeat(40));
+        assert!(page(&html).width < 20_000);
     }
 
     /// La borne ne déplace rien dans un tableau qui n'annonce que ce qu'il contient.

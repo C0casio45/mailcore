@@ -16,7 +16,7 @@ use blitz_dom::node::SpecialElementData;
 use blitz_dom::{BaseDocument, NodeId, QualName, local_name, ns};
 
 use crate::Failure;
-use crate::engine::{attribute, declaration, elements};
+use crate::engine::{Role, attribute, declaration, elements, role};
 use crate::lengths::LIMIT;
 
 /// Le plafond d'un `colspan`, et celui des cases d'un tableau : un message hostile annonce 65 535
@@ -976,14 +976,53 @@ pub(crate) fn places(
 /// Un tableau de plus de lignes ou de colonnes que le moteur n'en compte, cellules simples comprises.
 pub(crate) fn bound_spans(doc: &mut BaseDocument) -> Result<(), Failure> {
     let mut changes = Vec::new();
-    for table in elements(doc, |name| name == "table") {
-        bound_table(doc, table, &mut changes)?;
+    for id in elements(doc, |_| true) {
+        if doc
+            .get_node(id)
+            .and_then(|it| it.element_data())
+            .is_some_and(|it| part(it) == Part::Table)
+        {
+            bound_table(doc, id, &mut changes)?;
+        }
     }
     let mut mutator = doc.mutate();
     for (id, name, value) in changes {
         mutator.set_attribute(id, attribute(name), &value.to_string());
     }
     Ok(())
+}
+
+/// Ce qu'un élément est dans le compte d'un tableau. C'est son `display` qui décide, comme pour le
+/// moteur : un `<div>` peut être une cellule, et un `<table>` s'effacer dans celui qui l'entoure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Table,
+    Row,
+    Cell,
+    Column,
+    Hidden,
+    /// Un groupe, ou ce qui ne compte pas mais dont les enfants comptent.
+    Through,
+}
+
+fn part(element: &blitz_dom::node::ElementData) -> Part {
+    let name = &*element.name.local;
+    let style = element.attr(local_name!("style")).unwrap_or_default();
+    let display = declaration(style, "display");
+    if display.as_deref() == Some("contents") {
+        return Part::Through;
+    }
+    match role(element) {
+        Role::Table => Part::Table,
+        Role::Row => Part::Row,
+        Role::Cell => Part::Cell,
+        Role::Hidden => Part::Hidden,
+        Role::Other if name == "col" || display.as_deref() == Some("table-column") => Part::Column,
+        // Sortie de son rôle, une ligne y est remise.
+        Role::Flow if name == "tr" => Part::Row,
+        Role::Flow if name == "table" => Part::Table,
+        Role::Other | Role::Group | Role::Flow => Part::Through,
+    }
 }
 
 fn bound_table(
@@ -1005,13 +1044,13 @@ fn bound_table(
         let Some(node) = doc.get_node(id) else {
             continue;
         };
-        match node.element_data().map(|it| &*it.name.local) {
-            Some("td" | "th") => cells.push((id, rows.len().saturating_sub(1))),
-            Some("col") => cols.push(id),
-            Some("table") if id != table => {}
-            None => {}
-            Some(name) => {
-                if name == "tr" {
+        match node.element_data().map(part) {
+            Some(Part::Cell) => cells.push((id, rows.len().saturating_sub(1))),
+            Some(Part::Column) => cols.push(id),
+            Some(Part::Table) if id != table => {}
+            None | Some(Part::Hidden) => {}
+            Some(it) => {
+                if it == Part::Row {
                     rows.push(id);
                 }
                 stack.extend(node.children.iter().rev());
