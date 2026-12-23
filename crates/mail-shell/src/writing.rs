@@ -446,6 +446,14 @@ impl Shell {
             );
             return;
         }
+        if self.flight.sends(window) {
+            // Le service a déjà pris le message : la pièce disparaîtrait avec sa fenêtre.
+            self.say(
+                Tone::Attention,
+                "Ce message est en train de partir : les fichiers n'y sont pas joints.",
+            );
+            return;
+        }
         for file in files {
             match Utf8PathBuf::from_path_buf(file) {
                 Ok(path) => {

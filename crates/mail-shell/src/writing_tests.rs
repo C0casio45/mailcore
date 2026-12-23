@@ -528,3 +528,26 @@ fn nothing_is_sent_while_the_signature_is_being_stored() {
     desk.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
     assert!(sent(&desk));
 }
+
+/// Un fichier déposé pendant que son message part disparaissait avec la fenêtre, sans un mot.
+#[test]
+fn a_file_dropped_on_a_leaving_message_is_refused_aloud() {
+    for leaving in [true, false] {
+        let mut desk = Desk::new();
+        desk.it.shell.compose = Some(written("bonjour", None, 5));
+        if leaving {
+            desk.it.shell.flight.send(5, None);
+        }
+        desk.it
+            .shell
+            .join(5, vec![std::path::PathBuf::from("devis.pdf")]);
+        let asked = desk.it.take();
+        let joined = asked.iter().any(|it| matches!(it, Request::Attach { .. }));
+        assert_eq!(joined, !leaving);
+        assert_eq!(desk.it.shell.flight.awaited(5), usize::from(!leaving));
+        assert_eq!(desk.it.shell.status.is_some(), leaving);
+        if leaving {
+            assert!(desk.status().contains("pas joints"));
+        }
+    }
+}
