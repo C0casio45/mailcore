@@ -233,7 +233,10 @@ peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que li
 | `messages.mark_read` / `messages.mark_unread` | marque un message, ici puis chez le serveur |
 | `messages.stage_part` | range une pièce reçue au magasin, pour la joindre à un autre message |
 | `messages.move` | met un déplacement en file, corbeille comprise — `docs/design-deplacement.md` |
+| `messages.file` / `moves.undo` | range un lot, tous comptes confondus, avec un reçu et dix secondes de retenue ; annule d'après ce reçu |
 | `moves.list` / `moves.cancel` / `moves.retry` | la file des déplacements, et ses deux sorties |
+| `moves.cancel_many` / `moves.retry_many` | les mêmes sorties, pour un groupe de lignes |
+| `moves.attention` | les déplacements refusés, ou pas partis depuis deux minutes |
 | `filters.list` / `filters.save` / `filters.delete` / `filters.reorder` | les filtres d'un compte — `docs/design-filtres.md` |
 | `filters.apply` / `filters.count` | applique un filtre à l'existant, ou compte ce qu'il prendrait ; rendent un job |
 | `messages.source` | les octets RFC 5322 d'un message reçu, rendus lisibles |
