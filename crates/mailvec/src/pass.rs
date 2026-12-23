@@ -1425,14 +1425,14 @@ mod tests {
     #[test]
     fn a_harvest_committing_during_the_question_is_not_a_divergence() {
         use mailcore::store::write::NewMessage;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         let (dir, store) = corpus(20);
         let fake = Fake::new(8);
         update_with(&store, &fake, budget(), &Progress::new()).unwrap();
         let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
 
-        let stop = AtomicBool::new(false);
+        let (stop, count) = (AtomicBool::new(false), AtomicU64::new(0));
         let (diverged, calls, inserted) = std::thread::scope(|scope| {
             let harvest = scope.spawn(|| {
                 // Une seconde connexion, comme une moisson du démon pendant `mail vectors`.
@@ -1456,12 +1456,19 @@ mod tests {
                         .unwrap();
                     writer.commit().unwrap();
                     inserted += 1;
+                    count.store(inserted, Ordering::Relaxed);
                 }
                 inserted
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+            let started = std::time::Instant::now();
+            // Sur un disque chargé, une écriture peut prendre une seconde : la question se pose
+            // tant que la moisson n'a pas assez écrit.
+            let racing = || {
+                let elapsed = started.elapsed().as_millis();
+                elapsed < 1_500 || (count.load(Ordering::Relaxed) <= 10 && elapsed < 60_000)
+            };
             let (mut diverged, mut calls) = (0u64, 0u64);
-            while std::time::Instant::now() < deadline {
+            while racing() {
                 if pending(&store, budget()).unwrap().diverged {
                     diverged += 1;
                 }
