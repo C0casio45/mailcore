@@ -201,12 +201,21 @@ impl Listed {
     ///
     /// L'attribut gagne parce que c'est une **déclaration du serveur** là où le nom est une
     /// devinette. Voir `mailcore::FolderKind::from_special_use`.
+    ///
+    /// En IMAP, une seule boîte de réception par compte, et son nom est `INBOX` (RFC 3501 §5.1) :
+    /// un `Ancien compte/Inbox` est un dossier comme un autre, sans quoi ses messages passaient
+    /// pour des arrivées.
     #[must_use]
     pub fn kind(&self, path: &str) -> mailcore::FolderKind {
         self.attributes
             .iter()
             .find_map(|it| mailcore::FolderKind::from_special_use(it))
-            .unwrap_or_else(|| mailcore::FolderKind::guess(path))
+            .unwrap_or_else(|| match mailcore::FolderKind::guess(path) {
+                mailcore::FolderKind::Inbox if !path.eq_ignore_ascii_case("INBOX") => {
+                    mailcore::FolderKind::Other
+                }
+                kind => kind,
+            })
     }
 }
 
@@ -2478,6 +2487,16 @@ mod tests {
         assert!(parse_list("* 3 EXISTS").is_none());
         assert!(parse_list("m1 OK LIST terminé").is_none());
         assert!(parse_list("* LIST").is_none());
+    }
+
+    #[test]
+    fn only_inbox_itself_is_the_inbox() {
+        use mailcore::FolderKind;
+        let listed = parse_list("* LIST () \"/\" x").unwrap();
+        assert_eq!(listed.kind("INBOX"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Inbox"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Ancien compte/Inbox"), FolderKind::Other);
+        assert_eq!(listed.kind("INBOX/Sent"), FolderKind::Sent);
     }
 
     #[test]
