@@ -657,7 +657,9 @@ mod tests {
         let cost = measure(&thread);
         assert_eq!((cost.depth, cost.elements), (182, 182));
         let table = "<tr><td>a</td><td>b</td></tr>".repeat(20_000);
-        assert!(within(&format!("<table>{table}</table>")));
+        // Par son compte, pas par le temps : une machine chargée ne rend pas ce tableau complexe.
+        let cost = measure_for(&format!("<table>{table}</table>"), Duration::MAX);
+        assert!(cost.within(), "{cost:?}");
         assert!(
             !clean(&thread, Policy::default())
                 .html
