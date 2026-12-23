@@ -744,24 +744,38 @@ impl Document {
             if kind == Block::Bullet {
                 out.push_str("- ");
             }
+            // Un lien à moitié en gras fait plusieurs fragments : sa cible s'écrit après le dernier.
+            let mut link: Option<(String, String)> = None;
             for fragment in self.fragments(from, to) {
-                out.push_str(fragment.text);
                 let target = fragment
                     .style
                     .link
                     .as_deref()
-                    .filter(|target| link_may_leave(target))
-                    // Une URL collée telle quelle est déjà son propre texte : la répéter la
-                    // ferait sortir deux fois de suite.
-                    .filter(|target| *target != fragment.text);
-                if let Some(target) = target {
-                    out.push_str(" <");
-                    out.push_str(target);
-                    out.push('>');
+                    .filter(|target| link_may_leave(target));
+                match (&mut link, target) {
+                    (Some((open, text)), Some(target)) if open == target => {
+                        text.push_str(fragment.text);
+                    }
+                    (_, target) => {
+                        close_link(&mut out, link.take());
+                        link = target.map(|it| (it.to_owned(), fragment.text.to_owned()));
+                    }
                 }
+                out.push_str(fragment.text);
             }
+            close_link(&mut out, link);
         }
         out
+    }
+}
+
+/// Écrit la cible d'un lien après son texte. Une URL collée telle quelle est déjà son propre texte :
+/// la répéter la ferait sortir deux fois de suite.
+fn close_link(out: &mut String, link: Option<(String, String)>) {
+    if let Some((target, _)) = link.filter(|(target, text)| target != text) {
+        out.push_str(" <");
+        out.push_str(&target);
+        out.push('>');
     }
 }
 
@@ -1280,6 +1294,21 @@ mod tests {
         assert_eq!(
             it.to_text(),
             "notre site <https://exemple.fr/page>\nhttps://exemple.fr\n- puce",
+        );
+    }
+
+    /// La cible s'écrivait après chaque morceau de style.
+    #[test]
+    fn a_link_in_two_styles_says_its_target_once() {
+        let mut it = Document::plain("notre site ici");
+        let mut bold = link("https://exemple.fr/page");
+        bold.bold = true;
+        it.apply(0, 5, &link("https://exemple.fr/page"));
+        it.apply(5, 10, &bold);
+        it.apply(11, 14, &link("https://exemple.fr/autre"));
+        assert_eq!(
+            it.to_text(),
+            "notre site <https://exemple.fr/page> ici <https://exemple.fr/autre>"
         );
     }
 

@@ -254,10 +254,10 @@ impl Viewer {
                     .try_for_each(|bytes| warm.stdin.write_all(bytes))
             })
             .and_then(|()| warm.stdin.flush());
-        let result = if sent.is_ok() {
-            read(&mut warm.stdout, seq)
-        } else {
-            Err(Failure::Died)
+        let result = match read(&mut warm.stdout, seq) {
+            // Une réponse à une demande qui n'est pas partie entière n'en est pas une.
+            Ok(_) if sent.is_err() => Err(Failure::Died),
+            result => result,
         };
         let timed_out = watchdog.stop();
         let result = if timed_out && result.is_err() {

@@ -99,7 +99,9 @@ porteuse d'`url()` — ni `background`, ni `background-image`, ni `content`, ni 
 `filter`. Ce texte en concluait qu'il n'y avait aucune valeur à inspecter ; c'était faux, voir plus
 bas la correction du 2026-12-22. `position`, `top`, `left`, `z-index` et
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
-ce qui est affiché.
+ce qui est affiché. Pour la même raison, une déclaration `margin` à valeur négative est retirée ; un
+`text-indent` négatif reste, parce que toutes les puces de Word en sont et qu'il ne déplace qu'une
+ligne.
 
 Une exception de lecture, pas de permission, depuis le 2026-12-22 : un `background` dont la valeur
 **entière** est une couleur (`#rrggbb`, `rgb()`, un nom d'une liste close) est réécrit en

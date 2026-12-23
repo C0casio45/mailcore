@@ -55,6 +55,10 @@ fn main() {
         ("enfant_congedie", an_idle_child_is_dismissed_and_replaced),
         ("programme_absent", a_missing_program_is_a_failure),
         ("menteurs", lying_children_are_failures),
+        (
+            "refus_motive",
+            a_refusal_before_the_end_of_the_request_keeps_its_reason,
+        ),
         ("reponse_d_avance", an_answer_in_advance_is_never_shown),
         ("sans_descendance", a_child_launches_nothing),
         ("trop_long", a_child_that_never_answers_is_killed),
@@ -486,6 +490,10 @@ fn lie_as(lie: &str) {
         "bavard" => vec![0xff; 1024],
         "immense" => rendered(seq, 4096, u32::MAX, ""),
         "coupe" => rendered(seq, 400, 2000, ""),
+        // Son motif part, puis il sort sans avoir lu la demande.
+        "refus" => frame(&format!(
+            r#"{{"Refused":{{"seq":{seq},"failure":"Format"}}}}"#
+        )),
         "ancien" => rendered(seq.wrapping_add(1), 400, 1, ""),
         "etroit" => rendered(seq, 10, 10, ""),
         "lien" => rendered(
@@ -560,6 +568,16 @@ fn lying_children_are_failures() {
     ] {
         let viewer = Viewer::new(liar(lie));
         let failure = viewer.render_html(&request("<p>x")).unwrap_err();
+        assert_eq!(failure, expected, "{lie}");
+    }
+}
+
+/// L'écriture d'une longue demande échoue quand l'enfant sort : son motif est quand même lu.
+fn a_refusal_before_the_end_of_the_request_keeps_its_reason() {
+    let long = "x".repeat(8 * 1024 * 1024);
+    for (lie, expected) in [("refus", Failure::Format), ("muet", Failure::Died)] {
+        let viewer = Viewer::new(liar(lie));
+        let failure = viewer.render_html(&request(long.as_str())).unwrap_err();
         assert_eq!(failure, expected, "{lie}");
     }
 }

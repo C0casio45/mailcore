@@ -8,6 +8,8 @@
 //!
 //! - **Le contenu de `<script>` et `<style>`.** Du code, pas du texte. Sans ça, chercher
 //!   « function » remonterait la moitié des newsletters.
+//!   `<head>` n'a pas besoin d'y être : ce qu'il contient d'autre que `<title>` et ces deux-là n'a
+//!   pas de texte, et sa fermeture est facultative — la chercher avalait tout le message.
 //! - **Tous les attributs, donc toutes les URL.** Un lien de désabonnement est présent dans
 //!   presque chaque mail commercial ; indexer les URL ferait remonter n'importe quel mot
 //!   courant qui traîne dans un chemin.
@@ -52,7 +54,7 @@ pub fn html_to_text(html: &str, out: &mut String) {
                 index = match tag.name {
                     // Le contenu de ces éléments n'est pas du texte : on saute jusqu'à leur
                     // fermeture, ou jusqu'à la fin si elle manque.
-                    "script" | "style" | "head" | "title" if !tag.closing => {
+                    "script" | "style" | "title" if !tag.closing => {
                         skip_element(html, tag.end, tag.name)
                     }
                     _ => tag.end,
@@ -169,7 +171,7 @@ impl<'a> Tag<'a> {
 }
 
 /// Les seuls noms de balises dont le contenu nous intéresse.
-const NAMES: &[&str] = &["script", "style", "head", "title"];
+const NAMES: &[&str] = &["script", "style", "title"];
 
 /// Saute jusqu'après la balise fermante de `name`, ou jusqu'à la fin.
 ///
@@ -244,15 +246,15 @@ pub(crate) fn entity(html: &str, start: usize) -> (Option<char>, usize) {
     }
 
     let decoded = match body {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
         // Espace insécable : traité comme une espace, pas comme un caractère. Sinon les mots
         // qu'il sépare seraient collés dans l'index.
         "nbsp" => Some(' '),
-        _ => None,
+        // La table de l'analyseur HTML. Celles qui font deux caractères restent telles quelles.
+        _ => html
+            .get(start + 1..start + consumed)
+            .and_then(|name| html5ever::data::NAMED_ENTITIES.get(name))
+            .filter(|(first, second)| *first != 0 && *second == 0)
+            .and_then(|(first, _)| char::from_u32(*first)),
     };
     (decoded, if decoded.is_some() { consumed } else { 1 })
 }
@@ -323,6 +325,9 @@ mod tests {
     fn drops_the_head_and_the_title() {
         let html = "<html><head><title>pas du corps</title></head><body>le corps</body></html>";
         assert_eq!(to_text(html), "le corps");
+        // La fermeture de `<head>` est facultative.
+        let html = "<head><meta charset=utf-8><title>t</title><body>r&eacute;union";
+        assert_eq!(to_text(html), "réunion");
     }
 
     /// La fenêtre de recherche du `;` s'arrêtait au milieu d'un caractère, et l'entité restait.
@@ -332,6 +337,8 @@ mod tests {
             ("&amp;", "&"),
             ("&lt;", "<"),
             ("&nbsp;", " "),
+            ("&eacute;", "é"),
+            ("&hellip;", "…"),
             ("&#233;", "é"),
         ] {
             for shift in 0..=12 {
