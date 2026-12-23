@@ -103,10 +103,16 @@ impl PartError {
     }
 }
 
+/// Le nombre de messages ouverts à la fois. Le verrou de la boîte en tenait lieu quand le rendu se
+/// faisait dessous ; au-delà, une ouverture attend une place.
+const RENDERS: usize = 3;
+
 /// Le service JSON-RPC.
 #[derive(Clone)]
 pub struct Api {
     mailbox: Arc<Mutex<Mailbox>>,
+    /// Les places de [`RENDERS`].
+    renders: Arc<tokio::sync::Semaphore>,
     jobs: crate::jobs::Jobs,
     /// Le facteur, à réveiller après `outbox.send`.
     ///
@@ -132,9 +138,10 @@ impl std::fmt::Debug for Api {
 impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
-    pub const fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
+    pub fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
         Self {
             mailbox,
+            renders: Arc::new(tokio::sync::Semaphore::new(RENDERS)),
             jobs,
             postman: None,
             vectoriser: None,
@@ -238,6 +245,8 @@ impl Api {
         {
             self.index_ready().await;
             self.hybrid_search(engine, request.params.clone()).await
+        } else if request.method == mailapi::method::MESSAGES_GET {
+            self.message_get(request.params.clone()).await
         } else {
             if request.method == mailapi::method::SEARCH_QUERY {
                 self.index_ready().await;
@@ -619,6 +628,33 @@ impl Api {
                 ))
             }
         }
+    }
+
+    /// `messages.get`, le corps rendu **hors du verrou de la boîte** : un message lourd ne fait plus
+    /// attendre les autres clients. Celui qui l'ouvre, si : la coquille sert ses demandes une à une.
+    async fn message_get(&self, params: Value) -> Result<Value, Error> {
+        // Rendue à la fin du rendu, pas à l'abandon du client : un rendu abandonné va au bout.
+        let place = Arc::clone(&self.renders).acquire_owned().await;
+        let mailbox = Arc::clone(&self.mailbox);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            let opened = {
+                // Un verrou empoisonné se reprend : voir `read`.
+                let guard = mailbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mailapi::dispatch::open_message(&guard, params)?
+            };
+            opened.finish()
+        })
+        .await;
+        outcome.unwrap_or_else(|source| {
+            tracing::error!(%source, "ouverture d'un message interrompue");
+            Err(Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "la lecture a été interrompue",
+            ))
+        })
     }
 
     /// `accounts.list` : les comptes, et lesquels peuvent envoyer.
@@ -3251,8 +3287,83 @@ mod tests {
         call(&api, "accounts.set_signature", set).await;
     }
 
-    /// Le corps s'assainit sous le verrou de la boîte : un message très imbriqué figeait toutes les
-    /// autres lectures. Il revient en texte, et vite.
+    /// Le rendu d'un message lourd, mais permis, laisse la boîte aux autres lectures. Rendu sous le
+    /// verrou, une ou deux passent avant lui et les suivantes attendent sa fin.
+    #[tokio::test]
+    async fn a_heavy_message_is_rendered_without_holding_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let raw = format!(
+            "Subject: x\r\nContent-Type: text/html\r\n\r\n{}",
+            "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000)
+        );
+        let (api, id) = api_with_message(&root, raw.as_bytes());
+
+        let opening = {
+            let api = api.clone();
+            tokio::spawn(async move {
+                call(&api, "messages.get", json!({"id": id, "body": "html"})).await
+            })
+        };
+        let mut served = 0;
+        while !opening.is_finished() {
+            call(&api, "folders.list", Value::Null).await;
+            served += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let message = opening.await.unwrap();
+        assert!(message["html"]["html"].as_str().unwrap().contains("vous"));
+        assert!(served > 10, "{served} lectures pendant le rendu");
+    }
+
+    /// Au-delà des places, une ouverture attend, et la boîte répond toujours. Une ouverture abandonnée
+    /// garde la sienne jusqu'au bout de son rendu, qui ne s'arrête pas.
+    #[tokio::test]
+    async fn only_so_many_messages_are_rendered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = |name: &str, body: &str| {
+            let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}");
+            let root = root.join(name);
+            std::fs::create_dir(&root).unwrap();
+            api_with_message(&root, raw.as_bytes())
+        };
+        let open = |api: &Api, id: i64| {
+            let api = api.clone();
+            tokio::spawn(async move {
+                call(&api, "messages.get", json!({"id": id, "body": "html"})).await
+            })
+        };
+
+        // Un message d'une ligne : seule la place manquante peut le retenir.
+        let (api, id) = store("court", "<p>Bonjour</p>");
+        let all = Arc::clone(&api.renders)
+            .acquire_many_owned(RENDERS as u32)
+            .await
+            .unwrap();
+        let waiting = open(&api, id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        call(&api, "folders.list", Value::Null).await;
+        assert!(!waiting.is_finished(), "ouvert sans place");
+        drop(all);
+        assert!(waiting.await.unwrap()["html"].is_object());
+
+        let heavy = "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000);
+        let (api, id) = store("lourd", &heavy);
+        let abandoned = open(&api, id);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while api.renders.available_permits() == RENDERS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aucune place prise");
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        assert_eq!(api.renders.available_permits(), RENDERS - 1);
+    }
+
+    /// Un message très imbriqué figeait toutes les autres lectures. Il revient en texte, et vite.
     #[tokio::test]
     async fn a_deeply_nested_message_comes_back_as_text_without_holding_the_mailbox() {
         let dir = tempfile::tempdir().unwrap();

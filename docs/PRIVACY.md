@@ -124,11 +124,12 @@ ressortait intact ; un moteur conforme jette la déclaration, mais la garantie d
 Toute déclaration dont la valeur contient une fonction qui désigne une ressource (`url(`, `src(`,
 `image-set(`…) ou un échappement CSS part entière.
 
-**Un document démesuré est rendu en texte — 2026-12-22.** L'assainissement a lieu sous le verrou de
-la boîte, et l'analyse HTML a des règles quadratiques : un demi-mégaoctet de `<div>` figeait toutes
-les lectures plus de vingt secondes. Le coût se mesure donc avant, avec l'analyseur d'`ammonia`
-lui-même et sans construire l'arbre (`mailhtml::bounds`) : 8 Mio, 512 niveaux, 100 000 éléments, et
-un plafond de comparaisons. Au-delà, le message s'affiche en texte et le dit.
+**Un document démesuré est rendu en texte — 2026-12-22.** L'analyse HTML a des règles quadratiques :
+un demi-mégaoctet de `<div>` figeait toutes les lectures plus de vingt secondes, parce que
+l'assainissement avait lieu sous le verrou de la boîte. Il en est sorti, et le coût se mesure avant,
+avec l'analyseur d'`ammonia` lui-même et sans construire l'arbre (`mailhtml::bounds`) : 8 Mio,
+512 niveaux, 100 000 éléments, 500 000 morceaux de texte, 16 Mio recopiés, un plafond de comparaisons,
+et cinq secondes pour le compte lui-même. Au-delà, le message s'affiche en texte et le dit.
 
 ### La coquille native change la nature de la garantie — 2026-09-02
 
