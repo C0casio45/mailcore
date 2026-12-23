@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_with_other_roots_is_read_exactly_then_rebuilt() {
+    fn an_index_with_other_roots_refuses_new_mail_then_is_rebuilt() {
         let (_dir, store) = store(false);
         let dir = store.search_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -377,6 +377,10 @@ mod tests {
         Index::create_in_dir(dir.as_std_path(), schema).unwrap();
 
         let bill = add(&store, "Luc", "Votre facture", "ci-jointe");
+        // Qui ne connaît pas l'analyseur d'un index ne sait pas y écrire — c'est aussi le sort d'un
+        // binaire d'avant devant un index d'aujourd'hui. Le message n'est pas marqué pour autant.
+        assert!(index::update(&store, &Progress::new()).is_err());
+        assert_eq!(store.unindexed_total().unwrap(), 1);
         assert!(found(&store, "facture").is_empty());
         upgrade(&store, &Progress::new()).unwrap().unwrap();
         assert_eq!(found(&store, "factures"), [bill]);

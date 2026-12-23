@@ -78,6 +78,7 @@ mots passait devant celui qui les porte tous. L'étage du milieu en a laissé 7 
 et « quand » comptés comme mots-outils et un arrondi de score corrigé, 3 — le plafond exact.
 
 D'où un second contrôle, écrit avec ses seuils avant d'être essayé, et sur lequel rien n'a été réglé
+ensuite — mais écrit dans la même retouche que `trim`, donc pas tout à fait indépendant
 (`unseen_pairs_mostly_meet_and_unseen_strangers_mostly_do_not`) : **36 paires parentes sur 44 se
 rejoignent, 6 étrangères sur 44 se confondent**, tout juste ses seuils. C'est lui qui dit à quoi
 s'attendre :
