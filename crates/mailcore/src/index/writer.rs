@@ -560,14 +560,14 @@ mod tests {
         assert_eq!(stats.degraded, 0);
     }
 
-    /// Un message trop coûteux à lire se trouve par son objet, s'ouvre avec ses en-têtes et une
-    /// phrase, et n'arrête pas la passe.
+    /// Un message trop coûteux à lire en entier se trouve par son objet et par son texte, s'ouvre, et
+    /// n'arrête pas la passe.
     #[test]
-    fn a_message_too_costly_to_read_is_found_by_its_subject_and_opens() {
+    fn a_message_too_costly_to_read_whole_is_found_and_opens() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).unwrap();
         let store = Store::open(root).unwrap();
-        let costly = crate::mime::tests::without_boundaries(12_000);
+        let costly = crate::mime::tests::costly();
         let next = "From: b@exemple.invalid\r\nSubject: suite\r\n\r\nLe pamplemousse.\r\n";
 
         let writer = store.writer().unwrap();
@@ -592,19 +592,18 @@ mod tests {
 
         let started = std::time::Instant::now();
         let stats = super::update(&store, &Progress::default()).unwrap();
-        assert_eq!((stats.indexed, stats.degraded), (2, 1));
+        assert_eq!((stats.indexed, stats.degraded), (2, 0));
         assert_eq!(store.unindexed_total().unwrap(), 0);
         drop(store);
 
         let mailbox = crate::Mailbox::open(root).unwrap();
-        for word in ["devis", "pamplemousse"] {
+        for word in ["devis", "texte", "pamplemousse"] {
             assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
         }
         let opened = mailbox.message(ids[0]).unwrap().unwrap();
-        assert_eq!(opened.body, crate::mime::UNREADABLE);
-        assert!(opened.attachments.is_empty());
+        assert!(opened.body.contains("le texte du devis"));
         let shown = mailbox.render(ids[0], mailhtml::Policy::default()).unwrap();
-        assert!(shown.unwrap().html.contains(crate::mime::UNREADABLE));
+        assert!(shown.unwrap().html.contains("le texte du devis"));
         let opened = mailbox.message(ids[1]).unwrap().unwrap();
         assert!(opened.body.contains("pamplemousse"));
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());

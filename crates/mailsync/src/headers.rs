@@ -288,18 +288,20 @@ mod tests {
 
     #[test]
     fn a_message_too_costly_to_read_keeps_its_sender_and_its_subject() {
-        // Chaque pièce annonce une frontière qui n'arrive jamais : voir `mailcore::mime`.
+        // Chaque pièce annonce une frontière qui n'arrive jamais, et un champ des mots encodés qui ne
+        // finissent pas : voir `mailcore::mime`.
         let message = format!(
-            "From: Marie <marie@exemple.fr>\r\nSubject: devis\r\n\
+            "Keywords:{}\r\nFrom: Marie <marie@exemple.fr>\r\nSubject: devis\r\n\
              Date: Tue, 1 Sep 2026 10:00:00 +0200\r\n\
              Content-Type: multipart/mixed; boundary=A\r\n\r\n{}--A--\r\n",
+            " =?aa?q?".repeat(20_000),
             "--A\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\nx\r\n".repeat(12_000)
         );
         let described = parse(message.as_bytes()).unwrap();
         assert_eq!(described.from_addr, "marie@exemple.fr");
         assert_eq!(described.subject, "devis");
         assert!(described.date > 0);
-        assert!(!described.has_attachments);
+        assert!(described.has_attachments);
     }
 
     #[test]
