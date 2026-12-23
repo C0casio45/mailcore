@@ -166,6 +166,7 @@ impl Service {
             jobs::Sources::new(profiles),
             activity.clone(),
         );
+        improve_search_later(&shared, jobs.clone(), vectors::startup_delay());
         let api = api::jsonrpc::Api::new(Arc::clone(&shared), jobs.clone());
 
         // La veille est montée **après** les jobs, parce qu'elle en dépend : un veilleur ne
@@ -219,10 +220,154 @@ impl Service {
     }
 }
 
+/// Demande, après `delay`, le passage de l'index plein texte à la forme d'aujourd'hui — s'il est
+/// d'une forme ancienne. Dans un fil : savoir s'il l'est attend son ouverture, et la première image
+/// n'attend que SQLite. Un index à jour, ou absent, ne demande rien et le fil s'arrête aussitôt.
+fn improve_search_later(mailbox: &Arc<Mutex<Mailbox>>, jobs: jobs::Jobs, delay: Duration) {
+    let read = |mailbox: &Mutex<Mailbox>| {
+        let mailbox = mailbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (mailbox.search_ready(), mailbox.search_upgrading())
+    };
+    let mailbox = Arc::downgrade(mailbox);
+    let spawned = std::thread::Builder::new()
+        .name("mailcore-index-forme".to_owned())
+        .spawn(move || {
+            let Some(ready) = mailbox.upgrade().map(|it| read(&it).0) else {
+                return;
+            };
+            ready.wait();
+            let former = || mailbox.upgrade().is_some_and(|it| read(&it).1);
+            if !former() {
+                return;
+            }
+            std::thread::sleep(delay);
+            // Une reconstruction demandée entre-temps l'a peut-être déjà fait.
+            if former()
+                && let Err(error) = jobs.enqueue(jobs::Kind::Upgrade)
+            {
+                tracing::debug!(%error, "passage de l'index à la nouvelle forme non demandé");
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "index laissé à son ancienne forme jusqu'au prochain démarrage");
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::Service;
+
+    #[tokio::test]
+    async fn a_search_by_date_reaches_the_words_behind_the_meaning() {
+        // Le service livré monte la recherche par le sens, qui a son propre chemin : l'ordre par
+        // date doit passer par les mots seuls, et pas y être ignoré.
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("import", "compte").unwrap();
+        let kind = mailcore::FolderKind::Inbox;
+        let folder = writer.upsert_folder(account, "INBOX", kind).unwrap();
+        for (date, subject) in [(1, "facture facture"), (2, "une facture parmi d'autres")] {
+            let blob = store.blobs().put(subject.as_bytes()).unwrap().hash;
+            let (id, _) = writer
+                .insert_message(&mailcore::NewMessage {
+                    blob,
+                    rfc822_id: None,
+                    date,
+                    from_addr: "a@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: 1,
+                    has_attachments: false,
+                })
+                .unwrap();
+            writer
+                .insert_ref(id, folder, date, mailcore::MessageFlags::empty())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        mailcore::index::update(&store, &mailcore::Progress::new()).unwrap();
+
+        let service = Service::open(root, Vec::new(), crate::vectors::Launch::disabled()).unwrap();
+        let mut dates = Vec::new();
+        for sort in ["date", "relevance"] {
+            let asked = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "search.query",
+                "params": {"query": "facture", "sort": sort},
+            });
+            let said = service
+                .api
+                .handle_message(&asked.to_string())
+                .await
+                .unwrap();
+            let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+            let rows = said["result"]["rows"].as_array().unwrap().clone();
+            assert_eq!(rows[0]["score"].is_null(), sort == "date", "{said}");
+            dates.push(
+                rows.iter()
+                    .map(|row| row["date"].as_i64())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(dates, [[Some(2), Some(1)], [Some(1), Some(2)]]);
+    }
+
+    #[test]
+    fn a_former_index_answers_then_is_rebuilt_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        mailcore::index::upgrade::create_former_in(&store.search_dir()).unwrap();
+        let mailbox = std::sync::Arc::new(std::sync::Mutex::new(
+            mailcore::Mailbox::open_in_background(root).unwrap(),
+        ));
+        let jobs = crate::jobs::Jobs::start(
+            std::sync::Arc::clone(&mailbox),
+            root.to_owned(),
+            crate::jobs::Sources::default(),
+        );
+        mailbox.lock().unwrap().search_ready().wait();
+        let hello = || {
+            mailapi::call(
+                &mailbox.lock().unwrap(),
+                mailapi::method::SERVER_HELLO,
+                serde_json::Value::Null,
+            )
+            .unwrap()
+        };
+        let before = hello();
+        assert_eq!(before["search_available"], true);
+        assert_eq!(before["search_upgrading"], true);
+
+        super::improve_search_later(&mailbox, jobs.clone(), std::time::Duration::ZERO);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while mailbox.lock().unwrap().search_upgrading() {
+            assert!(std::time::Instant::now() < limit, "jamais refait");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let after = hello();
+        assert_eq!(after["search_available"], true);
+        assert_eq!(after["search_upgrading"], false);
+        assert_ne!(
+            after["revision"], before["revision"],
+            "aucun client ne le saurait"
+        );
+        let asked = |jobs: &crate::jobs::Jobs| {
+            let listed = jobs.list();
+            let upgrade = |job: &&crate::jobs::Snapshot| job.kind == crate::jobs::Kind::Upgrade;
+            listed.iter().filter(upgrade).count()
+        };
+        assert_eq!(asked(&jobs), 1);
+
+        // Le contrôle : un index à jour ne demande rien.
+        super::improve_search_later(&mailbox, jobs.clone(), std::time::Duration::ZERO);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(asked(&jobs), 1);
+    }
 
     #[test]
     fn what_an_embedding_shell_keeps_keeps_the_background_alive() {

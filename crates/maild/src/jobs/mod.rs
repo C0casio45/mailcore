@@ -75,6 +75,9 @@ pub enum Kind {
     },
     /// Reconstruit l'index plein texte.
     Index,
+    /// Passer l'index plein texte à la forme d'aujourd'hui. Le démon le demande de lui-même, une
+    /// fois, quand il en trouve un ancien : voir `Service::open`.
+    Upgrade,
     /// Reconstruit les fils de discussion.
     Thread,
     /// Reconstruit le carnet d'adresses depuis le corpus.
@@ -161,7 +164,7 @@ impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Import { .. } => "import",
-            Self::Index => "index",
+            Self::Index | Self::Upgrade => "index",
             Self::Thread => "thread",
             Self::Contacts => "contacts",
             Self::Sync { .. } => "sync",
@@ -855,6 +858,26 @@ impl Worker {
                         "indisponible"
                     }
                 ))
+            }
+
+            // Refait à côté pendant que l'ancien répond : voir `mailcore::index::upgrade`.
+            Kind::Upgrade => {
+                let upgraded = mailcore::index::upgrade(&store, progress).map_err(|source| {
+                    tracing::error!(%source, "index non passé à la forme tolérante");
+                    "l'index n'a pas pu être amélioré, l'ancien reste en service : voir le journal \
+                     du démon"
+                        .to_owned()
+                })?;
+                if upgraded.is_some() {
+                    self.reload_search();
+                }
+                Ok(match upgraded {
+                    Some(stats) => format!(
+                        "{} messages réindexés : la recherche tolère les accents et les pluriels",
+                        stats.indexed
+                    ),
+                    None => "index déjà à jour, ou travail interrompu".to_owned(),
+                })
             }
 
             Kind::Thread => {

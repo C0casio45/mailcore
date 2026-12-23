@@ -379,6 +379,22 @@ pub struct SearchParams {
     /// Nombre maximum de résultats, plafonné à 500 par le serveur — `truncated` le dit.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// L'ordre des résultats. Absent, le plus pertinent d'abord ; un démon plus ancien ne connaît
+    /// que celui-là, et ignore le champ.
+    #[serde(default)]
+    pub sort: Sort,
+}
+
+/// L'ordre des résultats de `search.query`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    /// Du plus pertinent au moins pertinent.
+    #[default]
+    Relevance,
+    /// Du plus récent au plus ancien, parmi les messages qui portent tous les mots. Le sens n'y est
+    /// pas interrogé, et les lignes n'ont pas de score.
+    Date,
 }
 
 /// Paramètres de `store.wait`, servis par le transport.
@@ -743,6 +759,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
                 protocol: crate::PROTOCOL,
                 search_available: mailbox.search_available(),
                 search_opening: mailbox.search_state() == mailcore::SearchState::Opening,
+                search_upgrading: mailbox.search_upgrading(),
                 revision: mailbox.revision().map_err(opaque)?,
                 messages: stats.messages,
                 semantic: None,
@@ -853,7 +870,13 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let limit = params.limit.unwrap_or(DEFAULT_RESULTS);
             // Une requête mal formée est une erreur de l'utilisateur, pas une panne : elle
             // sort en `-32602` avec de quoi corriger, et pas en `-32603`.
-            let found = match mailbox.search(&params.query, limit) {
+            let by_date = params.sort == Sort::Date;
+            let searched = if by_date {
+                mailbox.search_newest(&params.query, limit)
+            } else {
+                mailbox.search(&params.query, limit)
+            };
+            let found = match searched {
                 Ok(found) => found,
                 Err(mailcore::Error::Query(source)) => {
                     return Err(Error::invalid_params(source));
@@ -862,7 +885,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             };
             let rows: Vec<dto::Row> = found
                 .iter()
-                .map(|result| dto::Row::new(&result.item, Some(result.score)))
+                .map(|result| dto::Row::new(&result.item, (!by_date).then_some(result.score)))
                 .collect();
             value(&dto::Results {
                 truncated: mailcore::query::truncated(rows.len(), limit),

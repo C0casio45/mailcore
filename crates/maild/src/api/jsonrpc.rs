@@ -234,6 +234,8 @@ impl Api {
             self.transport_method(&request.method, request.params.clone())
                 .await
         } else if request.method == mailapi::method::SEARCH_QUERY
+            // Par date, le sens n'a rien à dire : il n'a que des voisins, jamais un oui ou un non.
+            && request.params.get("sort").and_then(Value::as_str) != Some("date")
             && let Some(engine) = self.semantic.clone()
         {
             self.index_ready().await;
