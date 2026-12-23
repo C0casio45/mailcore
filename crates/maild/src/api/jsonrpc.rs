@@ -2232,6 +2232,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recipient_carrying_any_control_character_is_refused_in_every_field() {
+        // La coquille transmet un tel champ **intact**, en comptant sur ce refus. Lu comme un nom et
+        // son adresse, il ferait partir le message à la seconde.
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        for control in (0..=0x9f_u8).map(char::from).filter(|it| it.is_control()) {
+            for hostile in [
+                format!("jean@ailleurs.fr{control}RCPT TO:<ailleurs@encore.fr>"),
+                format!("je{control}an@ailleurs.fr"),
+            ] {
+                for field in ["to", "cc", "bcc"] {
+                    let mut sent = json!({"account": 1, "to": ["marie@ailleurs.fr"], "text": "x"});
+                    sent[field] = json!([hostile]);
+                    refusal(&api, "outbox.send", sent).await;
+                    assert!(store.outbox().unwrap().is_empty(), "{field} : {hostile:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_paused_account_is_refused_rather_than_queued() {
         let (_dir, api, root) = api_that_can_send();
         {

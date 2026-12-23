@@ -28,6 +28,9 @@ use crate::error::{Error, Result};
 /// place au `=?UTF-8?B?…?=` d'un mot encodé sans franchir la recommandation.
 const FOLD_AT: usize = 76;
 
+/// La plus longue adresse acceptée : 64 octets de partie locale et 255 de domaine, RFC 5321 §4.5.3.1.
+const ADDRESS_MAX: usize = 320;
+
 /// Une adresse, validée.
 ///
 /// ## Pourquoi un type et pas une `String`
@@ -82,6 +85,16 @@ impl Address {
         if addr.contains([' ', '\t', '<', '>', ',', ';']) {
             return refuse("adresse contenant un séparateur : espace, chevron ou virgule");
         }
+        // Une adresse accentuée demande `SMTPUTF8`, qu'on ne négocie pas : partie telle quelle, elle
+        // se fait refuser ou mutiler par le serveur, et la phrase accuserait le destinataire.
+        if !addr.bytes().all(|it| it.is_ascii_graphic()) {
+            return refuse(
+                "adresse contenant un caractère accentué ou invisible : l'envoi ne les accepte pas",
+            );
+        }
+        if addr.len() > ADDRESS_MAX {
+            return refuse("adresse trop longue");
+        }
         // `rsplit_once` et non `split_once` : une partie locale peut contenir un `@` si elle
         // est citée, et c'est le **dernier** qui sépare le domaine.
         let Some((local, domain)) = addr.rsplit_once('@') else {
@@ -97,6 +110,11 @@ impl Address {
         let name = match name.map(str::trim).filter(|it| !it.is_empty()) {
             Some(name) if name.contains(['\r', '\n', '\0']) => {
                 return refuse("nom affiché contenant un retour à la ligne");
+            }
+            // Un champ de destinataire qui en porte un est transmis entier par la coquille, pour être
+            // refusé ici : le lire comme un nom ferait partir le message à l'adresse qui suit.
+            Some(name) if name.contains(char::is_control) => {
+                return refuse("nom affiché contenant un caractère de contrôle");
             }
             other => other.map(str::to_owned),
         };
@@ -993,6 +1011,20 @@ mod tests {
                 "accepté : {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_address_the_envelope_cannot_carry_is_refused_with_its_reason() {
+        for bad in [
+            "éloïse@exemple.fr",
+            "jean@éxemple.fr",
+            "je\u{7f}an@exemple.fr",
+        ] {
+            let error = Address::parse(bad, None).unwrap_err().to_string();
+            assert!(error.contains("accentué"), "{error}");
+        }
+        let long = format!("{}@exemple.fr", "a".repeat(400));
+        assert!(Address::parse(&long, None).is_err());
     }
 
     #[test]
