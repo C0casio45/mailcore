@@ -2600,14 +2600,6 @@ impl Shell {
         if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
             return;
         }
-        if draft.id.is_some_and(|id| self.flight.holds(id)) {
-            // Il s'efface avec la mise en file : rouvert, il repartirait une seconde fois.
-            self.say(
-                theme::Tone::Attention,
-                "Ce message est en train de partir : s'il est refusé, il restera ici.",
-            );
-            return;
-        }
         let next = self.reopened(draft);
         self.park_compose();
         self.compose = Some(next);

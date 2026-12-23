@@ -995,29 +995,6 @@ fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
     }
 }
 
-/// Le brouillon d'un message qui part ne se rouvre pas : il repartirait une seconde fois.
-#[test]
-fn the_draft_of_a_leaving_message_is_not_reopened() {
-    let mut it = Played::new();
-    it.shell.drafts = vec![
-        listed(7, "parti"),
-        listed(9, "parti aussi"),
-        listed(5, "autre"),
-    ];
-    it.shell.flight.send(1, Some(7));
-    it.shell.flight.keep(1, Some(9));
-    for id in [7, 9] {
-        it.shell.replace_compose(listed(id, "parti"));
-        assert!(it.shell.compose.is_none(), "{id}");
-    }
-    it.shell.replace_compose(listed(5, "autre"));
-    assert_eq!(it.shell.compose.as_ref().unwrap().draft, Some(5));
-    // Refusé, il est de nouveau à tout le monde.
-    it.shell.flight.refused();
-    it.shell.replace_compose(listed(9, "parti aussi"));
-    assert_eq!(it.shell.compose.as_ref().unwrap().draft, Some(9));
-}
-
 /// Le vrai service, le vrai store, et un disque qui retient l'envoi pendant que la fenêtre se range :
 /// annulé, il reste **un** brouillon ; pris par le facteur avant l'annulation, il n'en reste aucun.
 #[test]
