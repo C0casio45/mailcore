@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod child;
+mod columns;
 mod drawing;
 #[doc(hidden)]
 pub mod engine;

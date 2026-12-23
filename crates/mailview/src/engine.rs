@@ -24,9 +24,10 @@ use blitz_dom::{
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
 use blitz_traits::shell::{ColorScheme, Viewport};
+use parley::fontique::Script;
 
 use crate::wire::{LINKS_CAP, RECTS_CAP, URLS_CAP, acceptable_url, canvas_width};
-use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, picture};
+use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, picture};
 
 /// L'imbrication la plus profonde rendue. Le moteur descend l'arbre par récursion : c'est ce
 /// plafond, avec la pile de l'enfant, qui l'empêche de déborder.
@@ -47,9 +48,6 @@ const PART_TYPE: &str = "image/x-mailview-part";
 const HOUSE_CSS: &str =
     "html { background-color: #fff; font-family: 'Segoe UI', system-ui, sans-serif; }
 img:not([src]) { background-color: #eceef1; }";
-
-/// Combien de fois élargir les tableaux à leur contenu : un par niveau d'imbrication d'un bouton.
-const WIDENINGS: usize = 3;
 
 /// Que faire de la `height` d'une cellule de tableau, que le moteur prend pour une hauteur exacte
 /// là où CSS 2.1 §17.5.3 en fait un minimum.
@@ -90,6 +88,7 @@ impl Engine {
         fonts
             .collection
             .register_fonts(BULLET_FONT.to_vec().into(), None);
+        complete_fallbacks(&mut fonts);
         Self { fonts, cells }
     }
 
@@ -159,19 +158,19 @@ impl Engine {
         color_fonts(&mut doc);
         mend_tables(&mut doc);
         separate_borders(&mut doc);
-        free_spanned_columns(&mut doc);
-        describe_columns(&mut doc);
         settle_boxes(&mut doc);
         relax_cell_heights(&mut doc, self.cells);
         doc.resolve(0.0);
-        // Les deux reprises ne coûtent une seconde mise en page qu'aux messages qui en ont besoin.
-        if canvas(&doc, asked, scale).0 > asked && compress(&mut doc, &captions) {
+        // La première mise en page mesure ce que chaque colonne demande ; la seconde l'applique.
+        if columns::trim_spans(&mut doc) {
             doc.resolve(0.0);
         }
-        for _ in 0..WIDENINGS {
-            if !widen_tables(&mut doc) {
-                break;
-            }
+        #[allow(clippy::cast_precision_loss)]
+        let room = asked as f32 / scale;
+        if columns::settle(&mut doc, &captions, room) {
+            doc.resolve(0.0);
+        }
+        if canvas(&doc, asked, scale).0 > asked && compress(&mut doc, &captions) {
             doc.resolve(0.0);
         }
 
@@ -188,6 +187,51 @@ impl Engine {
             images_remote,
             refused: refused.load(Ordering::Relaxed),
         })
+    }
+}
+
+const SYMBOLS: &[&str] = &["Segoe UI Symbol", "Cambria Math", "Noto Sans Symbols2"];
+
+/// Les polices ajoutées à celle que le système propose pour une écriture. Il n'en propose **qu'une**,
+/// souvent japonaise pour les caractères chinois : les formes simplifiées qu'elle n'a pas devenaient
+/// des carrés vides, donc du texte perdu. Une police absente de la machine est passée.
+const FALLBACKS: &[(&str, &[&str])] = &[
+    (
+        "Hani",
+        &[
+            "Microsoft YaHei",
+            "Microsoft JhengHei",
+            "SimSun",
+            "Yu Gothic",
+            "Malgun Gothic",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK JP",
+        ],
+    ),
+    // Une coche au milieu d'un texte français est cherchée avec lui.
+    ("Zyyy", SYMBOLS),
+    ("Latn", SYMBOLS),
+];
+
+fn complete_fallbacks(fonts: &mut FontContext) {
+    for (script, names) in FALLBACKS {
+        let Ok(script) = script.parse::<Script>() else {
+            continue;
+        };
+        // La langue vient de `lang` : chacune a sa liste.
+        for language in ["", "ja", "ko", "zh-CN", "zh-TW", "zh-HK"] {
+            let families = &mut fonts.collection;
+            let known: Vec<_> = families.fallback_families((script, language)).collect();
+            let more: Vec<_> = names
+                .iter()
+                .filter_map(|name| families.family_id(name))
+                .filter(|id| !known.contains(id))
+                .collect();
+            families.append_fallbacks((script, language), more.into_iter());
+            if *names != FALLBACKS[0].1 {
+                break;
+            }
+        }
     }
 }
 
@@ -449,7 +493,7 @@ fn check_shape(doc: &BaseDocument) -> Result<(), Failure> {
 }
 
 /// Les nœuds de ce nom, dans l'ordre du document.
-fn elements(doc: &BaseDocument, wanted: impl Fn(&str) -> bool) -> Vec<NodeId> {
+pub(crate) fn elements(doc: &BaseDocument, wanted: impl Fn(&str) -> bool) -> Vec<NodeId> {
     let mut found = Vec::new();
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
@@ -467,7 +511,7 @@ fn elements(doc: &BaseDocument, wanted: impl Fn(&str) -> bool) -> Vec<NodeId> {
     found
 }
 
-fn attribute(name: blitz_dom::LocalName) -> QualName {
+pub(crate) fn attribute(name: blitz_dom::LocalName) -> QualName {
     QualName::new(None, ns!(), name)
 }
 
@@ -592,7 +636,7 @@ impl Caption {
 
 /// La dernière valeur d'une propriété dans un attribut `style`, en minuscules et sans son
 /// `!important`.
-fn declaration(style: &str, wanted: &str) -> Option<String> {
+pub(crate) fn declaration(style: &str, wanted: &str) -> Option<String> {
     style
         .split(';')
         .filter_map(|it| it.split_once(':'))
@@ -608,7 +652,7 @@ fn declaration(style: &str, wanted: &str) -> Option<String> {
 }
 
 /// Une longueur en pixels, donnée par le style ou, à défaut, par l'attribut de même rôle.
-fn declared_pixels(style: &str, name: &str, attribute: Option<&str>) -> Option<f32> {
+pub(crate) fn declared_pixels(style: &str, name: &str, attribute: Option<&str>) -> Option<f32> {
     let pixels = match declaration(style, name) {
         Some(value) => {
             if let Some(number) = value.strip_suffix("px") {
@@ -732,7 +776,7 @@ fn separate_borders(doc: &mut BaseDocument) {
 }
 
 /// Les cellules d'un tableau dans l'ordre du document, sans entrer dans ceux qu'il contient.
-fn cells_of(doc: &BaseDocument, table: NodeId) -> Vec<NodeId> {
+pub(crate) fn cells_of(doc: &BaseDocument, table: NodeId) -> Vec<NodeId> {
     let mut found = Vec::new();
     let mut stack: Vec<NodeId> = doc
         .get_node(table)
@@ -751,231 +795,8 @@ fn cells_of(doc: &BaseDocument, table: NodeId) -> Vec<NodeId> {
     found
 }
 
-/// Retire la largeur des cellules qui couvrent plusieurs colonnes, quand d'autres disent celle des
-/// colonnes : le moteur la donne tout entière à la première, et pousse les autres hors de l'image.
-fn free_spanned_columns(doc: &mut BaseDocument) {
-    let mut freed = Vec::new();
-    for table in elements(doc, |name| name == "table") {
-        let (mut spanning, mut informed) = (Vec::new(), false);
-        for id in cells_of(doc, table) {
-            let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
-                continue;
-            };
-            let style = element.attr(local_name!("style")).unwrap_or_default();
-            let sized = element.attr(local_name!("width")).is_some()
-                || declaration(style, "width").is_some();
-            let spans = element
-                .attr(local_name!("colspan"))
-                .and_then(|it| it.trim().parse::<u32>().ok())
-                .is_some_and(|it| it > 1);
-            if sized && spans {
-                spanning.push(id);
-            } else if sized {
-                informed = true;
-            }
-        }
-        if informed {
-            freed.extend(spanning);
-        }
-    }
-    let mut mutator = doc.mutate();
-    for id in freed {
-        mutator.clear_attribute(id, attribute(local_name!("width")));
-        mutator.set_style_property(id, "width", "auto");
-    }
-}
-
-/// Les largeurs des colonnes d'un tableau, d'après **toutes** ses lignes, marge intérieure comprise.
-/// `None` : aucune cellule ne la dit en pixels. Le second nombre dit si la première ligne suffisait.
-fn column_widths(doc: &BaseDocument, table: NodeId) -> (Vec<Option<f32>>, bool) {
-    let mut widths: Vec<Option<f32>> = Vec::new();
-    let mut from_first: Option<Vec<Option<f32>>> = None;
-    // Pour chaque colonne, le nombre de lignes qu'une cellule d'au-dessus occupe encore.
-    let mut held: Vec<u32> = Vec::new();
-    let (mut row, mut column) = (None, 0_usize);
-    for id in cells_of(doc, table) {
-        let Some(node) = doc.get_node(id) else {
-            continue;
-        };
-        let Some(element) = node.element_data() else {
-            continue;
-        };
-        if row != node.parent {
-            if row.is_some() {
-                held.iter_mut().for_each(|it| *it = it.saturating_sub(1));
-                from_first.get_or_insert_with(|| widths.clone());
-            }
-            (row, column) = (node.parent, 0);
-        }
-        let span = |name| {
-            element
-                .attr(name)
-                .and_then(|it| it.trim().parse::<u32>().ok())
-                .map_or(1, |it| it.clamp(1, SPAN_CAP))
-        };
-        let (columns, rows) = (span(local_name!("colspan")), span(local_name!("rowspan")));
-        while held.get(column).is_some_and(|it| *it > 0) {
-            column += 1;
-        }
-        let end = column + columns as usize;
-        if end > COLUMNS_CAP {
-            return (Vec::new(), true);
-        }
-        if widths.len() < end {
-            widths.resize(end, None);
-            held.resize(end, 0);
-        }
-        held[column..end].fill(rows);
-        if columns == 1 {
-            let style = element.attr(local_name!("style")).unwrap_or_default();
-            let width = declared_pixels(style, "width", element.attr(local_name!("width")));
-            if let Some(width) = width.filter(|it| *it > 0.0) {
-                let whole = width + side_paddings(doc, node.parent, style);
-                widths[column] = Some(widths[column].map_or(whole, |it: f32| it.max(whole)));
-            }
-        }
-        column = end;
-    }
-    // Une seule ligne : elle a tout dit.
-    let enough = from_first.is_none_or(|mut first| {
-        first.resize(widths.len(), None);
-        first == widths
-    });
-    (widths, enough)
-}
-
-/// Les plafonds du relevé des colonnes : un `colspan` hostile vaut 65 535.
-const SPAN_CAP: u32 = 1_000;
-const COLUMNS_CAP: usize = 1_000;
-
-/// Les marges intérieures gauche et droite d'une cellule.
-fn side_paddings(doc: &BaseDocument, row: Option<NodeId>, style: &str) -> f32 {
-    let given = row
-        .and_then(|row| cell_padding(doc, row))
-        .map_or(1.0, f32::from);
-    let shorthand = declaration(style, "padding").map(|it| {
-        let parts: Vec<&str> = it.split_ascii_whitespace().collect();
-        let of = |at: usize| {
-            parts
-                .get(at)
-                .and_then(|it| it.trim_end_matches("px").parse::<f32>().ok())
-                .unwrap_or(0.0)
-        };
-        match parts.len() {
-            0 => (0.0, 0.0),
-            1 => (of(0), of(0)),
-            2 | 3 => (of(1), of(1)),
-            _ => (of(3), of(1)),
-        }
-    });
-    let (left, right) = shorthand.unwrap_or((given, given));
-    declared_pixels(style, "padding-left", None).unwrap_or(left)
-        + declared_pixels(style, "padding-right", None).unwrap_or(right)
-}
-
-/// Vrai si le tableau dit sa largeur.
-fn has_width(element: &ElementData) -> bool {
-    let style = element.attr(local_name!("style")).unwrap_or_default();
-    match declaration(style, "width") {
-        Some(it) => it != "auto",
-        None => element.attr(local_name!("width")).is_some(),
-    }
-}
-
-/// La plus large colonne, quand toutes ont une largeur et que le tableau a la sienne : c'est elle
-/// qui doit céder ou prendre la différence, le moteur tenant ces largeurs pour exactes.
-fn yielding(widths: &[Option<f32>]) -> Option<usize> {
-    if widths.iter().any(Option::is_none) {
-        return None;
-    }
-    (0..widths.len()).max_by(|&a, &b| {
-        widths[a]
-            .partial_cmp(&widths[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
-}
-
-/// Dit au moteur la largeur des colonnes que la première ligne tait : il ne regarde qu'elle, et une
-/// ligne d'espacement en `colspan` en tête de tableau répartissait donc tout au hasard du contenu.
-fn describe_columns(doc: &mut BaseDocument) {
-    let mut described = Vec::new();
-    for table in elements(doc, |name| name == "table") {
-        let Some(node) = doc.get_node(table) else {
-            continue;
-        };
-        let Some(element) = node.element_data() else {
-            continue;
-        };
-        let style = element.attr(local_name!("style")).unwrap_or_default();
-        let (Some(&first), false) = (
-            node.children.first(),
-            declaration(style, "table-layout").is_some_and(|it| it == "fixed"),
-        ) else {
-            continue;
-        };
-        let own_columns = node.children.iter().any(|&child| {
-            doc.get_node(child)
-                .and_then(|child| child.element_data())
-                .is_some_and(|it| matches!(&*it.name.local, "col" | "colgroup"))
-        });
-        let (mut widths, enough) = column_widths(doc, table);
-        if own_columns || enough {
-            continue;
-        }
-        if has_width(element)
-            && let Some(at) = yielding(&widths)
-        {
-            widths[at] = None;
-        }
-        described.push((first, widths));
-    }
-    let mut mutator = doc.mutate();
-    for (first, widths) in described {
-        let named = |name| QualName::new(None, ns!(html), name);
-        let group = mutator.create_element(named(local_name!("colgroup")), Vec::new());
-        for width in widths {
-            let column = mutator.create_element(named(local_name!("col")), Vec::new());
-            if let Some(width) = width {
-                mutator.set_style_property(column, "width", &format!("{width}px"));
-            }
-            mutator.append_children(group, &[column]);
-        }
-        mutator.insert_nodes_before(first, &[group]);
-    }
-}
-
-/// La largeur qu'il faudrait à un tableau pour contenir ses cellules, si elles dépassent.
-fn needed_width(doc: &BaseDocument, table: NodeId) -> Option<f64> {
-    let own = doc.get_client_bounding_rect(table)?;
-    let (mut left, mut right) = (f64::MAX, f64::MIN);
-    for cell in cells_of(doc, table) {
-        if let Some(it) = doc.get_client_bounding_rect(cell)
-            && it.width > 0.0
-        {
-            left = left.min(it.x);
-            right = right.max(it.x + it.width);
-        }
-    }
-    // Le bord droit vaut le gauche : la bordure et la marge intérieure du tableau.
-    (right > own.x + own.width + 1.0).then(|| right - own.x + (left - own.x).max(0.0))
-}
-
-/// Vrai si ce nœud, ou l'un de ceux qui le contiennent, est de cet ensemble.
-fn within_any(doc: &BaseDocument, id: NodeId, set: &HashSet<NodeId>) -> bool {
-    let mut at = Some(id);
-    while let Some(id) = at {
-        if set.contains(&id) {
-            return true;
-        }
-        at = doc.get_node(id).and_then(|node| node.parent);
-    }
-    false
-}
-
-/// Fait céder ce qu'un navigateur laisse céder, dans un message qui déborde : l'image dont la
-/// largeur est plafonnée à celle de sa cellule — le moteur l'impose au tableau qui la contient —, et
-/// la plus large colonne d'un tableau dont la somme des largeurs dépasse la sienne. Vrai si quelque
-/// chose a changé.
+/// Fait céder ce qu'un navigateur laisse céder dans un message qui déborde : l'image dont la largeur est
+/// plafonnée à celle de ce qui la contient. Vrai si quelque chose a changé.
 fn compress(doc: &mut BaseDocument, captions: &HashSet<NodeId>) -> bool {
     let mut images = Vec::new();
     for id in elements(doc, |name| name == "img")
@@ -993,70 +814,11 @@ fn compress(doc: &mut BaseDocument, captions: &HashSet<NodeId>) -> bool {
             images.push((id, width));
         }
     }
-    let overflowing: HashSet<NodeId> = elements(doc, |name| name == "table")
-        .into_iter()
-        .filter(|&table| needed_width(doc, table).is_some())
-        .collect();
-    let mut cells = Vec::new();
-    for table in elements(doc, |name| name == "table") {
-        let sized = doc
-            .get_node(table)
-            .and_then(|node| node.element_data())
-            .is_some_and(has_width);
-        // Le débordement se voit souvent plus haut : un tableau à 100 % s'élargit avec sa cellule,
-        // et c'est celui qui le contient qui dépasse.
-        if !sized || !within_any(doc, table, &overflowing) {
-            continue;
-        }
-        let (widths, _) = column_widths(doc, table);
-        if let Some(at) = yielding(&widths) {
-            // Seules les cellules de la première ligne portent une largeur que le moteur lit.
-            let all = cells_of(doc, table);
-            let row = all
-                .first()
-                .and_then(|&id| doc.get_node(id))
-                .and_then(|it| it.parent);
-            let first: Vec<NodeId> = all
-                .into_iter()
-                .filter(|&id| doc.get_node(id).and_then(|it| it.parent) == row)
-                .collect();
-            if first.len() == widths.len() {
-                cells.extend(first.get(at).copied());
-            }
-        }
-    }
-    let changed = !images.is_empty() || !cells.is_empty();
+    let changed = !images.is_empty();
     let mut mutator = doc.mutate();
     for (id, width) in images {
         mutator.set_style_property(id, "width", "100%");
         mutator.set_style_property(id, "max-width", &format!("{width}px"));
-    }
-    for id in cells {
-        mutator.clear_attribute(id, attribute(local_name!("width")));
-        mutator.set_style_property(id, "width", "auto");
-    }
-    changed
-}
-
-/// Élargit chaque tableau dont les cellules dépassent : un tableau n'est jamais plus étroit que son
-/// contenu insécable, et le moteur l'oublie. Son fond s'arrêtait au milieu d'un bouton, et le
-/// tableau flottant d'à côté le recouvrait. Vrai si quelque chose a changé.
-fn widen_tables(doc: &mut BaseDocument) -> bool {
-    let mut wider = Vec::new();
-    for table in elements(doc, |name| name == "table") {
-        let fixed = doc
-            .get_node(table)
-            .and_then(|node| node.attr(local_name!("style")))
-            .and_then(|style| declaration(style, "table-layout"))
-            .is_some_and(|it| it == "fixed");
-        if !fixed && let Some(width) = needed_width(doc, table) {
-            wider.push((table, width));
-        }
-    }
-    let changed = !wider.is_empty();
-    let mut mutator = doc.mutate();
-    for (id, width) in wider {
-        mutator.set_style_property(id, "min-width", &format!("{}px", width.ceil()));
     }
     changed
 }
@@ -1122,7 +884,7 @@ fn alone_in_a_cell(doc: &BaseDocument, id: NodeId) -> bool {
 
 /// Vrai si toutes les cellules de ce tableau, sans entrer dans ceux qu'il contient, portent la même
 /// bordure sur leurs quatre côtés, ou aucune.
-fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
+pub(crate) fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
     let mut first: Option<String> = None;
     for id in cells_of(doc, table) {
         let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
@@ -2043,5 +1805,103 @@ mod tests {
         };
         assert_eq!(deep(50_000).err(), Some(Failure::TooComplex));
         assert!(deep(100).is_ok());
+    }
+
+    const BAR: &str = "<div style='height:9px'></div>";
+
+    /// Une largeur en pourcentage compte, quelle que soit la ligne qui la dit.
+    #[test]
+    fn columns_in_percent_are_shared_out() {
+        for (row, expected) in [
+            (
+                format!("<td width='25%' bgcolor=#ff0000>{BAR}<td>{BAR}"),
+                (8, 96),
+            ),
+            (
+                format!("<td style='width:25%;background-color:#ff0000'>{BAR}<td>{BAR}"),
+                (8, 96),
+            ),
+            (
+                format!("<td>{BAR}<td width='25%' bgcolor=#ff0000>{BAR}"),
+                (296, 96),
+            ),
+        ] {
+            for before in ["", "<tr><td colspan=2>x</td></tr>"] {
+                let html = format!(
+                    "<table width=384 cellspacing=0 cellpadding=0>{before}<tr>{row}</tr></table>"
+                );
+                assert_eq!(columns(&mut page(&html), RED), Some(expected), "{html}");
+            }
+        }
+    }
+
+    /// Une colonne n'est jamais plus étroite que son mot le plus long : le texte couvrait sa voisine.
+    #[test]
+    fn a_column_too_narrow_for_its_content_grows() {
+        let wide = "<div style='width:90px;height:9px;background-color:#0000ff'></div>";
+        let html = format!(
+            "<table width=300 cellspacing=0 cellpadding=0><tr><td width=20>{wide}</td>\
+             <td width=280 bgcolor=#ff0000>{BAR}</td></tr></table>"
+        );
+        let mut page = page(&html);
+        assert_eq!(columns(&mut page, BLUE), Some((8, 90)));
+        assert_eq!(columns(&mut page, RED), Some((98, 210)));
+    }
+
+    /// La place qui reste va aux colonnes sans largeur, et un `colspan` trop grand n'en crée pas.
+    #[test]
+    fn spare_room_goes_to_the_free_columns() {
+        let html = format!(
+            "<table width=384 cellspacing=4 cellpadding=0><tr><td colspan=50>{BAR}</td></tr>\
+             <tr><td width=60>{BAR}</td><td bgcolor=#ff0000>{BAR}</td></tr></table>"
+        );
+        assert_eq!(columns(&mut page(&html), RED), Some((76, 312)));
+    }
+
+    /// Des tableaux hostiles : ni panique, ni page démesurée.
+    #[test]
+    fn hostile_tables_are_laid_out() {
+        for html in [
+            "<table><tr><td width='-5'>a<td width='1e999'>b<td width='nan'>c</table>",
+            "<table><tr><td width='99999999999%'>a<td width='400%'>b</table>",
+            "<table style='width:0'><tr><td style='width:0%'>a</table>",
+            "<table><tr><td colspan=65535>a<tr><td colspan=65535 rowspan=65535>b</table>",
+            "<table><colgroup><col span=65535 width=3></colgroup><tr><td>a</table>",
+            "<table border=99999999999><tr><td>a</table><table border='é'><tr><td>b</table>",
+            "<table><caption>a<caption>b</table><table><caption></table>",
+            "<table></table><table><tr></table>",
+        ] {
+            let page = page(html);
+            assert!(page.height < 4_000, "{html}");
+        }
+        let nested = format!("{}x{}", "<table><tr><td>".repeat(60), "</table>".repeat(60));
+        assert!(page(&nested).width >= 400);
+    }
+    /// Un caractère chinois simplifié que la police japonaise n'a pas : un carré vide.
+    #[test]
+    fn simplified_chinese_is_not_a_row_of_boxes() {
+        let engine = Engine::default();
+        let mut fonts = engine.fonts.clone();
+        if fonts.collection.family_id("Microsoft YaHei").is_none() {
+            eprintln!("pas de police chinoise connue : test sauté");
+            return;
+        }
+        let drawn = |text: &str| {
+            let html = format!("<p style='font-size:40px;line-height:50px'>{text}");
+            painted(&mut page(&html), 2048)
+        };
+        // Deux caractères différents, deux carrés pareils.
+        assert_ne!(drawn("顾"), drawn("设"));
+        assert_ne!(drawn("顾"), drawn("\u{10ffff}"));
+    }
+    /// Un `<font>` autour d'un tableau à 100 % ne le réduit pas à son contenu.
+    #[test]
+    fn a_table_in_a_font_keeps_its_share() {
+        let html = format!(
+            "<table width=384 cellspacing=0 cellpadding=0><tr><td><font size=2>
+             <table width='100%' cellspacing=0 cellpadding=0><tr><td width=26>{BAR}</td>
+             <td bgcolor=#ff0000>{BAR}</td></tr></table></font></td></tr></table>"
+        );
+        assert_eq!(columns(&mut page(&html), RED), Some((34, 358)));
     }
 }

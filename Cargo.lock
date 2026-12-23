@@ -5190,6 +5190,7 @@ dependencies = [
  "mail-parser",
  "mailbound",
  "mailhtml",
+ "parley",
  "resvg",
  "serde",
  "serde_json",
