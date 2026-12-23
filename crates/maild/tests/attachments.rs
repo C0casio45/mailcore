@@ -428,6 +428,44 @@ fn a_child_killed_for_a_search_accuses_nothing() {
 }
 
 /// Deux extracteurs sur un même store : le second voit le verrou et ne lance rien.
+/// Un enfant qui écrit sans s'arrêter — une bibliothèque qui avertit à chaque objet — ne retient ni
+/// une recherche, ni son propre budget de processeur.
+#[test]
+fn a_chattering_child_makes_no_one_wait_and_is_still_judged() {
+    let (_dir, root, store) = store();
+    insert(&store, &message("bavard", &[pdf("a", Some("chatter"))]));
+
+    let stop = AtomicBool::new(false);
+    let activity = Activity::default();
+    let child = Mutex::new(None);
+    let holder = activity.clone();
+    let search = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        (std::time::Instant::now(), holder.hold())
+    });
+    let passed = hooked(&root).pass(
+        &store,
+        &Watch {
+            stop: &stop,
+            activity: &activity,
+            child: &child,
+        },
+    );
+    let ended = std::time::Instant::now();
+    let (asked, _held) = search.join().unwrap();
+    assert_eq!(passed, Passed::Stopped);
+    let waited = ended.saturating_duration_since(asked);
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+
+    let started = std::time::Instant::now();
+    let mut extractor = hooked(&root).with_limits(Limits {
+        cpu: Duration::from_secs(1),
+        ..Limits::default()
+    });
+    pass(&mut extractor, &store);
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
 #[test]
 fn a_second_extractor_on_the_same_store_waits_its_turn() {
     let (_dir, _root, store) = store();

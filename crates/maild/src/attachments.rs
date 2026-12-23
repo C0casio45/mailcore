@@ -113,6 +113,13 @@ const COMMIT_EVERY: Duration = Duration::from_secs(2);
 /// À quelle fréquence regarder l'enfant : s'il faut le tuer, et s'il a fini.
 const WATCH: Duration = Duration::from_millis(200);
 
+/// Ce qu'un job, une recherche ou l'arrêt laissent à la lecture des lignes déjà écrites. Au-delà,
+/// l'enfant en écrit plus vite qu'on ne les lit, et il est arrêté.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// Combien de lignes attendent au plus d'être lues. L'enfant attend quand il y en a autant.
+const LINES_WAITING: usize = 4;
+
 /// Combien de pièces d'un message l'enfant lit au plus. Le recensement en trouve neuf au plus.
 const PIECES_PER_MESSAGE: usize = 16;
 
@@ -588,6 +595,11 @@ pub(crate) mod child {
                     loop {
                         x = std::hint::black_box(x.wrapping_add(1));
                     }
+                }
+                if marked("chatter") {
+                    use std::io::Write as _;
+                    let mut out = std::io::stdout();
+                    while out.write_all(b"un avertissement\n").is_ok() {}
                 }
                 if marked("sleep") {
                     loop {
@@ -1496,7 +1508,7 @@ impl<'a> Supervision<'a> {
                 .spawn(move || relay(stderr, &seen, &budget))
                 .ok()
         });
-        let (sender, lines) = mpsc::channel::<Line>();
+        let (sender, lines) = mpsc::sync_channel::<Line>(LINES_WAITING);
         let reader = child.stdout.take().and_then(|stdout| {
             std::thread::Builder::new()
                 .name("mailcore-pdf-lecture".to_owned())
@@ -1560,6 +1572,9 @@ impl<'a> Supervision<'a> {
         let mut batch: Vec<Scan> = Vec::new();
         let mut flushed = Instant::now();
         let mut heard = Instant::now();
+        // Quand on a vu qu'il fallait s'arrêter, et la dernière fois qu'on a regardé.
+        let mut asked: Option<Instant> = None;
+        let mut looked = Instant::now();
         let blob_of = |id: MessageId| {
             request
                 .items
@@ -1572,7 +1587,19 @@ impl<'a> Supervision<'a> {
             // **Ce qui est déjà arrivé se lit avant d'arrêter l'enfant ou de le juger.** Relever son
             // temps processeur parcourt la table des processus : une à deux secondes sur une machine
             // pleine. Fait à chaque ligne, ce relevé laissait un texte et la fin de son message
-            // attendre dans la file, où un arrêt les jetait.
+            // attendre dans la file, où un arrêt les jetait. Mais pas plus de [`DRAIN`] : un enfant qui
+            // écrit sans s'arrêter faisait attendre une recherche aussi longtemps.
+            if supervision.kill.is_none() && looked.elapsed() >= WATCH {
+                looked = Instant::now();
+                match (asked, supervision.watch.interrupt()) {
+                    (Some(since), Some(reason)) if since.elapsed() >= DRAIN => {
+                        supervision.kill(reason);
+                    }
+                    (None, Some(_)) => asked = Some(looked),
+                    (_, None) => asked = None,
+                    _ => {}
+                }
+            }
             let received = match lines.try_recv() {
                 Ok(line) => Ok(line),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
@@ -1585,8 +1612,8 @@ impl<'a> Supervision<'a> {
                     lines.recv_timeout(WATCH)
                 }
             };
-            // Le budget et le silence se comptent depuis la dernière ligne : ils ne se regardent que
-            // quand il n'y en a plus.
+            // Le budget et le silence se comptent depuis la dernière ligne **du protocole** : ils se
+            // regardent quand il n'y a plus rien à lire, ou rien d'autre que du bruit.
             let quiet = matches!(received, Err(mpsc::RecvTimeoutError::Timeout));
             // **Après un `kill`, plus rien n'entre dans l'automate.** La mort s'attribue à ce qui
             // était en cours quand elle a été décidée : une ligne écrite entre le relevé et le
@@ -1596,12 +1623,12 @@ impl<'a> Supervision<'a> {
             let listening = supervision.kill.is_none();
             match received {
                 Ok(Line::Json(bytes)) if listening => {
-                    heard = Instant::now();
-                    supervision.cpu_mark = None;
                     // Une ligne qui n'est pas du JSON vient d'ailleurs que du protocole — une
                     // bibliothèque qui écrit sur la sortie standard : ignorée. Une ligne JSON hors
                     // séquence, elle, tue l'enfant.
                     if let Ok(said) = serde_json::from_slice::<Said>(&bytes) {
+                        heard = Instant::now();
+                        supervision.cpu_mark = None;
                         match machine.feed(said) {
                             Ok(Step::Scanned(id, pdfs)) => {
                                 if let Some(blob) = blob_of(id) {
@@ -1626,7 +1653,7 @@ impl<'a> Supervision<'a> {
                 // Le lecteur a vu la fin du flux : l'enfant est sorti, ou va sortir.
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if quiet && supervision.kill.is_none() {
+            if (quiet || heard.elapsed() >= DRAIN) && supervision.kill.is_none() {
                 if heard.elapsed() > supervision.limits.silence {
                     supervision.kill(Kill::Wall);
                 } else if supervision.over_budget() {
@@ -1674,7 +1701,7 @@ impl<'a> Supervision<'a> {
         }
     }
 
-    /// Vrai si l'enfant a dépensé plus que son budget de processeur depuis sa dernière ligne.
+    /// Vrai si l'enfant a dépensé plus que son budget de processeur depuis sa dernière ligne utile.
     /// Relevé au plus une fois par [`WATCH`] ; un relevé manqué ne compte pas.
     fn over_budget(&mut self) -> bool {
         if self.probed.elapsed() < WATCH {
