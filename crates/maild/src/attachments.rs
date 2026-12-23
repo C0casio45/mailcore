@@ -455,7 +455,7 @@ pub(crate) mod child {
         let pieces = BlobHash::from_hex(&item.blob)
             .ok()
             .and_then(|blob| blobs.read(blob).ok())
-            .map(|rfc822| pieces_of(&rfc822))
+            .map(|rfc822| pieces_of(item.message, &rfc822))
             .unwrap_or_default();
 
         let mut announced = 0_u32;
@@ -504,8 +504,9 @@ pub(crate) mod child {
     /// Les pièces PDF retenues d'un message, **copiées hors de lui** : le message et son analyse
     /// sont lâchés avant la première extraction, et la mémoire que celle-ci trouve est celle de la
     /// pièce, pas du message entier.
-    fn pieces_of(rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let Some(parsed) = mailcore::mime::parse(rfc822) else {
+    fn pieces_of(message: i64, rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let Some(parsed) = mailcore::mime::parse_stored(mailcore::MessageId(message), rfc822)
+        else {
             return Vec::new();
         };
         mailcore::attachtext::pieces(&parsed)
@@ -1861,8 +1862,6 @@ mod tests {
         }
     }
 
-    /// Chaque état a sa phrase ; seul l'échec promet un nouvel essai — c'est le seul où un recul
-    /// est posé —, et le refus d'un système sans borne n'en promet aucun.
     /// Une file jamais vide ne dépend pas de la chance : la demande se compte depuis qu'on l'a vue.
     #[test]
     fn a_request_to_stop_waits_for_the_lines_already_written_but_not_longer() {
@@ -1878,6 +1877,8 @@ mod tests {
         assert!(patience.over(Some(Kill::Stop), start + DRAIN * 3).is_none());
     }
 
+    /// Chaque état a sa phrase ; seul l'échec promet un nouvel essai — c'est le seul où un recul
+    /// est posé —, et le refus d'un système sans borne n'en promet aucun.
     #[test]
     fn every_state_has_its_sentence_and_only_a_failure_promises_a_retry() {
         use super::{Failure, Status, describe};

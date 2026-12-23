@@ -135,7 +135,17 @@ les endroits connus où elle relirait ou recopierait sans fin. Rien n'est refus�
   64, si l'ouvrir en recopierait plus de 64 Mio, ou s'il faudrait y couper quelque chose. Les messages
   joints en clair restent des fichiers au-delà de 64 les uns dans les autres ;
 - une frontière de plus de 256 caractères n'est pas cherchée : ce qu'elle sépare se lit d'un bloc ;
-- au pire, le contenu entier est un seul texte.
+- si la lecture entière reste trop chère, tous les messages joints restent des fichiers ; si c'est encore
+  trop, seules les pièces du premier niveau s'ouvrent, avec leur nom et leurs octets, et un `multipart`
+  rangé dans un autre se lit d'un bloc ;
+- le contenu entier n'est un seul texte que si ce premier niveau est lui-même hors de portée : plus de
+  300 000 pièces, 35 000 si elles sont encodées, une frontière faite de tirets devant des mégaoctets de
+  tirets, ou un type qu'on ne sait pas changer.
+
+Un texte rempli de filets de tirets, ou une archive de centaines de lettres, n'est pas un message coûteux :
+il se lit comme `mail-parser` seul le lirait. Quand une lecture est partielle, le journal donne le numéro
+interne du message, sa taille et ce qui s'est ouvert, et rien d'autre. Le relire avec une version corrigée
+demandera une colonne : `docs/design-lecture-partielle.md`.
 
 La source du message reste entière. Ce que cela ne promet pas : les bornes visent les coûts trouvés dans
 `mail-parser` 0.11.8, un par un. Elles ne sont ni une limite de temps ni une limite de mémoire, et un

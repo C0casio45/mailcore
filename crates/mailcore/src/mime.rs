@@ -25,13 +25,16 @@
 //! dit un bloc est lu par `mail-parser` lui-même.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Bound, Range};
 
 use mail_parser::{
     ContentType, Encoding, Header, HeaderName, HeaderValue, Message, MessageParser, MimeHeaders,
     PartType,
 };
 use memchr::memmem;
+
+use crate::MessageId;
 
 /// Les messages joints les uns dans les autres. Un arbre se libère en descendant dans la pile.
 const MAX_NESTED: usize = 64;
@@ -46,7 +49,14 @@ const MAX_BOUNDARY: usize = 256;
 /// Un champ d'en-tête : dix mille destinataires y tiennent.
 const MAX_FIELD: usize = 1024 * 1024;
 
+/// Ce qu'une frontière ordinaire fait recomparer : `------------…` en a treize.
+const ORDINARY_RESTARTS: usize = 16;
+
+/// Ce qui finit un champ trop cher : la suite devient un champ que l'analyseur ne décode pas.
+const CUT: &[u8; 3] = b"\nX:";
+
 /// Ce qu'une lecture peut encore dépenser, pour le message entier, pièces comprises.
+#[derive(Clone, Debug)]
 struct Budget {
     /// Les octets de champs relus.
     fields: usize,
@@ -58,6 +68,8 @@ struct Budget {
     pieces: usize,
     /// Ce que coûte ce parcours lui-même.
     work: usize,
+    /// Les octets que `mail-parser` compare à ses frontières, au-delà d'une lecture ordinaire.
+    compared: usize,
 }
 
 impl Budget {
@@ -68,6 +80,7 @@ impl Budget {
             copies: 64 << 20,
             pieces: 4_000_000,
             work: (128 << 20) + len.saturating_mul(2),
+            compared: 1 << 30,
         }
     }
 }
@@ -94,31 +107,45 @@ pub const UNREADABLE: &str =
 /// deviennent des fichiers, et au pire son contenu entier est un seul texte.
 #[must_use]
 pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
-    parse_within(raw, &mut Budget::new(raw.len()))
+    parse_within(raw, &Budget::new(raw.len()), None)
 }
 
-fn parse_within<'a>(raw: &'a [u8], budget: &mut Budget) -> Option<Message<'a>> {
-    let reading = Reading::of(raw, budget).and_then(|mut it| {
-        it.settle(budget)?;
-        Ok(it)
-    });
-    let mut reading = reading.unwrap_or_else(|_| Reading::flat(raw));
+/// La même lecture, pour un message **déjà rangé** : s'il n'est lu qu'en partie, le journal donne son
+/// numéro, et rien d'autre de lui. C'est ce qui permet de le retrouver.
+#[must_use]
+pub fn parse_stored(id: MessageId, raw: &[u8]) -> Option<Message<'_>> {
+    parse_within(raw, &Budget::new(raw.len()), Some(id))
+}
+
+fn parse_within<'a>(raw: &'a [u8], budget: &Budget, id: Option<MessageId>) -> Option<Message<'a>> {
+    let mut reading = Reading::affordable(raw, budget);
     if !reading.changed {
         return MessageParser::default().parse(raw);
     }
-    tracing::warn!(
-        octets = raw.len(),
-        "message trop coûteux à lire en entier : lu en partie"
-    );
     let mut parsed = MessageParser::default().parse(&*reading.raw)?;
     // Le parcours voit plus de blocs que l'analyseur : ce qu'il a changé dans un texte y serait lu.
-    let mut quoted = reading.edits.clone();
-    forget_read(&parsed, &mut quoted);
+    let (mut edits, mut cuts) = (reading.edits.clone(), reading.cuts.clone());
+    forget_read(&parsed, &mut edits, &mut cuts);
+    if reading.is_partial(&edits, &cuts) {
+        tracing::warn!(
+            octets = raw.len(),
+            id = id.map(|it| it.0),
+            lecture = reading.scope.name(),
+            "message trop coûteux à lire en entier : lu en partie"
+        );
+    }
+    let mut quoted: Vec<_> = edits
+        .values()
+        .map(|it| it.at..it.at + it.kind.words().0.len())
+        .chain(cuts.iter().map(|at| *at..at + CUT.len()))
+        .collect();
+    let mut spare = Budget::new(raw.len());
+    quoted.retain(|it| !reading.is_on_a_boundary(raw, it, &mut spare));
     if !quoted.is_empty() {
         drop(parsed);
-        for edit in quoted.values() {
-            let word = edit.at..edit.at + edit.kind.words().0.len();
-            reading.raw.to_mut()[word.clone()].copy_from_slice(&raw[word]);
+        let copy = reading.raw.to_mut();
+        for place in quoted {
+            copy[place.clone()].copy_from_slice(&raw[place]);
         }
         parsed = MessageParser::default().parse(&*reading.raw)?;
     }
@@ -218,50 +245,123 @@ struct Boundary {
     digest: bool,
 }
 
-/// Les frontières déclarées jusqu'ici.
+/// Les frontières déclarées jusqu'ici, rangées par leurs tirets de tête puis par ce qui les suit.
+///
+/// Beaucoup de logiciels écrivent `----=_Part_…` ou `------------…`, et beaucoup de textes ont des
+/// filets de tirets. Dans une suite de tirets, une frontière à `n` tirets de tête ne peut commencer
+/// qu'à **une** place : à `n + 2` tirets de la fin. Un filet ne coûte donc que ce qui se compare
+/// vraiment après lui, quelle que soit sa longueur.
 #[derive(Default)]
 struct Boundaries {
-    known: HashMap<Vec<u8>, usize>,
     entries: Vec<Boundary>,
-    /// Les longueurs à essayer, selon le premier octet.
-    lengths: HashMap<u8, Vec<usize>>,
+    /// Par nombre de tirets de tête : la suite, et le rang.
+    rests: BTreeMap<usize, BTreeMap<Vec<u8>, usize>>,
+    /// Celles qui n'ont que des tirets, par longueur.
+    bare: BTreeMap<usize, usize>,
+    /// Le plus grand [`restarts`] parmi elles.
+    restarts: usize,
+}
+
+/// Une frontière écrite dans le message : la place de ses deux tirets, son rang, sa longueur.
+struct Written {
+    dashes: usize,
+    rank: usize,
+    len: usize,
 }
 
 impl Boundaries {
-    fn declare(&mut self, boundary: Vec<u8>, digest: bool, awaiting: Awaiting) {
-        let Some(first) = boundary.first().copied() else {
+    fn declare(&mut self, mut boundary: Vec<u8>, digest: bool, awaiting: Awaiting) {
+        if boundary.is_empty() {
             return;
-        };
-        let lengths = self.lengths.entry(first).or_default();
-        if !lengths.contains(&boundary.len()) {
-            lengths.push(boundary.len());
         }
-        let entries = &mut self.entries;
-        let rank = *self.known.entry(boundary).or_insert_with(|| {
-            entries.push(Boundary::default());
-            entries.len() - 1
-        });
-        entries[rank].awaiting.push(awaiting);
-        entries[rank].digest |= digest;
+        self.restarts = self.restarts.max(restarts(&boundary));
+        let dashes = leading_dashes(&boundary);
+        let rest = boundary.split_off(dashes);
+        let next = self.entries.len();
+        let rank = if rest.is_empty() {
+            *self.bare.entry(dashes).or_insert(next)
+        } else {
+            let group = self.rests.entry(dashes).or_default();
+            *group.entry(rest).or_insert(next)
+        };
+        if rank == next {
+            self.entries.push(Boundary::default());
+        }
+        let entry = &mut self.entries[rank];
+        entry.awaiting.push(awaiting);
+        entry.digest |= digest;
     }
 
-    /// Les frontières écrites au début de `text`, avec leur longueur. Il peut y en avoir plusieurs :
-    /// l'une commence l'autre.
-    fn at(&self, text: &[u8], work: &mut usize) -> Result<Vec<(usize, usize)>, Spent> {
+    /// Ce que l'analyseur compare au plus après la suite de tirets `run`, la suivante étant en `next`.
+    fn compared(&self, run: &Range<usize>, next: usize) -> usize {
+        (next - run.start)
+            .min(run.len() + MAX_BOUNDARY)
+            .saturating_mul(self.restarts)
+    }
+
+    /// Les frontières écrites dans la suite de tirets `start..end`, dans l'ordre. Il peut y en avoir
+    /// plusieurs : l'une commence l'autre.
+    fn within(
+        &self,
+        raw: &[u8],
+        start: usize,
+        end: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<Written>, Spent> {
         let mut out = Vec::new();
-        for len in text
-            .first()
-            .and_then(|first| self.lengths.get(first))
-            .into_iter()
-            .flatten()
-        {
-            spend(work, *len)?;
-            if let Some(rank) = text.get(..*len).and_then(|it| self.known.get(it)) {
-                out.push((*rank, *len));
+        spend(&mut budget.work, 1)?;
+        let Some(most) = (end - start).checked_sub(2) else {
+            return Ok(out);
+        };
+        for (dashes, group) in self.rests.range(..=most) {
+            spend(&mut budget.work, 1)?;
+            let mut text = &raw[end..raw.len().min(end + MAX_BOUNDARY)];
+            // La plus grande qui ne dépasse pas le texte : si elle ne le commence pas, seule une plus
+            // courte que leur partie commune le peut.
+            while !text.is_empty()
+                && let Some((rest, rank)) = group
+                    .range::<[u8], _>((Bound::Unbounded, Bound::Included(text)))
+                    .next_back()
+            {
+                let common = rest.iter().zip(text).take_while(|(a, b)| a == b).count();
+                spend(&mut budget.work, common + 1)?;
+                let mut shorter = common;
+                if common == rest.len() {
+                    out.push(Written {
+                        dashes: end - dashes - 2,
+                        rank: *rank,
+                        len: dashes + common,
+                    });
+                    shorter -= 1;
+                }
+                text = &text[..shorter];
             }
         }
+        // Celles-là commencent partout où il reste assez de tirets.
+        for (len, rank) in self.bare.range(..=most) {
+            for dashes in start..=end - len - 2 {
+                spend(&mut budget.pieces, 12)?;
+                out.push(Written {
+                    dashes,
+                    rank: *rank,
+                    len: *len,
+                });
+            }
+        }
+        out.sort_unstable_by_key(|it| it.dashes);
         Ok(out)
     }
+}
+
+/// Combien de fois, au plus, `mail-parser` compare un même octet à cette frontière : il recommence à
+/// chaque `--`, et une frontière qui en contient en fait recommencer dans ce qu'il vient de comparer.
+fn restarts(boundary: &[u8]) -> usize {
+    let whole = [b"--", boundary].concat();
+    whole.windows(2).filter(|it| it == b"--").count()
+}
+
+fn leading_dashes(text: &[u8]) -> usize {
+    text.iter().take_while(|it| **it == b'-').count()
 }
 
 /// Ce que dit un bloc d'en-têtes.
@@ -278,12 +378,40 @@ enum Block {
     Other,
 }
 
+/// Jusqu'où un message s'ouvre.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Tout, tant que c'est payable.
+    Everything,
+    /// Ses propres pièces : les messages joints sont des fichiers.
+    OwnParts,
+    /// Ses pièces du premier niveau : un `multipart` dans un autre est un texte.
+    FirstLevel,
+    /// Rien : son contenu entier est un texte.
+    Closed,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Everything => "champs ou messages joints",
+            Self::OwnParts => "messages joints fermés",
+            Self::FirstLevel => "premier niveau",
+            Self::Closed => "un seul texte",
+        }
+    }
+}
+
 /// Un message, et ce qu'il a fallu y changer pour le lire.
 struct Reading<'a> {
     raw: Cow<'a, [u8]>,
     changed: bool,
     /// Les types changés, par le début de leur champ.
     edits: HashMap<usize, Edit>,
+    /// Les places où un champ a été coupé.
+    cuts: HashSet<usize>,
+    scope: Scope,
+    known: Boundaries,
     /// Les messages joints que `mail-parser` ouvrirait, au plus.
     openings: usize,
     /// Les champs qui en déclarent un en clair, et ceux qui en déclarent un encodé.
@@ -298,6 +426,9 @@ impl<'a> Reading<'a> {
             raw: Cow::Borrowed(raw),
             changed: false,
             edits: HashMap::new(),
+            cuts: HashSet::new(),
+            scope: Scope::Everything,
+            known: Boundaries::default(),
             openings: 0,
             plain: Vec::new(),
             encoded: Vec::new(),
@@ -305,9 +436,30 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// Le dernier recours : les en-têtes, et tout le reste en un seul texte.
+    /// La lecture la plus complète qui soit payable. Un budget épuisé referme d'abord les
+    /// messages joints, puis les `multipart` les uns dans les autres : les pièces du premier niveau
+    /// restent.
+    fn affordable(raw: &'a [u8], budget: &Budget) -> Self {
+        for scope in [Scope::Everything, Scope::OwnParts, Scope::FirstLevel] {
+            let mut budget = budget.clone();
+            let reading = Self::of(raw, scope, &mut budget).and_then(|mut it| {
+                it.settle(&mut budget)?;
+                Ok(it)
+            });
+            if let Ok(reading) = reading {
+                return reading;
+            }
+        }
+        Self::flat(raw)
+    }
+
+    /// Le dernier recours : les en-têtes, et tout le reste en un seul texte. Il ne reste que pour un
+    /// premier niveau de centaines de milliers de pièces ou de champs, pour une frontière du message
+    /// faite de tirets devant des mégaoctets de tirets, ou pour un type que
+    /// [`Reading::retype`] ne sait pas changer.
     fn flat(raw: &'a [u8]) -> Self {
         let mut reading = Self::new(raw);
+        reading.scope = Scope::Closed;
         let body = reading.defuse(0, &mut Budget::new(0));
         let done = match reading.block(0, body).0 {
             Block::Multipart { field, .. } => reading.retype(field, Retype::Whole),
@@ -325,25 +477,35 @@ impl<'a> Reading<'a> {
     /// Parcourt un message et désamorce ce qui ferait relire l'analyseur.
     ///
     /// Les messages joints encodés sont relevés, pas encore examinés : voir [`Reading::settle`].
-    fn of(raw: &'a [u8], budget: &mut Budget) -> Result<Self, Spent> {
+    fn of(raw: &'a [u8], scope: Scope, budget: &mut Budget) -> Result<Self, Spent> {
         let mut reading = Self::new(raw);
+        reading.scope = scope;
         let mut known = Boundaries::default();
         // Une pièce encodée sans type, dans un `multipart/digest` : un message que la norme interdit.
         let mut silent = reading.follow(0, false, &mut known, budget)?;
         let mut from = 0;
+        // Ce que l'analyseur compare, de suite de tirets en suite de tirets.
+        let (mut compared, mut last) = (0usize, 0..0);
         while !known.entries.is_empty()
             && let Some(found) = memmem::find(&reading.raw[from..], b"--")
         {
-            let dashes = from + found;
-            from = dashes + 1;
-            let after = dashes + 2;
-            for (rank, len) in known.at(&reading.raw[after..], &mut budget.work)? {
+            let start = from + found;
+            compared = compared.saturating_add(known.compared(&last, start));
+            from = start + leading_dashes(&reading.raw[start..]);
+            last = start..from;
+            for Written { dashes, rank, len } in known.within(&reading.raw, start, from, budget)? {
+                let after = dashes + 2 + len;
                 let entry = &mut known.entries[rank];
+                let waiting = entry.awaiting.len();
                 entry.awaiting.retain(|it| it.body > dashes);
+                // Une frontière de fin n'ouvre rien, sauf si c'est la première que voit l'analyseur.
+                if entry.awaiting.len() == waiting && reading.raw[after..].starts_with(b"--") {
+                    continue;
+                }
                 let digest = entry.digest;
                 let (first, next) = (
-                    after_first(&reading.raw, after + len),
-                    after_next(&reading.raw, after + len),
+                    after_first(&reading.raw, after),
+                    after_next(&reading.raw, after),
                 );
                 // Les deux ne diffèrent que devant un blanc que personne n'écrit. L'analyseur ne lit que
                 // l'une ; l'autre ne coûte qu'un compte.
@@ -353,23 +515,69 @@ impl<'a> Reading<'a> {
                 }
             }
         }
-        let missing: Vec<Awaiting> = known
-            .entries
+        compared = compared.saturating_add(known.compared(&last, raw.len()));
+        spend(
+            &mut budget.compared,
+            compared.saturating_sub(raw.len().saturating_mul(ORDINARY_RESTARTS)),
+        )?;
+        let missing: Vec<Awaiting> = std::mem::take(&mut known.entries)
             .into_iter()
             .flat_map(|it| it.awaiting)
             .collect();
+        // Une relecture coûte ce qu'elle compare : bien plus que sa longueur devant un texte de tirets.
+        let restarts = known.restarts;
+        reading.known = known;
         let cost = missing.iter().fold(0usize, |sum, it| {
-            sum.saturating_add(raw.len() - it.body.min(raw.len()))
+            sum.saturating_add((raw.len() - it.body.min(raw.len())).saturating_mul(restarts))
         });
         if spend(&mut budget.rescans, cost).is_err() {
             for it in missing {
                 reading.retype_or_spent(it.field, Retype::Unbounded)?;
             }
         }
-        if silent {
+        if silent || scope != Scope::Everything {
             reading.close_digests()?;
         }
         Ok(reading)
+    }
+
+    /// Vrai s'il manque quelque chose à cette lecture. `edits` et `cuts` sont ce qui n'a touché qu'un
+    /// texte ; et un `multipart` sans frontière se lit comme `mail-parser` le lirait.
+    fn is_partial(&self, edits: &HashMap<usize, Edit>, cuts: &HashSet<usize>) -> bool {
+        self.scope == Scope::Closed
+            || self.cuts.len() > cuts.len()
+            || self
+                .edits
+                .iter()
+                .any(|(at, it)| it.kind != Retype::Unbounded && !edits.contains_key(at))
+    }
+
+    /// Vrai si une frontière passe par cet endroit, dans l'original ou dans la copie. Rendre ses octets
+    /// au texte ouvrirait alors des pièces que le parcours n'a pas vues.
+    fn is_on_a_boundary(&self, raw: &[u8], place: &Range<usize>, budget: &mut Budget) -> bool {
+        // Ce qui suit une frontière dit si c'est la dernière, et où commencent les en-têtes.
+        const MARGIN: usize = 4;
+        [raw, &*self.raw].into_iter().any(|text| {
+            let reach = MAX_BOUNDARY + 2 + MARGIN;
+            let text = &text[..text.len().min(place.end + 2 * reach)];
+            let mut from = place.start.saturating_sub(reach);
+            while let Some(found) = memmem::find(&text[from..], b"--")
+                && from + found < place.end
+            {
+                let start = from + found;
+                from = start + leading_dashes(&text[start..]);
+                let Ok(all) = self.known.within(text, start, from, budget) else {
+                    return true;
+                };
+                let crosses = |it: &Written| {
+                    it.dashes < place.end && it.dashes + 2 + it.len + MARGIN > place.start
+                };
+                if all.iter().any(crosses) {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     /// Lit le bloc d'en-têtes qui commence ici, et ceux des messages joints en clair qu'il ouvre.
@@ -402,11 +610,16 @@ impl<'a> Reading<'a> {
                     if digest {
                         self.digests.push(field);
                     }
-                    if boundary.len() > MAX_BOUNDARY {
+                    let nested = self.scope == Scope::FirstLevel && at > 0;
+                    if nested || boundary.len() > MAX_BOUNDARY {
                         self.retype_or_spent(field, Retype::Whole)?;
                     } else {
                         known.declare(boundary, digest, Awaiting { body, field });
                     }
+                    return Ok(false);
+                }
+                Block::Message { field } if self.scope != Scope::Everything => {
+                    self.retype_or_spent(field, Retype::Closed)?;
                     return Ok(false);
                 }
                 Block::Message { field } if encoded => {
@@ -416,7 +629,7 @@ impl<'a> Reading<'a> {
                     return Ok(false);
                 }
                 Block::Message { field } => self.plain.push(field),
-                Block::Untyped if digest && !encoded => {}
+                Block::Untyped if digest && !encoded && self.scope == Scope::Everything => {}
                 Block::Untyped => return Ok(digest),
                 Block::Other => return Ok(false),
             }
@@ -532,9 +745,10 @@ impl<'a> Reading<'a> {
         // Après une fin de ligne, la coupure en ferait une ligne vide.
         let cut = cut.map(|it| it + usize::from(it > 0 && text[it - 1] == b'\n'));
         if let Some(cut) = cut
-            && cut + 3 < text.len()
+            && cut + CUT.len() < text.len()
         {
-            self.write(start + cut, b"\nX:");
+            self.cuts.insert(start + cut);
+            self.write(start + cut, CUT);
         }
     }
 
@@ -657,7 +871,7 @@ impl<'a> Reading<'a> {
 
 /// Vrai si `mail-parser` peut ouvrir ce message joint, une fois décodé, tel qu'il est.
 fn is_affordable(content: &[u8], levels: usize, budget: &mut Budget) -> bool {
-    let Ok(reading) = Reading::of(content, budget) else {
+    let Ok(reading) = Reading::of(content, Scope::Everything, budget) else {
         return false;
     };
     !reading.changed
@@ -712,18 +926,22 @@ fn detached(mut message: Message<'_>) -> Message<'static> {
     message.into_owned()
 }
 
-/// Retire de `edits` les types que l'analyseur a lus dans un en-tête. Il reste ceux d'un texte.
-fn forget_read(message: &Message<'_>, edits: &mut HashMap<usize, Edit>) {
+/// Retire ce que l'analyseur a lu dans un en-tête. Il reste ce qui a été changé dans un texte.
+fn forget_read(message: &Message<'_>, edits: &mut HashMap<usize, Edit>, cuts: &mut HashSet<usize>) {
     for part in &message.parts {
         for header in &part.headers {
+            let start = header.offset_start as usize;
             if header.name == HeaderName::ContentType {
-                edits.remove(&(header.offset_start as usize));
+                edits.remove(&start);
+            }
+            if let Some(at) = start.checked_sub(CUT.len()) {
+                cuts.remove(&at);
             }
         }
         if let PartType::Message(inner) = &part.body
             && part.encoding == Encoding::None
         {
-            forget_read(inner, edits);
+            forget_read(inner, edits, cuts);
         }
     }
 }
@@ -926,6 +1144,15 @@ pub(crate) mod tests {
         )
     }
 
+    fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |count| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % count as u64).unwrap()
+        }
+    }
+
     /// Lit sans que cela dure.
     fn read(raw: &str) -> Message<'_> {
         let started = Instant::now();
@@ -940,7 +1167,9 @@ pub(crate) mod tests {
 
     fn is_untouched(raw: &str) -> bool {
         let mut budget = Budget::new(raw.len());
-        let mut reading = Reading::of(raw.as_bytes(), &mut budget).ok().unwrap();
+        let mut reading = Reading::of(raw.as_bytes(), Scope::Everything, &mut budget)
+            .ok()
+            .unwrap();
         reading.settle(&mut budget).is_ok() && !reading.changed
     }
 
@@ -963,9 +1192,11 @@ pub(crate) mod tests {
         let raw = without_boundaries(50);
         let mut budget = Budget::new(raw.len());
         budget.rescans = 0;
-        let reading = Reading::of(raw.as_bytes(), &mut budget).ok().unwrap();
+        let reading = Reading::of(raw.as_bytes(), Scope::Everything, &mut budget)
+            .ok()
+            .unwrap();
         assert_eq!(reading.edits.len(), 50);
-        let changed = parse_within(raw.as_bytes(), &mut budget).unwrap();
+        let changed = parse_within(raw.as_bytes(), &budget, None).unwrap();
         assert!(changed == alone(&raw));
     }
 
@@ -991,14 +1222,17 @@ pub(crate) mod tests {
                 );
                 let mut budget = Budget::new(raw.len());
                 budget.rescans = 0;
-                let reading = Reading::of(raw.as_bytes(), &mut budget).ok().unwrap();
+                let reading = Reading::of(raw.as_bytes(), Scope::Everything, &mut budget)
+                    .ok()
+                    .unwrap();
                 assert_eq!(reading.edits.len(), 20, "{before:?} {odd}");
                 let changed = parse_within(
                     raw.as_bytes(),
-                    &mut Budget {
+                    &Budget {
                         rescans: 0,
                         ..Budget::new(raw.len())
                     },
+                    None,
                 );
                 assert!(changed.unwrap() == alone(&raw), "{before:?} {odd}");
             }
@@ -1209,7 +1443,7 @@ pub(crate) mod tests {
             for (work, pieces) in [(0, 1_000), (1_000_000, 24)] {
                 let mut budget = Budget::new(raw.len());
                 (budget.work, budget.pieces) = (work, pieces);
-                let message = parse_within(raw.as_bytes(), &mut budget).unwrap();
+                let message = parse_within(raw.as_bytes(), &budget, None).unwrap();
                 assert!(message.subject().is_some());
                 assert_eq!(message.parts.len(), 1);
                 assert!(message.parts[0].text_contents().unwrap().contains("--"));
@@ -1227,11 +1461,402 @@ pub(crate) mod tests {
         assert!(message.parts[0].headers.len() < 1_400_000);
     }
 
+    /// Un filet de tirets et une frontière à tirets : le parcours trouve ce que trouverait une
+    /// comparaison à chaque place, ni plus ni moins.
+    #[test]
+    fn the_boundaries_found_are_those_a_plain_comparison_finds() {
+        let mut pick = dice(0x2545_F491_4F6C_DD1D);
+        let mut word = |most: usize| -> Vec<u8> {
+            let dashes = [0, 0, 1, 2, 4, 6, 9][pick(7)];
+            let mut out = vec![b'-'; dashes];
+            out.extend((0..pick(most)).map(|_| b"--aab="[pick(6)]));
+            out
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let mut known = Boundaries::default();
+            let mut names = Vec::new();
+            for _ in 0..6 {
+                let name = word(7);
+                let field = Field { start: 0, end: 0 };
+                known.declare(name.clone(), false, Awaiting { body: 0, field });
+                names.push(name);
+            }
+            names.retain(|it| !it.is_empty());
+            names.sort();
+            names.dedup();
+            let raw = [word(30), word(30), word(30)].concat();
+            let mut expected = Vec::new();
+            for at in 0..raw.len() {
+                let rest = raw[at..].strip_prefix(b"--").unwrap_or_default();
+                let here = names.iter().filter(|it| rest.starts_with(it));
+                expected.extend(here.map(|it| (at, it.len())));
+            }
+            let (mut read, mut from) = (Vec::new(), 0);
+            while let Some(next) = memmem::find(&raw[from..], b"--") {
+                let start = from + next;
+                from = start + leading_dashes(&raw[start..]);
+                let mut budget = Budget::new(0);
+                let all = known.within(&raw, start, from, &mut budget).ok().unwrap();
+                read.extend(all.iter().map(|it| (it.dashes, it.len)));
+            }
+            read.sort_unstable();
+            assert_eq!(read, expected, "{names:?} {raw:?}");
+            found += read.len();
+        }
+        assert!(found > 10_000, "{found}");
+    }
+
+    /// Les frontières que les logiciels écrivent, de longueurs variées.
+    fn usual_boundary(rank: usize) -> String {
+        let n = 1_700_000_000_000 + rank * 7_919;
+        match rank % 8 {
+            0 => format!("----=_Part_{}_{}.{n}", rank % 1_000, rank * 104_729),
+            1 => format!("----=_NextPart_000_{rank:04X}_01DB1234.5678ABCD"),
+            2 => format!("------------{n:024X}"),
+            3 => format!("Apple-Mail=_{n:X}-89AB-4CDE"),
+            4 => format!("Apple-Mail-{rank}-{n}"),
+            5 => format!("--_NmP-{n:016x}-Part_1"),
+            6 => format!("_000_{n:X}exemple_"),
+            _ => format!("{n:028x}"),
+        }
+    }
+
+    /// Un texte où un filet de tirets revient sans cesse, de toutes les longueurs ordinaires.
+    fn ruled(rank: usize, size: usize) -> String {
+        let (rule, every) = (5 + rank * 13 % 96, 1 + rank * 7 % 20);
+        let mut text = String::with_capacity(size + 200);
+        while text.len() < size {
+            text.push_str(&"-".repeat(rule));
+            text.push_str(["\r\n", "+------+\r\n", " Article ---\r\n"][rank % 3]);
+            for _ in 1..every {
+                text.push_str("2026-09-01 10:00:00 INFO sauvegarde finie\r\n");
+            }
+        }
+        text
+    }
+
+    /// Une lettre à deux versions, dont le texte a des filets.
+    fn letter(rank: usize, size: usize) -> String {
+        let line = usual_boundary(rank);
+        format!(
+            "From: l{rank}@exemple.invalid\r\nSubject: lettre {rank}\r\n\
+             Content-Type: multipart/alternative;\r\n\tboundary=\"{line}\"\r\n\r\n\
+             --{line}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n\
+             --{line}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>lettre</p>\r\n--{line}--\r\n",
+            ruled(rank, size)
+        )
+    }
+
+    /// Un message, ses pièces, une facture à la fin.
+    fn sent(line: &str, parts: &[String]) -> String {
+        let parts: String = parts
+            .iter()
+            .map(|it| format!("--{line}\r\n{it}\r\n"))
+            .collect();
+        format!(
+            "From: marie@exemple.invalid\r\nSubject: envoi\r\n\
+             Content-Type: multipart/mixed; boundary=\"{line}\"\r\n\r\n{parts}\
+             --{line}\r\nContent-Type: application/pdf; name=\"facture.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--{line}--\r\n"
+        )
+    }
+
+    fn has_its_invoice(message: &Message<'_>) {
+        let invoice = message.attachments().last().unwrap();
+        assert_eq!(invoice.attachment_name(), Some("facture.pdf"));
+        assert_eq!(invoice.contents(), b"%PDF");
+    }
+
+    /// Des filets de tirets dans un texte honnête ne coûtent rien à la lecture : les mêmes pièces, les
+    /// mêmes noms, les mêmes octets que `mail-parser` seul.
+    #[test]
+    fn rules_of_dashes_in_a_text_hide_no_attachment() {
+        let same = |raw: &str| {
+            assert!(is_untouched(raw));
+            let message = read(raw);
+            has_its_invoice(&message);
+            assert!(message == alone(raw));
+        };
+        for rank in 0..24 {
+            let journal = format!(
+                "Content-Type: text/plain; name=\"journal.txt\"\r\n\r\n{}",
+                ruled(rank, (1 + rank % 3 * 2) << 20)
+            );
+            same(&sent(
+                &usual_boundary(rank * 3),
+                &[letter(rank, 1_000), journal],
+            ));
+        }
+        // Un gros journal à filets serrés, sous trois frontières qui se ressemblent.
+        let table = format!("{}\r\n", ["-".repeat(40), "-".repeat(18)].join("+")).repeat(150_000);
+        same(&sent(
+            &usual_boundary(16),
+            &[letter(0, 100), letter(8, 100), format!("\r\n{table}")],
+        ));
+        // Le même, au plus gros de ce que les serveurs acceptent.
+        let journal = format!(
+            "Content-Type: text/plain; name=\"journal.txt\"\r\n\r\n{}",
+            ruled(4, 25 << 20)
+        );
+        same(&sent(&usual_boundary(2), &[letter(8, 100), journal]));
+        // Des archives : des centaines de lettres, chacune sa frontière.
+        for (count, size) in [(400, 4_000), (1_500, 2_000)] {
+            let all: Vec<String> = (0..count)
+                .map(|i| format!("Content-Type: message/rfc822\r\n\r\n{}", letter(i, size)))
+                .collect();
+            same(&sent(&usual_boundary(2), &all));
+        }
+    }
+
+    /// Ce que le compte doit continuer de refuser : une frontière démesurée, des frontières qui se
+    /// commencent toutes l'une l'autre, ou faites de tirets, devant un texte de tirets.
+    #[test]
+    fn boundaries_made_to_be_compared_everywhere_stay_cheap() {
+        let declare = |line: &str| {
+            format!("--A\r\nContent-Type: multipart/mixed; boundary=\"{line}\"\r\n\r\n")
+        };
+        let around = |inner: &str| {
+            format!(
+                "Subject: s\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n{inner}--A--\r\n"
+            )
+        };
+        let chained: String = (1..255).map(|i| declare(&"a".repeat(i))).collect();
+        let dashed: String = (1..255).map(|i| declare(&"-".repeat(i))).collect();
+        let ended: String = (1..254)
+            .map(|i| declare(&format!("{}x", "-".repeat(i))))
+            .collect();
+        let dashes = "-".repeat(4 << 20);
+        for raw in [
+            around(&format!("{}{dashes}\r\n", declare(&"-".repeat(800_000)))),
+            around(&format!(
+                "{chained}{}\r\n",
+                format!("--{}\r\n", "a".repeat(253)).repeat(16_000)
+            )),
+            around(&format!("{dashed}{dashes}\r\n")),
+            // Peu de frontières, mais chacune se compare presque en entier à chaque tiret.
+            around(&format!(
+                "{}{}\r\n",
+                declare(&format!("{}x", "-".repeat(250))).repeat(50),
+                "-".repeat(25 << 20)
+            )),
+            around(&format!(
+                "{}{}\r\n",
+                declare(&"a--".repeat(85)).repeat(50),
+                "a--".repeat(8 << 20)
+            )),
+            around(&format!("{ended}{dashes}\r\n")),
+            around(&format!(
+                "{ended}{}\r\n",
+                format!("{}x\r\n", "-".repeat(256)).repeat(16_000)
+            )),
+        ] {
+            assert_eq!(read(&raw).subject(), Some("s"));
+        }
+        // Ce que l'analyseur comparerait se compte avant lui, relectures comprises.
+        let before_dashes = |count: usize, dashes: usize| {
+            let line = declare(&format!("{}x", "-".repeat(dashes)));
+            around(&format!(
+                "{}{}\r\n",
+                line.repeat(count),
+                "-".repeat(8 << 20)
+            ))
+        };
+        for (count, dashes, scope, changed) in [
+            (1, 13, Scope::Everything, false),
+            (20, 13, Scope::Everything, true),
+            (1, 250, Scope::FirstLevel, true),
+        ] {
+            let raw = before_dashes(count, dashes);
+            let reading = Reading::affordable(raw.as_bytes(), &Budget::new(raw.len()));
+            assert!(reading.scope == scope, "{count} {dashes}");
+            assert_eq!(reading.changed, changed, "{count} {dashes}");
+        }
+    }
+
+    /// Un budget épuisé referme les messages joints, puis les `multipart` les uns dans les autres. Les
+    /// pièces du premier niveau restent, avec leur nom et leurs octets.
+    #[test]
+    fn a_spent_budget_keeps_the_parts_of_the_first_level() {
+        let forward = |i| format!("Content-Type: message/rfc822\r\n\r\n{}", letter(i, 200));
+        // Trop de messages joints : ils se ferment, et le reste se lit comme toujours.
+        let mut parts: Vec<String> = (0..40_000)
+            .map(|i| {
+                format!(
+                    "Content-Type: message/rfc822\r\n\r\n{}",
+                    "a: b\r\n".repeat(20) + &i.to_string()
+                )
+            })
+            .collect();
+        parts.insert(0, letter(3, 100));
+        let raw = sent("dehors", &parts);
+        let message = read(&raw);
+        has_its_invoice(&message);
+        assert_eq!(message.attachments.len(), 40_001);
+        let text = message.body_text(0).unwrap();
+        assert!(text.contains("INFO sauvegarde finie"), "{text}");
+        assert_eq!(message.body_html(0).unwrap(), "<p>lettre</p>");
+        let joined = message.attachment(0).unwrap();
+        assert!(joined.is_content_type("message", "rfc822"));
+        assert!(joined.contents() == format!("{}0", "a: b\r\n".repeat(20)).as_bytes());
+
+        // Un message ordinaire, sous des budgets de plus en plus larges : il s'ouvre par étapes, et sa
+        // facture est là dès la première.
+        let raw = sent("dehors", &[letter(3, 100), forward(0), forward(1)]);
+        let opened = |budget: &Budget| {
+            let message = parse_within(raw.as_bytes(), budget, None).unwrap();
+            assert_eq!(message.raw_message, raw.as_bytes());
+            if message.parts.len() > 1 {
+                has_its_invoice(&message);
+                assert_eq!(message.attachments.len(), 3, "{budget:?}");
+            }
+            message.parts.len()
+        };
+        let full = Budget::new(raw.len());
+        let steps = |budgets: &dyn Fn(usize) -> Budget| {
+            let mut steps: Vec<usize> = (1..1_000).map(|it| opened(&budgets(it))).collect();
+            steps.dedup();
+            steps
+        };
+        let by_pieces = steps(&|pieces| Budget {
+            pieces,
+            ..full.clone()
+        });
+        assert_eq!(by_pieces, [1, 5, 7]);
+        assert_eq!(
+            steps(&|work| Budget {
+                work,
+                ..full.clone()
+            })[..2],
+            [1, 5]
+        );
+    }
+
+    /// Le contenu entier en un seul texte n'attend plus que trois cas : un premier niveau qui a lui-même
+    /// trop de pièces, une frontière du message faite pour être comparée partout, et un type qu'on ne
+    /// sait pas changer sans changer ce qu'il dit.
+    #[test]
+    fn only_a_first_level_out_of_reach_is_one_text() {
+        let crowd = |count: usize| {
+            let part = "--A\n\n".repeat(count);
+            format!(
+                "Subject: s\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n{part}--A--\r\n"
+            )
+        };
+        let (raw, less) = (crowd(400_000), crowd(300_000));
+        assert_eq!(read(&raw).parts.len(), 1);
+        assert_eq!(read(&less).parts.len(), 300_001);
+        // La frontière du message lui-même, devant un texte de tirets.
+        let dashes = "-".repeat(8 << 20);
+        for (line, parts) in [
+            (format!("{}x", "-".repeat(250)), 1),
+            ("-".repeat(9), 1),
+            (format!("{}x", "-".repeat(60)), 3),
+        ] {
+            let raw = sent(&line, &[format!("\r\n{dashes}")]);
+            assert_eq!(read(&raw).parts.len(), parts, "{line}");
+        }
+        let hidden = "Content-Type: (message message message message message message message message)\
+                      message/rfc822\r\n\r\na: b\r\n\r\nx";
+        let raw = sent("dehors", &[hidden.to_owned()]);
+        let mut budget = Budget::new(raw.len());
+        assert_eq!(parse(raw.as_bytes()).unwrap().attachments.len(), 2);
+        budget.pieces = 60;
+        let message = parse_within(raw.as_bytes(), &budget, None).unwrap();
+        assert_eq!((message.parts.len(), message.subject()), (1, Some("envoi")));
+    }
+
+    /// Une coupure dans un texte est défaite, sauf si elle cachait une frontière : les pièces qu'elle
+    /// ouvrirait n'ont pas été parcourues.
+    #[test]
+    fn a_cut_in_a_text_is_undone_unless_it_hides_a_boundary() {
+        let text = |long: &str| {
+            format!(
+                "Subject: s\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
+                 --O\r\nContent-Type: multipart/mixed; boundary=P\r\n\r\n--P\r\n\r\nx\r\n--P--\r\n\
+                 --O\r\nContent-Type: text/plain\r\n\r\nvoici : --P\r\ncle: {long}\r\n--O--\r\n"
+            )
+        };
+        let raw = text(&"abc;".repeat(400_000));
+        assert!(!is_untouched(&raw));
+        assert!(read(&raw) == alone(&raw));
+        let costly = " =?aa?q?".repeat(100_000);
+        for before in 0..10 {
+            let filler = "a".repeat(MAX_FIELD + 2 - before);
+            let raw = text(&format!("{filler}--O\r\nKeywords:{costly}\r\n\r\ny"));
+            assert_eq!(read(&raw).subject(), Some("s"));
+        }
+    }
+
+    /// Un pied de liste sans type mais encodé, juste après la fin du condensé, ne le referme pas.
+    #[test]
+    fn a_digest_ended_without_a_blank_line_still_opens() {
+        let one = "--D\r\n\r\nSubject: un\r\n\r\nbonjour\r\n\r\n".repeat(3);
+        for gap in ["\r\n", "\r\n\r\n"] {
+            let raw = format!(
+                "Subject: liste\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
+                 --O\r\n\r\ntable\r\n--O\r\nContent-Type: multipart/digest; boundary=D\r\n\r\n\
+                 {one}--D--{gap}--O\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+                 pied\r\n--O--\r\n"
+            );
+            assert!(read(&raw) == alone(&raw), "{gap:?}");
+        }
+    }
+
+    /// Ce que le journal garde d'une lecture partielle : le numéro du message, sa taille, ce qui
+    /// s'ouvre. Jamais un mot de lui.
+    #[test]
+    fn a_partial_reading_is_logged_with_the_number_of_the_message_alone() {
+        use std::cell::RefCell;
+        use std::fmt::Write as _;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+
+        thread_local!(static SAID: RefCell<String> = const { RefCell::new(String::new()) });
+        struct Lines;
+        impl Visit for Lines {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                SAID.with_borrow_mut(|it| writeln!(it, "{field}={value:?}").unwrap());
+            }
+        }
+        impl tracing::Subscriber for Lines {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                event.record(&mut Lines);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        // Pour tout le processus : `tracing` retient si quelqu'un écoute un endroit du code, et c'est
+        // le premier fil qui y passe qui le décide. Chaque fil ne lit que ce qu'il a dit.
+        tracing::subscriber::set_global_default(Lines).unwrap();
+        let logged = |raw: &str| {
+            SAID.take();
+            parse_stored(MessageId(4_217), raw.as_bytes()).unwrap();
+            SAID.take()
+        };
+        let said = logged(&costly());
+        assert!(said.contains("id=4217\n"), "{said}");
+        for word in ["devis", "exemple", "arie"] {
+            assert!(!said.contains(word), "{said}");
+        }
+        // Une frontière qui ne vient jamais se lit comme `mail-parser` la lirait : rien ne manque.
+        assert_eq!(logged(&without_boundaries(12_000)), "");
+        assert_eq!(logged(&letter(0, 100)), "");
+    }
+
     /// Sur des messages de toutes les formes, le parcours voit chaque message joint et chaque frontière
     /// que l'analyseur voit, et ce qu'il change ne change pas la lecture.
     #[test]
     fn nothing_the_parser_opens_escapes_the_reading() {
-        const LINES: [&str; 24] = [
+        const LINES: [&str; 38] = [
             "",
             "",
             "",
@@ -1256,14 +1881,22 @@ pub(crate) mod tests {
             " une suite",
             "QUJD",
             " \t",
+            "--",
+            "---",
+            "-----",
+            "------------",
+            "----",
+            "------a",
+            "------a--",
+            "----a",
+            "-------a",
+            "texte -------- b",
+            "Content-Type: multipart/mixed; boundary=\"----a\"",
+            "Content-Type: multipart/mixed; boundary=\"--a\"",
+            "Content-Type: multipart/mixed; boundary=\"--\"",
+            "Content-Type: multipart/related; boundary=\"----\"",
         ];
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut pick = |count: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            usize::try_from(seed % count as u64).unwrap()
-        };
+        let mut pick = dice(0x9E37_79B9_7F4A_7C15);
         let (mut opened, mut decoded, mut changed) = (0, 0, 0);
         for _ in 0..40_000 {
             let mut raw = String::new();
@@ -1279,7 +1912,9 @@ pub(crate) mod tests {
             };
             let mut budget = Budget::new(raw.len());
             budget.rescans = 0;
-            let reading = Reading::of(raw.as_bytes(), &mut budget).ok().unwrap();
+            let reading = Reading::of(raw.as_bytes(), Scope::Everything, &mut budget)
+                .ok()
+                .unwrap();
             let listed = reading.edits.values().any(|it| it.kind == Retype::Listed);
 
             let mut plain = 0;
@@ -1309,7 +1944,7 @@ pub(crate) mod tests {
             if reading.changed && reading.encoded.is_empty() && !listed {
                 changed += 1;
                 budget.rescans = 0;
-                let read = parse_within(raw.as_bytes(), &mut budget).unwrap();
+                let read = parse_within(raw.as_bytes(), &budget, None).unwrap();
                 assert!(read == expected, "{raw:?}");
             }
         }

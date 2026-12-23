@@ -374,7 +374,7 @@ fn index_one(
     let mut recipients = String::new();
 
     let read = contained(|| {
-        let Some(parsed) = crate::mime::parse(&raw) else {
+        let Some(parsed) = crate::mime::parse_stored(row.id, &raw) else {
             return false;
         };
         body_text(&parsed, &stored, text);

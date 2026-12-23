@@ -621,7 +621,7 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
                     continue;
                 }
             };
-            let Some(parsed) = crate::mime::parse(&raw) else {
+            let Some(parsed) = crate::mime::parse_stored(row.id, &raw) else {
                 // Un message que l'analyseur refuse en entier : son `From` est quand même connu
                 // du store, donc on le retient plutôt que de le perdre.
                 batch.push(Seen {

@@ -780,7 +780,7 @@ fn compose_with(
     // que l'index plein texte, `Store::attachment_texts`. Le plafond est la part qui revient aux
     // pièces dans le budget : décompresser 256 Kio pour en garder mille octets ne servirait à rien.
     let (revision, stored) = store.attachment_texts(row.id, budget.body / 2)?;
-    let composed = Composed::Text(match mailcore::mime::parse(&raw) {
+    let composed = Composed::Text(match mailcore::mime::parse_stored(row.id, &raw) {
         Some(parsed) => crate::text::from_message(
             &parsed,
             &stored,
