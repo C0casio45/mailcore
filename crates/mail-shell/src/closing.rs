@@ -73,6 +73,10 @@ fn named(draft: &Compose) -> String {
     }
 }
 
+/// Ce que le service a peut-être déjà fait : fermer n'en décide plus, et la phrase ne doit pas dire que
+/// c'est abandonné.
+const UNSURE: [&str; 2] = ["l'envoi d'un message", "l'annulation d'un envoi"];
+
 /// Combien de noms se lisent dans la question ; les suivants se comptent.
 const NAMES: usize = 6;
 
@@ -150,13 +154,14 @@ impl Shell {
         }
     }
 
-    /// Ce que le service n'a pas encore confirmé, hors des pièces qu'on enregistre.
+    /// Ce que le service n'a pas encore confirmé, hors des pièces qu'on enregistre. [`UNSURE`] : partir
+    /// ne l'arrête peut-être plus.
     fn unfinished(&self) -> Vec<&'static str> {
         let messages =
             self.flight.saving() > 0 || self.unwritten().is_some() || self.writing.is_waiting();
         [
-            (self.flight.is_sending(), "l'envoi d'un message"),
-            (self.flight.is_cancelling(), "l'annulation d'un envoi"),
+            (self.flight.is_sending(), UNSURE[0]),
+            (self.flight.is_cancelling(), UNSURE[1]),
             (messages, "le message en cours d'écriture"),
             // Laissé là, le brouillon d'un message en file le ferait envoyer deux fois.
             (self.flight.is_deleting(), "la suppression d'un brouillon"),
@@ -246,8 +251,18 @@ fn closing_body(
             ui.label("La fenêtre se fermera dès que ce sera fini.");
             ui.add_space(8.0);
         }
-        ui.weak("Fermer quand même abandonne :");
-        for name in unfinished {
+        let (unsure, dropped): (Vec<&str>, Vec<&str>) =
+            unfinished.iter().partition(|it| UNSURE.contains(it));
+        if !unsure.is_empty() {
+            ui.weak("Peut-être déjà fait, même si vous fermez :");
+            for name in unsure {
+                ui.label(format!("• {name}"));
+            }
+        }
+        if !pending.is_empty() || !dropped.is_empty() {
+            ui.weak("Fermer quand même abandonne :");
+        }
+        for name in dropped {
             ui.label(format!("• {name}"));
         }
         names(ui, pending);
@@ -799,6 +814,26 @@ mod tests {
                     drawn.texts
                 );
             }
+        }
+    }
+
+    /// Le message est peut-être déjà en file : rien ne dit que fermer l'abandonne.
+    #[test]
+    fn closing_does_not_promise_to_give_up_a_send() {
+        for (sending, saving) in [(true, false), (true, true), (false, true)] {
+            let mut window = Window::new(super::super::tests::reading());
+            if sending {
+                window.shell.flight.send(1, None);
+            }
+            if saving {
+                window.shell.flight.save(2);
+            }
+            window.close();
+            window.wait();
+            let drawn = window.wait();
+            assert_eq!(drawn.says("abandonne"), saving, "{:?}", drawn.texts);
+            assert_eq!(drawn.says("Peut-être déjà fait"), sending);
+            assert_eq!(drawn.says("l'envoi d'un message"), sending);
         }
     }
 
