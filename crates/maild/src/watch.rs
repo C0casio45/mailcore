@@ -456,7 +456,7 @@ fn keep_watching(
         let wait = wait_after(backoff, ended.held);
         tracing::warn!(
             compte = account,
-            %source,
+            source = %for_log(&source),
             attente = wait.as_secs(),
             "veille interrompue : reconnexion différée"
         );
@@ -465,6 +465,14 @@ fn keep_watching(
         }
         backoff = (wait * 2).min(BACKOFF_CAP);
     }
+}
+
+/// Ce que le journal dit d'une veille rompue : jamais le texte du serveur, qui cite une boîte ou un
+/// compte — `docs/PRIVACY.md` §8.
+fn for_log(source: &anyhow::Error) -> String {
+    source
+        .downcast_ref::<mailsync::Error>()
+        .map_or_else(|| source.to_string(), mailsync::Error::for_log)
 }
 
 /// Combien attendre après une session interrompue. **Fonction pure.**
@@ -732,6 +740,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn the_journal_of_a_broken_watch_does_not_quote_the_server() {
+        let refused = anyhow::Error::from(mailsync::Error::Refused {
+            command: "SELECT".to_owned(),
+            reason: "[NONEXISTENT] Mailbox doesn't exist: Dossier-Secret".to_owned(),
+        });
+        let said = super::for_log(&refused);
+        assert!(!said.contains("Secret"), "{said}");
+        assert!(
+            said.contains("SELECT") && said.contains("NONEXISTENT"),
+            "{said}"
+        );
+        // Ce qui ne vient pas du serveur se lit en entier.
+        assert_eq!(super::for_log(&anyhow::anyhow!("panique")), "panique");
+    }
     fn job(kind: Kind, state: State) -> Snapshot {
         Snapshot {
             id: 1,

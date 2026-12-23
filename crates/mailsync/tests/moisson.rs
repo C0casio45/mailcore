@@ -426,7 +426,7 @@ fn a_truncated_literal_fails_the_harvest_instead_of_hanging() {
 
     let error = outcome.expect_err("la moisson devait échouer");
     assert!(
-        matches!(error, Error::Malformed { .. } | Error::Network(_)),
+        matches!(error, Error::Disconnected { .. } | Error::Network(_)),
         "erreur inattendue : {error:?}"
     );
     // **Le store est resté cohérent.** Le témoin de reprise est posé — il dit contre quelle
@@ -451,7 +451,7 @@ fn an_announced_length_larger_than_the_body_fails_the_harvest() {
 
     let error = harvest(&mut client, &store, folder, b"INBOX").expect_err("devait échouer");
     assert!(
-        matches!(error, Error::Malformed { .. } | Error::Network(_)),
+        matches!(error, Error::Disconnected { .. } | Error::Network(_)),
         "erreur inattendue : {error:?}"
     );
 }
@@ -548,18 +548,16 @@ fn a_connection_cut_mid_response_is_a_retryable_failure() {
 
     // Le salut est tronqué : soit il n'arrive pas, soit il n'est pas un `* OK` complet.
     match Client::greet(stream) {
-        Err(error) => assert!(
-            matches!(error, Error::Malformed { .. } | Error::Network(_)),
-            "{error:?}"
-        ),
+        Err(error) => assert!(error.retryable(), "{error:?}"),
         // Douze octets suffisent à écrire `* OK [CAPABI`, qui commence bien par `* OK`.
         // Le refus tombera alors sur la commande suivante, et c'est aussi correct.
         Ok(mut client) => {
             let error = client
                 .login("marie@exemple.fr", "secret")
                 .expect_err("la connexion était coupée");
+            assert!(error.retryable(), "{error:?}");
             assert!(
-                matches!(error, Error::Malformed { .. } | Error::Network(_)),
+                matches!(error, Error::Disconnected { .. } | Error::Network(_)),
                 "{error:?}"
             );
         }
@@ -1077,31 +1075,25 @@ fn a_cancelled_harvest_leaves_a_folder_resumable() {
 
 #[test]
 fn a_folder_that_fails_does_not_stop_the_account() {
-    // Un dossier au nom exotique, une boîte rendue inaccessible : le reste du compte doit se
-    // synchroniser. Ici, le dossier est retiré du serveur entre la découverte et la moisson.
-    let server = Server::start(gmail_like()).unwrap();
-    let (_dir, store, _inbox) = store();
-    let account = store.full_accounts().unwrap()[0].id;
-    let mut client = connect(&server);
+    // Une boîte rendue inaccessible — la première relevée — : le reste du compte se synchronise,
+    // et l'échec est dit.
+    let config = Config::with_inbox()
+        .with_mailboxes(vec![
+            Mailbox::new("Fermee", 2_000, vec![Message::simple(1, "invisible")]),
+            Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "visible")]),
+        ])
+        .with_fault(Fault::RefusesMailbox {
+            name: "Fermee".to_owned(),
+        });
+    let server = Server::start(config).unwrap();
+    let (_dir, store, inbox) = store();
 
-    // Un dossier que le store connaît mais que le serveur ne sert pas : l'`EXAMINE` rendra
-    // un `NO`, et la boucle doit continuer.
-    {
-        let writer = store.writer().unwrap();
-        let ghost = writer
-            .upsert_folder(account, "Fantôme", FolderKind::Other)
-            .unwrap();
-        writer.set_remote_name(ghost, b"Fantome").unwrap();
-        writer.commit().unwrap();
-    }
+    let report = sync_over(&server, &store);
 
-    let progress = mailcore::Progress::new();
-    let report = mailsync::sync_account_over(&mut client, &store, account, &progress).unwrap();
-
-    // Le dossier fantôme n'est pas dans le `LIST`, donc il n'est pas moissonné du tout — la
-    // découverte n'invente pas de dossier. Le compte se synchronise normalement.
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-    assert_eq!(report.fetched, 2);
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(report.failures[0].starts_with("Fermee"));
+    assert_eq!(report.fetched, 1);
+    assert_eq!(store.page(inbox, None, 10).unwrap()[0].subject, "visible");
 }
 
 #[test]
@@ -1352,6 +1344,15 @@ fn qresync_is_negotiated_before_any_mailbox_is_selected() {
         enabled.condstore,
         "QRESYNC implique CONDSTORE (RFC 7162 §3.2.3)"
     );
+
+    // Et l'ordre, dans un vrai passage : `mailfake` refuse un `ENABLE` boîte ouverte.
+    let server = Server::start(Config::with_qresync()).unwrap();
+    let (_dir, store, _inbox) = store();
+    sync_over(&server, &store);
+    let commands = server.commands();
+    let at = |prefix: &str| commands.iter().position(|it| it.starts_with(prefix));
+    let (enable, examine) = (at("ENABLE").unwrap(), at("EXAMINE").unwrap());
+    assert!(enable < examine, "{commands:?}");
 }
 
 #[test]
@@ -1944,13 +1945,14 @@ fn a_body_that_really_changed_during_the_renumbering_is_stored() {
         "un blob, et un seul, devait apparaître sur le disque"
     );
 
-    // Et l'ancien contenu **reste**, avec sa référence : il est adressé par contenu, plus
-    // aucune copie ne le porte mais rien ne dit qu'un autre dossier ne le référencera pas. Le
-    // ramassage de ce qui n'est plus référencé est une passe distincte, comme pour une purge.
+    // L'ancien **contenu** reste : rien ne dit qu'un autre dossier ne le référencera pas, et le
+    // ramassage est une passe distincte. Sa **référence dans ce dossier**, elle, part : le serveur
+    // n'y a plus ce message. Ce test a affirmé le contraire jusqu'au 2026-12-22 ; son motif ne
+    // couvrait que le contenu, et le message restait affiché pour toujours.
     assert_eq!(
         count(&store, "refs"),
-        u64::from(BULK) + 1,
-        "la référence de l'ancien contenu a été retirée"
+        u64::from(BULK),
+        "un message que le serveur n'a plus est encore dans la liste"
     );
 }
 
@@ -2091,9 +2093,9 @@ fn a_box_left_out_of_the_list_status_is_harvested_anyway() {
     sync_over(&server, &store);
     let second = sync_over(&server, &store);
 
-    assert!(
-        second.skipped < 4,
-        "toutes les boîtes ont été sautées alors que la moitié n'avait pas de STATUS"
+    assert_eq!(
+        second.skipped, 3,
+        "trois des quatre boîtes ont un STATUS : elles seules se sautent"
     );
     assert_eq!(
         second.fetched, 0,

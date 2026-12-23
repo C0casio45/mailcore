@@ -1523,18 +1523,14 @@ fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
         match how {
             How::Retryable => again.push((account, Missed::Account)),
             How::Final => {}
-            How::Reached {
-                folders,
-                skipped,
-                failed,
-            } => {
+            How::Reached { missed, nothing } => {
                 sound.push((account, Missed::Account));
-                if failed == 0 {
-                    sound.push((account, Missed::Folders));
-                } else {
+                if missed {
                     again.push((account, Missed::Folders));
+                } else {
+                    sound.push((account, Missed::Folders));
                 }
-                if failed > 0 && skipped == 0 && failed >= folders {
+                if nothing {
                     fruitless = true;
                 } else {
                     fruitful = true;
@@ -1572,12 +1568,12 @@ enum How {
     Retryable,
     /// Pas joint, et insister ferait bloquer le compte : un mot de passe refusé.
     Final,
-    /// Joint : combien de dossiers a le compte, combien sont sautés car déjà à jour, combien ont
-    /// échoué.
+    /// Joint.
     Reached {
-        folders: usize,
-        skipped: usize,
-        failed: usize,
+        /// Des dossiers n'ont pas été relevés : ils sont à reprendre.
+        missed: bool,
+        /// Aucun ne l'a été. La règle est `mailsync::AccountReport::nothing_read`, et elle seule.
+        nothing: bool,
     },
 }
 
@@ -1585,9 +1581,8 @@ impl How {
     /// Le sort d'un compte joint, d'après son bilan.
     const fn reached(report: &mailsync::AccountReport) -> Self {
         Self::Reached {
-            folders: report.folders,
-            skipped: report.skipped,
-            failed: report.failures.len(),
+            missed: report.unread > 0,
+            nothing: report.nothing_read(),
         }
     }
 }
@@ -1694,11 +1689,13 @@ fn sync_each(
                     // numéro du dossier — `docs/PRIVACY.md` §8.
                     tracing::warn!(
                         compte = account.id.0,
-                        dossiers = report.failures.len(),
+                        dossiers = report.unread,
                         "dossiers en échec"
                     );
-                    total.failures.extend(report.failures);
                 }
+                // Les dossiers, pas les phrases : une connexion perdue en laisse plusieurs pour une.
+                total.unread += report.unread;
+                total.missing.extend(report.missing);
                 tracing::info!(
                     compte = account.id.0,
                     dossiers = report.folders,
@@ -1715,7 +1712,8 @@ fn sync_each(
                 tracing::warn!(
                     compte = account.id.0,
                     reessayable = source.retryable(),
-                    %source,
+                    // Sans le texte du serveur : il cite souvent une boîte — `docs/PRIVACY.md` §8.
+                    source = %source.for_log(),
                     "compte en échec"
                 );
                 tell(account.id.0, how(source.retryable()));
@@ -1734,13 +1732,21 @@ fn sync_each(
         .dedup_ratio()
         .map_or_else(String::new, |it| format!(", dédup {it:.1} %"));
     let interrupted = if cancelled { ", interrompu" } else { "" };
-    let notes = match (failed, total.failures.len()) {
+    let notes = match (failed, total.unread) {
         (0, 0) => String::new(),
         (comptes, 0) => format!(", {comptes} compte(s) en échec"),
         (0, dossiers) => format!(", {dossiers} dossier(s) en échec"),
         (comptes, dossiers) => {
             format!(", {comptes} compte(s) et {dossiers} dossier(s) en échec")
         }
+    };
+    // Des messages que le serveur a et que l'application ne montre pas : ce n'est pas un échec, et
+    // ça ne se tait pas.
+    let absent: usize = total.missing.iter().map(|(_, count)| count).sum();
+    let absent = if absent > 0 {
+        format!(", {absent} message(s) que le serveur n'a pas rendus")
+    } else {
+        String::new()
     };
     // Les dossiers évités sont dits, pas tus : « 80 dossiers en 5 s » sans explication ferait
     // douter du chiffre, et « 78 déjà à jour » le rend lisible.
@@ -1750,7 +1756,7 @@ fn sync_each(
         String::new()
     };
     Ok(format!(
-        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{notes}{interrupted}",
+        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{absent}{notes}{interrupted}",
         total.folders, total.fetched, total.stored
     ))
 }
@@ -1907,10 +1913,12 @@ mod tests {
 
     #[test]
     fn one_account_whose_folders_all_failed_does_not_hide_what_another_received() {
-        let reached = |folders, failed| How::Reached {
-            folders,
-            skipped: 0,
-            failed,
+        let reached = |folders, unread| {
+            How::reached(&mailsync::AccountReport {
+                folders,
+                unread,
+                ..Default::default()
+            })
         };
         let barren = |fates: &[(i64, How)]| weigh(Ok(String::new()), fates).barren;
         assert!(barren(&[(1, reached(3, 3))]));
@@ -1929,10 +1937,10 @@ mod tests {
     #[test]
     fn a_folder_always_refused_does_not_fail_a_mailbox_that_is_up_to_date() {
         // Trente dossiers, vingt-neuf sautés, un refusé : la boîte est à jour, à un dossier près.
-        let report = |skipped, failures: usize| mailsync::AccountReport {
+        let report = |skipped, unread| mailsync::AccountReport {
             folders: 30,
             skipped,
-            failures: vec!["refusé".to_owned(); failures],
+            unread,
             ..Default::default()
         };
         let weighed = |report: &_| weigh(Ok(String::new()), &[(4, How::reached(report))]);
@@ -1942,6 +1950,13 @@ mod tests {
         assert_eq!(synced.again, [(Some(4), Missed::Folders)]);
         // Le contrôle inverse : aucun sauté, aucun relevé.
         assert!(weighed(&report(0, 30)).barren);
+        // Et une connexion perdue au premier dossier : une phrase pour lui, une pour les vingt-neuf
+        // jamais essayés. Compter les phrases disait que quelque chose avait été relevé.
+        let lost = mailsync::AccountReport {
+            failures: vec!["perdue".to_owned(); 2],
+            ..report(0, 30)
+        };
+        assert!(weighed(&lost).barren);
     }
 
     #[test]
