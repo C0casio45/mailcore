@@ -166,7 +166,7 @@ mod tests {
             "<html><svg/></html>",
             "",
         ] {
-            let started = std::time::Instant::now();
+            let started = mailbound::ThreadClock::start();
             if let Ok(shown) = show(raw.as_bytes(), 40) {
                 assert!(shown.size.0 <= 40 && shown.size.1 <= 40);
             }

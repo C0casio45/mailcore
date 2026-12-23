@@ -35,7 +35,7 @@ fn store(count: usize, with_model: bool) -> (tempfile::TempDir, mailcore::Store,
 
 /// Attend que `check` soit vrai, ou échoue au bout de soixante secondes.
 fn eventually(what: &str, vectoriser: &Vectoriser, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !check() {
         assert!(
             Instant::now() < deadline,

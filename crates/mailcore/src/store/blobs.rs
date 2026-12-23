@@ -55,6 +55,95 @@ pub struct PutOutcome {
     pub stored_len: u64,
 }
 
+/// Rend durable un temporaire complet, avant qu'un renommage ne le rende visible.
+///
+/// **Des minutes sur un disque saturé** : 118 s relevées le 2026-12-22. Aucun appelant ne tient donc
+/// un verrou que les lectures attendent pendant qu'il écrit un blob.
+fn make_durable(file: &tempfile::NamedTempFile, tmp: &Utf8Path) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    slow::pass(tmp);
+    file.as_file().sync_all().map_err(|e| io_err(tmp, e))
+}
+
+/// Un disque lent, pour les tests : il retient les écritures de blobs d'un store donné.
+#[cfg(any(test, feature = "test-support"))]
+pub mod slow {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use camino::{Utf8Path, Utf8PathBuf};
+
+    /// Ce que l'écrivain retenu partage avec le test.
+    #[derive(Debug)]
+    struct Gate {
+        tmp: Utf8PathBuf,
+        reached: AtomicBool,
+        release: Mutex<Receiver<()>>,
+    }
+
+    /// Les stores retenus. Par store, et non pour tout le processus : les tests y tournent ensemble.
+    static HELD: Mutex<Vec<Arc<Gate>>> = Mutex::new(Vec::new());
+
+    /// Tant qu'il vit, tout blob du store attend avant son `fsync`. **Lâché, il rend la main** —
+    /// donc aussi quand le test échoue.
+    #[derive(Debug)]
+    pub struct Stall {
+        gate: Arc<Gate>,
+        _release: Sender<()>,
+    }
+
+    impl Stall {
+        /// Retient les écritures de blobs du store de `root`.
+        #[must_use]
+        pub fn new(root: &Utf8Path) -> Self {
+            let (release, held) = channel();
+            let gate = Arc::new(Gate {
+                tmp: root.join("tmp"),
+                reached: AtomicBool::new(false),
+                release: Mutex::new(held),
+            });
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&gate));
+            Self {
+                gate,
+                _release: release,
+            }
+        }
+
+        /// Vrai dès qu'une écriture est retenue.
+        #[must_use]
+        pub fn reached(&self) -> bool {
+            self.gate.reached.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Stall {
+        fn drop(&mut self) {
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|it| !Arc::ptr_eq(it, &self.gate));
+        }
+    }
+
+    /// Attend que le store de ce répertoire temporaire ne soit plus retenu.
+    pub(super) fn pass(tmp: &Utf8Path) {
+        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = held.iter().find(|it| it.tmp == tmp).cloned();
+        drop(held);
+        if let Some(gate) = gate {
+            gate.reached.store(true, Ordering::SeqCst);
+            // Une erreur est l'émetteur lâché : c'est la fin de l'attente.
+            let _ = gate
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+        }
+    }
+}
+
 /// L'accès aux blobs.
 ///
 /// Un trait et non une structure concrète parce qu'un blob immuable adressé par contenu est
@@ -233,7 +322,7 @@ impl BlobStore for FsBlobStore {
             .map_err(|e| io_err(&self.tmp, e))?
             .len();
         // Avant le rename : un blob visible doit être un blob complet.
-        tmp.as_file().sync_all().map_err(|e| io_err(&self.tmp, e))?;
+        make_durable(&tmp, &self.tmp)?;
 
         if let Some(parent) = final_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
@@ -307,7 +396,7 @@ impl BlobStore for FsBlobStore {
             .map_err(|e| io_err(&self.tmp, e))?
             .len();
         // Avant le rename : un blob visible doit être un blob complet.
-        tmp.as_file().sync_all().map_err(|e| io_err(&self.tmp, e))?;
+        make_durable(&tmp, &self.tmp)?;
 
         if let Some(parent) = final_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
@@ -563,7 +652,7 @@ impl BlobSink for FsBlobSink {
             .map_err(|e| io_err(&self.tmp, e))?
             .len();
         // Avant le rename : un blob visible doit être un blob complet.
-        tmp.as_file().sync_all().map_err(|e| io_err(&self.tmp, e))?;
+        make_durable(&tmp, &self.tmp)?;
 
         if let Some(parent) = final_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;

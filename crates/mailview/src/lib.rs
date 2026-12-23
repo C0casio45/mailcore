@@ -28,9 +28,13 @@
 #![forbid(unsafe_code)]
 
 mod child;
+mod columns;
+mod contrast;
 mod drawing;
 #[doc(hidden)]
 pub mod engine;
+mod legacy;
+mod lengths;
 mod parent;
 mod picture;
 mod wire;

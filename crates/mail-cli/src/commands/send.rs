@@ -423,10 +423,17 @@ fn report(store: &Store, id: mailcore::OutboxId, outcome: Outcome) -> Result<()>
                 println!("    {error}");
             }
             println!();
-            println!(
-                "La coupure est tombée entre le point final et la réponse du serveur. Il a \
-                 peut-être le message."
-            );
+            if line.as_ref().is_some_and(|it| it.server_reply().is_some()) {
+                println!(
+                    "Le serveur a répondu ainsi après avoir reçu le message entier. Il l'a \
+                     peut-être gardé."
+                );
+            } else {
+                println!(
+                    "La coupure est tombée entre le point final et la réponse du serveur. Il a \
+                     peut-être le message."
+                );
+            }
             println!(
                 "Rien ne sera renvoyé automatiquement : le renvoyer risque un doublon chez le \
                  destinataire."

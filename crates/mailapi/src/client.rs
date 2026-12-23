@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(client.call("b", Value::Null).unwrap(), 2);
         is_closed.recv().unwrap();
         // La fermeture est faite ; le système la remet à ce bout-ci quand il veut.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while !client.is_stale() {
             assert!(Instant::now() < deadline, "fermeture jamais vue");
             std::thread::sleep(Duration::from_millis(5));
@@ -829,17 +829,24 @@ mod tests {
 
     #[test]
     fn a_silent_or_dripping_daemon_does_not_hold_the_thread() {
+        let started = Instant::now();
         let error = fetch(
             &liar(|stream| {
                 let _ = stream.write_all(&part("10", b"abc"));
-                std::thread::sleep(Duration::from_secs(5));
+                // Muet, la connexion ouverte, jusqu'à ce que le client parte.
+                let _ = std::io::Read::read(stream, &mut [0]);
             }),
-            QUICK,
+            Limits {
+                stall: QUICK.stall,
+                ..PATIENT
+            },
         )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
+        // Le silence l'a arrêté, pas l'échéance totale.
+        assert!(started.elapsed() < PATIENT.total);
 
-        // Un octet toutes les 50 ms n'est jamais muet 300 ms : seule l'échéance totale l'arrête.
+        // Un octet toutes les 50 ms n'est jamais muet une minute : seule l'échéance totale l'arrête.
         let started = Instant::now();
         let error = fetch(
             &liar(|stream| {
@@ -848,7 +855,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }),
-            QUICK,
+            Limits {
+                stall: PATIENT.stall,
+                ..QUICK
+            },
         )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
@@ -859,7 +869,8 @@ mod tests {
     fn a_download_can_be_given_up() {
         let host = liar(|stream| {
             let _ = stream.write_all(&part("10", b"abc"));
-            std::thread::sleep(Duration::from_secs(5));
+            // Muet jusqu'à ce que le client parte : seule l'annulation peut finir l'appel.
+            let _ = std::io::Read::read(stream, &mut [0]);
         });
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let other = std::sync::Arc::clone(&cancelled);
@@ -867,13 +878,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             other.store(true, Ordering::Relaxed);
         });
-        let started = Instant::now();
         let error = Client::connect(&host, "jeton")
             .unwrap()
-            .download(7, 1, Limits::default(), &cancelled)
+            .download(7, 1, PATIENT, &cancelled)
             .unwrap_err();
         assert!(matches!(error, Error::Cancelled), "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

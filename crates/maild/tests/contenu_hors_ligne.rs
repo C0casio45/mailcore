@@ -351,7 +351,7 @@ fn a_harvest_and_a_vectorisation_pass_never_reach_what_the_mail_points_to() {
     // La moisson, par le vrai client.
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     let mut client = mailsync::client::Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -377,7 +377,7 @@ fn a_harvest_and_a_vectorisation_pass_never_reach_what_the_mail_points_to() {
         Launch::program(env!("CARGO_BIN_EXE_maild")),
         Duration::ZERO,
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !(store.unvectorised_total().unwrap() == 0
         && store.unscanned_total().unwrap() == 0
         && vectoriser.status() == Status::Idle)

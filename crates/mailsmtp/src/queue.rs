@@ -44,7 +44,9 @@
 //! `maild` fournit le transport et la boucle ; il ne décide de rien.
 
 use std::io::Read;
+use std::time::{Duration, Instant};
 
+use mailcore::store::blobs::BlobStore;
 use mailcore::{Outgoing, SendState, Store};
 
 use crate::client::Stage;
@@ -88,6 +90,20 @@ const MAX_ATTEMPTS: u32 = 6;
 /// change rien — `docs/PHASE-3.md` refusait « un envoi qui part quand l'application se ferme »,
 /// et le facteur du démon rend cette objection sans objet.
 pub const HOLD: i64 = 10;
+
+/// Combien de temps réessayer d'écrire qu'un message est parti.
+///
+/// Un import tient la base une douzaine de secondes par lot et la reprend aussitôt : les cinq
+/// secondes de `busy_timeout` n'y suffisent pas. Rien d'autre ne peut s'écrire pendant ce temps, donc
+/// attendre ne retarde aucun autre envoi.
+const SENT_PATIENCE: Duration = Duration::from_secs(300);
+
+/// La même attente, une fois l'arrêt demandé : celle que l'arrêt laisse au job en cours, qui est le
+/// plus souvent celui qui tient la base.
+const SENT_PATIENCE_STOPPING: Duration = Duration::from_secs(20);
+
+/// Le temps entre deux essais, pour une erreur rendue sans attendre.
+const SENT_PAUSE: Duration = Duration::from_millis(250);
 
 /// Ce que la file a besoin de savoir faire pour remettre un message.
 ///
@@ -205,6 +221,24 @@ pub fn deliver_one(
     job: &Outgoing,
     now: i64,
 ) -> Result<Outcome> {
+    deliver_one_until(store, transport, job, now, &|| false)
+}
+
+/// [`deliver_one`], pour un appelant qui peut être arrêté.
+///
+/// `stopping` ne coupe jamais une remise. Il raccourcit une seule attente : celle d'une base occupée,
+/// au moment d'écrire que le message est parti.
+///
+/// # Errors
+///
+/// Les mêmes que [`deliver_one`].
+pub fn deliver_one_until(
+    store: &Store,
+    transport: &mut dyn Transport,
+    job: &Outgoing,
+    now: i64,
+    stopping: &dyn Fn() -> bool,
+) -> Result<Outcome> {
     // **Un seul remettant à la fois**, tenu jusqu'au retour de cette fonction : la ligne est
     // relue, prise, remise et consignée sous le même verrou.
     let lock = store
@@ -303,9 +337,7 @@ pub fn deliver_one(
             // vers le doute, et l'utilisateur peut alors trancher. S'il a cliqué « Renvoyer », une
             // écriture conditionnée à `committing` ne s'appliquerait pas : la ligne resterait en
             // file, et le message — qui vient de partir — repartirait.
-            store
-                .record_attempt(job.id, SendState::Sent, now, None, None, false)
-                .map_err(unavailable("envoi réussi, écriture de l'état impossible"))?;
+            record_sent(store, job, now, stopping)?;
             tracing::info!(job = job.id.0, "message remis");
             Ok(Outcome::Sent)
         }
@@ -398,6 +430,86 @@ fn defer(
     Ok(Outcome::Deferred)
 }
 
+/// Écrit qu'un message est parti, en réessayant tant que la base est occupée.
+///
+/// **La seule écriture dont l'échec fait croire à un doute** : le serveur a le message, et la ligne
+/// resterait `committing` sans remettant. L'utilisateur pourrait la « renvoyer », et le destinataire
+/// recevrait deux fois. L'appelant tient le verrou de remise pendant toute l'attente : la ligne est
+/// donc montrée « en cours », et personne ne peut la trancher. Le serveur n'est jamais rappelé.
+fn record_sent(store: &Store, job: &Outgoing, now: i64, stopping: &dyn Fn() -> bool) -> Result<()> {
+    let started = Instant::now();
+    let mut stopped: Option<Instant> = None;
+    let mut said = false;
+    loop {
+        let source = match store.record_attempt(job.id, SendState::Sent, now, None, None, false) {
+            Ok(()) => return Ok(()),
+            Err(source) => source,
+        };
+        if stopped.is_none() && stopping() {
+            stopped = Some(Instant::now());
+        }
+        let over = started.elapsed() >= SENT_PATIENCE
+            || stopped.is_some_and(|it| it.elapsed() >= SENT_PATIENCE_STOPPING);
+        if over {
+            return Err(unavailable("envoi réussi, écriture de l'état impossible")(
+                source,
+            ));
+        }
+        // Une fois, pas à chaque essai : il peut y en avoir plus de mille.
+        if !std::mem::replace(&mut said, true) {
+            tracing::warn!(job = job.id.0, %source, "message parti, base occupée : l'écriture est réessayée");
+        }
+        std::thread::sleep(SENT_PAUSE);
+    }
+}
+
+/// La réponse complète que le serveur a donnée après le point final, s'il en a donné une.
+///
+/// Elle remplace la phrase de la famille du refus : celle-là dit « renvoyez le message », et sur un
+/// doute c'est le conseil qui fait un doublon. L'état ne change pas pour autant — critère 2.
+fn said_after_the_message(failure: &Error) -> Option<String> {
+    match failure {
+        Error::Transient {
+            stage: Stage::Committing,
+            code,
+            reason,
+        }
+        | Error::Rejected {
+            stage: Stage::Committing,
+            code,
+            reason,
+        } => Some(format!(
+            "{}{code} {}",
+            mailcore::SERVER_SAID,
+            displayable(reason)
+        )),
+        _ => None,
+    }
+}
+
+/// Le texte d'un serveur, tel qu'on peut le montrer : une seule ligne, bornée, sans rien qui efface
+/// l'écran ou change le sens de lecture.
+fn displayable(text: &str) -> String {
+    /// Assez pour une phrase et une adresse de page d'aide.
+    const SHOWN: usize = 300;
+
+    let hidden = |it: char| {
+        matches!(it, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let visible: String = text
+        .chars()
+        .filter(|it| !hidden(*it))
+        .map(|it| if it.is_control() { ' ' } else { it })
+        .collect();
+    let words = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut shown: String = words.chars().take(SHOWN).collect();
+    if shown.len() < words.len() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// Écrit ce qu'un échec veut dire, et rend le verdict.
 ///
 /// ## Le doute est lu sur l'étape, pas sur le code
@@ -419,7 +531,8 @@ fn settle(store: &Store, job: &Outgoing, now: i64, failure: &Error) -> Result<Ou
     let retrying = !failure.may_have_been_sent()
         && failure.retryable()
         && (failure.is_outage() || attempts < MAX_ATTEMPTS);
-    let text = message_for_user(failure, retrying, attempts);
+    let text = said_after_the_message(failure)
+        .unwrap_or_else(|| message_for_user(failure, retrying, attempts));
     // Le bit que l'interface consulte avant d'offrir « Renvoyer ». Il n'a de sens que sur une
     // ligne finie : tant que la file réessaie, il n'y a rien à renvoyer à la main.
     let resendable = !retrying && failure.worth_resending();
@@ -578,14 +691,33 @@ pub fn stage(
     now: i64,
     hold: i64,
 ) -> Result<(mailcore::OutboxId, u64)> {
-    let recipients: Vec<String> = draft
-        .envelope_recipients()
-        .iter()
-        .map(|it| it.addr().to_owned())
-        .collect();
+    let content = write_content(store.blobs(), draft, now)?;
+    record(store, account, draft, content, now, hold)
+}
 
-    let mut sink = store
-        .blobs()
+/// Un message assemblé et durable dans le magasin, que **rien ne désigne encore**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "sans `record`, le message n'est pas en file"]
+pub struct Content {
+    blob: mailcore::BlobHash,
+    size: u64,
+}
+
+/// La première moitié de [`stage`] : le message, en flux, dans le magasin.
+///
+/// **Le magasin seul, pas le store** : rien ici ne demande la base, donc `outbox.send` l'appelle sans
+/// tenir la boîte. Relevé le 2026-12-22 : un disque saturé retient ce `fsync` deux minutes, et toute
+/// lecture attendait avec lui.
+///
+/// # Errors
+///
+/// Comme [`stage`].
+pub fn write_content(
+    blobs: &dyn BlobStore,
+    draft: &crate::compose::Draft,
+    now: i64,
+) -> Result<Content> {
+    let mut sink = blobs
         .put_writer()
         .map_err(unavailable("le magasin de blobs n'accepte pas d'écriture"))?;
     // Le compteur enveloppe le puits : la taille du message n'est connue qu'en l'écrivant, et
@@ -596,8 +728,7 @@ pub fn stage(
         written: 0,
     };
     draft.write_to(&mut counting, now, &mut |hash| {
-        store
-            .blobs()
+        blobs
             .open(hash)
             .map_err(unavailable("pièce jointe introuvable"))
             .map(|it| Box::new(it) as Box<dyn std::io::Read>)
@@ -608,20 +739,43 @@ pub fn stage(
         .finish()
         .map_err(unavailable("le message n'a pas pu être rangé"))?
         .hash;
+    Ok(Content { blob, size })
+}
+
+/// La seconde moitié de [`stage`] : la ligne de file, et elle seule. `now` est l'instant de la mise en
+/// file, dont `hold` part — pas celui où l'écriture du contenu a commencé.
+///
+/// # Errors
+///
+/// [`Error::Unsendable`] si la ligne ne s'écrit pas : le contenu est alors un orphelin que
+/// `mail doctor` compte, et rien n'est en file.
+pub fn record(
+    store: &Store,
+    account: mailcore::AccountId,
+    draft: &crate::compose::Draft,
+    content: Content,
+    now: i64,
+    hold: i64,
+) -> Result<(mailcore::OutboxId, u64)> {
+    let recipients: Vec<String> = draft
+        .envelope_recipients()
+        .iter()
+        .map(|it| it.addr().to_owned())
+        .collect();
     let not_before = (hold > 0).then(|| now.saturating_add(hold));
     let id = store
         .enqueue(
             account,
-            blob,
+            content.blob,
             draft.from.addr(),
             &recipients,
-            size,
+            content.size,
             now,
             not_before,
         )
         .map_err(unavailable("mise en file impossible"))?;
-    tracing::info!(job = id.0, size, hold, "message mis en file");
-    Ok((id, size))
+    tracing::info!(job = id.0, size = content.size, hold, "message mis en file");
+    Ok((id, content.size))
 }
 
 /// Un puits qui compte ce qu'il laisse passer.
@@ -667,6 +821,35 @@ mod tests {
             .unwrap()
             .hash;
         (dir, store, account, blob)
+    }
+
+    /// Une coupure entre les deux moitiés de `stage` : au redémarrage, rien n'est en file, et le
+    /// contenu est un orphelin que le ménage reprend.
+    #[test]
+    fn a_content_without_its_line_is_an_orphan_and_never_a_message() {
+        use crate::compose::{Address, Draft};
+        let (dir, store, account, _blob) = fixture();
+        let address = |it| Address::parse(it, None).unwrap();
+        let draft = Draft::new(
+            address("marie@exemple.fr"),
+            vec![address("jean@ailleurs.fr")],
+            "un sujet",
+            "un corps",
+        );
+        let before = store.orphan_blobs().unwrap();
+        let content = write_content(store.blobs(), &draft, 1_000).unwrap();
+        drop(store);
+
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        assert!(store.outbox().unwrap().is_empty());
+        assert_eq!(store.orphan_blobs().unwrap(), before + 1);
+
+        // Et la ligne écrite, il ne l'est plus : le même contenu, sans avoir été réécrit.
+        let (id, size) = record(&store, account, &draft, content, 1_000, 10).unwrap();
+        assert_eq!(store.orphan_blobs().unwrap(), before);
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!((line.size, line.retry_after), (size, Some(1_010)));
     }
 
     fn enqueue(store: &Store, account: AccountId, blob: BlobHash) -> Outgoing {
@@ -851,6 +1034,60 @@ mod tests {
             "un envoi douteux est remis automatiquement"
         );
         assert_eq!(store.doubtful().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reply_after_the_final_dot_is_shown_and_decides_nothing() {
+        for code in [451, 554] {
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            let hostile = format!(
+                "5.7.1 refus\u{e9}\u{1b}[2J\r\nX\u{202e}y\u{200b}z {}",
+                "w".repeat(5_000)
+            );
+            let failure = if code < 500 {
+                Error::Transient {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            } else {
+                Error::Rejected {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            };
+            let outcome =
+                deliver_one(&store, &mut Scripted::failing(failure, true), &job, 2_000).unwrap();
+
+            // Rien n'a bougé : en doute, hors de la file, sans « Renvoyer ».
+            assert_eq!(outcome, Outcome::Doubtful);
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.state, SendState::Committing);
+            assert!(!line.resendable);
+            assert!(line.retry_after.is_none());
+            assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+
+            let said = line.server_reply().unwrap();
+            assert!(
+                said.starts_with(&format!("{code} 5.7.1 refusé [2J Xyz www")),
+                "{said}"
+            );
+            assert!(said.chars().count() <= 310 && said.ends_with('…'), "{said}");
+            assert!(!line.last_error.unwrap().contains("envoyez"));
+        }
+
+        // Le contrôle : une coupure n'a pas de réponse à montrer.
+        let (_dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let mut cut = Scripted::failing(outage(Stage::Committing), true);
+        deliver_one(&store, &mut cut, &job, 2_000).unwrap();
+        let line = store.outgoing(job.id).unwrap().unwrap();
+        assert_eq!(
+            (line.state, line.server_reply()),
+            (SendState::Committing, None)
+        );
     }
 
     #[test]

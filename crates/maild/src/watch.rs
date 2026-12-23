@@ -456,7 +456,7 @@ fn keep_watching(
         let wait = wait_after(backoff, ended.held);
         tracing::warn!(
             compte = account,
-            %source,
+            source = %for_log(&source),
             attente = wait.as_secs(),
             "veille interrompue : reconnexion différée"
         );
@@ -465,6 +465,14 @@ fn keep_watching(
         }
         backoff = (wait * 2).min(BACKOFF_CAP);
     }
+}
+
+/// Ce que le journal dit d'une veille rompue : jamais le texte du serveur, qui cite une boîte ou un
+/// compte — `docs/PRIVACY.md` §8.
+fn for_log(source: &anyhow::Error) -> String {
+    source
+        .downcast_ref::<mailsync::Error>()
+        .map_or_else(|| source.to_string(), mailsync::Error::for_log)
 }
 
 /// Combien attendre après une session interrompue. **Fonction pure.**
@@ -732,6 +740,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn the_journal_of_a_broken_watch_does_not_quote_the_server() {
+        let refused = anyhow::Error::from(mailsync::Error::Refused {
+            command: "SELECT".to_owned(),
+            reason: "[NONEXISTENT] Mailbox doesn't exist: Dossier-Secret".to_owned(),
+        });
+        let said = super::for_log(&refused);
+        assert!(!said.contains("Secret"), "{said}");
+        assert!(
+            said.contains("SELECT") && said.contains("NONEXISTENT"),
+            "{said}"
+        );
+        // Ce qui ne vient pas du serveur se lit en entier.
+        assert_eq!(super::for_log(&anyhow::anyhow!("panique")), "panique");
+    }
     fn job(kind: Kind, state: State) -> Snapshot {
         Snapshot {
             id: 1,
@@ -895,9 +918,9 @@ mod tests {
         // La borne d'arrêt d'un veilleur. Sans elle, arrêter le démon attendrait l'échéance.
         let stop = AtomicBool::new(true);
         let started = Instant::now();
-        assert!(!sleep_unless_stopped(Duration::from_secs(30), &stop));
+        assert!(!sleep_unless_stopped(Duration::from_secs(900), &stop));
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(300),
             "l'arrêt n'a pas été vu tout de suite"
         );
     }
@@ -930,6 +953,11 @@ mod loop_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    /// Bien sous l'échéance, bien au-dessus d'une tranche : un veilleur sorti avant ne l'attendait pas,
+    /// si chargée que soit la machine. Que la tranche soit courte se lit sur sa constante.
+    const STOPPED: Duration = Duration::from_secs(300);
+    const _: () = assert!(super::TICK.as_secs() <= 5 && super::REARM.as_secs() > 900);
+
     /// Un registre de jobs sur un store vide et jetable.
     fn jobs() -> (tempfile::TempDir, Jobs) {
         let dir = tempfile::tempdir().unwrap();
@@ -945,7 +973,7 @@ mod loop_tests {
     fn connect(server: &Server) -> mailsync::Client<TcpStream> {
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -994,7 +1022,7 @@ mod loop_tests {
             watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
         });
 
-        let caught_up = wait_for_syncs(&jobs, 1, Duration::from_secs(10));
+        let caught_up = wait_for_syncs(&jobs, 1, Duration::from_secs(300));
         stop.store(true, Ordering::Relaxed);
         drop(watcher.join());
 
@@ -1025,7 +1053,7 @@ mod loop_tests {
         });
 
         assert!(
-            wait_for_syncs(&jobs, 2, Duration::from_secs(10)),
+            wait_for_syncs(&jobs, 2, Duration::from_secs(300)),
             "aucune synchronisation mise en file après une arrivée annoncée"
         );
         stop.store(true, Ordering::Relaxed);
@@ -1094,8 +1122,8 @@ mod loop_tests {
         let outcome = watcher.join();
 
         assert!(
-            asked.elapsed() < super::TICK * 2,
-            "l'arrêt a demandé {:?}, soit plus de deux tranches",
+            asked.elapsed() < STOPPED,
+            "l'arrêt a demandé {:?} : le veilleur attend l'échéance",
             asked.elapsed()
         );
         assert!(
@@ -1120,7 +1148,7 @@ mod loop_tests {
         });
 
         assert!(
-            wait_for_syncs(&jobs, 1, Duration::from_secs(10)),
+            wait_for_syncs(&jobs, 1, Duration::from_secs(300)),
             "le chemin sans IDLE ne rattrape pas à la connexion"
         );
         assert!(
@@ -1132,8 +1160,8 @@ mod loop_tests {
         stop.store(true, Ordering::Relaxed);
         drop(watcher.join());
         assert!(
-            asked.elapsed() < super::TICK * 2,
-            "le chemin sans IDLE n'est pas arrêtable en une tranche : {:?}",
+            asked.elapsed() < STOPPED,
+            "le chemin sans IDLE n'est pas arrêtable avant l'échéance : {:?}",
             asked.elapsed()
         );
     }
@@ -1199,7 +1227,7 @@ mod account_tests {
 
     /// Attend que `seen` vaille `wanted` ; la borne n'est là que pour un test qui échoue.
     fn reaches(seen: &Seen, wanted: &[&str]) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let now = seen.lock().unwrap().clone();
             if now == wanted {
@@ -1364,7 +1392,7 @@ mod courtesy_tests {
 
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();

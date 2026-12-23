@@ -41,7 +41,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use mailcore::{AccountKind, Outgoing, SendState, Store};
-use mailsmtp::queue::{Outcome, Transport, deliver_one};
+use mailsmtp::queue::{Outcome, Transport, deliver_one, deliver_one_until};
 use mailsmtp::{Client, Error, Result};
 
 /// La variable qui dit à l'enfant où couper. Absente, il ne fait rien.
@@ -106,7 +106,7 @@ impl Counting {
 /// rendrait le compteur du test faux dans le sens qui l'arrange.
 fn serve(stream: TcpStream, sink: &Arc<Mutex<Vec<Vec<u8>>>>) {
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut out = stream.try_clone().unwrap();
     let mut lines = BufReader::new(stream).lines();
@@ -205,7 +205,7 @@ impl Transport for Wired {
                 source,
             })?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
             .ok();
         let mut client = Client::greet(stream)?;
         client.ehlo("exemple.fr")?;
@@ -558,4 +558,126 @@ fn the_message_the_server_received_is_the_one_that_was_queued() {
 
     let store = Store::open(&root).unwrap();
     assert_eq!(store.outgoing(id).unwrap().unwrap().state, SendState::Sent);
+}
+
+/// Le transport réel, puis un autre écrivain qui prend la base dès l'accord du serveur.
+struct ThenBusy {
+    wired: Wired,
+    root: camino::Utf8PathBuf,
+    /// L'écrivain lâche la base quand ce canal se ferme, ou au bout de ce temps.
+    held: std::time::Duration,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Transport for ThenBusy {
+    fn deliver(
+        &mut self,
+        job: &Outgoing,
+        body: &mut dyn std::io::Read,
+        frontier: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.wired.deliver(job, body, frontier)?;
+        let (taken, wait) = std::sync::mpsc::channel();
+        let (root, held) = (self.root.clone(), self.held);
+        let release = self.release.take().expect("une seule remise");
+        self.writer = Some(std::thread::spawn(move || {
+            let other = Store::open(&root).unwrap();
+            let writer = other.writer().unwrap();
+            // La transaction est différée : c'est la première écriture qui prend le verrou.
+            writer
+                .upsert_account(AccountKind::Imap.as_str(), "autre")
+                .unwrap();
+            taken.send(()).unwrap();
+            let _ = release.recv_timeout(held);
+            drop(writer);
+        }));
+        wait.recv().unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_database_busy_after_the_servers_acceptance_still_ends_as_sent() {
+    // Un import tient la base plus longtemps que `busy_timeout` : le message est parti, et la ligne
+    // restait en doute, donc « Renvoyer » faisait un doublon.
+    let dir = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = Counting::start();
+    let (store, id) = queued(&root);
+    let job = store.outgoing(id).unwrap().unwrap();
+    let (hold, release) = std::sync::mpsc::channel::<()>();
+    let mut transport = ThenBusy {
+        wired: Wired {
+            port: server.port,
+            cut: Cut::None,
+        },
+        root: root.clone(),
+        held: std::time::Duration::from_secs(250),
+        release: Some(release),
+        writer: None,
+    };
+
+    let (watched, accepting) = (&root, &server);
+    let started = std::time::Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        let watch = scope.spawn(move || {
+            // Pendant l'attente, la ligne est « en cours » et ne se tranche pas.
+            let seen = Store::open_reader(watched).unwrap();
+            let patience = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while accepting.accepted().is_empty() && std::time::Instant::now() < patience {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Compté depuis l'accord du serveur, au-delà des cinq secondes que SQLite attend seul.
+            std::thread::sleep(std::time::Duration::from_millis(5_600));
+            let line = seen.in_flight().unwrap();
+            // La base n'est lâchée qu'une fois la ligne relue, si tard que ce fil se réveille.
+            drop(hold);
+            line
+        });
+        let outcome = deliver_one(&store, &mut transport, &job, 5_000);
+        assert_eq!(watch.join().unwrap(), Some(id));
+        outcome
+    });
+    assert!(
+        started.elapsed().as_secs() >= 5,
+        "la base n'était pas prise"
+    );
+    assert_eq!(outcome.unwrap(), Outcome::Sent);
+    assert_eq!(store.outgoing(id).unwrap().unwrap().state, SendState::Sent);
+    assert_eq!(server.accepted().len(), 1);
+    transport.writer.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_stop_does_not_wait_for_ever_on_a_busy_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = Counting::start();
+    let (store, id) = queued(&root);
+    let job = store.outgoing(id).unwrap().unwrap();
+    let (hold, release) = std::sync::mpsc::channel();
+    let mut transport = ThenBusy {
+        wired: Wired {
+            port: server.port,
+            cut: Cut::None,
+        },
+        root,
+        held: std::time::Duration::from_secs(900),
+        release: Some(release),
+        writer: None,
+    };
+
+    let started = std::time::Instant::now();
+    let outcome = deliver_one_until(&store, &mut transport, &job, 5_000, &|| true);
+    assert!(outcome.is_err());
+    // Vingt secondes et un dernier essai ; sans l'arrêt, c'est cinq minutes au moins.
+    assert!(started.elapsed().as_secs() < 280, "{:?}", started.elapsed());
+    // Le doute reste : rien ne repart, et le serveur n'a rien reçu de plus.
+    let line = store.outgoing(id).unwrap().unwrap();
+    assert_eq!(line.state, SendState::Committing);
+    assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+    assert_eq!(server.accepted().len(), 1);
+    drop(hold);
+    transport.writer.unwrap().join().unwrap();
 }

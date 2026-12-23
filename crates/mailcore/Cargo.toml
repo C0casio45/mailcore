@@ -30,9 +30,14 @@ tracing.workspace     = true
 serde.workspace       = true
 serde_json.workspace  = true
 
+[dev-dependencies]
+# Le temps processeur du fil, pour les tests dont le coût est le sujet.
+mailbound.workspace = true
+
 [features]
 # Expose `store::migrations::apply_up_to` aux tests d'un autre crate : un vrai store d'un schéma
-# plus ancien, que le démon fait lire à son serveur MCP pour vérifier qu'il ne le migre pas.
+# plus ancien, que le démon fait lire à son serveur MCP pour vérifier qu'il ne le migre pas. Et
+# `store::blobs::slow`, un disque qui retient ses écritures.
 test-support = []
 
 [lints]

@@ -373,7 +373,7 @@ mod tests {
             for _ in 0..connections {
                 let (stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .set_read_timeout(Some(std::time::Duration::from_secs(120)))
                     .unwrap();
                 let mut out = stream.try_clone().unwrap();
                 let mut lines = std::io::BufReader::new(stream).lines();
