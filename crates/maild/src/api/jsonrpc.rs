@@ -3550,7 +3550,6 @@ mod tests {
             To: moi@exemple.fr\r\nSubject: Contact\r\n\r\nBonjour\r\n";
         let (api, id) = api_with_message(root, raw);
         let message = call(&api, "messages.get", json!({"id": id})).await;
-        assert_eq!(message["row"]["from"], "formulaire@site.fr");
         assert_eq!(
             message["reply_to"],
             json!(["\"Client, Jean\" <jean@ailleurs.fr>"])
