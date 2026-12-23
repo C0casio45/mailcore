@@ -37,6 +37,7 @@ mod probe;
 mod profile;
 mod rebind;
 mod recall;
+mod reel;
 mod replies;
 mod scan;
 mod schema;
@@ -893,6 +894,40 @@ enum Command {
         work: Utf8PathBuf,
     },
 
+    /// Coupe les vrais programmes au pire moment — envoi, déplacement, relève, index, retour à la
+    /// version d'avant — contre de faux serveurs, sur une boîte jetable, et compte.
+    ///
+    /// N'ouvre aucune fenêtre et n'écrit rien dans le trousseau. Ne compile rien : les programmes se
+    /// donnent par leur chemin.
+    EssaiReel {
+        /// Où travailler. Refait à chaque fois ; refusé s'il existe sans être une boîte d'essai.
+        #[arg(long)]
+        dossier: Utf8PathBuf,
+        /// Le `maild` d'aujourd'hui.
+        #[arg(long)]
+        maild: Utf8PathBuf,
+        /// Le `mail` d'aujourd'hui.
+        #[arg(long)]
+        mail: Utf8PathBuf,
+        /// Le `maild` d'avant la recherche tolérante.
+        #[arg(long)]
+        ancien_maild: Utf8PathBuf,
+        /// Une seule famille.
+        #[arg(long)]
+        famille: Option<reel::Family>,
+    },
+
+    /// Le processus que `essai-reel` lance et tue.
+    #[command(hide = true)]
+    EssaiReelPorteur {
+        #[arg(long)]
+        store: Utf8PathBuf,
+        #[arg(long)]
+        role: reel::Role,
+        #[arg(long)]
+        sabotage: Option<reel::Sabotage>,
+    },
+
     /// Capture chaque écran de la coquille native, en PNG, sur une boîte d'essai refaite à
     /// chaque fois et sans aucun compte.
     Captures {
@@ -1239,6 +1274,18 @@ fn run() -> Result<()> {
         Command::BrowserProbe { length, wait } => {
             browser::probe(length, std::time::Duration::from_secs(wait))
         }
+        Command::EssaiReel {
+            dossier,
+            maild,
+            mail,
+            ancien_maild,
+            famille,
+        } => reel::run(&dossier, maild, mail, ancien_maild, famille),
+        Command::EssaiReelPorteur {
+            store,
+            role,
+            sabotage,
+        } => reel::porter(&store, role, sabotage),
         Command::Captures {
             work,
             out,
