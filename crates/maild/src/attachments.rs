@@ -113,6 +113,13 @@ const COMMIT_EVERY: Duration = Duration::from_secs(2);
 /// À quelle fréquence regarder l'enfant : s'il faut le tuer, et s'il a fini.
 const WATCH: Duration = Duration::from_millis(200);
 
+/// Ce qu'un job, une recherche ou l'arrêt laissent à la lecture des lignes déjà écrites. Au-delà,
+/// l'enfant en écrit plus vite qu'on ne les lit, et il est arrêté.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// Combien de lignes attendent au plus d'être lues. L'enfant attend quand il y en a autant.
+const LINES_WAITING: usize = 4;
+
 /// Combien de pièces d'un message l'enfant lit au plus. Le recensement en trouve neuf au plus.
 const PIECES_PER_MESSAGE: usize = 16;
 
@@ -464,7 +471,7 @@ pub(crate) mod child {
         let pieces = BlobHash::from_hex(&item.blob)
             .ok()
             .and_then(|blob| blobs.read(blob).ok())
-            .map(|rfc822| pieces_of(&rfc822))
+            .map(|rfc822| pieces_of(item.message, &rfc822))
             .unwrap_or_default();
 
         let mut announced = 0_u32;
@@ -513,8 +520,9 @@ pub(crate) mod child {
     /// Les pièces PDF retenues d'un message, **copiées hors de lui** : le message et son analyse
     /// sont lâchés avant la première extraction, et la mémoire que celle-ci trouve est celle de la
     /// pièce, pas du message entier.
-    fn pieces_of(rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let Some(parsed) = mailcore::mime::parse(rfc822) else {
+    fn pieces_of(message: i64, rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let Some(parsed) = mailcore::mime::parse_stored(mailcore::MessageId(message), rfc822)
+        else {
             return Vec::new();
         };
         mailcore::attachtext::pieces(&parsed)
@@ -604,6 +612,11 @@ pub(crate) mod child {
                     loop {
                         x = std::hint::black_box(x.wrapping_add(1));
                     }
+                }
+                if marked("chatter") {
+                    use std::io::Write as _;
+                    let mut out = std::io::stdout();
+                    while out.write_all(b"un avertissement\n").is_ok() {}
                 }
                 if marked("sleep") {
                     loop {
@@ -1457,6 +1470,22 @@ struct Supervision<'a> {
     probed: Instant,
 }
 
+/// Depuis quand quelqu'un attend que l'enfant s'arrête.
+#[derive(Default)]
+struct Patience(Option<Instant>);
+
+impl Patience {
+    /// La raison d'arrêter l'enfant **même s'il écrit encore** : elle tient depuis [`DRAIN`].
+    fn over(&mut self, reason: Option<Kill>, now: Instant) -> Option<Kill> {
+        let Some(reason) = reason else {
+            self.0 = None;
+            return None;
+        };
+        let since = *self.0.get_or_insert(now);
+        (now.duration_since(since) >= DRAIN).then_some(reason)
+    }
+}
+
 impl<'a> Supervision<'a> {
     /// Lance l'enfant, le borne, lui écrit sa requête, le surveille jusqu'à sa sortie, et range ce
     /// qu'il rend au fil de l'eau.
@@ -1522,7 +1551,7 @@ impl<'a> Supervision<'a> {
                 .spawn(move || relay(stderr, &seen, &budget))
                 .ok()
         });
-        let (sender, lines) = mpsc::channel::<Line>();
+        let (sender, lines) = mpsc::sync_channel::<Line>(LINES_WAITING);
         let reader = child.stdout.take().and_then(|stdout| {
             std::thread::Builder::new()
                 .name("mailcore-pdf-lecture".to_owned())
@@ -1586,6 +1615,8 @@ impl<'a> Supervision<'a> {
         let mut batch: Vec<Scan> = Vec::new();
         let mut flushed = Instant::now();
         let mut heard = Instant::now();
+        let mut patience = Patience::default();
+        let mut looked = Instant::now();
         let blob_of = |id: MessageId| {
             request
                 .items
@@ -1598,7 +1629,14 @@ impl<'a> Supervision<'a> {
             // **Ce qui est déjà arrivé se lit avant d'arrêter l'enfant ou de le juger.** Relever son
             // temps processeur parcourt la table des processus : une à deux secondes sur une machine
             // pleine. Fait à chaque ligne, ce relevé laissait un texte et la fin de son message
-            // attendre dans la file, où un arrêt les jetait.
+            // attendre dans la file, où un arrêt les jetait. Mais pas plus de [`DRAIN`] : un enfant qui
+            // écrit sans s'arrêter faisait attendre une recherche aussi longtemps.
+            if supervision.kill.is_none() && looked.elapsed() >= WATCH {
+                looked = Instant::now();
+                if let Some(reason) = patience.over(supervision.watch.interrupt(), looked) {
+                    supervision.kill(reason);
+                }
+            }
             let received = match lines.try_recv() {
                 Ok(line) => Ok(line),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
@@ -1611,8 +1649,8 @@ impl<'a> Supervision<'a> {
                     lines.recv_timeout(WATCH)
                 }
             };
-            // Le budget et le silence se comptent depuis la dernière ligne : ils ne se regardent que
-            // quand il n'y en a plus.
+            // Le budget et le silence se comptent depuis la dernière ligne **du protocole** : ils se
+            // regardent quand il n'y a plus rien à lire, ou rien d'autre que du bruit.
             let quiet = matches!(received, Err(mpsc::RecvTimeoutError::Timeout));
             // **Après un `kill`, plus rien n'entre dans l'automate.** La mort s'attribue à ce qui
             // était en cours quand elle a été décidée : une ligne écrite entre le relevé et le
@@ -1622,12 +1660,12 @@ impl<'a> Supervision<'a> {
             let listening = supervision.kill.is_none();
             match received {
                 Ok(Line::Json(bytes)) if listening => {
-                    heard = Instant::now();
-                    supervision.cpu_mark = None;
                     // Une ligne qui n'est pas du JSON vient d'ailleurs que du protocole — une
                     // bibliothèque qui écrit sur la sortie standard : ignorée. Une ligne JSON hors
                     // séquence, elle, tue l'enfant.
                     if let Ok(said) = serde_json::from_slice::<Said>(&bytes) {
+                        heard = Instant::now();
+                        supervision.cpu_mark = None;
                         match machine.feed(said) {
                             Ok(Step::Scanned(id, pdfs)) => {
                                 if let Some(blob) = blob_of(id) {
@@ -1652,7 +1690,7 @@ impl<'a> Supervision<'a> {
                 // Le lecteur a vu la fin du flux : l'enfant est sorti, ou va sortir.
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if quiet && supervision.kill.is_none() {
+            if (quiet || heard.elapsed() >= DRAIN) && supervision.kill.is_none() {
                 if heard.elapsed() > supervision.limits.silence {
                     supervision.kill(Kill::Wall);
                 } else if supervision.over_budget() {
@@ -1700,7 +1738,7 @@ impl<'a> Supervision<'a> {
         }
     }
 
-    /// Vrai si l'enfant a dépensé plus que son budget de processeur depuis sa dernière ligne.
+    /// Vrai si l'enfant a dépensé plus que son budget de processeur depuis sa dernière ligne utile.
     /// Relevé au plus une fois par [`WATCH`] ; un relevé manqué ne compte pas.
     fn over_budget(&mut self) -> bool {
         if self.probed.elapsed() < WATCH {
@@ -1821,7 +1859,9 @@ pub fn catch_up(root: &Utf8Path, program: &Path) -> Result<(u64, u64), Failure> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{Item, Machine, Said, Step, bounded_line};
+    use std::time::Instant;
+
+    use super::{DRAIN, Item, Kill, Machine, Patience, Said, Step, WATCH, bounded_line};
     use mailcore::BlobHash;
     use mailcore::attachtext::PdfState;
 
@@ -1846,6 +1886,21 @@ mod tests {
         Said::Ready {
             revision: mailpdf::REVISION,
         }
+    }
+
+    /// Une file jamais vide ne dépend pas de la chance : la demande se compte depuis qu'on l'a vue.
+    #[test]
+    fn a_request_to_stop_waits_for_the_lines_already_written_but_not_longer() {
+        let start = Instant::now();
+        let mut patience = Patience::default();
+        assert!(patience.over(None, start).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN).is_none());
+        let early = start + DRAIN * 2 - WATCH;
+        assert!(patience.over(Some(Kill::Stop), early).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN * 2).is_some());
+        // Une demande retirée repart de zéro.
+        assert!(patience.over(None, start + DRAIN * 2).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN * 3).is_none());
     }
 
     /// Chaque état a sa phrase ; seul l'échec promet un nouvel essai — c'est le seul où un recul

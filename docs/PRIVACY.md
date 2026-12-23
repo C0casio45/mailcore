@@ -135,10 +135,38 @@ avec l'analyseur d'`ammonia` lui-même et sans construire l'arbre (`mailhtml::bo
 512 niveaux, 100 000 éléments, 500 000 morceaux de texte, 16 Mio recopiés, un plafond de comparaisons,
 et cinq secondes pour le compte lui-même. Au-delà, le message s'affiche en texte et le dit.
 
-**Un message trop coûteux à analyser est illisible — 2026-12-22.** L'analyse MIME a les siennes, et
-elle sert à tout : moisson, index, ouverture. `mailcore::mime` compte avant elle ce qu'elle relirait,
-2 Gio au plus, et refuse 64 messages joints les uns dans les autres. Un message refusé garde son
-expéditeur, son objet et sa source ; son contenu n'est ni affiché ni cherché, et l'ouvrir le dit.
+**Un message trop coûteux à analyser se lit en partie — 2026-12-23.** L'analyse MIME sert à tout :
+moisson, index, ouverture. `mailcore::mime` parcourt le message avant elle et désamorce, dans une copie,
+les endroits connus où elle relirait ou recopierait sans fin. Rien n'est refusé :
+
+- un champ d'en-tête de plus d'un mébioctet, ou dont le décodage coûterait trop, est **coupé** : la suite
+  n'est pas affichée ;
+- un message joint **encodé** reste un fichier, qu'on peut enregistrer, s'il en contient lui-même plus de
+  64, si l'ouvrir en recopierait plus de 64 Mio, ou s'il faudrait y couper quelque chose. Les messages
+  joints en clair restent des fichiers au-delà de 64 les uns dans les autres ;
+- une frontière de plus de 256 caractères n'est pas cherchée : ce qu'elle sépare se lit d'un bloc ;
+- si la lecture entière reste trop chère, tous les messages joints restent des fichiers ; si c'est encore
+  trop, seules les pièces du premier niveau s'ouvrent, avec leur nom et leurs octets, et un `multipart`
+  rangé dans un autre se lit d'un bloc ;
+- le contenu entier n'est un seul texte que si ce premier niveau est lui-même hors de portée : plus de
+  300 000 pièces, 35 000 si elles sont encodées, une frontière faite de tirets devant des mégaoctets de
+  tirets, ou un type qu'on ne sait pas changer.
+
+Un texte rempli de filets de tirets, ou une archive de centaines de lettres, n'est pas un message coûteux :
+il se lit comme `mail-parser` seul le lirait. Quand une lecture est partielle, le journal donne le numéro
+interne du message, sa taille et ce qui s'est ouvert, et rien d'autre. Le relire avec une version corrigée
+demandera une colonne : `docs/design-lecture-partielle.md`.
+
+**L'analyseur ne reçoit jamais des octets que le parcours n'a pas acceptés tels quels.** Une coupure n'est
+donc jamais défaite, même là où elle n'était pas nécessaire. Limite connue : une pièce qui contient une
+frontière déjà employée dans le message, puis un champ coupé — plus d'un mébioctet —, est rendue avec
+**trois octets faux**, à l'écran comme dans le fichier enregistré. Un texte encodé qui cite un type refermé
+le montre changé. C'est très rare, et la source est intacte.
+
+La source du message reste entière. Ce que cela ne promet pas : les bornes visent les coûts trouvés dans
+`mail-parser` 0.11.8, un par un. Elles ne sont ni une limite de temps ni une limite de mémoire, et un
+coût qu'on n'aurait pas vu ne serait pas borné. L'analyse a lieu dans le processus qui sert le courrier,
+pas dans un enfant borné comme celle des PDF (§8 bis).
 
 ### La coquille native change la nature de la garantie — 2026-09-02
 

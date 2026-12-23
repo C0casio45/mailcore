@@ -1033,7 +1033,7 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
 
-        let whole = crate::mime::parse(&raw);
+        let whole = crate::mime::parse_stored(id, &raw);
         let readable = whole.is_some();
         // Un message illisible garde ses en-têtes : de quoi le reconnaître, et y répondre.
         let parsed = whole.or_else(|| crate::mime::headers(&raw));

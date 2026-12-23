@@ -125,8 +125,8 @@ pub struct ImportStats {
     pub refs_existing: u64,
     /// Messages dont les en-têtes n'ont pas pu être analysés. Stockés quand même.
     pub degraded: u64,
-    /// Messages dont la description du contenu coûtait trop cher à analyser. Importés sur leurs
-    /// autres en-têtes.
+    /// Messages dont un en-tête coûtait trop cher à analyser. Importés sur le début de ce champ et
+    /// sur les autres.
     pub costly: u64,
     /// Messages sans en-tête `Date` exploitable.
     pub undated: u64,
@@ -536,8 +536,8 @@ struct Headers {
 /// source de vérité, les métadonnées ne sont qu'un index reconstructible. Perdre un message
 /// parce que son `From:` est cassé serait échanger une donnée contre une colonne.
 ///
-/// De même quand ils coûteraient trop cher à lire : les bornes sont celles de [`mailcore::mime`], et
-/// il ne manque alors que les paramètres de `Content-Type`, dont l'import ne se sert pas.
+/// De même quand un champ coûterait trop cher à lire : les bornes sont celles de [`mailcore::mime`]. Il
+/// est coupé, et son début se lit comme les autres champs.
 fn extract(raw: &[u8], stats: &mut ImportStats) -> Headers {
     let (parsed, costly) = mailcore::mime::headers_and_type(raw);
     stats.costly += u64::from(costly);
