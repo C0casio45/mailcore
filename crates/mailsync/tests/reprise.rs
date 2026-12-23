@@ -779,6 +779,44 @@ fn wherever_the_connection_is_cut_the_next_pass_shows_the_right_flags() {
 }
 
 #[test]
+fn a_cut_before_the_sweep_leaves_no_flag_behind_when_nothing_else_moves_afterwards() {
+    // Le jumeau du précédent, sans purge à digérer au passage sain : une session en montre une,
+    // coupée avant d'être lue, et la suivante non. Rien n'y fait donc recalculer les drapeaux, et
+    // seul le recalcul fait **avec** l'écriture des copies sauve l'état lu.
+    let state = |count| {
+        let mut messages = numbered(count, |n| n);
+        messages[0] = seen(messages[0].clone());
+        inbox(Config::without_condstore(), 1_000, messages)
+    };
+    let mut cuts = 0;
+    for budget in (400..2_000).step_by(30) {
+        let (_dir, store) = empty_store();
+        pass(
+            inbox(Config::without_condstore(), 1_000, numbered(3, |n| n)),
+            &store,
+        );
+        let cut = Server::start(state(2).with_fault(Fault::ClosesAfter { after: budget })).unwrap();
+        if try_sync(&cut, &store).is_ok_and(|it| it.failures.is_empty()) {
+            break;
+        }
+        cuts += 1;
+
+        pass(state(3), &store);
+
+        assert_eq!(
+            shown(&store, "INBOX"),
+            [
+                ("m001".to_owned(), true),
+                ("m002".to_owned(), false),
+                ("m003".to_owned(), false)
+            ],
+            "coupé après {budget} octets"
+        );
+    }
+    assert!(cuts > 5, "{cuts}");
+}
+
+#[test]
 fn purging_the_read_copy_of_a_message_held_twice_makes_it_unread() {
     let twin = |uid, read: bool| {
         let message = Message {
