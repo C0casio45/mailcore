@@ -41,7 +41,7 @@
 //! l'écrivain est `mboxrd`, puisque `mboxo` ne peut pas en produire — c'est vérifiable sur
 //! le corpus réel, en lecture seule, avant l'import. [`Mangling`] permet de choisir.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
 use crate::error::{Error, Result};
 
@@ -52,6 +52,13 @@ use crate::error::{Error, Result};
 /// Franchir ce plafond ne veut pas dire « gros message », ça veut dire « séparateur
 /// manqué ».
 pub const DEFAULT_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Ce qu'on lit d'une ligne à la fois.
+///
+/// Une ligne plus longue est lue en morceaux, et ses morceaux se suivent dans le message : le
+/// plafond de taille est donc vérifié en chemin. Un fichier sans fin de ligne — des zéros laissés
+/// par une coupure — entrerait sinon en entier en mémoire avant d'être refusé.
+const PIECE: u64 = 64 * 1024;
 
 /// La convention de dés-échappement à appliquer aux lignes de corps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,8 +113,14 @@ pub struct MboxReader<R> {
     pending: Option<Separator>,
     /// Position de lecture dans le flux.
     pos: u64,
-    /// Faux tant que le premier séparateur n'a pas été cherché.
+    /// Faux tant que le prochain séparateur est à chercher : au début, et après un message
+    /// au-delà du plafond, dont le reste est sauté.
     primed: bool,
+    /// Vrai une fois un premier séparateur trouvé.
+    opened: bool,
+    /// Vrai quand [`Self::line`] prolonge une ligne déjà commencée : elle n'ouvre alors aucun
+    /// message et ne porte aucun échappement.
+    continued: bool,
     /// Vrai quand le flux est épuisé.
     exhausted: bool,
     limit: usize,
@@ -131,6 +144,8 @@ impl<R: BufRead> MboxReader<R> {
             pending: None,
             pos: 0,
             primed: false,
+            opened: false,
+            continued: false,
             exhausted: false,
             limit: DEFAULT_MESSAGE_LIMIT,
             mangling: Mangling::default(),
@@ -168,7 +183,9 @@ impl<R: BufRead> MboxReader<R> {
     /// # Errors
     ///
     /// [`Error::Stream`] sur échec de lecture, [`Error::MessageTooLarge`] si un message
-    /// dépasse le plafond — ce qui, en pratique, signale un séparateur manqué.
+    /// dépasse le plafond — ce qui, en pratique, signale un séparateur manqué. Après cette
+    /// seconde erreur, l'appel suivant rend le message d'après : un message de trop ne coûte pas
+    /// le reste du dossier.
     pub fn read_message_into(&mut self, out: &mut Vec<u8>) -> Result<Option<MessageMeta>> {
         out.clear();
         if self.exhausted {
@@ -189,18 +206,21 @@ impl<R: BufRead> MboxReader<R> {
         let envelope = String::from_utf8_lossy(envelope).into_owned();
 
         while let Some(line_offset) = self.read_line()? {
-            if is_separator(&self.line) {
-                self.pending = Some(Separator {
-                    offset: line_offset,
-                    line: self.line.clone(),
-                });
+            if self.opens_message() {
+                self.open(line_offset)?;
                 break;
             }
-            if unmangle_into(out, &self.line, self.mangling) {
+            let mangling = if self.continued {
+                Mangling::None
+            } else {
+                self.mangling
+            };
+            if unmangle_into(out, &self.line, mangling) {
                 self.stats.unmangled_lines += 1;
             }
 
             if out.len() > self.limit {
+                self.primed = false;
                 return Err(Error::MessageTooLarge {
                     offset,
                     limit: self.limit,
@@ -222,29 +242,45 @@ impl<R: BufRead> MboxReader<R> {
         }))
     }
 
-    /// Cherche le premier séparateur, en comptant ce qui le précède.
+    /// Cherche le prochain séparateur, en comptant ce qui précède le premier.
     fn prime(&mut self) -> Result<()> {
         self.primed = true;
 
         while let Some(line_offset) = self.read_line()? {
-            if is_separator(&self.line) {
-                self.pending = Some(Separator {
-                    offset: line_offset,
-                    line: self.line.clone(),
-                });
-                return Ok(());
+            if self.opens_message() {
+                return self.open(line_offset);
             }
-            self.stats.leading_garbage += self.line.len() as u64;
+            if !self.opened {
+                self.stats.leading_garbage += self.line.len() as u64;
+            }
         }
         Ok(())
     }
 
-    /// Lit une ligne dans [`Self::line`], terminateur inclus. Rend l'offset de son début.
+    /// Vrai si ce qui vient d'être lu ouvre un message.
+    fn opens_message(&self) -> bool {
+        !self.continued && is_separator(&self.line)
+    }
+
+    /// Retient le séparateur qui vient d'être lu, et saute la fin de sa ligne si elle dépasse.
+    fn open(&mut self, offset: u64) -> Result<()> {
+        self.opened = true;
+        self.pending = Some(Separator {
+            offset,
+            line: self.line.clone(),
+        });
+        while !self.line.ends_with(b"\n") && self.read_line()?.is_some() {}
+        Ok(())
+    }
+
+    /// Lit une ligne dans [`Self::line`], terminateur inclus, ou son prochain morceau de
+    /// [`PIECE`] octets. Rend l'offset de ce qui est lu.
     fn read_line(&mut self) -> Result<Option<u64>> {
+        self.continued = !self.line.is_empty() && !self.line.ends_with(b"\n");
         self.line.clear();
         let start = self.pos;
-        let read = self
-            .input
+        let read = (&mut self.input)
+            .take(PIECE)
             .read_until(b'\n', &mut self.line)
             .map_err(Error::Stream)?;
         if read == 0 {
@@ -607,6 +643,91 @@ mod tests {
             reader.read_message_into(&mut buf),
             Err(Error::MessageTooLarge { limit: 1024, .. })
         ));
+    }
+
+    /// Un flux sans fin de ligne, qui compte ce qu'on lui demande.
+    struct Endless<'a> {
+        head: &'a [u8],
+        served: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl std::io::Read for Endless<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            // Un filet : sans borne, la lecture mangerait la mémoire de la machine.
+            if self.served.get() > 64 * 1024 * 1024 {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            let count = if self.head.is_empty() {
+                buffer.fill(b'x');
+                buffer.len()
+            } else {
+                self.head.read(buffer)?
+            };
+            self.served.set(self.served.get() + count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_line_without_end_is_not_read_beyond_the_limit() {
+        let served = std::rc::Rc::default();
+        let input = std::io::BufReader::new(Endless {
+            head: b"From a@b date\nSubject: un\n\n",
+            served: std::rc::Rc::clone(&served),
+        });
+        let mut reader = MboxReader::new(input).with_limit(1024 * 1024);
+        assert!(matches!(
+            reader.read_message_into(&mut Vec::new()),
+            Err(Error::MessageTooLarge { .. })
+        ));
+        assert!(served.get() < 2 * 1024 * 1024, "{} lus", served.get());
+    }
+
+    #[test]
+    fn what_precedes_the_first_message_is_not_kept_in_memory() {
+        let served = std::rc::Rc::default();
+        let input = std::io::BufReader::new(Endless {
+            head: b"",
+            served: std::rc::Rc::clone(&served),
+        });
+        let mut reader = MboxReader::new(input).with_limit(1024 * 1024);
+        // Le flux finit par une erreur ; ce qui compte est ce que la ligne a gardé en chemin.
+        assert!(reader.read_message_into(&mut Vec::new()).is_err());
+        assert!(reader.line.capacity() < 1024 * 1024);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_piece_comes_back_whole() {
+        // `From ` et `>From ` tombent exactement en tête d'un morceau : ni séparateur, ni
+        // échappement.
+        let piece = usize::try_from(PIECE).unwrap();
+        for inner in ["From milieu", ">From milieu"] {
+            let body = format!("{}{inner}\n", "x".repeat(piece));
+            let mbox = format!("From a@b date\n{body}\nFrom c@d date\nsuite\n");
+            let read = read_all(mbox.as_bytes());
+            assert_eq!(read.len(), 2, "{inner}");
+            assert!(read[0] == body.as_bytes(), "{inner}");
+            assert_eq!(read[1], b"suite\n");
+        }
+        // Et la fin d'un séparateur démesuré n'entre pas dans le message.
+        let mbox = format!("From {}\ncorps\n", "y".repeat(3 * piece));
+        assert_eq!(read_all(mbox.as_bytes()), [b"corps\n"]);
+    }
+
+    #[test]
+    fn a_message_over_the_limit_does_not_cost_the_next_one() {
+        let mbox = format!(
+            "From a@b date\nun\n\nFrom a@b date\n{}\nFrom a@b date\ndeux\n",
+            "gros\n".repeat(1_000)
+        );
+        let mut reader = MboxReader::new(mbox.as_bytes()).with_limit(1024);
+        let mut out = Vec::new();
+        assert!(reader.read_message_into(&mut out).unwrap().is_some());
+        assert!(reader.read_message_into(&mut out).is_err());
+        assert!(reader.read_message_into(&mut out).unwrap().is_some());
+        assert_eq!(out, b"deux\n");
+        assert!(reader.read_message_into(&mut out).unwrap().is_none());
+        assert_eq!(reader.stats().leading_garbage, 0);
     }
 
     #[test]

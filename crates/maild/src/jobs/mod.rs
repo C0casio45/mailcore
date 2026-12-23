@@ -854,13 +854,7 @@ impl Worker {
                     tracing::error!(%source, "import en échec");
                     "l'import a échoué : voir le journal du démon".to_owned()
                 })?;
-                Ok(format!(
-                    "{} messages lus, {} contenus stockés, {} doublons ({:.1} %)",
-                    stats.messages_read,
-                    stats.blobs_created,
-                    stats.duplicates,
-                    stats.dedup_ratio()
-                ))
+                Ok(imported(&stats))
             }
 
             Kind::Index => {
@@ -1121,6 +1115,22 @@ fn filter_refusal(source: mailcore::Error) -> String {
             "le filtre n'a pas pu être appliqué : voir le journal du démon".to_owned()
         }
     }
+}
+
+/// Le bilan d'un import, ce qu'il a laissé de côté compris.
+fn imported(stats: &mailimport::import::ImportStats) -> String {
+    let mut said = format!(
+        "{} messages lus, {} contenus stockés, {} doublons ({:.1} %)",
+        stats.messages_read,
+        stats.blobs_created,
+        stats.duplicates,
+        stats.dedup_ratio()
+    );
+    for reserve in stats.reserves() {
+        said.push_str(" — ");
+        said.push_str(&reserve);
+    }
+    said
 }
 
 /// Le corps du job [`Kind::FilterApply`] : le bilan, et la phrase qui le dit.
@@ -1690,6 +1700,20 @@ mod tests {
     fn cancelling_an_unknown_job_yields_nothing() {
         let (_dir, jobs) = jobs(Sources::default());
         assert!(jobs.cancel(9_999).is_none());
+    }
+
+    #[test]
+    fn an_import_says_what_it_left_behind() {
+        let mut stats = mailimport::import::ImportStats {
+            messages_read: 3,
+            ..Default::default()
+        };
+        assert!(!imported(&stats).contains('—'));
+        stats.oversized = 1;
+        stats.aborted_files = 2;
+        let said = imported(&stats);
+        assert!(said.contains("1 message(s) trop gros"), "{said}");
+        assert!(said.contains("2 dossier(s) abandonné(s)"), "{said}");
     }
 
     #[test]
