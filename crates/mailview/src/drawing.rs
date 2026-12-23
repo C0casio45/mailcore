@@ -17,7 +17,63 @@ use crate::{Failure, ImageFormat, MAX_SIDE};
 const SOURCE_CAP: usize = 8 * 1024 * 1024;
 
 /// Les polices du système, lues par la bibliothèque au premier texte à dessiner.
-static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+static FONTS: LazyLock<usvg::FontdbResolver> =
+    LazyLock::new(|| usvg::FontdbResolver::new(system_fonts));
+
+/// Les polices du système, dont les familles génériques désignent une police **installée**.
+///
+/// Un texte sans police trouvée n'est pas dessiné du tout. Sous Linux, la bibliothèque prend pour
+/// « serif » la première police que `fontconfig` préfère — « Noto Serif » sur Debian et Ubuntu —,
+/// présente ou non ; et c'est sur cette famille que retombe toute police absente.
+fn system_fonts() -> usvg::fontdb::Database {
+    let mut fonts = usvg::fontdb::Database::new();
+    fonts.load_system_fonts();
+    name_installed_defaults(&mut fonts);
+    fonts
+}
+
+fn name_installed_defaults(fonts: &mut usvg::fontdb::Database) {
+    use usvg::fontdb::{Family, Query, Style};
+    let there = |fonts: &usvg::fontdb::Database, family: Family<'_>| {
+        let families = &[family];
+        fonts
+            .query(&Query {
+                families,
+                ..Query::default()
+            })
+            .is_some()
+    };
+    let found = |fonts: &usvg::fontdb::Database, wanted: &[&str]| {
+        wanted
+            .iter()
+            .find(|it| there(fonts, Family::Name(it)))
+            .map(|it| (*it).to_owned())
+            // À défaut, n'importe laquelle : les caractères qu'elle n'a pas se cherchent ailleurs.
+            .or_else(|| {
+                let upright = |it: &&usvg::fontdb::FaceInfo| it.style == Style::Normal;
+                let face = fonts
+                    .faces()
+                    .find(upright)
+                    .or_else(|| fonts.faces().next())?;
+                Some(face.families.first()?.0.clone())
+            })
+    };
+    if !there(fonts, Family::Serif)
+        && let Some(name) = found(fonts, &["DejaVu Serif", "Liberation Serif", "DejaVu Sans"])
+    {
+        fonts.set_serif_family(name);
+    }
+    if !there(fonts, Family::SansSerif)
+        && let Some(name) = found(fonts, &["DejaVu Sans", "Liberation Sans"])
+    {
+        fonts.set_sans_serif_family(name);
+    }
+    if !there(fonts, Family::Monospace)
+        && let Some(name) = found(fonts, &["DejaVu Sans Mono", "Liberation Mono"])
+    {
+        fonts.set_monospace_family(name);
+    }
+}
 
 /// Vrai si ces octets peuvent être un SVG. L'analyseur tranche ensuite.
 pub(crate) fn looks_like(bytes: &[u8]) -> bool {
@@ -109,6 +165,34 @@ mod tests {
     fn text_is_drawn_with_the_fonts_of_the_system() {
         let text = svg("<text x=\"2\" y=\"15\" font-size=\"14\">Ab</text>");
         assert!(painted(&show(text.as_bytes(), 40).unwrap()) > 0);
+    }
+
+    /// La police préférée du système n'est pas forcément installée : le texte disparaissait.
+    #[test]
+    fn a_default_font_that_is_not_installed_is_replaced() {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        fonts.set_serif_family("Une police absente");
+        fonts.set_monospace_family("Une police absente");
+        let drawn = |fonts: usvg::fontdb::Database, family: &str| {
+            let fonts = usvg::FontdbResolver::new(move || fonts);
+            let resolvers = usvg::Resolvers {
+                font: &fonts,
+                ..usvg::Resolvers::default()
+            };
+            let text = svg(&format!(
+                "<text y=\"15\" font-family=\"{family}\">Ab</text>"
+            ));
+            let tree = usvg::Tree::from_str(&text, &usvg::Options::default(), &resolvers).unwrap();
+            tree.root().has_children()
+        };
+        assert!(
+            !drawn(fonts.clone(), "Autre absente"),
+            "le défaut n'est pas reproduit"
+        );
+        name_installed_defaults(&mut fonts);
+        assert!(drawn(fonts.clone(), "Autre absente"));
+        assert!(drawn(fonts, "monospace"));
     }
 
     /// Un fichier du disque, une adresse, une image `data:` : rien n'est lu.
