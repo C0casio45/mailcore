@@ -59,6 +59,18 @@ pub mod method {
     pub const MOVES_CANCEL: &str = "moves.cancel";
     /// Relance un déplacement **refusé**. Servie par le transport.
     pub const MOVES_RETRY: &str = "moves.retry";
+    /// Range des messages — archive, corbeille, un dossier — par lots, tous comptes confondus, avec
+    /// un délai pour annuler. **Décision de l'utilisateur**, servie par le transport. Aucun outil MCP
+    /// ne la porte. Les formes sont dans [`crate::filing`].
+    pub const MESSAGES_FILE: &str = "messages.file";
+    /// Annule un `messages.file` d'après son reçu, même après que le fournisseur l'a fait.
+    pub const MOVES_UNDO: &str = "moves.undo";
+    /// Les déplacements refusés, ou qui ne partent pas, avec de quoi reconnaître le message.
+    pub const MOVES_ATTENTION: &str = "moves.attention";
+    /// `moves.cancel` pour un groupe.
+    pub const MOVES_CANCEL_MANY: &str = "moves.cancel_many";
+    /// `moves.retry` pour un groupe.
+    pub const MOVES_RETRY_MANY: &str = "moves.retry_many";
     /// Les filtres d'un compte, ou de tous, dans l'ordre d'application. Servie par le transport,
     /// avec les quatre suivantes : un client qui lit des filtres doit pouvoir les écrire.
     /// `docs/design-filtres.md`.
@@ -193,6 +205,11 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        MESSAGES_FILE,
+        MOVES_UNDO,
+        MOVES_ATTENTION,
+        MOVES_CANCEL_MANY,
+        MOVES_RETRY_MANY,
         FILTERS_LIST,
         FILTERS_SAVE,
         FILTERS_DELETE,
@@ -259,6 +276,11 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        MESSAGES_FILE,
+        MOVES_UNDO,
+        MOVES_ATTENTION,
+        MOVES_CANCEL_MANY,
+        MOVES_RETRY_MANY,
         // Les filtres s'écrivent, et `filters.apply` met des déplacements et une synchronisation
         // en file : le registre des tâches, comme `messages.move`. La lecture va avec, pour la
         // raison des brouillons.
@@ -683,7 +705,8 @@ pub struct SetSignatureParams {
 /// Paramètres de `jobs.start`, servis par le transport.
 #[derive(Debug, Deserialize)]
 pub struct StartJobParams {
-    /// `import`, `index` ou `thread`.
+    /// Le genre de tâche, tel que `maild` le nomme : `import`, `index`, `thread`, `contacts`,
+    /// `sync`…
     pub kind: String,
     /// Le rang du profil à importer dans la liste rendue par `jobs.sources`.
     ///
@@ -808,6 +831,10 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: PageParams = decode(params)?;
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // **La révision avant les lignes.** Une écriture arrivée entre les deux donnait
+            // d'anciennes lignes sous la nouvelle révision, et le client qui attend sur ce nombre
+            // n'était jamais réveillé. Dans cet ordre, l'erreur est une relecture de trop.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox
                 .page(FolderId(params.folder), after, limit)
                 .map_err(opaque)?;
@@ -829,7 +856,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(|item| dto::Row::new(item, None)).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
@@ -837,6 +864,8 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: InboxParams = decode::<Option<_>>(params)?.unwrap_or_default();
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // Avant les lignes, comme `messages.page`.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox.inboxes_page(after, limit).map_err(opaque)?;
             // La règle de `messages.page`.
             let next = mailcore::query::truncated(items.len(), limit as usize)
@@ -849,7 +878,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(row).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
@@ -992,6 +1021,7 @@ pub fn opaque(source: mailcore::Error) -> Error {
         // L'API est servie par un démon qui écrit : un store ouvert en lecture n'y arrive pas.
         // Le cas existe quand même, et le chemin reste ici, comme les autres.
         mailcore::Error::ReadOnly { .. } => "le store est ouvert en lecture seule",
+        mailcore::Error::StoreInUse { .. } => "le store est utilisé par une autre application",
         // La configuration d'un compte est cassée, ou un serveur répond hors spécification.
         // Le message reste vague pour la même raison que les autres : il porterait un nom
         // d'hôte et un identifiant, et ni l'un ni l'autre n'a à traverser le réseau.
@@ -1157,6 +1187,7 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
         message_id: detail.rfc822_id,
         references: detail.references,
         to: detail.to,
+        reply_to: detail.reply_to,
         body: detail.body,
         body_truncated: detail.body_truncated,
         // Rempli plus haut, seulement si le client a demandé le HTML.
@@ -1596,6 +1627,16 @@ mod tests {
             !few.truncated,
             "un seul résultat sur mille demandés n'est pas une coupe"
         );
+
+        // Une requête hors bornes dit pourquoi, sans quoi l'utilisateur ne sait pas la corriger.
+        for (query, reason) in [
+            ("a ".repeat(600), "requête trop longue"),
+            ("(".repeat(9), "trop de parenthèses"),
+        ] {
+            let error =
+                call(&mailbox, method::SEARCH_QUERY, json!({ "query": query })).unwrap_err();
+            assert!(error.message.contains(reason), "{error:?}");
+        }
     }
 
     #[test]
@@ -1827,16 +1868,27 @@ mod tests {
 
     #[test]
     fn a_malformed_query_blames_the_client() {
-        let (_dir, mailbox, _) = mailbox(1);
-        // Sans index, la recherche rend une liste vide plutôt qu'une erreur : c'est le
-        // contrat de `mailcore`, et le drapeau dit au client de ne pas mentir à l'utilisateur.
-        let results: dto::Results = serde_json::from_value(ok(
+        // **Avec un index** : sans lui, toute requête rend une liste vide, et ce test passait sur
+        // une requête bien formée.
+        let (dir, _, _) = mailbox(1);
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        mailcore::index::rebuild(&Store::open(root).unwrap(), &mailcore::Progress::new()).unwrap();
+        let mailbox = Mailbox::open(root).unwrap();
+
+        let found = ok(&mailbox, method::SEARCH_QUERY, json!({"query": "sujet"}));
+        assert_eq!(
+            found["search_available"],
+            json!(true),
+            "le test ne dirait rien"
+        );
+
+        let refused = call(
             &mailbox,
             method::SEARCH_QUERY,
-            json!({"query": "sujet"}),
-        ))
-        .unwrap();
-        assert!(results.rows.is_empty() || results.search_available);
+            json!({"query": "champinconnu:x"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, jsonrpc::INVALID_PARAMS, "{}", refused.message);
     }
 
     #[test]

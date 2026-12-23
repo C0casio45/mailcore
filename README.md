@@ -2,7 +2,10 @@
 
 Un client mail natif, rapide et AI-native, écrit en Rust.
 
-> Statut : phase 1, développement initial. Rien n'est utilisable pour l'instant.
+> Statut : utilisable au quotidien par son auteur, sous Windows. Ni installeur, ni version publiée :
+> il se compile depuis les sources. Lecture, recherche, envoi, rangement et filtres marchent sur de
+> vrais comptes IMAP ; ce qui a été mesuré, et ce qui a échoué, est dans `docs/PHASE-1.md` à
+> `docs/PHASE-4.md`.
 
 ## Pourquoi
 
@@ -24,4 +27,4 @@ Voir [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Licence
 
-À décider avant la première publication. Par défaut : MIT OR Apache-2.0.
+MIT OR Apache-2.0, comme le déclare `Cargo.toml`.

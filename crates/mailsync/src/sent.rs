@@ -296,7 +296,7 @@ pub fn message_id(reader: &mut dyn Read) -> Result<Option<String>> {
     }
     header.truncate(HEADER_LIMIT);
     header.extend_from_slice(b"\r\n\r\n");
-    let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&header) else {
+    let Some(parsed) = mailcore::mime::headers(&header) else {
         return Ok(None);
     };
     let Some(raw) = parsed.message_id() else {

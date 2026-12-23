@@ -199,10 +199,15 @@ fn split(line: &str) -> Result<(u16, bool, &str)> {
             reason: format!("réponse trop courte : {}", head(line)),
         });
     }
-    let code: u16 = line[..3].parse().map_err(|_| Error::Malformed {
-        stage: None,
-        reason: format!("réponse sans code à trois chiffres : {}", head(line)),
-    })?;
+    // `get` et non `[..3]` : trois octets ne font pas toujours trois caractères, et couper au
+    // milieu d'un seul est une panique — que n'importe quel serveur pouvait provoquer.
+    let code: u16 = line
+        .get(..3)
+        .and_then(|it| it.parse().ok())
+        .ok_or_else(|| Error::Malformed {
+            stage: None,
+            reason: format!("réponse sans code à trois chiffres : {}", head(line)),
+        })?;
     // La RFC ne définit rien en dehors de 2xx–5xx. Un `100` ou un `600` est une réponse qu'on
     // ne sait pas classer, donc sur laquelle on ne sait pas décider.
     if !(200..600).contains(&code) {
@@ -413,6 +418,19 @@ mod tests {
         let line = format!("abc {}", "é".repeat(200));
         let refused = read(feed(&[&line]));
         assert!(matches!(refused, Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_code_cut_in_the_middle_of_a_character_is_refused_not_a_panic() {
+        // Le code se lit sur trois **octets**, et la réponse est une chaîne : `abé` et `25` suivi
+        // d'un octet illisible paniquaient, ce qui tuait le fil du facteur. Avant `STARTTLS`, le
+        // salut est en clair : n'importe qui sur le réseau peut l'écrire.
+        for line in ["abé", "25\u{FFFD}", "é", "2é 5", "é50 ok", "𝄞"] {
+            assert!(
+                matches!(read(feed(&[line])), Err(Error::Malformed { .. })),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

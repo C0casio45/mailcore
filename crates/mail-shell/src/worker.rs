@@ -205,8 +205,14 @@ pub enum Request {
     /// Renoncer à une pièce en route, ou — `None` — à tout ce qu'un message quitté attendait
     /// encore, sauf ses enregistrements.
     CancelPart { id: i64, part: Option<usize> },
+    /// Un geste sur des messages — ranger, annuler — ou les déplacements à montrer.
+    #[allow(dead_code, reason = "construite par l'écran, pas encore écrit")]
+    Moves(crate::filing::Ask),
     /// Les brouillons connus.
-    Drafts,
+    ///
+    /// `opening` : celui qu'on veut rouvrir. Il revient avec la réponse, qui est la première à savoir
+    /// ce que les enregistrements demandés avant elle ont écrit.
+    Drafts { opening: Option<i64> },
     /// Enregistrer un brouillon, ou mettre à jour celui qu'il porte.
     ///
     /// **Rien n'est validé** : c'est ce qui était à l'écran, adresse à moitié tapée comprise.
@@ -331,6 +337,11 @@ pub struct Compose {
     /// Le numéro de la fenêtre, pour que les réponses du service la retrouvent — elle et pas une
     /// autre. Ne quitte pas la coquille. Voir `crate::drafting`.
     pub window: u64,
+    /// Ce que l'utilisateur doit savoir avant d'envoyer, dit dans la fenêtre. Ne part pas.
+    pub notice: Option<String>,
+    /// Les pièces demandées et jamais arrivées, avec leur raison. **Tant qu'il y en a, il ne part
+    /// pas** : c'est à l'utilisateur de dire qu'il s'en passe.
+    pub missing: Vec<String>,
 }
 
 impl Default for Compose {
@@ -354,6 +365,8 @@ impl Default for Compose {
             sign: true,
             draft: None,
             window: 0,
+            notice: None,
+            missing: Vec::new(),
         }
     }
 }
@@ -367,11 +380,19 @@ impl Compose {
     /// signaler.
     #[must_use]
     pub fn recipients(field: &str) -> Vec<String> {
-        field
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|it| !it.is_empty())
-            .map(ToOwned::to_owned)
+        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom. Sauf avec un
+        // caractère de contrôle : en extraire une adresse enverrait à quelqu'un un champ que le
+        // démon aurait refusé.
+        mailcore::addresses::split(field)
+            .into_iter()
+            .map(|it| {
+                let it = it.trim();
+                if it.contains(char::is_control) {
+                    it.to_owned()
+                } else {
+                    mailcore::addresses::one(it).1
+                }
+            })
             .collect()
     }
 
@@ -381,6 +402,27 @@ impl Compose {
     /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
     /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
     /// connaît déjà l'issue.
+    /// Rien n'a été écrit ici, et rien n'en est rangé : la fermer ne perd rien.
+    #[must_use]
+    pub fn is_untouched(&self) -> bool {
+        self.draft.is_none()
+            && self.attachments.is_empty()
+            && [&self.to, &self.cc, &self.bcc, &self.subject, &self.text]
+                .iter()
+                .all(|it| it.trim().is_empty())
+    }
+
+    /// Le même message, à ce que la coquille en retient près.
+    #[must_use]
+    pub fn says_the_same(&self, other: &Self) -> bool {
+        let of = |it: &Self| {
+            let files: Vec<String> = it.attachments.iter().map(|it| it.blob.clone()).collect();
+            let fields = [&it.to, &it.cc, &it.bcc, &it.subject, &it.text].map(Clone::clone);
+            (it.account, it.window, it.sign, fields, files)
+        };
+        of(self) == of(other)
+    }
+
     #[must_use]
     pub fn is_sendable(&self) -> bool {
         !Self::recipients(&self.to).is_empty()
@@ -421,8 +463,18 @@ pub enum Reply {
         page: Box<dto::Page>,
     },
     Open(Box<Option<Opened>>),
-    Thread(Box<dto::Thread>),
-    Search(Box<dto::Results>),
+    ///
+    /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
+    Thread {
+        of: i64,
+        thread: Box<dto::Thread>,
+    },
+    ///
+    /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
+    Search {
+        query: String,
+        results: Box<dto::Results>,
+    },
     Sources(Vec<dto::Source>),
     Jobs(Vec<dto::Job>),
     /// `None` : le service ne propose pas la recherche par le sens.
@@ -477,8 +529,14 @@ pub enum Reply {
     /// l'utilisateur croit avoir demandé — réadopter un jeton du trousseau, par exemple, n'a
     /// rien écrit dans le trousseau, et il doit pouvoir le lire.
     AccountWritten(String),
+    /// La réponse à [`Request::Moves`], échec compris.
+    Moves(crate::filing::Answer),
     /// Les brouillons, du plus récemment touché au plus ancien.
-    Drafts(Vec<dto::Draft>),
+    Drafts {
+        /// Rendu tel que demandé : voir [`Request::Drafts`].
+        opening: Option<i64>,
+        found: Vec<dto::Draft>,
+    },
     /// Un brouillon a été enregistré — ou effacé parce qu'il était vide.
     ///
     /// L'identifiant rendu est celui à renvoyer au prochain enregistrement : sans lui, chaque
@@ -522,12 +580,15 @@ pub enum Reply {
     },
     /// Un message est en file. L'interface le verra dans le prochain `outbox.list`.
     Queued(Box<dto::Queued>),
-    /// Une annulation a été tranchée par le store : `true` si la ligne a été retirée.
+    /// Une annulation a été tranchée par le store : `cancelled` si la ligne a été retirée.
     ///
-    /// **`false` n.est pas une erreur**, c.est une course perdue — le facteur avait déjà pris
-    /// la ligne. L.interface doit le dire à l.utilisateur, donc elle a besoin de la valeur et
-    /// pas d.un simple accusé.
-    Cancelled(bool),
+    /// **Faux n'est pas une erreur**, c'est une course perdue : le facteur avait déjà pris la
+    /// ligne. `draft` est le message remis dans les brouillons ; absent d'un démon d'avant.
+    Cancelled {
+        id: i64,
+        cancelled: bool,
+        draft: Option<Box<dto::Draft>>,
+    },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
     /// Une tâche de fond a été mise en file. L'interface la verra dans le prochain `jobs.list`.
@@ -536,6 +597,8 @@ pub enum Reply {
     Changed,
     /// Le transport est revenu. Émis une fois, après un échec.
     Online,
+    /// Le service est trop ancien pour réunir les boîtes de réception.
+    HomeUnknown,
     /// Un appel refusé ou en échec. `what` nomme la demande, pour que l'interface sache quel
     /// état marquer en erreur.
     Failed {
@@ -585,12 +648,26 @@ pub struct Opened {
 }
 
 /// Ce que la coquille monte derrière elle.
-#[derive(Debug)]
 pub enum Backend {
     /// Le service dans le processus. Rien n'écoute, pas de jeton.
-    Embedded(maild::Service),
+    ///
+    /// Partagé avec `main`, qui l'arrête une fois la fenêtre fermée : voir `maild::Service::stop`.
+    Embedded(Arc<maild::Service>),
     /// Un démon déjà en place. Le jeton vient du trousseau du système.
     Remote { host: String, token: String },
+}
+
+impl std::fmt::Debug for Backend {
+    /// À la main : le dérivé écrirait le jeton du démon.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Embedded(_) => f.write_str("Embedded"),
+            Self::Remote { host, .. } => f
+                .debug_struct("Remote")
+                .field("host", host)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// La poignée que l'interface garde.
@@ -610,16 +687,23 @@ impl Worker {
     /// Un fil qui n'existe pas : de quoi monter une coquille dans un test.
     #[cfg(test)]
     pub(crate) fn idle() -> Self {
-        let (requests, _) = channel();
-        let (_, replies) = channel();
+        Self::listened().0
+    }
+
+    /// Un fil joué par un test : ce qu'on lui demande se lit, ce qu'il répond s'écrit.
+    #[cfg(test)]
+    pub(crate) fn listened() -> (Self, Receiver<Request>, Sender<Reply>) {
+        let (requests, asked) = channel();
+        let (says, replies) = channel();
         let (_, fetched) = channel();
-        Self {
+        let worker = Self {
             requests,
             replies,
             fetched,
             context: Arc::default(),
             remote: false,
-        }
+        };
+        (worker, asked, says)
     }
 
     /// Démarre les fils autour d'un dos, embarqué ou distant.
@@ -738,13 +822,24 @@ fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) {
 /// est une erreur de l'utilisateur, et l'interface doit l'afficher comme telle ; un service
 /// injoignable est un mode dégradé, et l'interface doit le dire et garder ce qu'elle a.
 #[derive(Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// Le service a répondu.
     Done(Value),
-    /// Le service a refusé : méthode inconnue, paramètres invalides, message absent.
+    /// Le service a refusé : paramètres invalides, message absent, lecture interrompue.
     Refused(String),
+    /// Le service ne connaît pas la méthode : il est trop ancien, et le restera.
+    Unknown(String),
     /// Le transport a échoué : rien n'a été servi, et rien ne le sera tant que ça dure.
     Down(String),
+}
+
+/// Le refus d'un service, selon son code.
+fn refusal(code: Option<i64>, message: String) -> Outcome {
+    if code == Some(i64::from(mailapi::jsonrpc::METHOD_NOT_FOUND)) {
+        Outcome::Unknown(message)
+    } else {
+        Outcome::Refused(message)
+    }
 }
 
 /// Le lien d'un fil vers le service. **Le seul endroit qui sait par où passe un appel.**
@@ -784,20 +879,12 @@ impl Link {
             Backend::Embedded(service) => {
                 // La poignée d'API est clonable et partage la même boîte derrière le même
                 // verrou : deux liens, un seul store, aucun état dupliqué.
-                let second = service.api.clone();
-                let mailbox = std::sync::Arc::clone(&service.mailbox);
-                (
-                    Self::Embedded {
-                        api: service.api,
-                        mailbox: service.mailbox,
-                        runtime: None,
-                    },
-                    Self::Embedded {
-                        api: second,
-                        mailbox,
-                        runtime: None,
-                    },
-                )
+                let link = || Self::Embedded {
+                    api: service.api.clone(),
+                    mailbox: Arc::clone(&service.mailbox),
+                    runtime: None,
+                };
+                (link(), link())
             }
             Backend::Remote { host, token } => (
                 Self::Remote {
@@ -1205,7 +1292,9 @@ impl Link {
                 match open.call(method, params) {
                     Ok(result) => Outcome::Done(result),
                     // Le service a répondu, et il a dit non.
-                    Err(mailapi::client::Error::Rpc(error)) => Outcome::Refused(error.message),
+                    Err(mailapi::client::Error::Rpc(error)) => {
+                        refusal(Some(error.code.into()), error.message)
+                    }
                     // Une demande trop grosse est un refus de **cette** demande, pas une panne : le
                     // bandeau « injoignable » ferait attendre un retour qui a déjà eu lieu. La
                     // connexion est jetée, le démon ayant pu fermer sans tout lire.
@@ -1334,7 +1423,10 @@ fn interactive(
             } | Reply::SaveFailed {
                 transport: true,
                 ..
-            }
+            } | Reply::Moves(crate::filing::Answer::Failed {
+                transport: true,
+                ..
+            })
         );
 
         if broken {
@@ -1371,6 +1463,8 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
 
     let mut known: Option<String> = None;
     let mut down = false;
+    // Vrai dès que la révision connue est oubliée : ce qui a bougé depuis ne se verrait plus.
+    let mut missed = false;
 
     /// Signale une panne de transport, une seule fois par épisode.
     fn report(
@@ -1401,6 +1495,15 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
             None => match link.call(mailapi::method::STORE_REVISION, Value::Null) {
                 Outcome::Done(result) => match serde_json::from_value::<dto::Revision>(result) {
                     Ok(it) => {
+                        // Ici, et pas après `store.wait` : sur une boîte calme, l'interface
+                        // resterait « injoignable » le temps d'une attente entière.
+                        if std::mem::take(&mut down) && outbox.send(Reply::Online).is_err() {
+                            return;
+                        }
+                        if std::mem::take(&mut missed) && outbox.send(Reply::Changed).is_err() {
+                            return;
+                        }
+                        wake(context);
                         known = Some(it.revision.clone());
                         it.revision
                     }
@@ -1409,7 +1512,7 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                         continue;
                     }
                 },
-                Outcome::Refused(_) => {
+                Outcome::Refused(_) | Outcome::Unknown(_) => {
                     std::thread::sleep(BACKOFF);
                     continue;
                 }
@@ -1426,13 +1529,6 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
         let params = json!({"revision": revision, "timeout_ms": WAIT_MS});
         match link.call(mailapi::method::STORE_WAIT, params) {
             Outcome::Done(result) => {
-                if down {
-                    down = false;
-                    if outbox.send(Reply::Online).is_err() {
-                        return;
-                    }
-                    wake(context);
-                }
                 match serde_json::from_value::<dto::Change>(result) {
                     Ok(change) if change.changed => {
                         known = Some(change.revision);
@@ -1446,16 +1542,19 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                     Ok(_) => {}
                     Err(_) => {
                         known = None;
+                        missed = true;
                         std::thread::sleep(BACKOFF);
                     }
                 }
             }
-            Outcome::Refused(_) => {
+            Outcome::Refused(_) | Outcome::Unknown(_) => {
                 known = None;
+                missed = true;
                 std::thread::sleep(BACKOFF);
             }
             Outcome::Down(message) => {
                 known = None;
+                missed = true;
                 if !report(outbox, context, &mut down, message) {
                     return;
                 }
@@ -1544,8 +1643,10 @@ fn spawn_consent(
                 match mailauth::session::store_tokens(&host, &username, &credentials, &tokens, now)
                 {
                     Ok(()) => Reply::AccountWritten(format!(
-                        "Jeton obtenu pour {username} et rangé dans le trousseau. \
-                         Déclarez le compte : le formulaire le réadoptera sans rien redemander."
+                        "Jeton obtenu et rangé dans le trousseau pour {username}. Si vous avez \
+                         choisi un autre compte dans le navigateur, la connexion sera refusée. \
+                         Déclarez le compte : le formulaire réadoptera le jeton sans rien \
+                         redemander."
                     )),
                     Err(source) => failed(format!("trousseau : {source}")),
                 }
@@ -1630,6 +1731,11 @@ fn serve(link: &mut Link, request: Request) -> Reply {
         return reply;
     }
 
+    if let Request::Moves(ask) = request {
+        let (method, params) = ask.call();
+        return Reply::Moves(ask.answer(link.call(method, params)));
+    }
+
     let (what, method, params) = describe(&request);
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
@@ -1669,7 +1775,8 @@ fn serve(link: &mut Link, request: Request) -> Reply {
         Outcome::Done(result) => {
             decode(request, result).unwrap_or_else(|message| failed(message, false))
         }
-        Outcome::Refused(message) => failed(message, false),
+        Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
+        Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
     }
 }
@@ -1686,7 +1793,7 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
                 message,
                 transport: true,
             },
-            Outcome::Refused(message) => Reply::Failed {
+            Outcome::Refused(message) | Outcome::Unknown(message) => Reply::Failed {
                 what: WHAT,
                 message,
                 transport: false,
@@ -1746,7 +1853,9 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
                     };
                 }
             }
-            Outcome::Refused(_) => {}
+            Outcome::Unknown(_) => {}
+            // Un refus passager : l'interface la redemande, et le dit s'il se répète.
+            Outcome::Refused(_) => return Reply::Folders(folders),
             // Une panne ne dit rien de ce que le service sait faire.
             down => return failed(down, "page illisible"),
         }
@@ -1792,6 +1901,8 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
         | Request::Consent(_) => ("compte", m::SERVER_HELLO, Value::Null),
+        // Servie par `serve`, qui garde ce que le geste demandait pour rendre son échec.
+        Request::Moves(_) => ("rangement", m::SERVER_HELLO, Value::Null),
         Request::Hello => ("hello", m::SERVER_HELLO, Value::Null),
         Request::Folders => ("dossiers", m::FOLDERS_LIST, Value::Null),
         Request::Page {
@@ -1869,7 +1980,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             m::MESSAGES_STAGE_PART,
             json!({"id": id, "part": part}),
         ),
-        Request::Drafts => ("brouillons", m::DRAFTS_LIST, Value::Null),
+        Request::Drafts { .. } => ("brouillons", m::DRAFTS_LIST, Value::Null),
         Request::SaveDraft(it) => (
             "enregistrement du brouillon",
             m::DRAFTS_SAVE,
@@ -1965,7 +2076,10 @@ fn extract(response: &str) -> Outcome {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("erreur sans message");
-        return Outcome::Refused(message.to_owned());
+        return refusal(
+            error.get("code").and_then(Value::as_i64),
+            message.to_owned(),
+        );
     }
     Outcome::Done(
         parsed
@@ -1992,6 +2106,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         | Request::DeclareAccount(_)
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
+        | Request::Moves(_)
         | Request::Consent(_) => {
             return Err("une demande de compte ne se décode pas ici".to_owned());
         }
@@ -2022,12 +2137,18 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 }
             })))
         }
-        Request::Thread { .. } => Reply::Thread(Box::new(from(result)?)),
+        Request::Thread { id } => Reply::Thread {
+            of: id,
+            thread: Box::new(from(result)?),
+        },
         Request::Source { of } => Reply::Source {
             of,
             found: Box::new(from(result)?),
         },
-        Request::Search { .. } => Reply::Search(Box::new(from(result)?)),
+        Request::Search { query, .. } => Reply::Search {
+            query,
+            results: Box::new(from(result)?),
+        },
         Request::Sources => Reply::Sources(from(result)?),
         // **Un accusé de réception, et non une liste vide.** Rendre `Reply::Jobs(vec![])`
         // faisait écraser la liste des tâches par un vide au moment précis où on venait d'en
@@ -2065,7 +2186,10 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             window,
             attached: Box::new(from(result)?),
         },
-        Request::Drafts => Reply::Drafts(from(result)?),
+        Request::Drafts { opening } => Reply::Drafts {
+            opening,
+            found: from(result)?,
+        },
         Request::SaveDraft(it) => {
             // `null` veut dire « il n'y avait rien à garder » : le service a effacé, ou n'a
             // rien créé. Le distinguer d'un identifiant est ce qui évite d'enregistrer en
@@ -2079,13 +2203,20 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         // **La valeur compte ici, contrairement aux accusés voisins.** Une annulation refusée
         // n.est pas une panne : c.est une course perdue contre le facteur, et l.utilisateur doit
         // lire « trop tard » plutôt que « annulé » ou un message d.erreur.
-        Request::Cancel { .. } => {
+        Request::Cancel { id } => {
             #[derive(serde::Deserialize)]
             struct Cancelled {
                 cancelled: bool,
+                // Un démon d'avant ne rend pas le message : voir `Shell::cancelled`.
+                #[serde(default)]
+                draft: Option<Box<dto::Draft>>,
             }
-            let it: Cancelled = from(result)?;
-            Reply::Cancelled(it.cancelled)
+            let Cancelled { cancelled, draft } = from(result)?;
+            Reply::Cancelled {
+                id,
+                cancelled,
+                draft,
+            }
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,
         // et le `Changed` de l'abonnement le dira.
@@ -2325,6 +2456,192 @@ mod tests {
             matches!(reply, Reply::AttachFailed { window: 9, .. }),
             "{reply:?}"
         );
+    }
+
+    /// Un service d'avant, en HTTP : il répond « méthode inconnue » à tout, et compte les appels.
+    fn old_service() -> (Link, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(it) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = it.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let answer = serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32601, "message": "méthode inconnue"},
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+        let link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        (link, calls)
+    }
+
+    fn archive_one(id: i64) -> crate::filing::Ask {
+        use mailapi::filing::{FileParams, Item, Origin, Role, Target};
+        crate::filing::Ask::File {
+            gesture: 3,
+            params: FileParams {
+                items: vec![Item {
+                    id,
+                    from: Origin::Inboxes,
+                }],
+                to: Target::Role(Role::Archive),
+                hold: true,
+            },
+        }
+    }
+
+    #[test]
+    fn an_old_service_says_it_is_too_old_and_a_dead_one_is_asked_once() {
+        use crate::filing::{Answer, OUTDATED};
+        let (mut link, calls) = old_service();
+        let Reply::Moves(Answer::Failed {
+            message,
+            transport,
+            outdated,
+            ..
+        }) = serve(&mut link, Request::Moves(archive_one(1)))
+        else {
+            panic!("un service trop ancien n'a rien rangé")
+        };
+        assert!(outdated && !transport);
+        assert_eq!(message, OUTDATED);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Une connexion fermée sans réponse : un échec de transport, jamais une seconde demande.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                use std::io::Read as _;
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.unwrap().read(&mut [0; 4096]);
+            }
+        });
+        let mut link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        let reply = serve(&mut link, Request::Moves(archive_one(1)));
+        assert!(
+            matches!(
+                reply,
+                Reply::Moves(Answer::Failed {
+                    transport: true,
+                    ..
+                })
+            ),
+            "{reply:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_gesture_reaches_a_real_service_and_its_receipt_undoes_it() {
+        use crate::filing::{Answer, Ask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let (mut link, account, stopping) = daemon(root);
+        let message = {
+            let store = mailcore::Store::open(root).unwrap();
+            let writer = store.writer().unwrap();
+            let account = mailcore::AccountId(account);
+            let mut folders = Vec::new();
+            for (path, kind) in [
+                ("INBOX", mailcore::FolderKind::Inbox),
+                ("Archives", mailcore::FolderKind::Archive),
+            ] {
+                let folder = writer.upsert_folder(account, path, kind).unwrap();
+                writer
+                    .set_sync_state(
+                        folder,
+                        &mailcore::SyncState {
+                            remote_name: path.as_bytes().to_vec(),
+                            uidvalidity: Some(7),
+                            ..mailcore::SyncState::default()
+                        },
+                    )
+                    .unwrap();
+                folders.push(folder);
+            }
+            let (message, _) = writer
+                .insert_message(&mailcore::store::write::NewMessage {
+                    blob: mailcore::BlobHash::of(b"un"),
+                    rfc822_id: None,
+                    date: 1,
+                    from_addr: "a@b.c",
+                    from_name: None,
+                    subject: "un",
+                    size: 2,
+                    has_attachments: false,
+                })
+                .unwrap();
+            let flags = mailcore::MessageFlags::empty();
+            writer.insert_ref(message, folders[0], 1, flags).unwrap();
+            writer
+                .record_copy(&mailcore::RemoteCopy {
+                    folder: folders[0],
+                    uid: 1,
+                    message,
+                    flags,
+                    modseq: None,
+                })
+                .unwrap();
+            writer.commit().unwrap();
+            message.0
+        };
+        let Reply::Moves(Answer::Filed { gesture: 3, filed }) =
+            serve(&mut link, Request::Moves(archive_one(message)))
+        else {
+            panic!("le geste n'est pas passé")
+        };
+        assert_eq!(filed.receipt.len(), 1);
+        assert!(filed.hold > 0);
+        let reply = serve(
+            &mut link,
+            Request::Moves(Ask::Undo {
+                gesture: 3,
+                receipt: filed.receipt,
+            }),
+        );
+        let Reply::Moves(Answer::Undone { gesture: 3, undone }) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(undone.restored.len(), 1);
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
     }
 
     #[test]
@@ -2645,7 +2962,7 @@ mod tests {
         );
         let (requests, inbox) = std::sync::mpsc::channel();
         let (outbox, replies) = std::sync::mpsc::channel();
-        let (link, _other) = Link::pair(super::Backend::Embedded(service));
+        let (link, _other) = Link::pair(super::Backend::Embedded(service.into()));
         let serving = std::thread::spawn(move || {
             super::interactive(link, &fetcher, &inbox, &outbox, &std::sync::Arc::default());
         });
@@ -2670,6 +2987,37 @@ mod tests {
         serving.join().unwrap();
     }
 
+    /// `main` garde le service pour l'arrêter fenêtre fermée : les fils le tiennent encore, et une
+    /// lecture en route aboutit.
+    #[test]
+    fn the_service_kept_aside_stops_under_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let service: std::sync::Arc<_> =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled())
+                .unwrap()
+                .into();
+        let backend = super::Backend::Embedded(std::sync::Arc::clone(&service));
+        let worker = Worker::start(backend, std::sync::Arc::default());
+        let (stopped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            service.stop();
+            stopped.send(()).unwrap();
+        });
+        done.recv_timeout(PATIENCE).unwrap();
+        worker.ask(Request::Folders);
+        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
+    }
+
+    #[test]
+    fn a_backend_never_writes_its_token() {
+        let (host, token) = ("exemple.invalid".to_owned(), TOKEN.to_owned());
+        let written = format!("{:?}", super::Backend::Remote { host, token });
+        assert!(written.contains("exemple.invalid"), "{written}");
+        assert!(!written.contains(TOKEN), "{written}");
+    }
+
     #[test]
     fn the_worker_hands_parts_over_on_their_own_channel() {
         let dir = tempfile::tempdir().unwrap();
@@ -2677,7 +3025,8 @@ mod tests {
         let id = message_with_parts(&root);
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
-        let worker = Worker::start(super::Backend::Embedded(service), std::sync::Arc::default());
+        let backend = super::Backend::Embedded(service.into());
+        let worker = Worker::start(backend, std::sync::Arc::default());
         worker.ask(Request::FetchPart(preview(id, 2)));
         let started = std::time::Instant::now();
         let found = loop {
@@ -2832,6 +3181,169 @@ mod tests {
             assert!(matches!(it.outcome, Outcome::Saved(_)), "{it:?}");
         }
         service.stop();
+    }
+
+    /// « Enregistrer » une pièce jamais lue commence par la lire, sous la forme d'un aperçu.
+    #[test]
+    fn leaving_a_message_does_not_stop_a_piece_being_read() {
+        let (host, _) = mute();
+        let token = TOKEN.to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            outbox,
+            || None,
+            || {},
+        );
+        fetcher.ask(preview(1, 0));
+        fetcher.cancel(1, None);
+        let quiet = fetched.recv_timeout(std::time::Duration::from_millis(700));
+        assert!(quiet.is_err(), "arrêtée sans un mot : {quiet:?}");
+        // Le contrôle : nommée, elle s'arrête.
+        fetcher.cancel(1, Some(0));
+        assert_eq!(fetched.recv_timeout(PATIENCE).unwrap().part, Some(0));
+    }
+
+    /// Un démon qui répond à chaque méthode par ce que rend `answer` : `result` ou `error`.
+    fn answering(answer: impl Fn(&str) -> serde_json::Value + Send + 'static) -> Link {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            loop {
+                let (mut size, mut line) = (0, String::new());
+                while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = it.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).unwrap();
+                let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return;
+                };
+                let mut said = answer(call["method"].as_str().unwrap());
+                said["jsonrpc"] = "2.0".into();
+                said["id"] = call["id"].clone();
+                let body = said.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream
+                    .get_mut()
+                    .write_all((head + &body).as_bytes())
+                    .unwrap();
+            }
+        });
+        Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        }
+    }
+
+    /// Seul « méthode inconnue » dit que le service est trop ancien pour réunir les boîtes.
+    #[test]
+    fn only_a_service_that_does_not_know_the_method_loses_the_joined_inbox() {
+        for (code, ancient) in [(-32_601, true), (-32_603, false), (-32_602, false)] {
+            let mut link = answering(move |method| {
+                let inbox = |id: i64| {
+                    serde_json::json!({"id": id, "account": format!("compte-{id}"),
+                        "account_id": id, "path": "INBOX", "kind": "inbox", "total": 1, "unread": 0})
+                };
+                match method {
+                    "folders.list" => serde_json::json!({"result": [inbox(4), inbox(6)]}),
+                    "messages.inbox" => {
+                        serde_json::json!({"error": {"code": code, "message": "non"}})
+                    }
+                    _ => serde_json::json!({"result": {"rows": [], "next": null, "revision": ""}}),
+                }
+            });
+            let page = Request::Page {
+                folder: super::HOME,
+                after: None,
+                limit: 10,
+            };
+            match super::serve(&mut link, page) {
+                Reply::HomeUnknown => assert!(ancient, "{code}"),
+                Reply::Failed {
+                    what: "page",
+                    transport: false,
+                    ..
+                } => assert!(!ancient, "{code}"),
+                other => panic!("{other:?}"),
+            }
+            match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {
+                Reply::Bootstrap { folder: 4, .. } => assert!(ancient, "{code}"),
+                Reply::Folders(found) => assert!(!ancient && found.len() == 2, "{code}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Un démon qui dit la révision 1, coupe, puis dit la révision 2 et ne bouge plus.
+    #[test]
+    fn what_moved_during_an_outage_is_announced_when_the_service_returns() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut cut = false;
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                loop {
+                    let mut size = 0;
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                        if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                            size = it.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; size];
+                    stream.read_exact(&mut body).unwrap();
+                    let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        break;
+                    };
+                    if call["method"] == "store.wait" {
+                        // La première attente se coupe ; la seconde n'aura jamais de réponse.
+                        if std::mem::replace(&mut cut, true) {
+                            held.push(stream);
+                        }
+                        break;
+                    }
+                    let revision = if cut { "2" } else { "1" };
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": call["id"],
+                        "result": {"revision": revision}})
+                    .to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream
+                        .get_mut()
+                        .write_all((head + &body).as_bytes())
+                        .unwrap();
+                }
+            }
+        });
+        let link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        let (outbox, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
+        let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(
+            next(),
+            Ok(Reply::Failed {
+                transport: true,
+                ..
+            })
+        ));
+        // Tout de suite, pas au bout d'une attente ; et ce qui a bougé se relit.
+        assert!(matches!(next(), Ok(Reply::Online)));
+        assert!(matches!(next(), Ok(Reply::Changed)));
     }
 
     #[test]

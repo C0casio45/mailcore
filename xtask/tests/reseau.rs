@@ -62,7 +62,7 @@ const SHIPPED: &[&str] = &[
 
 /// Les seuls fichiers livrés autorisés à ouvrir une connexion sortante.
 ///
-/// Trois, et chacun a une raison écrite dans son en-tête :
+/// Quatre, et chacun a une raison écrite dans son en-tête :
 ///
 /// - `mailapi/src/client.rs` — le client JSON-RPC vers le démon. L'adresse vient de
 ///   `--daemon`, donc de l'utilisateur ;
@@ -89,7 +89,9 @@ const MAY_CONNECT: &[&str] = &[
 /// Ce qui ouvre une connexion sortante, ou résout un nom pour en ouvrir une.
 const OUTBOUND: &[&str] = &[
     "TcpStream::connect",
+    "TcpSocket",
     "to_socket_addrs",
+    "lookup_host",
     "UdpSocket::bind",
     "UnixStream::connect",
 ];
@@ -144,43 +146,86 @@ fn sources(dir: &Path) -> Vec<PathBuf> {
 
 /// Une ligne débarrassée de son commentaire.
 ///
+/// Un `//` précédé de `:` est celui d'une adresse, dans une chaîne : la ligne n'est pas coupée là.
+///
 /// Sans ça, le test échouerait sur `//! Pas de reqwest : un client généreux en pool…` — une
 /// phrase qui dit exactement le contraire de ce que le test chercherait. C'est arrivé au
 /// premier jet.
 fn code_only(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(before, _)| before)
+    line.match_indices("//")
+        .find(|(at, _)| !line[..*at].ends_with(':'))
+        .map_or(line, |(at, _)| &line[..at])
 }
 
-/// Le code **livré** d'un fichier : tout ce qui précède son module de tests.
+/// Le code **livré** d'un fichier : tout, sauf les éléments marqués `#[cfg(test)]`.
 ///
-/// ## Pourquoi cette coupe existe
+/// ## Pourquoi les tests sont retirés
 ///
 /// `mailauth/src/consent.rs` écoute sur le bouclage et **ne se connecte nulle part** — mais ses
-/// tests, eux, se connectent à l'écouteur pour le mettre à l'épreuve. Ils sont dans le même
-/// fichier, sous `#[cfg(test)]`, donc ils ne sont pas compilés dans ce qu'on installe.
+/// tests, eux, se connectent à l'écouteur pour le mettre à l'épreuve. Le déclarer dans
+/// [`MAY_CONNECT`] rendrait la liste fausse ; ne pas lire ce qui ne s'installe pas garde son sens
+/// au critère.
 ///
-/// Sans cette coupe, ce test a signalé `consent.rs` comme une nouvelle surface réseau le
-/// 2026-09-04. Le choix était : déclarer un fichier qui n'ouvre aucune connexion en production
-/// — ce qui aurait rendu `MAY_CONNECT` faux et la déclaration sans valeur — ou arrêter de lire
-/// ce qui ne s'installe pas. La seconde option est la seule qui garde le sens du critère.
+/// ## L'élément marqué, et lui seul
 ///
-/// ## Ce que la coupe peut rater
+/// Jusqu'au 2026-12-22, le fichier était coupé à la **première** marque. `mail-shell/src/app.rs` en
+/// porte une ligne 48, devant un `mod …;` : six mille lignes livrées n'étaient pas lues, et le
+/// contrôle positif ne pouvait pas le voir, puisqu'il ne porte que sur les fichiers autorisés.
 ///
-/// Du vrai code écrit **après** le module de tests d'un fichier serait invisible ici. C'est
-/// inhabituel — un `#[cfg(test)] mod tests` termine un fichier par convention — et le contrôle
-/// positif du test principal reste la garde : les trois fichiers autorisés doivent être
-/// trouvés, donc un lecteur qui coupe trop tôt se fait voir.
-/// La coupe ne se fait qu'en **début de ligne**, donc sur un module de tests de premier
-/// niveau. Un `#[cfg(test)]` indenté au fond d'un module imbriqué serait ignoré et son contenu
-/// lu : ça produit un faux positif que quelqu'un doit regarder, ce qui est le bon sens de
-/// l'erreur — l'inverse serait un fichier réel devenu invisible.
-fn shipped_code(text: &str) -> &str {
-    const MARKER: &str = "#[cfg(test)]";
-    if text.starts_with(MARKER) {
-        return "";
+/// La fin de l'élément se lit sur la mise en page de `rustfmt`, que la CI impose : la première
+/// ligne si elle finit par `;` ou `}`, sinon l'accolade fermante **en début de ligne**. Compter les
+/// accolades se tromperait sur celles d'une chaîne, et cacherait ce qui suit.
+///
+/// **Toute erreur penche vers « lu »** : une marque indentée n'est pas retirée, un élément dont la
+/// fin ne se trouve pas non plus.
+fn shipped_code(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at].starts_with("#[cfg(test)]")
+            && let Some(end) = item_end(&lines, at)
+        {
+            at = end + 1;
+            continue;
+        }
+        out.push_str(lines[at]);
+        out.push('\n');
+        at += 1;
     }
-    text.find("\n#[cfg(test)]")
-        .map_or(text, |index| &text[..index])
+    out
+}
+
+/// La dernière ligne de l'élément dont `mark` est la marque, ou rien si elle ne se trouve pas.
+fn item_end(lines: &[&str], mark: usize) -> Option<usize> {
+    let mut first = mark + 1;
+    // Les autres attributs et les commentaires de l'élément.
+    while let Some(line) = lines.get(first) {
+        if line.starts_with("#[") && !line.trim_end().ends_with(']') {
+            first += lines[first..].iter().position(|it| *it == ")]")? + 1;
+        } else if line.starts_with("#[") || line.starts_with("//") {
+            first += 1;
+        } else {
+            break;
+        }
+    }
+    if code_only(lines.get(first)?)
+        .trim_end()
+        .ends_with([';', '}'])
+    {
+        return Some(first);
+    }
+    // `) -> T {` est aussi en début de ligne : ce n'est pas une fin.
+    let closes = |line: &str| matches!(code_only(line).trim_end(), "}" | "};" | "];" | ");");
+    Some(first + 1 + lines[first + 1..].iter().position(|it| closes(it))?)
+}
+
+/// Vrai si ce fichier, tel qu'il est livré, ouvre une connexion ou résout un nom.
+fn connects(text: &str) -> bool {
+    shipped_code(text)
+        .lines()
+        .map(code_only)
+        .any(|line| OUTBOUND.iter().any(|needle| line.contains(needle)))
 }
 
 /// Le chemin relatif à la racine, en `/`, pour comparer sur toutes les plateformes.
@@ -199,14 +244,8 @@ fn only_the_declared_shipped_files_open_an_outbound_connection() {
     for crate_name in SHIPPED {
         let dir = root.join("crates").join(crate_name).join("src");
         for file in sources(&dir) {
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let hit = shipped_code(&text)
-                .lines()
-                .map(code_only)
-                .any(|line| OUTBOUND.iter().any(|needle| line.contains(needle)));
-            if hit {
+            let text = std::fs::read_to_string(&file).expect("source lisible");
+            if connects(&text) {
                 found.push(relative(&file, &root));
             }
         }
@@ -238,9 +277,7 @@ fn no_shipped_crate_depends_on_an_http_client_or_a_telemetry_sdk() {
 
     for crate_name in SHIPPED {
         let manifest = root.join("crates").join(crate_name).join("Cargo.toml");
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
-            continue;
-        };
+        let text = std::fs::read_to_string(&manifest).expect("manifeste lisible");
         for line in text
             .lines()
             .map(|it| it.split_once('#').map_or(it, |(a, _)| a))
@@ -274,7 +311,7 @@ fn no_shipped_crate_depends_on_an_http_client_or_a_telemetry_sdk() {
 /// par `tauri`, dans `mail-ui`, la coquille gardée pour éprouver la CSP et qui n'est pas livrée —,
 /// donc il ne peut pas être cherché ici ; l'analyse des manifestes le refuse dans tout crate livré.
 #[test]
-fn nothing_in_the_dependency_graph_can_download_a_model() {
+fn nothing_in_the_dependency_graph_can_download_anything() {
     let root = root();
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock lisible");
     let packages: Vec<&str> = lock
@@ -287,10 +324,11 @@ fn nothing_in_the_dependency_graph_can_download_a_model() {
         packages.contains(&"tokenizers"),
         "le lecteur du verrou ne voit rien"
     );
-    for downloader in ["hf-hub", "ureq"] {
+    // `blitz-net` est le seul crate du moteur de rendu qui sache parler au réseau.
+    for downloader in ["hf-hub", "ureq", "blitz-net"] {
         assert!(
             !packages.contains(&downloader),
-            "{downloader} est dans le graphe : quelque chose sait télécharger un modèle"
+            "{downloader} est dans le graphe : quelque chose sait télécharger"
         );
     }
 
@@ -344,25 +382,74 @@ fn the_manifest_scanner_actually_reads_the_manifests() {
     );
 }
 
+/// Les crates livrés sont ceux que les trois exécutables tirent, et la liste se vérifie : un crate
+/// oublié est un crate que personne ne lit — c'est arrivé à trois d'entre eux.
 #[test]
-fn the_test_module_of_a_file_is_not_part_of_its_shipped_surface() {
-    // La coupe qui a été ajoutée le 2026-09-04, après que `consent.rs` a été signalé pour une
-    // connexion qui n'existe que dans ses tests.
-    let file = "//! Un écouteur.\nfn open() {}\n\n#[cfg(test)]\nmod tests {\n\
-                    let s = TcpStream::connect(a);\n}\n";
-    assert!(!shipped_code(file).contains("TcpStream::connect"));
-    // **Et le contrôle dans l'autre sens.** Une coupe trop gourmande — au premier `#`, ou au
-    // premier `mod` — rendrait une chaîne vide, et le test principal ne trouverait plus rien
-    // tout en passant si on l'avait laissé comparer à une liste vide.
+fn the_list_of_shipped_crates_is_what_the_binaries_pull_in() {
+    let root = root();
+    let mut pending = vec!["maild".to_owned(), "mail-cli".into(), "mail-shell".into()];
+    let mut reached = std::collections::BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !reached.insert(name.clone()) {
+            continue;
+        }
+        let manifest = root.join("crates").join(&name).join("Cargo.toml");
+        let text = std::fs::read_to_string(manifest).expect("manifeste lisible");
+        let mut shipped = false;
+        for line in text.lines() {
+            if line.starts_with('[') {
+                shipped = line.contains("dependencies") && !line.contains("dev-dependencies");
+                continue;
+            }
+            let dependency = line.split(['.', '=', ' ']).next().unwrap_or_default();
+            if shipped && !dependency.is_empty() && root.join("crates").join(dependency).is_dir() {
+                pending.push(dependency.to_owned());
+            }
+        }
+    }
+    let declared = SHIPPED.iter().map(|it| (*it).to_owned()).collect();
+    assert_eq!(reached, declared, "SHIPPED n'est plus ce qui s'installe");
+}
+
+#[test]
+fn the_tests_of_a_file_are_not_part_of_its_shipped_surface() {
+    // Trouvé le 2026-09-04 : `consent.rs` signalé pour une connexion qui n'existe que dans ses
+    // tests.
+    let file = "fn open() {}\n\n#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n)]\nmod tests {\n    \
+                let s = TcpStream::connect(a);\n}\n";
+    assert!(!connects(file));
     assert!(shipped_code(file).contains("fn open()"));
 
-    // Un fichier sans module de tests n'est pas coupé du tout.
-    let whole = "fn open() {}\nlet s = TcpStream::connect(a);\n";
-    assert_eq!(shipped_code(whole), whole);
+    // Une fonction marquée, dont la signature tient sur plusieurs lignes.
+    let function = "#[cfg(test)]\npub fn f(\n    a: A,\n) -> B {\n    TcpStream::connect(a)\n}\n";
+    assert!(!connects(function));
+}
 
-    // Un `#[cfg(test)]` indenté n'est pas une coupe : seul un module de premier niveau l'est.
-    let nested = "mod inner {\n    #[cfg(test)]\n    mod t { TcpStream::connect(a); }\n}\n";
-    assert!(shipped_code(nested).contains("TcpStream::connect"));
+#[test]
+fn shipped_code_after_a_test_item_is_read() {
+    let connection = "fn f() {\n    TcpStream::connect(x)\n}\n";
+    for before in [
+        // Celui de `mail-shell/src/app.rs`.
+        "#[cfg(test)]\nmod a;\n",
+        "#[cfg(test)]\nmod a; // les essais\n",
+        "#[cfg(test)]\n/// Un essai.\nmod a {}\n",
+        "#[cfg(test)]\nuse a::{\n    b,\n};\n",
+        // Une accolade dans une chaîne ne doit rien cacher.
+        "#[cfg(test)]\nmod tests {\n    const A: &str = \"{\";\n}\n",
+        // Une fin introuvable : lu, plutôt que sauté.
+        "#[cfg(test)]\nmod tests {\n    }\n",
+        // Une marque indentée n'est pas retirée.
+        "mod inner {\n    #[cfg(test)]\n    mod t {}\n}\n",
+    ] {
+        let hidden_end = before.ends_with("    }\n");
+        let text = if hidden_end {
+            // Sans accolade en début de ligne nulle part derrière.
+            format!("{before}    TcpStream::connect(x)\n")
+        } else {
+            format!("{before}{connection}")
+        };
+        assert!(connects(&text), "{text}");
+    }
 }
 
 #[test]
@@ -377,4 +464,6 @@ fn the_source_scanner_ignores_comments_but_not_code() {
         "    let s = TcpStream::connect(a)?; "
     );
     assert!(code_only("    let s = TcpStream::connect(a)?;").contains("TcpStream::connect"));
+    // Une adresse dans une chaîne ne cache pas la fin de sa ligne.
+    assert!(code_only("g(\"https://a.fr\", TcpStream::connect(b))").contains("TcpStream"));
 }

@@ -125,7 +125,12 @@ axum               = "0.8"
 # statiques veut dire écrire soi-même la protection contre la traversée de chemin, ce qui est
 # précisément le genre de code qu'on ne rédige pas à la main.
 tower-http         = { version = "0.6", features = ["fs"] }
+# Pour poser une valeur sur chaque requête d'une connexion (`maild::api::gate`). Déjà au graphe, par `axum`.
+tower-layer        = "0.3"
 axum-server        = { version = "0.8", features = ["tls-rustls-no-provider"] }
+# La minuterie de `hyper`, que `axum-server` ne pose pas : sans elle, le délai de lecture des en-têtes
+# n'existe pas. Déjà au graphe, par `axum-server` lui-même.
+hyper-util         = { version = "0.1", features = ["tokio", "server-auto"] }
 sysinfo            = { version = "0.39", default-features = false, features = ["system"] }
 clap               = { version = "4.6", features = ["derive", "env"] }
 # L'heure locale de la coquille. Le décalage d'un instant dépend des règles d'été de son année,

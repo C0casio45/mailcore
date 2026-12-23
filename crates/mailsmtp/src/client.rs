@@ -175,15 +175,23 @@ impl<S: Read + Write> Client<S> {
             .any(|line| line.eq_ignore_ascii_case(keyword))
     }
 
+    /// Les arguments d'une extension annoncée : `AUTH PLAIN XOAUTH2` rend `PLAIN XOAUTH2`.
+    ///
+    /// Le mot-clé ne distingue pas la casse, RFC 5321 §2.4.
+    fn arguments(&self, keyword: &str) -> Option<&str> {
+        self.capabilities.iter().find_map(|line| {
+            let (name, arguments) = line.split_once(' ')?;
+            name.eq_ignore_ascii_case(keyword).then_some(arguments)
+        })
+    }
+
     /// La taille maximale annoncée par `SIZE`, si le serveur en annonce une.
     ///
     /// `SIZE 0` veut dire « pas de limite annoncée » (RFC 1870 §6) et non « rien n'est
     /// accepté » : le rendre tel quel ferait refuser tous les messages.
     #[must_use]
     pub fn size_limit(&self) -> Option<u64> {
-        self.capabilities
-            .iter()
-            .find_map(|line| line.strip_prefix("SIZE "))
+        self.arguments("SIZE")
             .and_then(|it| it.trim().parse::<u64>().ok())
             .filter(|it| *it > 0)
     }
@@ -232,12 +240,11 @@ impl<S: Read + Write> Client<S> {
     /// # Errors
     ///
     /// [`Error::MissingCapability`] si le serveur n'annonce pas le mécanisme,
-    /// [`Error::AuthRefused`] s'il refuse, [`Error::Network`] sur le socket.
+    /// [`Error::AuthRefused`] s'il refuse, [`Error::Transient`] s'il demande de repasser,
+    /// [`Error::Network`] sur le socket.
     pub fn auth(&mut self, username: &str, credential: Credential<'_>) -> Result<()> {
         let mechanisms = self
-            .capabilities
-            .iter()
-            .find_map(|line| line.strip_prefix("AUTH "))
+            .arguments("AUTH")
             .unwrap_or_default()
             .to_ascii_uppercase();
 
@@ -265,13 +272,23 @@ impl<S: Read + Write> Client<S> {
         if reply.wants_more() {
             self.line(Stage::Auth, "")?;
             let closing = self.read_reply(Stage::Auth)?;
-            return Err(Error::AuthRefused {
-                reason: closing.text(),
-            });
+            return Err(Self::unauthenticated(&closing));
         }
-        Err(Error::AuthRefused {
+        Err(Self::unauthenticated(&reply))
+    }
+
+    /// Ce que veut dire un `AUTH` qui n'aboutit pas.
+    ///
+    /// `454` est une panne passagère du serveur d'authentification, `421` un serveur qui demande
+    /// de repasser (RFC 4954 §6). Les lire comme un mot de passe refusé abandonnait le message et
+    /// faisait reconfigurer un compte qui allait bien.
+    fn unauthenticated(reply: &Reply) -> Error {
+        if reply.transient() {
+            return Error::from_reply(Stage::Auth, reply);
+        }
+        Error::AuthRefused {
             reason: reply.text(),
-        })
+        }
     }
 
     /// `MAIL FROM`, avec la taille annoncée si le serveur sait la lire.
@@ -408,22 +425,30 @@ impl<S: Read + Write> Client<S> {
     ///
     /// # Errors
     ///
-    /// Ce que le serveur refuse, ou son silence. Une erreur de lecture du flux porte
-    /// [`Stage::Data`] et non `Committing` : rien n'a été commis. Voir
-    /// [`Error::may_have_been_sent`].
+    /// Ce que le serveur refuse, ou son silence. Avant le point final, une coupure porte
+    /// [`Stage::Data`] et non `Committing` : rien n'a été commis. [`Error::Unsendable`] si c'est
+    /// la **source** qui ne se lit pas. Voir [`Error::may_have_been_sent`].
     ///
     /// [`Error::may_have_been_sent`]: crate::Error::may_have_been_sent
     pub fn finish_data_from(&mut self, source: &mut dyn Read) -> Result<Reply> {
-        let ended_on_newline = {
+        let mut source = Watched {
+            inner: source,
+            broken: false,
+        };
+        let written = {
             let mut stuffing = Stuffing::new(self.io.get_mut());
-            std::io::copy(source, &mut stuffing).map_err(|source| Error::Network {
-                stage: Stage::Data,
-                source,
-            })?;
-            stuffing.finish().map_err(|source| Error::Network {
-                stage: Stage::Data,
-                source,
-            })?
+            std::io::copy(&mut source, &mut stuffing).and_then(|_| stuffing.finish())
+        };
+        let ended_on_newline = match written {
+            Ok(ended_on_newline) => ended_on_newline,
+            // La lecture a échoué, pas le réseau : le message rangé est abîmé, et réessayer
+            // relirait la même chose.
+            Err(failure) if source.broken => {
+                return Err(Error::Unsendable {
+                    reason: format!("le message rangé ne se relit pas : {failure}"),
+                });
+            }
+            Err(failure) => return Err(self.interrupted(failure)),
         };
 
         let terminator: &[u8] = if ended_on_newline {
@@ -431,15 +456,34 @@ impl<S: Read + Write> Client<S> {
         } else {
             b"\r\n.\r\n"
         };
-        self.write_all(Stage::Data, terminator)?;
-
-        // **À partir d'ici, le serveur a tout.** Son silence ne dit plus si le message est
-        // parti.
+        // **À partir d'ici, le serveur a peut-être tout.** L'écriture elle-même est du côté du
+        // doute : elle peut rendre une erreur après avoir transmis le point.
+        self.write_all(Stage::Committing, terminator)?;
         let reply = self.read_reply(Stage::Committing)?;
         if reply.accepted() {
             return Ok(reply);
         }
         Err(Error::from_reply(Stage::Committing, &reply))
+    }
+
+    /// Ce que veut dire une écriture du corps qui échoue.
+    ///
+    /// Un serveur qui refuse en plein transfert — trop gros, trop de débit — répond puis ferme. Sa
+    /// réponse attend dans le tampon, et c'est elle que l'utilisateur doit lire. Rien ici n'est
+    /// douteux : le point final n'est pas parti.
+    fn interrupted(&mut self, failure: std::io::Error) -> Error {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        // Un délai dépassé n'annonce aucune réponse : la lire attendrait un second délai.
+        if !matches!(failure.kind(), TimedOut | WouldBlock)
+            && let Ok(reply) = self.read_reply(Stage::Data)
+            && reply.code >= 400
+        {
+            return Error::from_reply(Stage::Data, &reply);
+        }
+        Error::Network {
+            stage: Stage::Data,
+            source: failure,
+        }
     }
 
     /// Reprend le flux, pour passer en TLS.
@@ -546,7 +590,13 @@ impl<S: Read + Write> Client<S> {
                 .map_err(|source| Error::Network { stage, source })?
         };
         if read == 0 {
-            return Ok(None);
+            // Une fermeture propre est la même panne qu'une coupure : selon le système, un serveur
+            // qui redémarre donne l'une ou l'autre. L'étape reste portée, donc le doute après le
+            // point final aussi.
+            return Err(Error::Network {
+                stage,
+                source: std::io::ErrorKind::UnexpectedEof.into(),
+            });
         }
         while raw.last().is_some_and(|it| *it == b'\n' || *it == b'\r') {
             raw.pop();
@@ -554,6 +604,26 @@ impl<S: Read + Write> Client<S> {
         // Les octets non UTF-8 deviennent des caractères de remplacement : une réponse SMTP est
         // du texte, et un serveur qui envoie autre chose n'a rien à nous dire d'exploitable.
         Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+}
+
+/// Le corps à envoyer, en retenant si c'est **lui** qui a échoué.
+///
+/// `std::io::copy` rend la même erreur pour une lecture et pour une écriture ratées, et les deux
+/// n'ont pas la même suite.
+struct Watched<'a> {
+    inner: &'a mut dyn Read,
+    broken: bool,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer);
+        // `Interrupted` se reprend : `copy` rappelle.
+        self.broken = read
+            .as_ref()
+            .is_err_and(|it| it.kind() != std::io::ErrorKind::Interrupted);
+        read
     }
 }
 
@@ -829,6 +899,105 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Un flux qui rend ses lectures, garde ses écritures, et échoue passé un nombre d'octets.
+    struct Failing {
+        input: std::io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+        /// Les octets acceptés avant l'échec. L'échec tombe **après** avoir pris les octets.
+        until: usize,
+    }
+
+    impl std::io::Read for Failing {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl std::io::Write for Failing {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buffer);
+            if self.written.len() > self.until {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn failing(input: &[u8], until: usize) -> Client<Failing> {
+        Client::over(Failing {
+            input: std::io::Cursor::new(input.to_vec()),
+            written: Vec::new(),
+            until,
+        })
+    }
+
+    #[test]
+    fn a_failure_on_the_final_dot_itself_leaves_a_doubt() {
+        // Le point est peut-être chez le serveur : l'écriture peut rendre une erreur après avoir
+        // transmis ses octets. Le compter comme « rien n'est parti » renverrait le message.
+        let mut client = failing(b"", b"corps\r\n".len());
+        let error = client.finish_data(b"corps\r\n").unwrap_err();
+        assert!(client.io.get_ref().written.ends_with(b".\r\n"));
+        assert!(error.may_have_been_sent(), "{error:?}");
+
+        // Le contrôle inverse : une coupure **pendant** le corps ne laisse aucun doute.
+        let mut client = failing(b"", 3);
+        let error = client.finish_data(b"corps\r\n").unwrap_err();
+        assert!(!error.may_have_been_sent(), "{error:?}");
+    }
+
+    #[test]
+    fn a_refusal_given_during_the_body_is_read_rather_than_lost() {
+        // Le serveur refuse la taille en cours de transfert et ferme : l'écriture échoue, et sa
+        // réponse attend. Sans la lire, on dit « réseau » et on téléverse encore.
+        let mut client = failing(b"552 5.3.4 trop gros\r\n", 3);
+        let error = client.finish_data(b"corps\r\n").unwrap_err();
+        assert_eq!(error.refusal(), Some(crate::Refusal::TooLarge), "{error:?}");
+        assert!(!error.may_have_been_sent());
+
+        // Un `250` à cet instant n'accepte rien : le point final n'est pas parti.
+        let mut client = failing(b"250 ok\r\n", 3);
+        let error = client.finish_data(b"corps\r\n").unwrap_err();
+        assert!(matches!(error, crate::Error::Network { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_stored_message_that_cannot_be_read_is_not_a_network_failure() {
+        // Un blob abîmé se lira aussi mal la prochaine fois : le dire « réseau » le ferait
+        // réessayer sans fin.
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::InvalidData.into())
+            }
+        }
+        let mut client = failing(b"", usize::MAX);
+        let error = client.finish_data_from(&mut Broken).unwrap_err();
+        assert!(
+            matches!(error, crate::Error::Unsendable { .. }),
+            "{error:?}"
+        );
+        assert!(
+            client.io.get_ref().written.is_empty(),
+            "un point final est parti"
+        );
+    }
+
+    #[test]
+    fn capabilities_with_arguments_ignore_the_case_too() {
+        // Un mot-clé d'extension ne distingue pas la casse (RFC 5321 §2.4).
+        let mut client = failing(b"235 ok\r\n", usize::MAX);
+        client.capabilities = vec!["auth plain".to_owned(), "Size 1000".to_owned()];
+        assert_eq!(client.size_limit(), Some(1_000));
+        client
+            .auth("marie", super::Credential::Password("secret"))
+            .unwrap();
     }
 
     #[test]

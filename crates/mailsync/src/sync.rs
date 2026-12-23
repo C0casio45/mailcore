@@ -685,7 +685,7 @@ fn up_to_date(
     // désigne pour tout nouveau. Le pré-passage l'a d'ordinaire terminé ; s'il reste une ligne —
     // verrou tenu par un autre pousseur, purge refusée, validité changée —, la moisson du dossier
     // doit passer : c'est elle qui voit une renumérotation et repose les lignes par message.
-    if store.has_moves(folder.folder)? {
+    if store.has_moves(folder.folder, now())? {
         return Ok(None);
     }
 
@@ -1033,11 +1033,6 @@ pub fn harvest_watched<S: Read + Write>(
         "plan de moisson"
     );
 
-    let mut report = Report {
-        full: plan == Plan::Full,
-        ..Report::default()
-    };
-
     // **On n'efface que si les UID connus sont devenus faux.**
     //
     // `Plan::Full` couvre trois situations très différentes, et la première version les
@@ -1069,6 +1064,56 @@ pub fn harvest_watched<S: Read + Write>(
         (carried, carried_moves)
     } else {
         (Vec::new(), Vec::new())
+    };
+
+    let outcome = harvest_opened(
+        client,
+        store,
+        folder,
+        mailbox,
+        Opened {
+            local,
+            remote,
+            plan,
+            resynced,
+        },
+        progress,
+    );
+    // **Même quand la moisson a échoué.** Les gestes relus ne vivent plus qu'ici, et une coupure
+    // est probable justement à ce passage, qui retélécharge le dossier : les perdre avec l'erreur
+    // jetait aussi ceux des messages déjà revenus. Ceux des autres restent perdus, comme sur une
+    // annulation — il faudrait les ranger dans le store.
+    remark(store, folder, &carried);
+    reattach(store, folder, &carried_moves);
+    outcome
+}
+
+/// Un dossier ouvert, et ce que [`harvest_watched`] a décidé d'y faire.
+struct Opened {
+    local: SyncState,
+    remote: crate::Selected,
+    plan: Plan,
+    resynced: Option<crate::client::Resynced>,
+}
+
+/// La moisson d'un dossier dont le plan est fait : les corps, les drapeaux, les disparus, l'état.
+fn harvest_opened<S: Read + Write>(
+    client: &mut Client<S>,
+    store: &Store,
+    folder: FolderId,
+    mailbox: &[u8],
+    opened: Opened,
+    progress: &Progress,
+) -> Result<Report> {
+    let Opened {
+        local,
+        remote,
+        plan,
+        resynced,
+    } = opened;
+    let mut report = Report {
+        full: plan == Plan::Full,
+        ..Report::default()
     };
 
     // **Le témoin de reprise.** Écrit *avant* de télécharger quoi que ce soit, il laisse une
@@ -1170,8 +1215,6 @@ pub fn harvest_watched<S: Read + Write>(
                 // **On sort sans écrire l'état de synchronisation.** C'est ce qui fait qu'un
                 // passage interrompu se reprend au lieu de se croire fini : le témoin n'a pas
                 // avancé, donc la prochaine moisson redemandera ce qui manque.
-                remark(store, folder, &carried);
-                reattach(store, folder, &carried_moves);
                 return Ok(report);
             }
             report = fetch_bodies(client, store, folder, &chunk, report)?;
@@ -1308,8 +1351,6 @@ pub fn harvest_watched<S: Read + Write>(
     let writer = store.writer()?;
     writer.set_sync_state(folder, &state)?;
     writer.commit()?;
-    remark(store, folder, &carried);
-    reattach(store, folder, &carried_moves);
 
     tracing::info!(folder = folder.0, ?report, "moisson terminée");
     Ok(report)
@@ -1458,11 +1499,18 @@ fn fetch_bodies<S: Read + Write>(
 /// Une copie inconnue est **ignorée** et non créée : sans corps, on n'a pas de contenu à quoi
 /// la rattacher. Elle sera prise au prochain passage, par le chemin des corps.
 fn apply_flags(store: &Store, folder: FolderId, fetched: &[Fetched]) -> Result<usize> {
+    // Le cas de la plupart des passages : rien n'a changé. Ne pas prendre le verrou d'écriture
+    // pour rien, ni l'attendre.
+    if fetched.is_empty() {
+        return Ok(0);
+    }
     let known = store.known_uids(folder)?;
     let writer = store.writer()?;
     let mut count = 0;
     for item in fetched {
-        if !known.contains(&item.uid) {
+        // `known_uids` rend une liste triée : la parcourir pour chaque réponse coûterait le carré
+        // de la taille du dossier.
+        if known.binary_search(&item.uid).is_err() {
             continue;
         }
         let Some(message) = store.copy_message(folder, item.uid)? else {

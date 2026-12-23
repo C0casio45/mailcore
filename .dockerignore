@@ -1,0 +1,9 @@
+# Ce qui n'entre pas dans le contexte envoyé au moteur Docker : ni artefacts, ni mesures — du vrai
+# courrier —, ni secrets.
+.git
+**/target
+**/node_modules
+measurements
+data
+**/.env
+**/*.sqlite*

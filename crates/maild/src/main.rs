@@ -175,10 +175,15 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| {
             tracing_subscriber::EnvFilter::new("info,html5ever=error,tantivy=warn")
         });
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(filter)
+            // `RUST_LOG` choisit ce qu'on veut lire ; la barrière, ce qui ne s'écrit jamais.
+            .with(maild::logging::barrier())
+            .init();
+    }
     // Une panique n'y laisse que son emplacement : voir `maild::panics`.
     maild::panics::install();
 
@@ -294,7 +299,7 @@ fn check(requested: Requested) -> Result<()> {
     );
     println!(
         "TLS         {}",
-        if config.tls_cert.is_some() {
+        if config.tls().is_some() {
             "configuré"
         } else {
             "aucun"

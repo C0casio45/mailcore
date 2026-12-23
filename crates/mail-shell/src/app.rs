@@ -25,6 +25,7 @@
 use std::time::Instant;
 
 use mailapi::dto;
+use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
 use crate::theme::{self, ROW_HEIGHT};
@@ -50,11 +51,19 @@ mod closing;
 #[allow(dead_code, clippy::unwrap_used)]
 pub mod end_to_end;
 
+/// Ce que la coquille fait de réponses en retard, en échec ou dans le désordre.
+#[cfg(test)]
+#[path = "answers.rs"]
+mod answers;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
 /// Résultats de recherche demandés.
 const RESULTS: u32 = 200;
+
+/// Après une page que le réseau n'a pas rendue, quand la redemander.
+const PAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Après une recherche servie pendant que le sens démarrait, quand la refaire.
 const SEMANTIC_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -147,6 +156,7 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
+const COMPOSE_WINDOW: &str = "mailcore-compose";
 const SETTINGS_WINDOW: &str = "mailcore-settings";
 const FILTERS_WINDOW: &str = "mailcore-filters";
 
@@ -309,6 +319,18 @@ pub struct Shell {
     loading_page: bool,
     /// Une page de rafraîchissement de tête est en vol. Voir `merge_head`.
     refreshing_head: bool,
+    /// Le store a encore bougé pendant qu'une première page voyageait : la relire à son retour.
+    head_stale: bool,
+    /// Le premier écran est arrivé.
+    bootstrapped: bool,
+    /// Un dossier a été ouvert : le premier écran, s'il arrive après, ne le ferme pas.
+    chosen: bool,
+    /// Pas de nouvelle page avant cet instant : la dernière a échoué par le réseau.
+    page_retry: Option<Instant>,
+    /// Pourquoi le service a refusé la dernière page. Elle ne se redemande que sur un geste.
+    page_refused: Option<String>,
+    /// Les pages dont le lecteur doit défiler à la prochaine image.
+    reader_scroll: f32,
 
     selected: Option<i64>,
     message: Option<Box<dto::Message>>,
@@ -362,12 +384,17 @@ pub struct Shell {
     /// Sans elle, le sens n'apparaissait qu'à la frappe suivante — l'utilisateur aurait cru que
     /// la première liste était tout ce qu'il y avait.
     semantic_retry: Option<(Instant, String, u8)>,
-    searching: bool,
+    /// La recherche dont on attend la réponse. Toute autre réponse est en retard.
+    searching: Option<String>,
+    /// Ce que les résultats affichés répondent : la saisie a pu changer depuis.
+    searched: String,
     focus_search: bool,
 
     sources: Vec<dto::Source>,
     jobs: Vec<dto::Job>,
     jobs_polled: Option<Instant>,
+    /// La relève précédente n'est pas revenue.
+    jobs_waited: bool,
     /// Où en est la recherche par le sens, hors de toute recherche : `server.hello` au démarrage,
     /// puis `semantic.status` relevé avec les tâches. C'est ce qui rend visible un rattrapage de
     /// la passe de fond, qui ne se voyait qu'au-dessus des résultats d'une recherche.
@@ -435,12 +462,8 @@ pub struct Shell {
     outbox: Vec<dto::Outgoing>,
     /// Le brouillon en cours, quand la fenêtre de rédaction est ouverte.
     ///
-    /// ## Pourquoi un `Option` et pas un `bool` plus un brouillon permanent
-    ///
-    /// Fermer la fenêtre jette le brouillon, et c'est assumé pour l'instant : les brouillons
-    /// persistés sont une fonction en soi — un dossier `Drafts` côté serveur, une
-    /// synchronisation, une reprise. Un `Option` dit la vérité sur ce que le programme fait ;
-    /// un brouillon gardé en mémoire ferait croire à une persistance qui n'existe pas.
+    /// Fermer sa fenêtre, ou l'application, le range dans les brouillons du service. Il n'est
+    /// écrit nulle part avant.
     compose: Option<Compose>,
     /// Un envoi est en vol. Le bouton est désactivé pendant ce temps.
     ///
@@ -451,8 +474,14 @@ pub struct Shell {
     ///
     /// Avec lui, les pièces en route et le numéro de chaque fenêtre : voir [`crate::drafting`].
     flight: crate::drafting::InFlight,
+    /// Le message dont l'envoi est en vol, tel qu'il a été confié.
+    sending: Option<Compose>,
+    /// Le dernier mis en file, avec sa ligne : de quoi le rouvrir s'il est annulé.
+    last_sent: Option<(i64, Compose)>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
+    /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
+    reopening: Option<dto::Draft>,
     /// Les propositions de complétion affichées, et pour quel champ.
     ///
     /// ## Pourquoi le champ fait partie de l'état
@@ -476,9 +505,11 @@ pub struct Shell {
     suggest_for: String,
 
     /// Les signatures connues, par compte. `None` dit « ce compte n'en a pas », et l'absence
-    /// de clé dit « on ne sait pas encore » — deux états qu'un seul `Option` confondrait, et
-    /// la confusion redemanderait la signature à chaque image pour un compte qui n'en a pas.
+    /// de clé dit « on ne sait pas » : le service la joindra peut-être, et l'écran ne doit ni la
+    /// dire absente ni proposer d'en écrire une par-dessus.
     signatures: std::collections::HashMap<i64, Option<mailhtml::rich::Document>>,
+    /// Les comptes dont la signature est demandée : une fois, pas soixante par seconde.
+    signatures_asked: std::collections::HashSet<i64>,
     /// Les brouillons connus, du plus récemment touché au plus ancien.
     ///
     /// Relus au démarrage et après chaque écriture : un brouillon enregistré par un autre
@@ -706,6 +737,12 @@ impl Shell {
             exhausted: false,
             loading_page: false,
             refreshing_head: false,
+            head_stale: false,
+            bootstrapped: false,
+            chosen: false,
+            page_retry: None,
+            page_refused: None,
+            reader_scroll: 0.0,
             selected: None,
             message: None,
             body: Vec::new(),
@@ -732,11 +769,13 @@ impl Shell {
             results: None,
             semantic: None,
             semantic_retry: None,
-            searching: false,
+            searching: None,
+            searched: String::new(),
             focus_search: false,
             sources: Vec::new(),
             jobs: Vec::new(),
             jobs_polled: None,
+            jobs_waited: false,
             background: None,
             background_unsupported: false,
             view: View::Messages,
@@ -752,12 +791,16 @@ impl Shell {
             outbox: Vec::new(),
             compose: None,
             flight: crate::drafting::InFlight::default(),
+            sending: None,
+            last_sent: None,
             unsaved: Vec::new(),
+            reopening: None,
             suggestions: Vec::new(),
             suggesting: None,
             suggest_token: 0,
             suggest_for: String::new(),
             signatures: std::collections::HashMap::new(),
+            signatures_asked: std::collections::HashSet::new(),
             drafts: Vec::new(),
             editor: None,
             source: None,
@@ -789,7 +832,9 @@ impl Shell {
     fn without_home(&mut self) {
         self.home_unknown = true;
         self.home = None;
-        if let Some(id) = self.first_folder() {
+        if self.current == Some(HOME)
+            && let Some(id) = self.first_folder()
+        {
             self.open_folder(id);
         }
     }
@@ -838,8 +883,17 @@ impl Shell {
     fn open_folder(&mut self, id: i64) {
         self.view = View::Messages;
         self.current = Some(id);
+        self.chosen = true;
         self.reader_front = false;
         self.results = None;
+        self.searching = None;
+        self.semantic_retry = None;
+        self.refreshing_head = false;
+        self.head_stale = false;
+        // La page d'un autre dossier peut voyager encore : elle sera jetée, celle-ci se demande.
+        self.loading_page = false;
+        self.page_retry = None;
+        self.page_refused = None;
         self.rows.clear();
         self.cursor = None;
         self.exhausted = false;
@@ -866,7 +920,14 @@ impl Shell {
             self.rows.clear();
             self.cursor = None;
             self.exhausted = false;
+            self.refreshing_head = false;
             self.request_page();
+            return;
+        }
+        // Une première page voyage déjà, et elle a pu être lue avant ce changement : une seule autre
+        // la suivra. Deux relectures en vol se fusionnaient mal, et doublaient les lignes.
+        if self.refreshing_head || (self.loading_page && self.cursor.is_none()) {
+            self.head_stale = true;
             return;
         }
 
@@ -903,32 +964,36 @@ impl Shell {
     /// que ceux qu'on a, donc il se place **en tête** : recharger la première page et la
     /// fusionner par-dessus attrape tout le nouveau courrier sans toucher au reste.
     ///
-    /// Ce que ça ne rattrape pas : un message **supprimé** au milieu de ce qui est déjà
-    /// chargé, et un message ancien qui arriverait après coup — un import qui remplit le
-    /// passé. Les deux se corrigent au prochain vrai rechargement, et aucun des deux ne
-    /// justifie de faire s'effondrer la liste à chaque lot de synchronisation.
+    /// ## Ce qui n'est plus là s'en va
+    ///
+    /// Un déplacement ou un filtre retire des messages tous les jours. Une ligne qui devrait être
+    /// dans la page fraîche et n'y est pas est partie ; et une page sans suite **est** le dossier.
+    /// Si rien de l'ancienne liste ne s'y retrouve, plus de courrier est arrivé qu'elle n'en
+    /// montre : on repart d'elle, plutôt que de laisser un trou que rien ne signalerait.
+    ///
+    /// Ce que ça ne rattrape pas : un message parti, ou arrivé, plus bas que cette page. Il se
+    /// corrige au prochain vrai rechargement.
     fn merge_head(&mut self, rows: Vec<dto::Row>, next: Option<String>) {
-        if rows.is_empty() {
-            return;
+        let known: std::collections::HashSet<i64> = self.rows.iter().map(|it| it.id).collect();
+        let arrived = rows.iter().filter(|it| !known.contains(&it.id)).count() as u64;
+        let mut kept = std::mem::take(&mut self.rows);
+        let bottom = rows.last().map(|it| (it.date, it.id));
+        if next.is_none() || arrived == rows.len() as u64 {
+            kept.clear();
         }
-        // Les identifiants de la page fraîche : ce qu'on retire d'en dessous pour ne pas
-        // afficher deux fois la même ligne.
         let fresh: std::collections::HashSet<i64> = rows.iter().map(|it| it.id).collect();
-        let before = self.rows.len();
-        let mut kept: Vec<dto::Row> = std::mem::take(&mut self.rows)
-            .into_iter()
-            .filter(|it| !fresh.contains(&it.id))
-            .collect();
+        kept.retain(|it| !fresh.contains(&it.id) && Some((it.date, it.id)) < bottom);
 
         // **L'accueil complet ne compte que ses lignes** : du courrier ancien arrivé derrière lui —
         // un compte qu'on vient d'ajouter — manquerait sans que rien ne le dise. Quand il est venu
         // plus que la tête n'en montre, la liste se relit depuis le haut.
         let now = self.home.as_ref().map_or(0, |it| it.total);
-        if self.current == Some(HOME) && self.exhausted && next.is_some() {
-            let arrived = (rows.len() + kept.len()).saturating_sub(before) as u64;
-            if now > self.counted + arrived {
-                kept.clear();
-            }
+        if self.current == Some(HOME)
+            && self.exhausted
+            && next.is_some()
+            && now > self.counted + arrived
+        {
+            kept.clear();
         }
         self.counted = now;
 
@@ -955,9 +1020,18 @@ impl Shell {
         let Some(folder) = self.current else {
             return;
         };
-        if self.loading_page || self.exhausted || self.results.is_some() {
+        if self.loading_page
+            || self.exhausted
+            || self.results.is_some()
+            || self.page_refused.is_some()
+        {
             return;
         }
+        // Une page que le réseau a refusée le serait encore à l'image suivante.
+        if self.page_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.page_retry = None;
         self.loading_page = true;
         self.worker.ask(Request::Page {
             folder,
@@ -982,17 +1056,14 @@ impl Shell {
         // pas au message : le même contenu peut être non lu ailleurs, et c'est celui qu'on
         // regarde qui devient lu.
         //
-        // Une recherche n'a pas de dossier courant, et alors rien n'est marqué. C'est le bon
-        // choix par défaut : un résultat de recherche est survolé, pas forcément lu — et
-        // deviner le dossier parmi ceux qui contiennent le message serait choisir à la place
-        // de l'utilisateur.
+        // Un résultat de recherche n'a pas de dossier, et alors rien n'est marqué : il est survolé,
+        // pas forcément lu — et deviner le dossier parmi ceux qui contiennent le message serait
+        // choisir à la place de l'utilisateur.
         //
-        // L'appel est **inconditionnel** : la coquille ne sait pas si le message était déjà lu,
-        // et `Store::mark_seen` est idempotent — un message déjà lu ne produit aucune écriture.
-        // Filtrer ici sur la ligne de liste demanderait de la retrouver, et la ligne peut ne
-        // pas être chargée.
+        // Dans un dossier, l'appel est **inconditionnel** : `Store::mark_seen` est idempotent — un
+        // message déjà lu ne produit aucune écriture —, et la ligne peut ne pas être chargée.
         // Une capture ne change pas la boîte : la suivante doit montrer la même liste.
-        if !self.capturing {
+        if !self.capturing && self.results.is_none() {
             self.mark_read(id);
         }
     }
@@ -1002,12 +1073,18 @@ impl Shell {
         let query = self.query.trim().to_owned();
         if query.is_empty() {
             self.results = None;
+            self.searching = None;
             return;
         }
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
         self.reader_front = false;
-        self.searching = true;
+        self.ask_search(query);
+    }
+
+    /// Demande une recherche, sans rien changer à ce qu'on regarde.
+    fn ask_search(&mut self, query: String) {
+        self.searching = Some(query.clone());
         self.worker.ask(Request::Search {
             query,
             limit: RESULTS,
@@ -1016,6 +1093,9 @@ impl Shell {
 
     /// Traite les réponses arrivées depuis la dernière image.
     fn absorb(&mut self) {
+        // Relu **une fois**, quel que soit le nombre de changements annoncés : fenêtre réduite, ils
+        // s'accumulent, et passeraient tous devant le prochain clic.
+        let mut changed = false;
         for reply in self.worker.drain() {
             match reply {
                 Reply::Bootstrap {
@@ -1028,8 +1108,16 @@ impl Shell {
                     // Plusieurs boîtes, et le premier écran n'en montre qu'une : le service est trop
                     // ancien pour les réunir. Ne pas proposer ce qui échouerait.
                     self.home_unknown = folder != HOME && crate::worker::inboxes(&folders) > 1;
+                    let empty = folders.is_empty();
                     self.know_folders(folders);
-                    self.current = Some(folder);
+                    self.bootstrapped = true;
+                    // Un dossier choisi entre-temps, sur la liste du cache, est ce qu'on veut voir.
+                    if self.chosen {
+                        continue;
+                    }
+                    self.refreshing_head = false;
+                    // Aucun dossier : `Reply::Folders` ouvrira le premier qui viendra.
+                    self.current = (!empty).then_some(folder);
                     self.rows = page.rows;
                     self.cursor = page.next.clone();
                     self.exhausted = page.next.is_none();
@@ -1056,6 +1144,13 @@ impl Shell {
                 }
                 Reply::Folders(folders) => {
                     self.know_folders(folders);
+                    // Le premier écran n'a eu que les dossiers : la liste du cache se relit.
+                    if !std::mem::replace(&mut self.bootstrapped, true)
+                        && !self.chosen
+                        && let Some(id) = self.current
+                    {
+                        self.reload_folder(id);
+                    }
                     // À la première liste, ouvrir la boîte de réception : sans ça, la
                     // première image serait un panneau de dossiers et un vide.
                     if self.current.is_none()
@@ -1074,7 +1169,9 @@ impl Shell {
                     // s'ajouter.
                     if self.refreshing_head && after.is_none() && self.current == Some(folder) {
                         self.refreshing_head = false;
+                        self.page_refused = None;
                         self.merge_head(page.rows, page.next);
+                        self.reload_if_stale(folder);
                         continue;
                     }
 
@@ -1084,11 +1181,17 @@ impl Shell {
                     // mais d'un autre curseur l'est aussi — c'est ce second cas qui trouait la
                     // liste quand un import rechargeait le dossier en cours de pagination.
                     if self.current == Some(folder) && self.cursor == after {
+                        self.page_refused = None;
+                        // Une première page est le haut de la liste, jamais sa suite.
+                        if after.is_none() {
+                            self.rows.clear();
+                        }
                         self.rows.extend(page.rows);
                         self.cursor = page.next.clone();
                         self.exhausted = page.next.is_none();
                         self.count_home();
                         self.save_cache();
+                        self.reload_if_stale(folder);
                     } else {
                         tracing::debug!(
                             dossier = folder,
@@ -1105,6 +1208,10 @@ impl Shell {
                         Some(opened) => {
                             if self.bench == Bench::Open {
                                 self.bench_state.open_served.push(opened.served_ms);
+                            }
+                            // L'échec d'un autre, ouvert juste avant, ne cache pas celui-ci.
+                            if self.selected == Some(opened.message.row.id) {
+                                self.open_error = None;
                             }
                             self.reading_opened(&opened);
                             // Le corps arrive **déjà découpé** : l'analyse a eu lieu sur le fil
@@ -1133,7 +1240,11 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Thread(thread) => self.thread = thread.rows,
+                Reply::Thread { of, thread } => {
+                    if self.message.as_ref().is_some_and(|it| it.row.id == of) {
+                        self.thread = thread.rows;
+                    }
+                }
                 Reply::AccountsDetail(found) => {
                     if let Some(page) = &mut self.settings {
                         page.accounts = found;
@@ -1178,8 +1289,11 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search(results) => {
-                    self.searching = false;
+                Reply::Search { query, results } => {
+                    // On est passé à autre chose : un dossier, ou une autre recherche.
+                    if self.searching.take_if(|it| *it == query).is_none() {
+                        continue;
+                    }
                     if self.bench_state.phase == Phase::Probing {
                         self.probe.search = Some("servi");
                     }
@@ -1192,15 +1306,12 @@ impl Shell {
                         .is_some_and(|it| it.state == dto::SemanticState::Starting);
                     self.semantic_retry = match self.semantic_retry.take() {
                         _ if !starting => None,
-                        Some((_, query, left)) if query == self.query.trim() => left
-                            .checked_sub(1)
-                            .map(|left| (Instant::now() + SEMANTIC_RETRY, query, left)),
-                        _ => Some((
-                            Instant::now() + SEMANTIC_RETRY,
-                            self.query.trim().to_owned(),
-                            30,
-                        )),
+                        Some((_, again, left)) if again == query => {
+                            (left > 0).then(|| (Instant::now() + SEMANTIC_RETRY, again, left))
+                        }
+                        _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
                     };
+                    self.searched = query;
                     self.semantic = results.semantic;
                     if results.search_available {
                         self.results = Some(results.rows);
@@ -1215,6 +1326,7 @@ impl Shell {
                 }
                 Reply::Sources(sources) => self.sources = sources,
                 Reply::Jobs(jobs) => {
+                    self.jobs_waited = false;
                     self.jobs = jobs;
                     if let Some(page) = &mut self.filters
                         && page.follow(&self.jobs)
@@ -1251,6 +1363,8 @@ impl Shell {
                         account: filter.account,
                     });
                 }
+                // L'écran des gestes n'est pas encore écrit : personne ne les demande.
+                Reply::Moves(_) => {}
                 Reply::FilterDeleted { account, deleted } => {
                     if let Some(page) = &mut self.filters {
                         page.busy = false;
@@ -1280,7 +1394,11 @@ impl Shell {
                     // ne doit pas passer pour complet. Reste un blob orphelin, que `mail doctor`
                     // compte.
                     match crate::drafting::addressed(&mut self.compose, window) {
-                        Some(draft) => draft.attachments.push(*attached),
+                        Some(draft) => {
+                            // Déposée de nouveau après un échec : elle ne manque plus.
+                            draft.missing.retain(|it| !it.contains(&attached.filename));
+                            draft.attachments.push(*attached);
+                        }
                         None => self.say(
                             theme::Tone::Attention,
                             format!(
@@ -1300,8 +1418,12 @@ impl Shell {
                     if transport {
                         self.offline = Some(message.clone());
                     }
-                    // Dit même si le service est injoignable : le bandeau disparaît à son retour, et
-                    // la pièce, elle, manque toujours.
+                    // Dans la fenêtre du message, qui est celle qu'on regarde ; et ici, même si le
+                    // service est injoignable : le bandeau disparaît à son retour, la pièce manque
+                    // toujours.
+                    if let Some(open) = crate::drafting::addressed(&mut self.compose, window) {
+                        open.missing.push(message.clone());
+                    }
                     self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
                 }
                 // Une écriture est passée. Le `Changed` de l'abonnement suivra et rechargera
@@ -1314,8 +1436,25 @@ impl Shell {
                     }
                 }
                 Reply::Outbox(outbox) => self.outbox = outbox,
-                Reply::Drafts(drafts) => self.drafts = drafts,
+                Reply::Drafts { opening, found } => {
+                    self.drafts = found;
+                    if let Some(wanted) = self
+                        .reopening
+                        .take_if(|it| opening.is_some() && it.id == opening)
+                    {
+                        let fresh = self.drafts.iter().find(|it| it.id == wanted.id).cloned();
+                        match fresh {
+                            Some(draft) => self.replace_compose(draft),
+                            None => self.say(
+                                theme::Tone::Attention,
+                                "Ce brouillon n'existe plus : il a été envoyé ou jeté ailleurs.",
+                            ),
+                        }
+                    }
+                }
                 Reply::Saved { window, id } => {
+                    self.flight.saved(window);
+                    self.closing.stored(window);
                     if self.flight.was_sent(window) {
                         // Rangé pendant que l'envoi voyageait, et l'envoi est passé : le laisser
                         // ferait réapparaître dans les brouillons un message qui est parti.
@@ -1330,15 +1469,25 @@ impl Shell {
                         // une autre fenêtre, il lui ferait écraser celui-ci.
                         compose.draft = id;
                     }
-                    self.worker.ask(Request::Drafts);
+                    self.worker.ask(Request::Drafts { opening: None });
                 }
                 Reply::SaveFailed {
                     draft,
                     message,
                     transport,
                 } => {
+                    self.flight.saved(draft.window);
+                    self.closing.not_stored(&draft, &message);
                     if transport {
                         self.offline = Some(message.clone());
+                    }
+                    if crate::drafting::addressed(&mut self.compose, draft.window).is_some() {
+                        // Il est encore à l'écran : c'est lui, le message, pas cette copie.
+                        self.say(
+                            theme::Tone::Failed,
+                            format!("Brouillon non enregistré — {message}"),
+                        );
+                    } else if transport {
                         self.unsaved.push(*draft);
                         self.say(
                             theme::Tone::Failed,
@@ -1396,47 +1545,28 @@ impl Shell {
                     // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
                     // maintien change, et un client distant peut parler à un démon d'une autre
                     // version que la sienne.
-                    let said = if queued.hold > 0 {
-                        format!(
-                            "Message en file d'envoi ({} destinataire(s), {}). Il partira \
-                             dans {} s, même si vous fermez la fenêtre.",
-                            queued.recipients.len(),
-                            human::bytes(queued.size),
-                            queued.hold
-                        )
+                    let when = if queued.hold > 0 {
+                        format!(" dans {} s", queued.hold)
                     } else {
-                        format!(
-                            "Message en file d'envoi ({} destinataire(s), {}). Il partira \
-                             même si vous fermez la fenêtre.",
-                            queued.recipients.len(),
-                            human::bytes(queued.size)
-                        )
+                        String::new()
                     };
+                    let said = format!(
+                        "Message en file d'envoi ({} destinataire(s), {}). Il partira{when}, {}.",
+                        queued.recipients.len(),
+                        human::bytes(queued.size),
+                        self.sent_while(),
+                    );
                     self.say(theme::Tone::Done, said);
                     self.cancellable = (queued.hold > 0).then_some(queued.id);
+                    self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
-                    self.worker.ask(Request::Drafts);
+                    self.worker.ask(Request::Drafts { opening: None });
                 }
-                Reply::Cancelled(cancelled) => {
-                    // Les deux phrases disent ce qui s'est passé, pas ce qui était demandé. Un
-                    // « trop tard » est un cas normal de la fenêtre de rétractation : le
-                    // facteur avait déjà la ligne, et le message est parti pour de bon.
-                    if cancelled {
-                        self.say(
-                            theme::Tone::Done,
-                            "Envoi annulé : le message ne partira pas.",
-                        );
-                    } else {
-                        // Pas un échec de l'interface, mais l'annulation demandée n'a pas eu
-                        // lieu : c'est ce que l'utilisateur doit retenir, d'où l'ambre.
-                        self.say(
-                            theme::Tone::Attention,
-                            "Trop tard : le message était déjà en cours de remise.",
-                        );
-                    }
-                    self.cancellable = None;
-                    self.worker.ask(Request::Outbox);
-                }
+                Reply::Cancelled {
+                    id,
+                    cancelled,
+                    draft,
+                } => self.cancelled(id, cancelled, draft.map(|it| *it)),
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1444,6 +1574,7 @@ impl Shell {
                     self.worker.ask(Request::Jobs);
                 }
                 Reply::Changed => {
+                    changed = true;
                     // **Compté pendant le défilement, et c'est un contrôle du banc.** Le
                     // critère 4 de `docs/PHASE-2.md` mesure le travail par image *pendant*
                     // qu'une synchronisation écrit. Sans ce compteur, un relevé pris après la
@@ -1452,48 +1583,16 @@ impl Shell {
                     if self.bench_state.phase == Phase::Scrolling {
                         self.bench_state.changed_while_scrolling += 1;
                     }
-                    // Le store a bougé — un import, une indexation, un autre client. Les
-                    // compteurs et la liste courante sont à relire.
-                    //
-                    // **Sans toucher au message ouvert.** Un import émet un changement à
-                    // chaque lot de 5 000 messages : `open_folder` remettait alors le volet de
-                    // lecture à « aucun message sélectionné », une quinzaine de fois pendant un
-                    // import du corpus réel. Ce qu'on lit ne dépend pas de ce qui s'écrit.
-                    self.worker.ask(Request::Folders);
-                    // **La file aussi.** Sans ça, le badge « File (1) » restait affiché après
-                    // qu'un message était parti : le facteur travaille en fond, l'écriture bouge
-                    // la révision du store, et l'abonnement le dit déjà — il suffisait de
-                    // l'écouter. Un compteur qui ne se met à jour qu'au clic est un compteur qui
-                    // ment.
-                    self.worker.ask(Request::Outbox);
-                    // Et les brouillons : un autre client — la CLI, un modèle — peut en avoir
-                    // écrit un, et le compteur doit le dire sans qu'on clique.
-                    self.worker.ask(Request::Drafts);
-                    // Et le sens : une moisson apporte du courrier à vectoriser, et la passe de
-                    // fond pose ses drapeaux dans le store. C'est ce qui fait voir un rattrapage
-                    // qui commence ; la relève des tâches le suit ensuite jusqu'au bout.
-                    if !self.background_unsupported {
-                        self.worker.ask(Request::SemanticStatus);
-                    }
-                    // Et la présentation, tant que l'index s'ouvrait quand elle a été donnée : la fin
-                    // de l'ouverture est un changement, et c'est elle qui dit si l'index répond.
-                    if self
-                        .hello
-                        .as_ref()
-                        .is_some_and(|hello| hello.search_opening)
-                    {
-                        self.worker.ask(Request::Hello);
-                    }
-                    if let Some(id) = self.current {
-                        self.reload_folder(id);
-                    }
                 }
+                Reply::HomeUnknown => self.without_home(),
                 Reply::Online => {
                     self.offline = None;
+                    self.page_retry = None;
+                    self.page_refused = None;
+                    self.ask_what_never_came();
                     // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
-                    for draft in std::mem::take(&mut self.unsaved) {
-                        self.worker.ask(Request::SaveDraft(Box::new(draft)));
-                    }
+                    self.save_the_unsaved();
+                    self.signatures_asked.clear();
                     self.worker.ask(Request::Outbox);
                 }
                 Reply::Failed {
@@ -1515,16 +1614,18 @@ impl Shell {
                         }
                     }
                     if what == "page" {
-                        self.loading_page = false;
+                        let awaited = std::mem::take(&mut self.loading_page);
                         self.refreshing_head = false;
-                        if !transport {
-                            // Refusée, elle le serait encore : la redemander à chaque image serait
-                            // une boucle. Rouvrir le dossier la redemande.
-                            self.exhausted = true;
-                            if self.current == Some(HOME) {
-                                self.without_home();
-                                continue;
-                            }
+                        self.head_stale = false;
+                        if transport {
+                            // Le service revenu la redemande ; ce délai couvre une coupure que
+                            // personne d'autre n'aurait vue finir.
+                            self.page_retry = Some(Instant::now() + PAGE_RETRY);
+                        } else if awaited {
+                            // La redemander à chaque image serait une boucle : la liste le dit, à
+                            // la place des lignes qui manquent, et porte le geste.
+                            self.page_refused = Some(message);
+                            continue;
                         }
                     }
                     if what == "message" {
@@ -1532,7 +1633,12 @@ impl Shell {
                         self.open_error = Some(message.clone());
                     }
                     if what == "recherche" {
-                        self.searching = false;
+                        self.searching = None;
+                        // Refusée, elle le serait encore.
+                        self.semantic_retry = None;
+                    }
+                    if what == "tâches" {
+                        self.jobs_waited = false;
                     }
                     // Un démon plus ancien ne connaît pas `semantic.status` : on cesse de le
                     // demander, et ce n'est pas une erreur à montrer — la phrase de `hello`
@@ -1568,7 +1674,45 @@ impl Shell {
                         // croire à un message sans en-têtes.
                         view.error = Some(message.clone());
                     }
+                    if what == "enregistrement de la signature" {
+                        // Le texte est toujours dans sa fenêtre : le bouton doit resservir.
+                        if let Some(editor) = &mut self.editor {
+                            editor.saving = false;
+                        }
+                        self.closing.failed(format!(
+                            "La signature n'a pas pu être enregistrée — {message}"
+                        ));
+                        self.say(
+                            theme::Tone::Failed,
+                            format!("Signature non enregistrée — {message}"),
+                        );
+                    }
+                    if what == "brouillons"
+                        && let Some(wanted) = self.reopening.take()
+                    {
+                        // Service injoignable : mieux vaut la copie qu'on a que rien, et celle qu'on
+                        // garde ici est la plus récente.
+                        let id = wanted.id;
+                        match self.unsaved.iter().position(|it| it.draft == id) {
+                            Some(at) => self.reopen_unsaved(at),
+                            None => self.replace_compose(wanted),
+                        }
+                    }
+                    if what == "annulation" {
+                        self.flight.cancelled();
+                        if transport {
+                            // Le bandeau dirait « service injoignable », et pas que le message
+                            // part peut-être quand même.
+                            self.say(
+                                theme::Tone::Failed,
+                                "Le service s'est coupé pendant l'annulation : le message part \
+                                 peut-être quand même. Regardez « File d'envoi ».",
+                            );
+                        }
+                    }
                     if what == "envoi" {
+                        self.sending = None;
+                        self.closing.not_sent(&message, transport);
                         // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
                         // n'est pas en file — une adresse mal écrite, un compte sans serveur
                         // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
@@ -1600,6 +1744,142 @@ impl Shell {
                 }
             }
         }
+        if changed {
+            self.store_changed();
+        }
+    }
+
+    /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.
+    fn sent_while(&self) -> &'static str {
+        if self.worker.is_remote() {
+            "même si vous fermez mailcore"
+        } else {
+            "tant que mailcore est ouvert"
+        }
+    }
+
+    /// Une annulation d'envoi est tranchée : **le message revient à l'écran**, prêt à être corrigé.
+    ///
+    /// Le service l'a déjà remis dans les brouillons, dans la même écriture que l'annulation. Un
+    /// démon d'avant ne le fait pas : ce qu'on vient d'envoyer est encore ici, et on le range.
+    fn cancelled(&mut self, id: i64, cancelled: bool, draft: Option<dto::Draft>) {
+        self.flight.cancelled();
+        self.worker.ask(Request::Outbox);
+        let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+        if !cancelled {
+            // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
+            // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
+            self.say(
+                theme::Tone::Attention,
+                "Trop tard : le message était déjà en cours de remise.",
+            );
+            return;
+        }
+        let known = draft.is_some();
+        let back = draft
+            .map(|it| self.reopened(it))
+            .or_else(|| kept.map(|(_, it)| it));
+        let Some(mut back) = back else {
+            self.say(
+                theme::Tone::Attention,
+                "Envoi annulé : le message ne partira pas. Son contenu n'a pas pu être relu.",
+            );
+            return;
+        };
+        self.worker.ask(Request::Drafts { opening: None });
+        // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
+        back.window = self.flight.open();
+        if !known {
+            back.draft = None;
+        }
+        if self.compose.is_none() {
+            self.compose = Some(back);
+            self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
+            return;
+        }
+        if !known {
+            self.save_draft(back);
+        }
+        self.say(
+            theme::Tone::Done,
+            "Envoi annulé : le message est dans les brouillons.",
+        );
+    }
+
+    /// La fenêtre de rédaction d'un brouillon rangé.
+    fn reopened(&mut self, draft: dto::Draft) -> Compose {
+        Compose {
+            account: draft.account,
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            subject: draft.subject,
+            text: draft.body,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            sign: draft.sign,
+            attachments: draft.attachments,
+            draft: draft.id,
+            window: self.flight.open(),
+            notice: None,
+            missing: Vec::new(),
+        }
+    }
+
+    /// Le store a bougé — un import, une indexation, un autre client : les compteurs et la liste
+    /// courante sont à relire.
+    ///
+    /// **Sans toucher au message ouvert.** Un import émet un changement à chaque lot de 5 000
+    /// messages : `open_folder` remettait alors le volet de lecture à « aucun message sélectionné »,
+    /// une quinzaine de fois pendant un import du corpus réel. Ce qu'on lit ne dépend pas de ce qui
+    /// s'écrit.
+    fn store_changed(&mut self) {
+        self.worker.ask(Request::Folders);
+        // **La file aussi.** Sans ça, le badge « File (1) » restait affiché après qu'un message était
+        // parti : le facteur travaille en fond, l'écriture bouge la révision du store, et
+        // l'abonnement le dit déjà — il suffisait de l'écouter.
+        self.worker.ask(Request::Outbox);
+        // Et les brouillons : un autre client — la CLI, un modèle — peut en avoir écrit un, et le
+        // compteur doit le dire sans qu'on clique.
+        self.worker.ask(Request::Drafts { opening: None });
+        // Et le sens : une moisson apporte du courrier à vectoriser, et la passe de fond pose ses
+        // drapeaux dans le store. C'est ce qui fait voir un rattrapage qui commence ; la relève des
+        // tâches le suit ensuite jusqu'au bout.
+        if !self.background_unsupported {
+            self.worker.ask(Request::SemanticStatus);
+        }
+        // Et la présentation, tant que l'index s'ouvrait quand elle a été donnée : la fin de
+        // l'ouverture est un changement, et c'est elle qui dit si l'index répond.
+        if self.hello.as_ref().is_some_and(|it| it.search_opening) {
+            self.worker.ask(Request::Hello);
+        }
+        if let Some(id) = self.current {
+            self.reload_folder(id);
+        }
+    }
+
+    /// Le store a bougé pendant que cette première page voyageait : la relire, une fois.
+    fn reload_if_stale(&mut self, folder: i64) {
+        if std::mem::take(&mut self.head_stale) {
+            self.reload_folder(folder);
+        }
+    }
+
+    /// Redemande ce que le lancement n'a pas reçu : l'application démarrée avant son service.
+    ///
+    /// Sans les comptes, « Écrire » reste éteint ; sans la présentation, deux versions incompatibles
+    /// du protocole se parlent sans que rien ne l'arrête.
+    fn ask_what_never_came(&mut self) {
+        if !self.bootstrapped {
+            self.worker.ask(Request::Bootstrap { limit: PAGE });
+        }
+        if self.hello.is_none() {
+            self.worker.ask(Request::Hello);
+        }
+        if self.accounts.is_empty() {
+            self.worker.ask(Request::Accounts);
+        }
+        self.worker.ask(Request::Drafts { opening: None });
     }
 
     /// Écrit le cache de lecture, si le mode le demande et si l'écriture précédente est loin.
@@ -1637,21 +1917,28 @@ impl Shell {
 
     /// Refait la recherche dont le sens démarrait, si la saisie n'a pas changé entre-temps.
     fn retry_semantic(&mut self, ctx: &egui::Context) {
-        let Some((at, query, _)) = &self.semantic_retry else {
+        let Some((at, query, left)) = &mut self.semantic_retry else {
             return;
         };
         // Plus de recherche à l'écran, une autre saisie, ou une autre vue : la reprise n'a plus
         // d'objet — et elle ramènerait à la liste quelqu'un qui est allé voir sa file.
-        if self.results.is_none() || self.query.trim() != query || self.view != View::Messages {
+        if self.results.is_none()
+            || self.query.trim() != query.as_str()
+            || self.view != View::Messages
+        {
             self.semantic_retry = None;
             return;
         }
         let now = Instant::now();
-        if now < *at || self.searching {
+        if now < *at || self.searching.is_some() {
             ctx.request_repaint_after(at.saturating_duration_since(now));
             return;
         }
-        self.run_search();
+        // Compté à l'envoi : une réponse qui ne vient pas compte aussi. Et rien d'autre ne bouge —
+        // quelqu'un lit peut-être un des résultats.
+        *left = left.saturating_sub(1);
+        let query = query.clone();
+        self.ask_search(query);
     }
 
     /// Relève les tâches de fond quand il y en a d'actives.
@@ -1670,7 +1957,9 @@ impl Shell {
         let due = self
             .jobs_polled
             .is_none_or(|last| last.elapsed() >= JOBS_POLL);
-        if due {
+        // Une relève lente ne s'empile pas devant le prochain clic.
+        if due && !self.jobs_waited {
+            self.jobs_waited = true;
             self.jobs_polled = Some(Instant::now());
             self.worker.ask(Request::Jobs);
             if !self.background_unsupported {
@@ -1744,8 +2033,9 @@ impl eframe::App for Shell {
             self.keyboard(&ctx);
             // Après le clavier : la confirmation vient de prendre la touche qui la ferme.
             self.link_window(&ctx);
-            self.closing_window(&ctx);
         }
+        // Même quand plus rien d'autre ne se dessine : sans la question, la croix ne ferait rien.
+        self.closing_window(&ctx);
         self.guard_closing(&ctx);
 
         // **Deux jalons, et il faut les deux.** La première image est le moment où la fenêtre
@@ -1900,7 +2190,7 @@ impl Shell {
         match view {
             View::Messages => {}
             View::Outbox => self.worker.ask(Request::Outbox),
-            View::Drafts => self.worker.ask(Request::Drafts),
+            View::Drafts => self.worker.ask(Request::Drafts { opening: None }),
             View::Activity => {
                 self.worker.ask(Request::Sources);
                 self.jobs_polled = None;
@@ -1925,7 +2215,12 @@ impl Shell {
             if std::mem::take(&mut self.focus_search) {
                 field.request_focus();
             }
-            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            // La touche est prise ici : le clavier de la liste, lu plus loin dans la même image, y
+            // verrait sinon « ouvrir le message choisi ».
+            let enter = |input: &mut egui::InputState| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            };
+            if field.lost_focus() && ui.input_mut(enter) {
                 self.run_search();
             }
             if self.results.is_some()
@@ -1964,7 +2259,7 @@ impl Shell {
                         ui.weak("Recherche indisponible");
                     }
                 }
-                if self.searching || self.loading_page || self.opening {
+                if self.searching.is_some() || self.loading_page || self.opening {
                     ui.spinner();
                 }
             });
@@ -2040,6 +2335,7 @@ impl Shell {
     /// Quitte la recherche et revient au dossier.
     fn clear_search(&mut self) {
         self.results = None;
+        self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
         self.query.clear();
@@ -2084,6 +2380,7 @@ impl Shell {
                     // Le bouton disparaît tout de suite pour qu'un second clic ne parte pas
                     // pendant que le premier voyage.
                     self.cancellable = None;
+                    self.flight.cancel();
                     self.worker.ask(Request::Cancel { id });
                 }
                 if ui
@@ -2170,7 +2467,28 @@ impl Shell {
         );
         ui.separator();
 
-        if self.drafts.is_empty() {
+        // Ce que le service n'a pas pris n'existe qu'ici : sans cette liste, un brouillon refusé
+        // derrière une autre rédaction n'était visible nulle part.
+        let mut to_recover = None;
+        for (at, draft) in self.unsaved.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.set_height(ROW_HEIGHT);
+                if ui.button("Rouvrir").clicked() {
+                    to_recover = Some(at);
+                }
+                let label = [&draft.subject, &draft.to, &draft.text]
+                    .into_iter()
+                    .find(|it| !it.trim().is_empty())
+                    .map_or("sans objet", |it| it.trim());
+                let text = format!("Pas encore rangé : {}", elide(label, 70));
+                ui.colored_label(theme::warn(ui.ctx()), text);
+            });
+        }
+        if let Some(at) = to_recover {
+            self.reopen_unsaved(at);
+        }
+
+        if self.drafts.is_empty() && self.unsaved.is_empty() {
             empty_state(
                 ui,
                 "Aucun brouillon.",
@@ -2219,24 +2537,15 @@ impl Shell {
             });
 
         if let Some(draft) = to_open {
-            // Ce qui est en cours d'écriture est enregistré avant d'être remplacé.
-            if let Some(current) = self.compose.clone() {
-                self.worker.ask(Request::SaveDraft(Box::new(current)));
+            if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
+                // Déjà ouvert : ce qu'on y a tapé est plus récent que cette liste.
+                crate::window::raise(ui.ctx(), COMPOSE_WINDOW);
+            } else {
+                // La liste date peut-être d'avant le dernier enregistrement : on ouvre ce que le
+                // service rendra, jamais cette copie — la refermer l'écrirait par-dessus.
+                self.worker.ask(Request::Drafts { opening: draft.id });
+                self.reopening = Some(draft);
             }
-            self.compose = Some(Compose {
-                account: draft.account,
-                to: draft.to,
-                cc: draft.cc,
-                bcc: draft.bcc,
-                subject: draft.subject,
-                text: draft.body,
-                in_reply_to: draft.in_reply_to,
-                references: draft.references,
-                sign: draft.sign,
-                attachments: draft.attachments,
-                draft: draft.id,
-                window: self.flight.open(),
-            });
         }
         if let Some(id) = to_delete {
             // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture
@@ -2248,9 +2557,31 @@ impl Shell {
                 compose.draft = None;
             }
             self.worker.ask(Request::DeleteDraft { id });
-            self.worker.ask(Request::Drafts);
+            self.worker.ask(Request::Drafts { opening: None });
         }
     }
+
+    /// Ouvre ce brouillon, et range ce qui était en cours d'écriture.
+    fn replace_compose(&mut self, draft: dto::Draft) {
+        if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
+            return;
+        }
+        let next = self.reopened(draft);
+        self.park_compose();
+        self.compose = Some(next);
+    }
+
+    /// Rouvre un brouillon que le service n'a pas pris.
+    fn reopen_unsaved(&mut self, at: usize) {
+        if at >= self.unsaved.len() {
+            return;
+        }
+        let mut next = self.unsaved.remove(at);
+        next.window = self.flight.open();
+        self.park_compose();
+        self.compose = Some(next);
+    }
+
     /// Le compte sous lequel écrire, par défaut.
     ///
     /// Le premier qui peut envoyer. Pas le premier de la liste : ouvrir la fenêtre sur un
@@ -2261,6 +2592,48 @@ impl Shell {
             .iter()
             .find(|it| it.can_send && it.enabled)
             .map(|it| it.id)
+    }
+
+    /// Le compte sous lequel répondre à ce message, ou le transférer : **celui qui l'a reçu**.
+    ///
+    /// La boîte de la ligne d'abord. Une recherche n'en a pas : c'est alors le destinataire qui le
+    /// dit, puis le dossier du message s'il ne se trouve que dans un compte. Un compte qui ne sait
+    /// pas envoyer ne répond pas. Rien ne tranche : le compte par défaut, visible et modifiable.
+    fn sender_for(&self, message: &dto::Message) -> Option<i64> {
+        let owner = |folder: &dto::Folder| folder.account_id;
+        let opened = self
+            .folder_of(message.row.id)
+            .filter(|_| self.results.is_none())
+            .and_then(|id| self.folders.iter().find(|it| it.id == id))
+            .and_then(owner);
+        let addressed = || {
+            let to: Vec<String> = message
+                .to
+                .iter()
+                .map(|it| addresses::one(it).1.to_lowercase())
+                .collect();
+            let mine = |it: &&dto::Account| own_address(it).is_some_and(|own| to.contains(&own));
+            self.accounts
+                .iter()
+                .filter(|it| it.can_send && it.enabled)
+                .find(mine)
+                .map(|it| it.id)
+        };
+        let filed = || {
+            let holds = |it: &&dto::Folder| message.folders.iter().any(|at| at.path == it.path);
+            let mut owners = self.folders.iter().filter(holds).filter_map(owner);
+            let first = owners.next()?;
+            owners.all(|it| it == first).then_some(first)
+        };
+        let able = |id: &i64| {
+            let mut all = self.accounts.iter();
+            all.any(|it| it.id == *id && it.can_send && it.enabled)
+        };
+        opened
+            .filter(able)
+            .or_else(addressed)
+            .or_else(|| filed().filter(able))
+            .or_else(|| self.default_sender())
     }
 
     /// Ouvre la fenêtre de rédaction, vide.
@@ -2293,10 +2666,26 @@ impl Shell {
     /// arrivent par `Reply::Attached`, qui n'est lu qu'au début d'une image suivante — quand la
     /// nouvelle fenêtre est déjà en place.
     fn park_compose(&mut self) {
+        self.signatures_asked.clear();
         if let Some(current) = self.compose.take() {
-            self.worker.ask(Request::SaveDraft(Box::new(current)));
+            self.save_draft(current);
         }
     }
+
+    /// Demande au service de ranger ce message. **Le seul endroit qui le demande** : la fermeture de
+    /// l'application attend tout ce qui passe par ici.
+    fn save_draft(&mut self, draft: Compose) {
+        self.flight.save(draft.window);
+        self.worker.ask(Request::SaveDraft(Box::new(draft)));
+    }
+
+    /// Redonne au service ce qu'il n'avait pas pu prendre.
+    fn save_the_unsaved(&mut self) {
+        for draft in std::mem::take(&mut self.unsaved) {
+            self.save_draft(draft);
+        }
+    }
+
     /// Ouvre une réponse au message ouvert, à l'expéditeur seul ou à tout le monde.
     ///
     /// ## Le fil est repris depuis les en-têtes du message, pas reconstruit
@@ -2329,7 +2718,7 @@ impl Shell {
         let Some(message) = self.message.as_ref() else {
             return;
         };
-        let Some(account) = self.default_sender() else {
+        let Some(account) = self.sender_for(message) else {
             self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
             return;
         };
@@ -2345,21 +2734,28 @@ impl Shell {
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
+        //
+        // On compare des **adresses entières** : `anne@x.fr` n'est pas `marianne@x.fr`. Et chaque
+        // ligne de `to` est une boîte, quoi que dise le nom que l'expéditeur y a mis.
+        let elsewhere = answers_elsewhere(message);
+        let to = if elsewhere {
+            message.reply_to.clone()
+        } else {
+            vec![message.row.from.clone()]
+        };
         let cc = if everyone {
-            let mine: Vec<&str> = self
-                .accounts
+            let known: Vec<String> = to
                 .iter()
-                .filter_map(|it| it.address.as_deref())
+                .map(|it| addresses::one(it).1.to_lowercase())
+                .chain(self.accounts.iter().filter_map(own_address))
+                .chain([message.row.from.to_lowercase()])
                 .collect();
             let others: Vec<String> = message
                 .to
                 .iter()
-                .filter(|address| {
-                    let address = address.to_lowercase();
-                    !mine.iter().any(|own| address.contains(&own.to_lowercase()))
-                        && !address.contains(&message.row.from.to_lowercase())
-                })
-                .cloned()
+                .map(|it| addresses::one(it))
+                .filter(|(_, address)| !known.contains(&address.to_lowercase()))
+                .map(|(name, address)| addresses::write(name.as_deref(), &address))
                 .collect();
             others.join(", ")
         } else {
@@ -2368,8 +2764,15 @@ impl Shell {
 
         let next = Compose {
             account,
-            to: message.row.from.clone(),
+            to: to.join(", "),
             cc,
+            notice: elsewhere.then(|| {
+                format!(
+                    "Ce message demande que la réponse aille à cette adresse, qui n'est pas celle \
+                     de son expéditeur ({}).",
+                    message.row.from
+                )
+            }),
             subject,
             text: quoted(message),
             in_reply_to: threading.in_reply_to,
@@ -2403,7 +2806,7 @@ impl Shell {
         let Some(message) = self.message.as_ref() else {
             return;
         };
-        let Some(account) = self.default_sender() else {
+        let Some(account) = self.sender_for(message) else {
             self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
             return;
         };
@@ -2582,13 +2985,11 @@ impl Shell {
                 // L'activité s'ouvre toute seule : une moisson lancée sans rien à regarder
                 // ressemble à un bouton qui n'a rien fait, et l'utilisateur reclique.
                 self.show_view(View::Activity);
-                if let Some(page) = &mut self.settings {
-                    page.message = Some(format!(
-                        "Synchronisation du compte #{account} lancée. Sa progression s'affiche \
-                         dans « Activité », à gauche de la fenêtre principale."
-                    ));
-                    page.failed = false;
-                }
+                page.message = Some(format!(
+                    "Synchronisation du compte #{account} lancée. Sa progression s'affiche \
+                     dans « Activité », à gauche de la fenêtre principale."
+                ));
+                page.failed = false;
             }
             crate::settings::Outcome::Idle => {}
         }
@@ -2734,28 +3135,19 @@ impl Shell {
         }
     }
 
+    /// Demande la signature de ce compte, une seule fois — puis de nouveau à la fenêtre suivante, ou
+    /// au retour du service, si elle n'a pas pu être lue.
+    fn know_signature(&mut self, account: i64) {
+        if !self.signatures.contains_key(&account) && self.signatures_asked.insert(account) {
+            self.worker.ask(Request::Signature { account });
+        }
+    }
+
     fn compose_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.compose.clone() else {
             return;
         };
-        // La signature du compte choisi, demandée une fois. L'absence de clé dit « on ne sait
-        // pas encore » ; sans cette distinction, un compte sans signature serait redemandé
-        // soixante fois par seconde.
-        //
-        // L'entrée est posée **avant** la demande, et c'est ce qui borne la demande à une : la
-        // réponse écrasera ce `None` par ce que le store a.
-        let unknown = match self.signatures.entry(draft.account) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(None);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        if unknown {
-            self.worker.ask(Request::Signature {
-                account: draft.account,
-            });
-        }
+        self.know_signature(draft.account);
         let mut open = true;
         // Ce que le formulaire relève pendant le dessin, et que cette fonction consomme après.
         let mut pending = Pending::default();
@@ -2788,7 +3180,7 @@ impl Shell {
         // (`ViewportClass::Embedded`) : dégradé, pas cassé.
         crate::window::show(
             ctx,
-            "mailcore-compose",
+            COMPOSE_WINDOW,
             title,
             [620.0, 560.0],
             // Le minimum est posé sur la **fenêtre du système** : c'est lui qui empêche de la
@@ -2864,6 +3256,7 @@ impl Shell {
         }
         if sending {
             self.flight.send(draft.window, draft.draft);
+            self.sending = Some(draft.clone());
             // **La coquille demande la signature, elle ne la compose pas.** Le brouillon porte
             // `sign`, et c'est le démon qui l'ajoute par `Draft::sign_with` — la même fonction
             // que `mail send --signature`. Une deuxième implémentation ici enverrait un jour à
@@ -2883,9 +3276,10 @@ impl Shell {
             //
             // Rien n'est attendu : la fenêtre se ferme tout de suite, et l'écriture arrive
             // par `Reply::Saved`. Règle 3 du `CLAUDE.md`.
-            if !sending {
-                self.worker.ask(Request::SaveDraft(Box::new(draft.clone())));
-            }
+            //
+            // Même dans l'image du clic « Envoyer » : si l'envoi est refusé, c'est ce brouillon qui
+            // reste ; s'il passe, `Reply::Saved` l'efface.
+            self.save_draft(draft);
             self.compose = None;
         }
     }
@@ -2896,6 +3290,10 @@ impl Shell {
     /// fenêtre du système — et celui-ci **quoi**. La séparation n'est pas cosmétique : elle est
     /// ce qui a permis de changer de contenant sans toucher au formulaire.
     fn compose_form(&self, ui: &mut egui::Ui, draft: &mut Compose, pending: &mut Pending) {
+        // Il part tel qu'il est : ce qu'on y ajouterait maintenant serait jeté avec la fenêtre.
+        if self.flight.sends(draft.window) {
+            ui.disable();
+        }
         // Ctrl+Entrée envoie, comme dans tous les clients. **Consommé avant le corps** : le
         // champ multiligne dessiné plus bas y verrait sinon une Entrée, et le message partirait
         // avec un saut de ligne de plus. Même porte que le bouton, donc même garde, appliquée
@@ -3000,6 +3398,10 @@ impl Shell {
                 ui.end_row();
             });
 
+        if let Some(notice) = &draft.notice {
+            ui.colored_label(theme::warn(ui.ctx()), notice);
+        }
+
         // **Les propositions sont une liste déroulante sous le champ**, et non plus une rangée
         // de pastilles sous le formulaire.
         //
@@ -3039,7 +3441,7 @@ impl Shell {
                             suggestion.seen_to, suggestion.seen_from
                         ));
                         if response.clicked() {
-                            pending.insert = Some((*field, suggestion.label.clone()));
+                            pending.insert = Some((*field, insertable(suggestion)));
                         }
                     }
                 });
@@ -3075,6 +3477,17 @@ impl Shell {
                 }
             });
         }
+        if !draft.missing.is_empty() {
+            ui.separator();
+            for missing in &draft.missing {
+                let text = format!("Pièce non jointe : {missing}");
+                let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
+                ui.add(egui::Label::new(text).wrap());
+            }
+            if ui.button("Continuer sans").clicked() {
+                draft.missing.clear();
+            }
+        }
         ui.separator();
         // **Le corps prend la place qui reste, pour de bon.** Il avait une hauteur figée de
         // 320 px, et le commentaire d'à côté prétendait le contraire : agrandir la fenêtre
@@ -3088,7 +3501,8 @@ impl Shell {
         // quand il y en a une. Sans cette réserve, la signature repousse « Envoyer » hors de la
         // fenêtre, c'est-à-dire exactement le défaut que `COMPOSE_FOOTER` a été écrit pour
         // corriger.
-        let signature = self.signatures.get(&draft.account).and_then(Option::as_ref);
+        let known = self.signatures.get(&draft.account);
+        let signature = known.and_then(Option::as_ref);
         let reserved = COMPOSE_FOOTER
             + SIGNATURE_LINE
             + if signature.is_some() && draft.sign {
@@ -3124,18 +3538,22 @@ impl Shell {
                 Some(_) => {
                     ui.checkbox(&mut draft.sign, "Signature :");
                 }
+                None if known.is_none() => {
+                    ui.checkbox(
+                        &mut draft.sign,
+                        "Signature pas encore lue : jointe si ce compte en a une.",
+                    );
+                }
                 None => {
                     ui.weak("Signature : aucune pour ce compte.");
                 }
             }
-            if ui
-                .small_button(if signature.is_some() {
-                    "Modifier"
-                } else {
-                    "Ajouter"
-                })
-                .clicked()
-            {
+            let label = if signature.is_some() {
+                "Modifier"
+            } else {
+                "Ajouter"
+            };
+            if known.is_some() && ui.small_button(label).clicked() {
                 pending.edit_signature = true;
             }
         });
@@ -3153,7 +3571,10 @@ impl Shell {
             // **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et
             // personne ne le verrait avant le destinataire.
             let awaited = self.flight.awaited(draft.window);
-            let ready = draft.is_sendable() && !self.flight.is_sending() && awaited == 0;
+            let ready = draft.is_sendable()
+                && !self.flight.is_sending()
+                && awaited == 0
+                && draft.missing.is_empty();
             if ui
                 .add_enabled(ready, primary(ui, "Envoyer", SEND_KEY))
                 .on_hover_text("Met le message dans la file d'envoi")
@@ -3170,12 +3591,17 @@ impl Shell {
                 ui.weak(format!(
                     "{awaited} pièce(s) jointe(s) en route : l'envoi les attend."
                 ));
+            } else if !draft.missing.is_empty() {
+                ui.weak("Une pièce manque : la déposer de nouveau, ou continuer sans.");
             } else if !draft.is_sendable() {
                 ui.weak("Au moins un destinataire.");
             } else {
                 // Dire ce qui va se passer, parce que ce n'est pas ce qu'un client mail
                 // fait d'habitude : le message part du démon, pas de cette fenêtre.
-                ui.weak("Le message est mis en file ; il partira même fenêtre fermée.");
+                ui.weak(format!(
+                    "Le message est mis en file ; il partira {}.",
+                    self.sent_while()
+                ));
             }
         });
     }
@@ -3297,6 +3723,8 @@ impl Shell {
                     match line.state.as_str() {
                         "queued" => ("EN ATTENTE", ui.visuals().weak_text_color()),
                         "sending" => ("EN COURS", ui.visuals().weak_text_color()),
+                        // Sans refus définitif, personne n'a dit non : le mot ne l'accuse pas.
+                        "failed" if line.resendable => ("NON ENVOYÉ", theme::error(ui.ctx())),
                         "failed" => ("REFUSÉ", theme::error(ui.ctx())),
                         other => (other, ui.visuals().weak_text_color()),
                     }
@@ -3355,8 +3783,8 @@ impl Shell {
                     if ui
                         .button("Renvoyer tel quel")
                         .on_hover_text(
-                            "Le serveur a refusé sans prendre le message : le renvoyer ne peut \
-                             pas faire de doublon. Il repart en file, le compteur de tentatives \
+                            "Le serveur n'a pas pris le message : le renvoyer ne peut pas faire \
+                             de doublon. Il repart en file, le compteur de tentatives \
                              remis à zéro.",
                         )
                         .clicked()
@@ -3450,6 +3878,7 @@ impl Shell {
             self.worker.ask(Request::Outbox);
         }
         if let Some(id) = cancel {
+            self.flight.cancel();
             self.worker.ask(Request::Cancel { id });
             self.worker.ask(Request::Outbox);
         }
@@ -3792,7 +4221,7 @@ impl Shell {
             // Classés par pertinence, et le titre le dit : une liste de résultats ressemble à
             // un dossier, et sans ça on y cherche un ordre de dates qui n'existe pas.
             view_header(ui, "Résultats", &format!("{count} · par pertinence"));
-            ui.weak(format!("« {} »", self.query.trim()));
+            ui.weak(format!("« {} »", self.searched));
         } else {
             let (title, account) = self.folder().map_or_else(
                 || ("—".to_owned(), String::new()),
@@ -3822,11 +4251,27 @@ impl Shell {
         // **Un état vide qui dit quelque chose.** Une recherche sans résultat laissait une zone
         // blanche et « 0 messages » en gris dans un coin : impossible de distinguer « rien
         // trouvé » de « pas encore répondu ».
-        if total == 0 && !self.searching && !self.loading_page {
+        if self.results.is_none()
+            && let Some(why) = self.page_refused.clone()
+        {
+            let text = format!("La liste n'a pas pu être lue : {why}");
+            let text = egui::RichText::new(text).color(theme::warn(ui.ctx()));
+            ui.add(egui::Label::new(text).wrap());
+            if ui.button("Réessayer").clicked() {
+                self.page_refused = None;
+                self.request_page();
+            }
+            ui.add_space(8.0);
+            if loaded == 0 {
+                return;
+            }
+        }
+
+        if total == 0 && self.searching.is_none() && !self.loading_page {
             if self.results.is_some() {
                 empty_state(
                     ui,
-                    &format!("Aucun message ne correspond à « {} ».", self.query.trim()),
+                    &format!("Aucun message ne correspond à « {} ».", self.searched),
                     "Moins de mots, ou from: pour un expéditeur. Échap revient au dossier.",
                 );
             } else if self.current.is_some() {
@@ -3864,6 +4309,10 @@ impl Shell {
 
         if need_more {
             self.request_page();
+            if let Some(at) = self.page_retry {
+                let wait = at.saturating_duration_since(Instant::now());
+                ui.ctx().request_repaint_after(wait);
+            }
         }
         if let Some(id) = to_open {
             self.open_message(id, false);
@@ -3878,9 +4327,18 @@ impl Shell {
     /// Depuis l'accueil, dans **toutes** les boîtes de réception : le même message peut y être deux
     /// fois, l'accueil montre la copie non lue, et n'en marquer qu'une le laisserait non lu. Sans
     /// effet là où il n'est pas ; et rien à dire quand il est déjà lu.
-    fn mark_read(&self, id: i64) {
+    fn mark_read(&mut self, id: i64) {
         for folder in self.read_in(id) {
             self.worker.ask(Request::MarkRead { id, folder });
+        }
+        self.show_unread(id, false);
+    }
+
+    /// La ligne montre le geste tout de suite. Le store ne la corrigerait que si elle est dans la
+    /// première page : plus bas, elle resterait en gras, et « U » marquerait lu ce qui l'est déjà.
+    fn show_unread(&mut self, id: i64, unread: bool) {
+        if let Some(row) = self.rows.iter_mut().find(|it| it.id == id) {
+            row.unread = unread;
         }
     }
 
@@ -3936,6 +4394,7 @@ impl Shell {
             self.mark_read(id);
         } else {
             self.worker.ask(Request::MarkUnread { id, folder });
+            self.show_unread(id, true);
         }
     }
 
@@ -3990,9 +4449,15 @@ impl Shell {
 
         if let Some(message) = &message {
             self.ask_for_page(ui, message);
+            let pages = std::mem::take(&mut self.reader_scroll);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if pages != 0.0 {
+                        // Un peu moins qu'un écran : la dernière ligne lue reste en vue.
+                        let height = ui.clip_rect().height() * 0.9;
+                        ui.scroll_with_delta(egui::vec2(0.0, -pages * height));
+                    }
                     header(ui, &message.row, Some(message));
                     ui.add_space(8.0);
                     // Les actions d'écriture du lecteur, et elles sont ici plutôt que dans la
@@ -4284,8 +4749,8 @@ impl Shell {
                 input.key_pressed(egui::Key::Slash)
                     || (input.modifiers.command && input.key_pressed(egui::Key::F)),
                 input.key_pressed(egui::Key::Escape),
-                i32::from(input.key_pressed(egui::Key::PageDown))
-                    - i32::from(input.key_pressed(egui::Key::PageUp)),
+                f32::from(i8::from(input.key_pressed(egui::Key::PageDown)))
+                    - f32::from(i8::from(input.key_pressed(egui::Key::PageUp))),
             )
         });
         // Les gestes d'écriture, sans modificateur : une seule touche, comme `j` et `k`. Un
@@ -4349,8 +4814,13 @@ impl Shell {
             self.toggle_read(id);
         }
 
-        let step = if page != 0 { page * 20 } else { 0 };
-        let delta = i32::from(down) - i32::from(up) + step;
+        // Le message qu'on lit défile, comme l'aide le dit ; il ne change pas.
+        if page != 0.0 && self.reader_visible() && self.message.is_some() {
+            self.reader_scroll = page;
+            ctx.request_repaint();
+        }
+
+        let delta = i32::from(down) - i32::from(up);
         if delta != 0 {
             let rows = self.visible();
             let position = self
@@ -4765,10 +5235,8 @@ impl Shell {
                     } else {
                         self.probe.open = Some("aucune ligne");
                     }
-                    self.worker.ask(Request::Search {
-                        query: "facture".to_owned(),
-                        limit: RESULTS,
-                    });
+                    self.searching = Some("facture".to_owned());
+                    self.ask_search("facture".to_owned());
                 }
             }
             Phase::Probing => {
@@ -5194,6 +5662,26 @@ fn header(ui: &mut egui::Ui, row: &dto::Row, message: Option<&dto::Message>) {
         ui.add_space(4.0);
         recipients(ui, message);
     }
+    // Un expéditeur connu et une réponse qui part ailleurs : le ressort de bien des hameçonnages,
+    // et le fonctionnement ordinaire d'une liste. On le dit, sans juger.
+    if let Some(message) = message.filter(|it| answers_elsewhere(it)) {
+        ui.add_space(4.0);
+        let text = format!("Les réponses iront à {}", message.reply_to.join(", "));
+        let text = egui::RichText::new(text).size(SECONDARY_TEXT);
+        ui.add(egui::Label::new(text.color(theme::warn(ui.ctx()))).wrap());
+    }
+}
+
+/// Le message demande une réponse ailleurs que chez son expéditeur.
+fn answers_elsewhere(message: &dto::Message) -> bool {
+    let from = &message.row.from;
+    let other = |it: &String| !addresses::one(it).1.eq_ignore_ascii_case(from);
+    message.reply_to.iter().any(other)
+}
+
+/// L'adresse d'un compte, pour s'y reconnaître.
+fn own_address(account: &dto::Account) -> Option<String> {
+    account.address.as_ref().map(|it| it.to_lowercase())
 }
 
 /// Les destinataires : trois, puis « +N autres » qui les déplie dans une hauteur bornée. Sans
@@ -6205,6 +6693,7 @@ mod tests {
             message_id: Some("<parent@exemple.fr>".to_owned()),
             references: Vec::new(),
             to: to.iter().map(|it| (*it).to_owned()).collect(),
+            reply_to: Vec::new(),
             body: body.to_owned(),
             body_truncated: false,
             html: None,
@@ -6417,6 +6906,7 @@ mod tests {
         shell.rows = [(1, true), (2, false), (3, false)]
             .map(|(id, unread)| dto::Row {
                 id,
+                date: 100 - id,
                 unread,
                 folder: Some(4),
                 ..row.clone()
@@ -7170,12 +7660,15 @@ const LINE_GUESS: f32 = 18.0;
 /// **Fonction pure**, pour être testable : le découpage des adresses est la seule logique de la
 /// fenêtre qui ait une bonne et une mauvaise réponse.
 fn last_fragment(field: &str) -> String {
-    field
-        .rsplit([',', ';'])
-        .next()
-        .unwrap_or(field)
-        .trim()
-        .to_owned()
+    // Un séparateur fait un octet.
+    let from = addresses::last_separator(field).map_or(0, |at| at + 1);
+    field[from..].trim().to_owned()
+}
+
+/// Ce qu'une proposition écrit dans le champ.
+fn insertable(suggestion: &dto::Suggestion) -> String {
+    // Pas `label` : un service d'avant la citation l'écrit nu, et son nom vient d'un tiers.
+    addresses::write(suggestion.name.as_deref(), &suggestion.address)
 }
 
 /// Remplace le fragment en cours par une adresse choisie, et prépare la suivante.
@@ -7185,7 +7678,7 @@ fn last_fragment(field: &str) -> String {
 ///
 /// **Fonction pure**, comme [`last_fragment`], et pour la même raison.
 fn replace_last(field: &str, chosen: &str) -> String {
-    match field.rfind([',', ';']) {
+    match addresses::last_separator(field) {
         // Tout ce qui précède le dernier séparateur est conservé tel quel, séparateur compris,
         // puis normalisé en « , » — un champ collé depuis Outlook arrive en points-virgules, et
         // mélanger les deux dans un même champ se lit mal.

@@ -24,6 +24,7 @@ mod demobox;
 mod filters;
 mod findq;
 mod followup;
+mod gestures;
 mod guard;
 mod inspect;
 mod measure;
@@ -130,6 +131,14 @@ enum Command {
     ///
     /// **Aucun `--store`**, pour la même raison que `measure-followup` : le banc écrit.
     MeasureFilters {
+        /// Taille de la boîte de réception synthétique.
+        #[arg(long, default_value_t = 30_000)]
+        messages: usize,
+    },
+
+    /// Ce que coûtent ranger et annuler par lots, sous le verrou de la boîte. **Aucun `--store`** :
+    /// le banc écrit.
+    MeasureGestures {
         /// Taille de la boîte de réception synthétique.
         #[arg(long, default_value_t = 30_000)]
         messages: usize,
@@ -1144,6 +1153,7 @@ fn run() -> Result<()> {
         Command::MeasureReplies { store, limit } => replies::measure(&store, limit),
         Command::MeasureFollowup { messages } => followup::measure(messages),
         Command::MeasureFilters { messages } => filters::measure(messages),
+        Command::MeasureGestures { messages } => gestures::measure(messages),
         Command::MeasureMerge {
             store,
             arrivals,

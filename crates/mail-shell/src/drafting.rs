@@ -30,6 +30,10 @@ pub struct InFlight {
     sending: Option<(u64, Option<i64>)>,
     /// Les fenêtres dont le message est en file.
     queued: Vec<u64>,
+    /// Les annulations d'envoi demandées et pas encore tranchées.
+    cancelling: usize,
+    /// La fenêtre de chaque enregistrement demandé et pas encore confirmé.
+    saving: Vec<u64>,
 }
 
 impl InFlight {
@@ -68,6 +72,12 @@ impl InFlight {
         self.sending.is_some()
     }
 
+    /// Vrai pendant que le message de cette fenêtre part.
+    #[must_use]
+    pub fn sends(&self, window: u64) -> bool {
+        self.sending.is_some_and(|(it, _)| it == window)
+    }
+
     /// L'envoi en vol est en file. Rend sa fenêtre, et le brouillon qu'elle avait.
     pub fn sent(&mut self) -> Option<(u64, Option<i64>)> {
         let sent = self.sending.take();
@@ -78,6 +88,40 @@ impl InFlight {
     /// L'envoi en vol n'a pas abouti.
     pub fn refused(&mut self) {
         self.sending = None;
+    }
+
+    /// Le message de cette fenêtre part se ranger dans les brouillons.
+    pub fn save(&mut self, window: u64) {
+        self.saving.push(window);
+    }
+
+    /// Il est rangé, ou refusé.
+    pub fn saved(&mut self, window: u64) {
+        if let Some(index) = self.saving.iter().position(|it| *it == window) {
+            self.saving.swap_remove(index);
+        }
+    }
+
+    /// Combien de messages se rangent encore. **Tant qu'il y en a, l'application ne se ferme pas.**
+    #[must_use]
+    pub fn saving(&self) -> usize {
+        self.saving.len()
+    }
+
+    /// Une annulation est demandée.
+    pub fn cancel(&mut self) {
+        self.cancelling += 1;
+    }
+
+    /// Une annulation est tranchée, ou a échoué.
+    pub fn cancelled(&mut self) {
+        self.cancelling = self.cancelling.saturating_sub(1);
+    }
+
+    /// Vrai tant qu'on ne sait pas si un envoi est annulé.
+    #[must_use]
+    pub fn is_cancelling(&self) -> bool {
+        self.cancelling > 0
     }
 
     /// Vrai si le message de cette fenêtre est en file : un brouillon enregistré entre-temps n'a

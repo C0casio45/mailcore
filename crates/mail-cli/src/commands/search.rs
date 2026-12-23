@@ -19,7 +19,9 @@ pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Resul
     let searcher = Searcher::open(&index).context("ouverture du chercheur")?;
 
     let started = std::time::Instant::now();
-    let hits = searcher.search(query, limit).context("recherche")?;
+    let hits = searcher
+        .search_in(&store, query, limit)
+        .context("recherche")?;
     let elapsed = started.elapsed();
 
     if hits.is_empty() {

@@ -386,7 +386,7 @@ impl Shell {
     /// Ce qui a été demandé au service est arrivé.
     fn capture_ready(&self) -> bool {
         !self.opening
-            && !self.searching
+            && self.searching.is_none()
             && self.semantic_retry.is_none()
             && self.reading_settled()
             && (self.selected.is_none() || self.message.is_some() || self.open_error.is_some())

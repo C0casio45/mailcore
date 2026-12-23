@@ -160,7 +160,12 @@ fn measure_for(html: &str, time: Duration) -> Cost {
             return cost;
         }
     }
-    tokenizer.sink.builder.sink.cost.get()
+    // La fin du document coûte aussi : dans un tableau, l'analyseur garde le texte de côté, et ne le
+    // pose qu'à la balise suivante ou ici.
+    tokenizer.end();
+    let mut cost = tokenizer.sink.builder.sink.cost.get();
+    cost.late = start.elapsed() >= time;
+    cost
 }
 
 /// Découpe en morceaux d'au plus [`PIECE`] octets, chacun commençant au plus tard à un `<` : une
@@ -753,6 +758,11 @@ mod tests {
             (
                 "textes mal placés",
                 Box::new(|n| format!("<table>{}", "x<tr>".repeat(n))),
+            ),
+            // Le même, posé d'un coup à la fin du document : aucune balise ne le suit.
+            (
+                "textes mal placés, à la fin",
+                Box::new(|n| "<br>".repeat(n.min(99_000)) + "<table>x" + &"\n".repeat(n)),
             ),
             (
                 "templates dans un tableau",

@@ -46,6 +46,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
+use mailcore::store::filters::emptied_by_the_provider;
 use mailcore::store::moves::{CopiedAs, Move, MoveState, MoveTarget, Witness};
 use mailcore::{AccountId, BlobHash, FolderId, Store};
 
@@ -185,7 +186,7 @@ pub fn push_account<S: Read + Write>(
     let mut report = MovesReport::default();
     let mut sources: Vec<&Discovered> = Vec::new();
     for folder in folders {
-        if store.has_moves(folder.folder)? {
+        if store.has_moves(folder.folder, now())? {
             sources.push(folder);
         }
     }
@@ -216,7 +217,7 @@ pub fn push_account<S: Read + Write>(
             // remonter arrêterait la synchronisation de tout le compte, à chaque passage, pour une
             // ligne `copying` que rien ne peut annuler.
             Err(error) if error.is_refusal() => {
-                let rows = store.moves_in(source.folder)?;
+                let rows = store.moves_in(source.folder, now())?;
                 let noted = store.note_move_errors(
                     &rows,
                     &server_said("relire l'état du déplacement", &error),
@@ -260,7 +261,7 @@ fn push_folder<S: Read + Write>(
     };
     let now = now();
     // Relues **sous le verrou** : le lot d'avant le verrou est une lecture ancienne.
-    let rows = store.moves_in(source.folder)?;
+    let rows = store.moves_in(source.folder, now)?;
     if rows.is_empty() {
         return Ok(report);
     }
@@ -451,6 +452,14 @@ fn refusal_without_command(
     folders: &[Discovered],
 ) -> Option<&'static str> {
     if let Some(reason) = no_path(can) {
+        return Some(reason);
+    }
+    // Le rôle de la cible a pu changer depuis la mise en file, et la découverte de ce passage
+    // vient de le relire : un filtre ne range pas dans ce que le fournisseur vide.
+    if let (Some(_), MoveTarget::Folder(id)) = (row.filter, &row.target)
+        && let Some(target) = folders.iter().find(|it| it.folder == *id)
+        && let Some(reason) = emptied_by_the_provider(target.kind)
+    {
         return Some(reason);
     }
     if can.gmail {
@@ -1052,7 +1061,7 @@ fn hold_unknown<S: Read + Write>(
 fn reread(store: &Store, folder: FolderId, held: &[Move]) -> Result<Vec<Move>> {
     let ids: HashSet<i64> = held.iter().map(|it| it.id.0).collect();
     Ok(store
-        .moves_in(folder)?
+        .moves_in(folder, now())?
         .into_iter()
         .filter(|it| ids.contains(&it.id.0))
         .collect())
@@ -1601,6 +1610,7 @@ mod purge_guard {
             last_error: None,
             witness: None,
             copied: None,
+            filter: None,
         };
         let can = Can {
             move_ext: false,
