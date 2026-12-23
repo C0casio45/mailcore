@@ -60,6 +60,7 @@ use std::collections::{HashMap, HashSet};
 
 use mail_parser::MessageParser;
 
+use crate::blobread::{self, Content};
 use crate::error::Result;
 use crate::model::{MessageId, ThreadId};
 use crate::progress::Progress;
@@ -134,6 +135,8 @@ pub struct ThreadStats {
     pub singletons: u64,
     /// Messages dont le blob était introuvable : non liés, mais rattachés à un fil à eux.
     pub missing_blobs: u64,
+    /// Messages dont le blob est là et ne se lit pas : rattachés par leur seul sujet.
+    pub unreadable: u64,
     /// Messages portant un en-tête `Message-ID`. Sans lui, un message ne peut jamais être
     /// la cible d'une référence.
     pub with_message_id: u64,
@@ -331,7 +334,7 @@ pub fn rebuild(store: &Store, progress: &Progress) -> Result<ThreadStats> {
             return Ok(stats);
         }
         progress.advance(1);
-        nodes.push(read_facts(store, &parser, row, &mut stats)?);
+        nodes.push(read_facts(store, &parser, row, &mut stats));
     }
 
     let partition = partition(&nodes, &HashSet::new());
@@ -447,10 +450,16 @@ fn advance(
 ) -> Result<bool> {
     // Les faits d'abord, et validés : le voisinage se lit ensuite **en SQL**, y compris pour les
     // messages neufs. Une seule source de vérité pendant tout le reste de la passe.
+    //
+    // Les blobs se lisent **avant** d'ouvrir la transaction : un disque lent, ou un second essai,
+    // ne tient alors pas le verrou d'écriture.
+    let facts: Vec<Node> = rows
+        .iter()
+        .map(|row| read_facts(store, parser, row, stats))
+        .collect();
     let writer = store.writer()?;
     let mut seeds = Vec::with_capacity(rows.len());
-    for row in rows {
-        let node = read_facts(store, parser, row, stats)?;
+    for node in &facts {
         writer.record_thread_facts(node.id, &node.subject_norm, &node.references)?;
         seeds.push(node.id);
     }
@@ -690,15 +699,15 @@ fn sorted(known: &HashMap<MessageId, ThreadNode>) -> Vec<ThreadNode> {
 
 /// Lit dans le blob ce que la règle de fil a besoin de savoir d'un message.
 ///
-/// Un blob absent est **compté**, pas propagé : le message garde son sujet — donc son repli — et
-/// n'a simplement aucune référence. C'est le même choix que dans le carnet d'adresses : un
+/// Un blob absent ou illisible est **compté**, pas propagé : le message garde son sujet — donc son
+/// repli — et n'a simplement aucune référence. C'est le même choix que dans le carnet d'adresses : un
 /// résultat incomplet vaut mieux qu'une passe qui s'arrête.
 fn read_facts(
     store: &Store,
     parser: &MessageParser,
     row: &ThreadRow,
     stats: &mut ThreadStats,
-) -> Result<Node> {
+) -> Node {
     let mut node = Node {
         id: row.id,
         date: row.date,
@@ -707,24 +716,26 @@ fn read_facts(
         references: Vec::new(),
     };
 
-    let raw = match store.blobs().read(row.blob) {
-        Ok(bytes) => bytes,
-        Err(crate::Error::BlobNotFound(hash)) => {
-            tracing::warn!(%hash, id = row.id.0, "blob absent, message non lié");
+    let raw = match blobread::message(store.blobs(), row.id, row.blob) {
+        Content::Bytes(bytes) => bytes,
+        Content::Missing => {
             stats.missing_blobs += 1;
-            return Ok(node);
+            return node;
         }
-        Err(other) => return Err(other),
+        Content::Unreadable => {
+            stats.unreadable += 1;
+            return node;
+        }
     };
     let Some(parsed) = parser.parse_headers(&raw) else {
-        return Ok(node);
+        return node;
     };
 
     node.references = referenced(&parsed);
     if !node.references.is_empty() {
         stats.with_references += 1;
     }
-    Ok(node)
+    node
 }
 
 /// Verse dans le bilan ce que la règle de fil a compté.
@@ -852,17 +863,16 @@ pub fn normalise_subject(subject: &str) -> String {
         .to_lowercase()
 }
 
-/// Retire un préfixe sans tenir compte de la casse.
+/// Retire un préfixe sans tenir compte de la casse — **Unicode**, pas seulement ASCII : « RÉ » est
+/// un « ré ». Le préfixe est donné en minuscules.
 fn strip_prefix_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    let end = prefix.len();
-    if haystack.len() >= end
-        && haystack.is_char_boundary(end)
-        && haystack[..end].eq_ignore_ascii_case(prefix)
-    {
-        Some(&haystack[end..])
-    } else {
-        None
+    let mut rest = haystack.chars();
+    for expected in prefix.chars() {
+        if !rest.next()?.to_lowercase().eq([expected]) {
+            return None;
+        }
     }
+    Some(rest.as_str())
 }
 
 /// Union-find avec compression de chemin et union par rang.
@@ -1792,5 +1802,57 @@ mod tests {
             let again = partition(&nodes, &HashSet::new());
             assert_eq!(first.groups, again.groups);
         }
+    }
+
+    #[test]
+    fn an_unreadable_blob_does_not_stop_the_threads_behind_it() {
+        let (_dir, store) = store();
+        for (index, id) in ["abime@x", "parent@x", "reponse@x"].iter().enumerate() {
+            add(
+                &store,
+                &Incoming {
+                    rfc822_id: id,
+                    subject: &format!("Un sujet assez long, numéro {index}"),
+                    references: if index == 2 { &["parent@x"] } else { &[] },
+                    date: 1_000 + index as i64,
+                },
+            );
+        }
+        let spoiled = store.all_for_threading().unwrap()[0].blob;
+        std::fs::write(
+            store.root().join("blobs").join(spoiled.shard_path()),
+            b"ceci n'est pas du zstd",
+        )
+        .unwrap();
+
+        update(&store, &Progress::new()).unwrap();
+        assert_eq!(
+            store.unthreaded_total().unwrap(),
+            0,
+            "la passe reste bloquée"
+        );
+        let threads: Vec<_> = store
+            .all_for_threading()
+            .unwrap()
+            .iter()
+            .map(|row| store.thread_of(row.id).unwrap())
+            .collect();
+        assert_eq!(threads[1], threads[2], "la réponse n'a pas rejoint son fil");
+        assert_ne!(threads[0], threads[1]);
+
+        rebuild(&store, &Progress::new()).unwrap();
+    }
+
+    #[test]
+    fn a_reply_prefix_in_accented_capitals_is_stripped() {
+        for subject in [
+            "RÉ: Compte rendu",
+            "RÉF : Compte rendu",
+            "RÉP: Compte rendu",
+        ] {
+            assert_eq!(normalise_subject(subject), "compte rendu", "{subject}");
+        }
+        // Un mot qui commence comme un préfixe reste un mot.
+        assert_eq!(normalise_subject("RÉUNION: ordre"), "réunion: ordre");
     }
 }

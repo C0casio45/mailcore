@@ -18,6 +18,7 @@ use tantivy::directory::error::OpenReadError;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexSettings, IndexWriter, ReloadPolicy, TantivyError, doc};
 
+use crate::blobread::{self, Content};
 use crate::error::Result;
 use crate::index::directory::Patient;
 use crate::index::schema::{self, Fields};
@@ -42,6 +43,8 @@ pub struct IndexStats {
     pub indexed: u64,
     /// Messages dont le blob était introuvable. Signalés, jamais fatals.
     pub missing_blobs: u64,
+    /// Messages dont le blob est là et ne se lit pas : indexés sur leurs seules métadonnées.
+    pub unreadable: u64,
     /// Messages dont le MIME n'a pas pu être analysé : indexés sur leurs seules métadonnées.
     pub degraded: u64,
     /// Octets de texte envoyés à l'index.
@@ -54,8 +57,13 @@ pub struct IndexStats {
 /// L'incrémental viendra avec la sync, quand il y aura des messages à ajouter un par un ;
 /// pour un import en masse, tout refaire est plus simple et plus rapide.
 ///
-/// `cancelled` permet à un job de fond d'être interrompu proprement — l'index reste
-/// simplement incomplet, et une réindexation le refera.
+/// ## L'ancien index sert jusqu'à ce que le nouveau soit complet
+///
+/// Tout est validé d'un coup, à la fin. Une reconstruction qui échoue ou qu'on annule laisse donc
+/// l'index et les drapeaux **tels qu'ils étaient** : la première version validait l'effacement
+/// d'abord, et une panne en route remplaçait une recherche qui marchait par une recherche presque
+/// vide. Un index qui n'a encore aucun document n'a rien à protéger : il se remplit paquet par
+/// paquet, comme une mise à jour, et une interruption y garde le travail fait.
 ///
 /// # Errors
 ///
@@ -86,16 +94,84 @@ pub fn rebuild(store: &Store, progress: &Progress) -> Result<IndexStats> {
         }
         Err(error) => return Err(error),
     };
-    {
-        let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
-        writer.delete_all_documents()?;
-        writer.commit()?;
+    if document_count(&index)? == 0 {
+        store.reset_indexed()?;
+        return advance(store, &index, fields, progress);
     }
-    // Vider l'index **et** remettre les drapeaux : les deux vont ensemble, comme pour le
-    // carnet. N'en faire qu'un donnerait soit un index vide que rien ne remplit, soit une
-    // réindexation qui ne se déclenche jamais.
-    store.reset_indexed()?;
-    advance(store, &index, fields, progress)
+    replace(store, &index, fields, progress)
+}
+
+/// Remplace tout le contenu de l'index en **une** validation — voir [`rebuild`].
+///
+/// L'effacement et les documents neufs restent invisibles jusqu'au `commit` : une sortie par `?`
+/// lâche l'écrivain, et `meta.json` désigne toujours les anciens segments. Les drapeaux ne sont
+/// touchés qu'ensuite, et sous la révision lue avec chaque texte : un message arrivé ou un PDF lu
+/// pendant la passe reste à indexer.
+fn replace(
+    store: &Store,
+    index: &Index,
+    fields: Fields,
+    progress: &Progress,
+) -> Result<IndexStats> {
+    let mut stats = IndexStats::default();
+    let parser = MessageParser::default();
+    let mut text = String::with_capacity(64 * 1024);
+    let rows = store.all_for_indexing()?;
+    progress.set_total(rows.len() as u64);
+
+    let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
+    writer.delete_all_documents()?;
+    let mut done: Vec<(MessageId, i64)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if progress.is_cancelled() {
+            tracing::info!("reconstruction interrompue : l'ancien index est gardé");
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            // Rien n'est validé : on attend seulement les fils de l'écrivain.
+            if let Err(error) = writer.wait_merging_threads() {
+                tracing::warn!(%error, "écrivain de l'index mal arrêté");
+            }
+            return Ok(IndexStats::default());
+        }
+        let revision = index_one(store, &writer, fields, &parser, row, &mut text, &mut stats)?;
+        done.push((row.id, revision));
+        progress.advance(1);
+    }
+    writer.commit()?;
+    for marked in done.chunks(ROWS) {
+        store.mark_indexed(marked)?;
+    }
+    finish(writer, &stats);
+    Ok(stats)
+}
+
+/// Combien de documents porte l'index.
+///
+/// Un lecteur **sans veilleur**. Celui par défaut lance un fil qui rouvre `meta.json` toutes les
+/// 500 ms tant que l'index vit — toute la passe, donc — et sous Windows, un `meta.json` ouvert,
+/// même par nous, fait refuser son remplacement au `commit` : voir `directory`. Ce compte se lit
+/// une fois ; il n'a rien à suivre.
+fn document_count(index: &Index) -> Result<u64> {
+    let reader: tantivy::IndexReader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    Ok(reader.searcher().num_docs())
+}
+
+/// Attend les fusions de l'écrivain, et dit ce que la passe a fait.
+fn finish(writer: IndexWriter, stats: &IndexStats) {
+    if let Err(error) = writer.wait_merging_threads() {
+        // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
+        // message, et la suivante la retentera.
+        tracing::warn!(%error, "fusion des segments de l'index interrompue");
+    }
+    tracing::info!(
+        indexed = stats.indexed,
+        degraded = stats.degraded,
+        missing = stats.missing_blobs,
+        unreadable = stats.unreadable,
+        "index avancé"
+    );
 }
 
 /// Indexe ce que l'index n'a pas encore vu, et s'arrête là.
@@ -143,17 +219,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<IndexStats> {
 
     let (index, fields) = open_or_create(store)?;
 
-    // Un lecteur **sans veilleur**. Celui par défaut lance un fil qui rouvre `meta.json` toutes
-    // les 500 ms tant que l'index vit — toute la passe, donc — et sous Windows, un `meta.json`
-    // ouvert, même par nous, fait refuser son remplacement au `commit` : voir `directory`. Ce
-    // compte se lit une fois ; il n'a rien à suivre.
-    let reader: tantivy::IndexReader = index
-        .reader_builder()
-        .reload_policy(ReloadPolicy::Manual)
-        .try_into()?;
-    let documents = reader.searcher().num_docs();
-    drop(reader);
-    if documents == 0 && store.indexed_count()? > 0 {
+    if document_count(&index)? == 0 && store.indexed_count()? > 0 {
         tracing::warn!(
             "index vide alors que des messages se disent indexés : réindexation complète"
         );
@@ -257,20 +323,9 @@ fn advance(
         }
     }
 
-    if let Some(writer) = writer
-        && let Err(error) = writer.wait_merging_threads()
-    {
-        // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
-        // message, et la suivante la retentera.
-        tracing::warn!(%error, "fusion des segments de l'index interrompue");
+    if let Some(writer) = writer {
+        finish(writer, &stats);
     }
-
-    tracing::info!(
-        indexed = stats.indexed,
-        degraded = stats.degraded,
-        missing = stats.missing_blobs,
-        "index avancé"
-    );
     Ok(stats)
 }
 
@@ -356,16 +411,20 @@ fn index_one(
     text: &mut String,
     stats: &mut IndexStats,
 ) -> Result<i64> {
-    let raw = match store.blobs().read(row.blob) {
-        Ok(bytes) => bytes,
-        Err(crate::Error::BlobNotFound(hash)) => {
+    let raw = match blobread::message(store.blobs(), row.id, row.blob) {
+        Content::Bytes(bytes) => Some(bytes),
+        Content::Missing => {
             // L'index référence un blob absent : diagnostiquable par `mail doctor`, pas de
             // quoi interrompre une indexation de 73 000 messages.
-            tracing::warn!(%hash, id = row.id.0, "blob absent, message non indexé");
             stats.missing_blobs += 1;
             return Ok(row.attach_rev);
         }
-        Err(other) => return Err(other),
+        // Un document quand même, avec ce que SQLite sait : `Coverage` compte ce blob comme
+        // présent, et sans document l'index se dirait incomplet pour toujours.
+        Content::Unreadable => {
+            stats.unreadable += 1;
+            None
+        }
     };
 
     // Le texte des PDF que l'enfant extracteur a rangé, et la révision qui va avec, **lus
@@ -376,17 +435,18 @@ fn index_one(
     text.clear();
     let mut recipients = String::new();
 
-    match parser.parse(&raw) {
-        Some(parsed) => {
+    match raw.as_deref().map(|raw| parser.parse(raw)) {
+        Some(Some(parsed)) => {
             body_text(&parsed, &stored, text);
             addresses(parsed.to(), &mut recipients);
             addresses(parsed.cc(), &mut recipients);
         }
-        None => {
+        Some(None) => {
             // En-têtes illisibles : on indexe quand même sur ce que SQLite sait déjà. Un
             // message introuvable serait pire qu'un message mal indexé.
             stats.degraded += 1;
         }
+        None => {}
     }
 
     let sender = match &row.from_name {
