@@ -530,6 +530,7 @@ fn gap_kind(gap: &mailcal::Gap) -> String {
         mailcal::Gap::NoEnd => "pas de fin",
         mailcal::Gap::UnreadableDuration { .. } => "durée illisible",
         mailcal::Gap::Truncated => "pièce tronquée",
+        mailcal::Gap::UnreadableZone { .. } => "fuseau illisible",
     }
     .to_owned()
 }

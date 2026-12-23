@@ -111,6 +111,28 @@ pub const MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
 /// service à une connexion, et il coûte une constante à fermer.
 pub const LINE_LIMIT: usize = 64 * 1024;
 
+/// Plafond d'une ligne en réponse à un `EXAMINE … (QRESYNC …)`.
+///
+/// `VANISHED (EARLIER)` tient sur **une** ligne et cite tout ce qui a été purgé depuis le dernier
+/// passage : huit mille UID dispersés à sept chiffres dépassent [`LINE_LIMIT`]. Le refuser
+/// bloquait le dossier pour toujours — le même `MODSEQ` redemandé, la même ligne rendue. 16 Mio
+/// en portent plus d'un million, et restent une borne.
+const RESYNC_LINE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Plafond du texte cumulé d'une seule commande, littéraux non comptés.
+///
+/// Une énumération `UID FETCH 1:*` rend une ligne par message : cent octets, donc plus de deux
+/// millions de messages sous cette borne. Au-delà, le serveur parle sans s'arrêter, et tout ce
+/// qui collecte ses réponses remplirait la mémoire.
+const TEXT_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Plafond du nombre de littéraux dans une réponse. La moisson n'en attend qu'un.
+const LITERALS_LIMIT: usize = 64;
+
+/// Plafond des lignes non étiquetées acceptées avant le `+` d'un `IDLE` : une purge en rafale en
+/// annonce une par message.
+const BEFORE_IDLE_LIMIT: usize = 100_000;
+
 /// Une réponse du serveur, littéraux séparés du texte.
 ///
 /// ## Pourquoi les littéraux sont à côté et non dans le texte
@@ -121,15 +143,35 @@ pub const LINE_LIMIT: usize = 64 * 1024;
 ///
 /// Ils sont donc rendus dans l'ordre d'apparition, et l'appelant sait lequel il attendait.
 /// Dans une réponse `FETCH` de cette moisson, il y en a exactement un : `BODY[]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Raw {
     /// Le texte de la réponse, littéraux retirés.
     pub text: String,
     /// Les littéraux, dans l'ordre où ils sont arrivés.
     pub literals: Vec<Vec<u8>>,
+    /// Les octets du texte **avant** sa conversion : un nom de boîte n'est pas forcément de
+    /// l'UTF-8, et `text` y a déjà des caractères de remplacement.
+    bytes: Vec<u8>,
+    /// Où chaque littéral s'insérait dans `bytes`.
+    at: Vec<usize>,
 }
 
 impl Raw {
+    /// La réponse sur une ligne : un caractère par octet, les littéraux remis à leur place entre
+    /// guillemets. Pour les réponses dont un littéral est un **nom** — `LIST`, `STATUS` — : un
+    /// `astring` s'écrit aussi `{n}`. Les noms lus dedans se rendent en octets par [`unlatin1`].
+    fn inlined(&self) -> String {
+        let mut out = Vec::with_capacity(self.bytes.len());
+        let mut from = 0;
+        for (at, literal) in self.at.iter().zip(&self.literals) {
+            out.extend_from_slice(&self.bytes[from..*at]);
+            out.extend_from_slice(&quote_bytes(literal));
+            from = *at;
+        }
+        out.extend_from_slice(&self.bytes[from..]);
+        latin1(&out)
+    }
+
     /// Vrai si c'est une réponse non étiquetée (`* …`).
     #[must_use]
     pub fn is_untagged(&self) -> bool {
@@ -151,10 +193,15 @@ pub struct Fetched {
     /// L'UID, la seule identité stable côté serveur.
     pub uid: u32,
     /// Les drapeaux, tels que le serveur les nomme.
-    pub flags: Vec<String>,
+    ///
+    /// `None` si la réponse n'en parle pas, ce qui n'est **pas** « aucun drapeau » : après un
+    /// `UID STORE`, un serveur `CONDSTORE` rend `(UID 7 MODSEQ (12))` seul, et le lire comme « non
+    /// lu » effacerait la marque.
+    pub flags: Option<Vec<String>>,
     /// Le `MODSEQ`, si le serveur en donne un.
     pub modseq: Option<u64>,
-    /// Les octets RFC 5322 bruts, ou `None` si la réponse ne portait pas de corps.
+    /// Les octets RFC 5322 bruts, ou `None` si la réponse ne portait pas de corps — `NIL` et la
+    /// chaîne vide compris : un message n'est jamais vide.
     ///
     /// `None` est le cas normal d'un `UID FETCH (FLAGS)` : on moissonne les drapeaux sans
     /// retélécharger les corps, ce qui est l'essentiel d'une synchronisation incrémentale.
@@ -191,22 +238,31 @@ impl Listed {
     /// synchronisation par ailleurs correcte.
     #[must_use]
     pub fn selectable(&self) -> bool {
-        !self
-            .attributes
-            .iter()
-            .any(|it| it.eq_ignore_ascii_case("\\Noselect"))
+        !self.attributes.iter().any(|it| {
+            // `\NonExistent` implique `\Noselect` (RFC 5258 §3).
+            it.eq_ignore_ascii_case("\\Noselect") || it.eq_ignore_ascii_case("\\NonExistent")
+        })
     }
 
     /// Le rôle du dossier : l'attribut `SPECIAL-USE` s'il y en a un, le nom sinon.
     ///
     /// L'attribut gagne parce que c'est une **déclaration du serveur** là où le nom est une
     /// devinette. Voir `mailcore::FolderKind::from_special_use`.
+    ///
+    /// En IMAP, une seule boîte de réception par compte, et son nom est `INBOX` (RFC 3501 §5.1) :
+    /// un `Ancien compte/Inbox` est un dossier comme un autre, sans quoi ses messages passaient
+    /// pour des arrivées.
     #[must_use]
     pub fn kind(&self, path: &str) -> mailcore::FolderKind {
         self.attributes
             .iter()
             .find_map(|it| mailcore::FolderKind::from_special_use(it))
-            .unwrap_or_else(|| mailcore::FolderKind::guess(path))
+            .unwrap_or_else(|| match mailcore::FolderKind::guess(path) {
+                mailcore::FolderKind::Inbox if !path.eq_ignore_ascii_case("INBOX") => {
+                    mailcore::FolderKind::Other
+                }
+                kind => kind,
+            })
     }
 }
 
@@ -313,9 +369,21 @@ pub struct Client<S> {
     /// serveur a parlé **après** elle.
     announced: bool,
     limit: usize,
-    /// Vrai après un `APPEND` cassé au milieu de son littéral. Le serveur attend encore des octets
-    /// du message : tout ce qui serait écrit ensuite — un `LOGOUT` compris — en ferait partie, et
-    /// pourrait compléter un message que le serveur rangerait. Plus rien n'est écrit.
+    /// Le plafond d'une ligne, en ce moment — voir [`RESYNC_LINE_LIMIT`].
+    line_limit: usize,
+    /// Vrai dès que la position dans le dialogue n'est plus connue : plus rien n'est écrit, ni lu
+    /// comme une réponse.
+    ///
+    /// Deux façons d'y arriver, et le même danger des deux côtés :
+    ///
+    /// - un `APPEND` cassé au milieu de son littéral. Le serveur attend encore des octets du
+    ///   message : tout ce qui serait écrit ensuite — un `LOGOUT` compris — en ferait partie ;
+    /// - une réponse abandonnée avant sa fin : plafond franchi, délai dépassé, réponse
+    ///   illisible. Ce qui reste dans le tuyau est peut-être un **corps de message**, écrit par un
+    ///   inconnu, et la commande suivante le lirait comme des réponses du serveur — un faux
+    ///   `UIDVALIDITY` y suffit pour faire oublier un dossier.
+    ///
+    /// Seul un refus (`NO`, `BAD`) laisse la connexion saine.
     broken: bool,
 }
 
@@ -334,6 +402,7 @@ impl<S: Read + Write> Client<S> {
             capabilities: Vec::new(),
             announced: false,
             limit: MESSAGE_LIMIT,
+            line_limit: LINE_LIMIT,
             broken: false,
         };
         let greeting = client.read_response()?;
@@ -371,6 +440,7 @@ impl<S: Read + Write> Client<S> {
             capabilities: Vec::new(),
             announced: false,
             limit: MESSAGE_LIMIT,
+            line_limit: LINE_LIMIT,
             broken: false,
         }
     }
@@ -568,15 +638,35 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
-    /// Refuse d'écrire sur une connexion laissée au milieu d'un littéral — voir `broken`.
+    /// Le plafond d'un message sur cette connexion.
+    #[must_use]
+    pub const fn message_limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Faux dès qu'une réponse ou un littéral a été abandonné en chemin : la connexion ne sert plus
+    /// à rien, et l'appelant doit s'arrêter ou se reconnecter. Un refus du serveur la laisse saine.
+    #[must_use]
+    pub const fn is_usable(&self) -> bool {
+        !self.broken
+    }
+
+    /// Refuse d'écrire sur une connexion dont on a perdu le fil — voir `broken`.
     fn usable(&self) -> Result<()> {
         if self.broken {
-            return Err(Error::Malformed {
-                reason: "connexion abandonnée au milieu d'un APPEND : plus rien n'y est écrit"
-                    .to_owned(),
+            return Err(Error::Disconnected {
+                reason: "abandonnée au milieu d'un échange, plus rien n'y est écrit".to_owned(),
             });
         }
         Ok(())
+    }
+
+    /// Condamne la connexion si `outcome` est autre chose qu'une réussite ou un refus.
+    fn watched<T>(&mut self, outcome: Result<T>) -> Result<T> {
+        if outcome.as_ref().is_err_and(|error| !error.is_refusal()) {
+            self.broken = true;
+        }
+        outcome
     }
 
     /// Écrit une ligne brute, terminée par `CRLF`, sans rien journaliser.
@@ -695,7 +785,11 @@ impl<S: Read + Write> Client<S> {
         let mut command = b"EXAMINE ".to_vec();
         command.extend_from_slice(&quote_bytes(mailbox));
         command.extend_from_slice(format!(" (QRESYNC ({uidvalidity} {modseq}))").as_bytes());
-        let replies = self.command_bytes(&command)?;
+        // `VANISHED` tient sur une ligne, si longue soit-elle.
+        self.line_limit = RESYNC_LINE_LIMIT;
+        let replies = self.command_bytes(&command);
+        self.line_limit = LINE_LIMIT;
+        let replies = replies?;
 
         let mut out = Resynced::default();
         for reply in &replies {
@@ -715,8 +809,10 @@ impl<S: Read + Write> Client<S> {
             if let Some(set) = vanished_set(text) {
                 out.vanished.extend(parse_uid_set(set));
             }
-            if is_fetch(text) {
-                out.changed.push(parse_fetch(reply)?);
+            if is_fetch(text)
+                && let Some(fetched) = parse_fetch(reply)?
+            {
+                out.changed.push(fetched);
             }
         }
         Ok(out)
@@ -736,7 +832,7 @@ impl<S: Read + Write> Client<S> {
         let replies = self.command("LIST \"\" \"*\"")?;
         let mut out = Vec::new();
         for reply in &replies {
-            if let Some(listed) = parse_list(&reply.text) {
+            if let Some(listed) = parse_list(&reply.inlined()) {
                 out.push(listed);
             }
         }
@@ -762,13 +858,10 @@ impl<S: Read + Write> Client<S> {
     /// celle-là, ce qui est le comportement d'avant : la commande accélère, elle ne décide
     /// pas.
     ///
-    /// ## Un nom en littéral est écarté
+    /// ## Un nom peut arriver en littéral
     ///
-    /// [`Raw`] range les littéraux à part, et le texte n'en garde pas la place : on ne peut
-    /// donc pas recoller le nom à son `STATUS`. Plutôt que de deviner, l'entrée est ignorée
-    /// et la boîte repasse par l'`EXAMINE`. C'est la même limite que [`Client::list`], qui ne
-    /// lit pas non plus les noms en littéral, si bien qu'une telle boîte n'est de toute façon
-    /// pas dans l'ensemble découvert.
+    /// Un nom de boîte est un `astring` : guillemets, atome ou `{n}`. Les trois se lisent, ici
+    /// comme dans [`Client::list`] — une boîte dont le nom ne se lisait pas n'apparaissait jamais.
     ///
     /// # Errors
     ///
@@ -778,10 +871,7 @@ impl<S: Read + Write> Client<S> {
         let replies = self.command(&format!("LIST \"\" \"*\" RETURN (STATUS ({items}))"))?;
         let mut out = Vec::new();
         for reply in &replies {
-            if !reply.literals.is_empty() {
-                continue;
-            }
-            if let Some(status) = parse_status(&reply.text) {
+            if let Some(status) = parse_status(&reply.inlined()) {
                 out.push(status);
             }
         }
@@ -1040,6 +1130,28 @@ impl<S: Read + Write> Client<S> {
         Ok(Some(found))
     }
 
+    /// `UID SEARCH UID <ensemble>` : ceux des UID nommés que la boîte courante a **encore**.
+    ///
+    /// La seconde question à poser avant de conclure à une disparition. Un `UID FETCH` qui ne parle
+    /// pas d'un UID peut l'avoir omis ; oublier la copie sur ce seul silence ferait disparaître de
+    /// l'application un message que le serveur a.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Client::command`].
+    pub fn uid_search_present(&mut self, uids: &[u32]) -> Result<Vec<u32>> {
+        let Some(set) = crate::sync::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::new();
+        self.command_each(format!("UID SEARCH UID {set}").as_bytes(), &mut |reply| {
+            found.extend(parse_search(&reply.text).unwrap_or_default());
+            Ok(())
+        })?;
+        found.retain(|uid| uids.contains(uid));
+        Ok(found)
+    }
+
     /// `CREATE` (RFC 3501 §6.3.3), le nom en octets tel qu'il doit partir.
     ///
     /// # Errors
@@ -1065,7 +1177,7 @@ impl<S: Read + Write> Client<S> {
         command.extend_from_slice(format!(" ({items})").as_bytes());
         self.command_bytes(&command)?
             .iter()
-            .find_map(|reply| parse_status(&reply.text))
+            .find_map(|reply| parse_status(&reply.inlined()))
             .ok_or_else(|| Error::Malformed {
                 reason: "STATUS sans réponse STATUS".to_owned(),
             })
@@ -1102,10 +1214,14 @@ impl<S: Read + Write> Client<S> {
     ///
     /// ## Ce que la fonction refuse
     ///
-    /// Une réponse `FETCH` **sans UID** est une erreur ([`Error::Malformed`]) et non une ligne
-    /// ignorée. Sans UID, il n'y a aucun endroit sûr où ranger le message : le numéro de
-    /// séquence ne suffit pas, et [`mailfake::Fault::ImpossibleSequenceNumber`] existe pour
-    /// qu'un client qui s'y appuierait le découvre ici.
+    /// Un **corps** sans UID est une erreur ([`Error::Malformed`]) et non une ligne ignorée : il
+    /// n'y a aucun endroit sûr où le ranger, le numéro de séquence ne suffit pas, et
+    /// [`mailfake::Fault::ImpossibleSequenceNumber`] existe pour qu'un client qui s'y appuierait
+    /// le découvre ici.
+    ///
+    /// Une réponse sans UID **et sans corps** est autre chose : un autre client vient de marquer un
+    /// message, et le serveur le dit de lui-même (RFC 3501 §7). Elle est ignorée — le `MODSEQ` ou
+    /// la relecture des drapeaux la redira avec un UID.
     ///
     /// # Errors
     ///
@@ -1150,7 +1266,10 @@ impl<S: Read + Write> Client<S> {
             if !is_fetch(&reply.text) {
                 return Ok(());
             }
-            on(parse_fetch(&reply)?)
+            match parse_fetch(&reply)? {
+                Some(fetched) => on(fetched),
+                None => Ok(()),
+            }
         })
     }
 
@@ -1344,7 +1463,7 @@ impl<S: Read + Write> Client<S> {
         // Le serveur répond `+ idling`. Il peut aussi glisser des réponses non étiquetées
         // avant — un `* OK` de courtoisie — donc on lit jusqu'au `+` plutôt que d'exiger qu'il
         // arrive le premier.
-        for _ in 0..8 {
+        for _ in 0..BEFORE_IDLE_LIMIT {
             let reply = self.read_response()?;
             if reply.text.starts_with('+') {
                 return Ok(tag);
@@ -1379,7 +1498,7 @@ impl<S: Read + Write> Client<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Network`] sur le socket. [`Error::Malformed`] si l'attente expire **au milieu
+    /// [`Error::Network`] sur le socket. [`Error::Disconnected`] si l'attente expire **au milieu
     /// d'une ligne** : la connexion n'est alors plus synchronisée et doit être jetée.
     pub fn idle_wait(&mut self, tick: Duration) -> Result<Option<Raw>>
     where
@@ -1412,10 +1531,7 @@ impl<S: Read + Write> Client<S> {
         // **`* BYE` met fin à l'`IDLE`, il ne l'anime pas.** Le serveur ferme ; continuer à
         // attendre sur cette connexion attendrait pour toujours. C'est une erreur, donc une
         // reconnexion chez l'appelant.
-        if line
-            .strip_prefix("* ")
-            .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("BYE"))
-        {
+        if says_goodbye(&line) {
             return Err(Error::Malformed {
                 reason: format!("le serveur met fin à la connexion : {}", head(&line)),
             });
@@ -1433,7 +1549,7 @@ impl<S: Read + Write> Client<S> {
 
         Ok(Some(Raw {
             text: line,
-            literals: Vec::new(),
+            ..Raw::default()
         }))
     }
 
@@ -1528,6 +1644,17 @@ impl<S: Read + Write> Client<S> {
         on: &mut dyn FnMut(Raw) -> Result<()>,
     ) -> Result<String> {
         self.usable()?;
+        let outcome = self.dialogue(command, on);
+        self.watched(outcome)
+    }
+
+    /// Le corps de [`Client::command_each_tagged`]. Toute erreur autre qu'un refus laisse le
+    /// dialogue en suspens : c'est l'appelant qui condamne la connexion.
+    fn dialogue(
+        &mut self,
+        command: &[u8],
+        on: &mut dyn FnMut(Raw) -> Result<()>,
+    ) -> Result<String> {
         self.tag += 1;
         let tag = format!("m{}", self.tag);
 
@@ -1538,8 +1665,16 @@ impl<S: Read + Write> Client<S> {
         self.io.get_mut().write_all(&line)?;
         self.io.get_mut().flush()?;
 
+        let mut spoken = 0_usize;
         loop {
             let reply = self.read_response()?;
+            // Le poids de la réponse, structure comprise : des lignes vides pèsent aussi.
+            spoken = spoken.saturating_add(reply.text.len() + 64);
+            if spoken > TEXT_LIMIT {
+                return Err(Error::Malformed {
+                    reason: format!("plus de {TEXT_LIMIT} octets de réponses à une commande"),
+                });
+            }
 
             // Une demande de continuation n'a pas lieu d'arriver : aucune commande de cette
             // moisson n'envoie de littéral. En recevoir une veut dire que le serveur attend
@@ -1587,56 +1722,81 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
-    /// Lit une réponse complète, littéraux compris.
+    /// Lit une réponse complète, littéraux compris. Un échec condamne la connexion : ce qui reste
+    /// dans le tuyau n'est plus lisible comme du protocole.
     fn read_response(&mut self) -> Result<Raw> {
-        let mut text = String::new();
-        let mut literals = Vec::new();
+        let outcome = self.read_whole_response();
+        self.watched(outcome)
+    }
+
+    fn read_whole_response(&mut self) -> Result<Raw> {
+        let mut raw = Raw::default();
+        let mut held = 0_usize;
 
         loop {
-            let line = self.read_line()?;
+            let bytes = self.read_line()?;
+            let line = String::from_utf8_lossy(&bytes);
             match literal_length(&line) {
                 Some(announced) => {
                     // **Le plafond est vérifié avant l'allocation.** C'est tout l'intérêt :
                     // `{4294967295}` ne doit pas faire réserver quatre gigaoctets.
                     let length = usize::try_from(announced)
                         .ok()
-                        .filter(|it| *it <= self.limit)
+                        // Le plafond vaut pour la réponse entière, pas pour chaque littéral.
+                        .filter(|it| *it <= self.limit.saturating_sub(held))
                         .ok_or(Error::LiteralTooLarge {
                             announced,
                             limit: self.limit,
                         })?;
 
-                    text.push_str(strip_literal(&line));
+                    if raw.literals.len() >= LITERALS_LIMIT {
+                        return Err(Error::Malformed {
+                            reason: format!("plus de {LITERALS_LIMIT} littéraux dans une réponse"),
+                        });
+                    }
+                    held += length;
+                    raw.text.push_str(strip_literal(&line));
+                    let kept = bytes.iter().rposition(|it| *it == b'{').unwrap_or(0);
+                    raw.bytes.extend_from_slice(&bytes[..kept]);
+                    raw.at.push(raw.bytes.len());
                     let mut bytes = vec![0_u8; length];
                     // `read_exact` **compte**. Un littéral tronqué échoue ici, ce qui est le
                     // comportement voulu : la panne devient une erreur, pas un blocage.
                     self.io.read_exact(&mut bytes).map_err(|source| {
                         if source.kind() == std::io::ErrorKind::UnexpectedEof {
-                            Error::Malformed {
+                            Error::Disconnected {
                                 reason: format!(
                                     "littéral de {length} octets annoncé, la connexion s'est \
                                      fermée avant"
+                                ),
+                            }
+                        } else if is_timeout(&source) {
+                            Error::Disconnected {
+                                reason: format!(
+                                    "délai de lecture dépassé au milieu d'un littéral de \
+                                     {length} octets"
                                 ),
                             }
                         } else {
                             Error::Network(source)
                         }
                     })?;
-                    literals.push(bytes);
+                    raw.literals.push(bytes);
                     // La réponse continue **après** le littéral, sur la même réponse
                     // logique : on relit une ligne.
                 }
                 None => {
-                    text.push_str(&line);
-                    return Ok(Raw { text, literals });
+                    raw.text.push_str(&line);
+                    raw.bytes.extend_from_slice(&bytes);
+                    return Ok(raw);
                 }
             }
         }
     }
 
     /// Lit une ligne, sans le `CRLF`, en refusant les lignes sans fin.
-    fn read_line(&mut self) -> Result<String> {
-        self.read_line_or_quiet()?.ok_or_else(|| Error::Malformed {
+    fn read_line(&mut self) -> Result<Vec<u8>> {
+        self.read_one_line()?.ok_or_else(|| Error::Disconnected {
             reason: "délai de lecture dépassé alors qu'une réponse était attendue".to_owned(),
         })
     }
@@ -1655,18 +1815,29 @@ impl<S: Read + Write> Client<S> {
     /// que rien n'a été pris au socket, donc que reprendre est sûr. Non vide est une erreur
     /// franche, et l'appelant doit jeter la connexion.
     fn read_line_or_quiet(&mut self) -> Result<Option<String>> {
+        let outcome = self.read_one_line();
+        // Les octets non UTF-8 deviennent des caractères de remplacement : un événement d'`IDLE`
+        // ne porte aucun nom.
+        Ok(self
+            .watched(outcome)?
+            .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Une ligne en octets, sans sa fin. `None` : rien n'est arrivé avant le délai.
+    fn read_one_line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut raw = Vec::new();
+        let limit = self.line_limit;
         // `take` borne la lecture : un serveur qui n'envoie jamais de `\n` remplirait sinon
         // la mémoire disponible.
         let read = {
-            let mut limited = (&mut self.io).take(LINE_LIMIT as u64 + 1);
+            let mut limited = (&mut self.io).take(limit as u64 + 1);
             limited.read_until(b'\n', &mut raw)
         };
         let read = match read {
             Ok(read) => read,
             Err(source) if is_timeout(&source) && raw.is_empty() => return Ok(None),
             Err(source) if is_timeout(&source) => {
-                return Err(Error::Malformed {
+                return Err(Error::Disconnected {
                     reason: format!(
                         "délai de lecture dépassé au milieu d'une ligne, après {} octets : la \
                          connexion n'est plus synchronisée",
@@ -1677,22 +1848,19 @@ impl<S: Read + Write> Client<S> {
             Err(source) => return Err(Error::Network(source)),
         };
         if read == 0 {
-            return Err(Error::Malformed {
+            return Err(Error::Disconnected {
                 reason: "le serveur a fermé la connexion".to_owned(),
             });
         }
-        if read > LINE_LIMIT {
+        if read > limit {
             return Err(Error::Malformed {
-                reason: format!("ligne de plus de {LINE_LIMIT} octets sans fin de ligne"),
+                reason: format!("ligne de plus de {limit} octets sans fin de ligne"),
             });
         }
         while raw.last().is_some_and(|it| *it == b'\n' || *it == b'\r') {
             raw.pop();
         }
-        // Les octets non UTF-8 deviennent des caractères de remplacement. Les seuls endroits
-        // où un octet arbitraire est légitime sont les littéraux — lus à part — et les noms
-        // de boîte, extraits en octets par `parse_list` avant toute conversion.
-        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+        Ok(Some(raw))
     }
 
     /// Ajoute les capacités trouvées dans une réponse.
@@ -1714,6 +1882,18 @@ impl<S: Read + Write> Client<S> {
             }
         }
     }
+}
+
+/// Un caractère par octet, pour analyser une réponse sans en perdre un seul.
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// Les octets d'un texte passé par [`latin1`].
+fn unlatin1(text: &str) -> Vec<u8> {
+    text.chars()
+        .filter_map(|it| u8::try_from(it).ok())
+        .collect()
 }
 
 /// Cite une chaîne pour le protocole.
@@ -1928,12 +2108,13 @@ fn vanished_set(text: &str) -> Option<&str> {
 /// explicitement qu'un ensemble n'est pas ordonné, et c'est exactement le piège qui avait déjà
 /// coûté un retéléchargement par dossier avec `n:*`.
 ///
-/// Le nombre d'UID rendus est borné : une plage `1:4294967295` d'un serveur hostile ou cassé
-/// remplirait la mémoire. Au-delà, la plage est ignorée et signalée.
+/// Le nombre d'UID rendus est borné **au total**, pas par plage : `1:999999` répété sur une ligne
+/// demanderait des milliards d'UID. La plage qui ferait dépasser est ignorée et signalée ; la
+/// comparaison d'`EXISTS` aux copies connues rattrape ce qu'elle disait ([`crate::sync`]).
 fn parse_uid_set(set: &str) -> Vec<u32> {
-    /// Au-delà, la plage vient d'un serveur qui ne dit pas la vérité : le plus gros dossier du
+    /// Au-delà, l'ensemble vient d'un serveur qui ne dit pas la vérité : le plus gros dossier du
     /// corpus réel fait 19 176 messages.
-    const RANGE_LIMIT: u32 = 1_000_000;
+    const TOTAL_LIMIT: usize = 1_000_000;
 
     let mut out = Vec::new();
     for part in set.split(',') {
@@ -1957,8 +2138,8 @@ fn parse_uid_set(set: &str) -> Vec<u32> {
                 } else {
                     (high, low)
                 };
-                if high - low >= RANGE_LIMIT {
-                    tracing::warn!(low, high, "plage VANISHED démesurée, ignorée");
+                if (high - low) as usize >= TOTAL_LIMIT.saturating_sub(out.len()) {
+                    tracing::warn!(low, high, "ensemble d'UID démesuré, plage ignorée");
                     continue;
                 }
                 out.extend(low..=high);
@@ -1970,9 +2151,9 @@ fn parse_uid_set(set: &str) -> Vec<u32> {
 
 /// Le nom de boîte d'une réponse `* LIST (…) "/" "nom"`.
 ///
-/// Rendu en octets : c'est la suite qu'il faudra renvoyer au serveur. La ligne a déjà été
-/// convertie en `String` avec remplacement, donc un nom non UTF-8 y a perdu ses octets — le
-/// cas est traité dans [`crate::sync`], qui compare les noms tels que le serveur les donne.
+/// Rendu en octets : c'est la suite qu'il faudra renvoyer au serveur. `text` est la forme
+/// [`Raw::inlined`], un caractère par octet, donc un nom qui n'est pas de l'UTF-8 n'y perd rien.
+///
 /// ## Analysé vers l'avant, et pas depuis la fin
 ///
 /// Chercher le dernier guillemet et remonter jusqu'au précédent **casse sur un nom déguisé** :
@@ -2025,9 +2206,9 @@ fn parse_list(text: &str) -> Option<Listed> {
 
     let name = after_delimiter.trim();
     let name = match name.strip_prefix('"') {
-        Some(inner) => take_quoted(inner).map(|(value, _)| value.into_bytes())?,
+        Some(inner) => take_quoted(inner).map(|(value, _)| unlatin1(&value))?,
         // Un atome est légal : tous les serveurs ne citent pas.
-        None if !name.is_empty() => name.as_bytes().to_vec(),
+        None if !name.is_empty() => unlatin1(name),
         None => return None,
     };
 
@@ -2073,7 +2254,7 @@ fn parse_status(text: &str) -> Option<MailboxStatus> {
     let (name, after_name) = match tail.strip_prefix('"') {
         Some(inner) => {
             let (value, rest) = take_quoted(inner)?;
-            (value.into_bytes(), rest)
+            (unlatin1(&value), rest)
         }
         // Un atome est légal : tous les serveurs ne citent pas.
         None => {
@@ -2081,7 +2262,7 @@ fn parse_status(text: &str) -> Option<MailboxStatus> {
             if value.is_empty() {
                 return None;
             }
-            (value.as_bytes().to_vec(), rest)
+            (unlatin1(value), rest)
         }
     };
 
@@ -2106,38 +2287,58 @@ fn parse_status(text: &str) -> Option<MailboxStatus> {
     Some(out)
 }
 
-/// Extrait un message d'une réponse `FETCH`.
-fn parse_fetch(reply: &Raw) -> Result<Fetched> {
-    let text = &reply.text;
-    let uid = fetch_number(text, "UID")
-        .and_then(|it| u32::try_from(it).ok())
-        .filter(|it| *it != 0)
-        .ok_or_else(|| Error::Malformed {
-            reason: format!("réponse FETCH sans UID exploitable : {}", head(text)),
-        })?;
-
-    let flags = fetch_flags(text);
-    let modseq = fetch_parenthesised(text, "MODSEQ");
-
+/// Extrait un message d'une réponse `FETCH`. `None` pour une réponse **spontanée** : sans UID, et
+/// sans corps — un autre client vient de marquer un message.
+fn parse_fetch(reply: &Raw) -> Result<Option<Fetched>> {
     // Le corps est le premier littéral. Dans un `UID FETCH … (BODY[])` il n'y en a qu'un ;
     // s'il en arrive plusieurs, prendre le premier est faux, donc on refuse.
-    let body = match reply.literals.len() {
-        0 => None,
-        1 => Some(reply.literals[0].clone()),
+    let (body, text) = match reply.literals.as_slice() {
+        [] => quoted_body(&reply.text),
+        [one] => (Some(one.clone()), reply.text.clone()),
         many => {
             return Err(Error::Malformed {
-                reason: format!("{many} littéraux dans une réponse FETCH"),
+                reason: format!("{} littéraux dans une réponse FETCH", many.len()),
             });
         }
     };
 
-    Ok(Fetched {
+    let uid = match item_at(&text, "UID") {
+        None if body.is_none() => return Ok(None),
+        _ => fetch_number(&text, "UID")
+            .and_then(|it| u32::try_from(it).ok())
+            .filter(|it| *it != 0)
+            .ok_or_else(|| Error::Malformed {
+                reason: "réponse FETCH sans UID exploitable".to_owned(),
+            })?,
+    };
+
+    Ok(Some(Fetched {
         uid,
-        flags,
-        modseq,
-        body,
-        size: fetch_number(text, "RFC822.SIZE"),
-    })
+        flags: fetch_flags(&text),
+        modseq: fetch_parenthesised(&text, "MODSEQ"),
+        body: body.filter(|it| !it.is_empty()),
+        size: fetch_number(&text, "RFC822.SIZE"),
+    }))
+}
+
+/// Le corps d'une réponse sans littéral, et la réponse **sans lui**.
+///
+/// `BODY[]` est un `nstring` (RFC 3501 §9) : un littéral, `NIL`, ou une chaîne citée. Le texte cité
+/// est retiré de ce qui reste à lire : c'est un contenu de message, et un `UID 9` ou un
+/// `FLAGS (\Seen)` écrit dedans par son expéditeur se lirait comme un élément de la réponse.
+fn quoted_body(text: &str) -> (Option<Vec<u8>>, String) {
+    let whole = || (None, text.to_owned());
+    let Some(at) = item_at(text, "BODY[]") else {
+        return whole();
+    };
+    let Some(inner) = text[at..].strip_prefix('"') else {
+        return whole();
+    };
+    match take_quoted(inner) {
+        Some((value, rest)) => (Some(value.into_bytes()), format!("{}{rest}", &text[..at])),
+        // Jamais refermée : ce qui suit est du contenu, pas des éléments.
+        None => (None, text[..at].to_owned()),
+    }
 }
 
 /// L'indice juste après un mot d'élément de `FETCH`.
@@ -2186,18 +2387,11 @@ fn fetch_parenthesised(text: &str, word: &str) -> Option<u64> {
     inner.split(')').next()?.trim().parse().ok()
 }
 
-/// Les drapeaux d'une réponse `FETCH`.
-fn fetch_flags(text: &str) -> Vec<String> {
-    let Some(at) = item_at(text, "FLAGS") else {
-        return Vec::new();
-    };
-    let Some(inner) = text[at..].strip_prefix('(') else {
-        return Vec::new();
-    };
-    let Some(list) = inner.split(')').next() else {
-        return Vec::new();
-    };
-    list.split_whitespace().map(str::to_owned).collect()
+/// Les drapeaux d'une réponse `FETCH`, ou `None` si elle n'en dit rien.
+fn fetch_flags(text: &str) -> Option<Vec<String>> {
+    let at = item_at(text, "FLAGS")?;
+    let list = text[at..].strip_prefix('(')?.split(')').next()?;
+    Some(list.split_whitespace().map(str::to_owned).collect())
 }
 
 /// Les premiers caractères d'un texte, pour un message d'erreur.
@@ -2314,8 +2508,77 @@ mod tests {
         let reply = Raw {
             text: "* 1 FETCH (FLAGS (\\Seen))".to_owned(),
             literals: Vec::new(),
+            ..Raw::default()
         };
-        assert!(matches!(parse_fetch(&reply), Err(Error::Malformed { .. })));
+        // Sans corps, c'est le serveur qui parle de lui-même — un autre client a marqué un
+        // message (RFC 3501 §7). Il n'y a rien à ranger, donc rien à refuser.
+        assert_eq!(parse_fetch(&reply).unwrap(), None);
+        // Avec un corps, si : littéral ou chaîne citée.
+        let literal = Raw {
+            text: "* 1 FETCH (BODY[] )".to_owned(),
+            literals: vec![b"corps".to_vec()],
+            ..Raw::default()
+        };
+        let quoted = Raw {
+            text: "* 1 FETCH (BODY[] \"corps UID 7 \")".to_owned(),
+            ..Raw::default()
+        };
+        for reply in [literal, quoted] {
+            assert!(matches!(parse_fetch(&reply), Err(Error::Malformed { .. })));
+        }
+    }
+
+    #[test]
+    fn a_body_is_read_in_the_three_forms_of_the_grammar() {
+        let read = |text: &str| {
+            parse_fetch(&Raw {
+                text: text.to_owned(),
+                ..Raw::default()
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(read("* 1 FETCH (UID 7 BODY[] NIL)").body, None);
+        assert_eq!(read("* 1 FETCH (UID 7 BODY[] \"\")").body, None);
+        // Un corps cité n'est jamais lu comme des éléments de la réponse.
+        let hostile = read("* 1 FETCH (BODY[] \"a \\\"b\\\" UID 9 FLAGS (\\\\Deleted) \" UID 7)");
+        assert_eq!(hostile.uid, 7);
+        assert_eq!(hostile.flags, None);
+        assert_eq!(
+            hostile.body.as_deref(),
+            Some(b"a \"b\" UID 9 FLAGS (\\Deleted) ".as_slice())
+        );
+        // Une chaîne jamais refermée ne donne ni corps, ni éléments tirés d'elle.
+        let open = read("* 1 FETCH (UID 7 BODY[] \"jamais FLAGS (\\\\Seen)");
+        assert_eq!((open.body, open.flags), (None, None));
+    }
+
+    #[test]
+    fn a_reply_without_flags_does_not_say_unread() {
+        let reply = Raw {
+            text: "* 1 FETCH (UID 7 MODSEQ (12))".to_owned(),
+            ..Raw::default()
+        };
+        assert_eq!(parse_fetch(&reply).unwrap().unwrap().flags, None);
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes() {
+        let raw = |bytes: &[u8], literals: Vec<Vec<u8>>, at: Vec<usize>| Raw {
+            literals,
+            bytes: bytes.to_vec(),
+            at,
+            ..Raw::default()
+        };
+        let quoted = raw(b"* LIST () \"/\" \"caf\xe9\"", Vec::new(), Vec::new());
+        assert_eq!(parse_list(&quoted.inlined()).unwrap().name, b"caf\xe9");
+        // En littéral, guillemets et octets libres compris.
+        let start = b"* LIST () \"/\" ".to_vec();
+        let literal = raw(&start, vec![b"un\"nom\xe9".to_vec()], vec![start.len()]);
+        assert_eq!(parse_list(&literal.inlined()).unwrap().name, b"un\"nom\xe9");
+        let status = raw(b"* STATUS  (MESSAGES 3)", vec![b"a b".to_vec()], vec![9]);
+        let status = parse_status(&status.inlined()).unwrap();
+        assert_eq!((status.name, status.messages), (b"a b".to_vec(), Some(3)));
     }
 
     #[test]
@@ -2325,6 +2588,7 @@ mod tests {
         let reply = Raw {
             text: "* 1 FETCH (UID 0)".to_owned(),
             literals: Vec::new(),
+            ..Raw::default()
         };
         assert!(matches!(parse_fetch(&reply), Err(Error::Malformed { .. })));
     }
@@ -2335,16 +2599,18 @@ mod tests {
         let first = Raw {
             text: "* 1 FETCH (UID 7 FLAGS (\\Seen \\Flagged) MODSEQ (42) BODY[] )".to_owned(),
             literals: vec![b"corps".to_vec()],
+            ..Raw::default()
         };
         let second = Raw {
             text: "* 1 FETCH (MODSEQ (42) BODY[] FLAGS (\\Seen \\Flagged) UID 7 )".to_owned(),
             literals: vec![b"corps".to_vec()],
+            ..Raw::default()
         };
-        let a = parse_fetch(&first).unwrap();
-        let b = parse_fetch(&second).unwrap();
+        let a = parse_fetch(&first).unwrap().unwrap();
+        let b = parse_fetch(&second).unwrap().unwrap();
         assert_eq!(a, b);
         assert_eq!(a.uid, 7);
-        assert_eq!(a.flags, vec!["\\Seen", "\\Flagged"]);
+        assert_eq!(a.flags.unwrap(), vec!["\\Seen", "\\Flagged"]);
         assert_eq!(a.modseq, Some(42));
         assert_eq!(a.body.as_deref(), Some(b"corps".as_slice()));
     }
@@ -2417,10 +2683,11 @@ mod tests {
         let reply = Raw {
             text: "* 1 FETCH (UID 7 FLAGS (\\Seen))".to_owned(),
             literals: Vec::new(),
+            ..Raw::default()
         };
-        let fetched = parse_fetch(&reply).unwrap();
+        let fetched = parse_fetch(&reply).unwrap().unwrap();
         assert!(fetched.body.is_none());
-        assert_eq!(fetched.flags, vec!["\\Seen"]);
+        assert_eq!(fetched.flags.unwrap(), vec!["\\Seen"]);
     }
 
     #[test]
@@ -2430,6 +2697,7 @@ mod tests {
         let reply = Raw {
             text: "* 1 FETCH (UID 7 BODY[HEADER] BODY[TEXT] )".to_owned(),
             literals: vec![b"a".to_vec(), b"b".to_vec()],
+            ..Raw::default()
         };
         assert!(matches!(parse_fetch(&reply), Err(Error::Malformed { .. })));
     }
@@ -2439,8 +2707,12 @@ mod tests {
         let reply = Raw {
             text: "* 1 FETCH (UID 7 FLAGS ())".to_owned(),
             literals: Vec::new(),
+            ..Raw::default()
         };
-        assert!(parse_fetch(&reply).unwrap().flags.is_empty());
+        assert_eq!(
+            parse_fetch(&reply).unwrap().unwrap().flags,
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -2478,6 +2750,16 @@ mod tests {
         assert!(parse_list("* 3 EXISTS").is_none());
         assert!(parse_list("m1 OK LIST terminé").is_none());
         assert!(parse_list("* LIST").is_none());
+    }
+
+    #[test]
+    fn only_inbox_itself_is_the_inbox() {
+        use mailcore::FolderKind;
+        let listed = parse_list("* LIST () \"/\" x").unwrap();
+        assert_eq!(listed.kind("INBOX"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Inbox"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Ancien compte/Inbox"), FolderKind::Other);
+        assert_eq!(listed.kind("INBOX/Sent"), FolderKind::Sent);
     }
 
     #[test]
@@ -2581,6 +2863,8 @@ mod qresync_tests {
         assert!(parse_uid_set("1:4294967295").is_empty());
         // Et il ne fait pas perdre le reste de la ligne.
         assert_eq!(parse_uid_set("2,1:4294967295,4"), vec![2, 4]);
+        // La borne est sur la somme : trois plages permises une à une.
+        assert!(parse_uid_set("1:900000,1:900000,1:900000").len() <= 1_000_000);
     }
 
     #[test]
@@ -2623,6 +2907,7 @@ mod enabled_tests {
         Raw {
             text: text.to_owned(),
             literals: Vec::new(),
+            ..Raw::default()
         }
     }
 
@@ -2785,6 +3070,14 @@ mod status_tests {
     }
 }
 
+/// Vrai si le serveur annonce qu'il ferme la connexion.
+fn says_goodbye(line: &str) -> bool {
+    // Une réponse n'est pas toujours de l'ASCII : `get` refuse de couper un caractère.
+    line.strip_prefix("* ")
+        .and_then(|rest| rest.get(..3))
+        .is_some_and(|word| word.eq_ignore_ascii_case("BYE"))
+}
+
 /// Vrai si cette réponse non étiquetée annonce un **changement de la boîte**.
 ///
 /// ## Une liste blanche, et c'est un choix
@@ -2839,7 +3132,16 @@ fn announces_change(text: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod change_tests {
-    use super::announces_change;
+    use super::{announces_change, says_goodbye};
+
+    #[test]
+    fn a_goodbye_is_recognised_and_anything_else_is_only_a_line() {
+        assert!(says_goodbye("* BYE au revoir"));
+        assert!(says_goodbye("* bye"));
+        for line in ["* OK Still here", "* BY", "* ", "", "* abé", "* é€", "* 😀"] {
+            assert!(!says_goodbye(line), "{line:?}");
+        }
+    }
 
     #[test]
     fn the_five_announcements_of_a_change_are_recognised() {
@@ -2997,7 +3299,7 @@ mod copyuid {
         assert!(refused.has_code("trycreate"));
         assert!(!refused.has_code("ALREADYEXISTS"));
         // Une coupure n'est pas un refus : on ne sait pas ce que le serveur a fait.
-        let cut = Error::Malformed {
+        let cut = Error::Disconnected {
             reason: "le serveur a fermé la connexion".to_owned(),
         };
         assert!(!cut.is_refusal());

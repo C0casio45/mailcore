@@ -107,7 +107,8 @@ impl Store {
 
         let mut body = parsed
             .body_text(0)
-            .map(std::borrow::Cow::into_owned)
+            // Un texte voyage en `CRLF`, et se tape en `LF` : la signature ne se reconnaîtrait pas.
+            .map(|it| it.replace("\r\n", "\n"))
             .unwrap_or_default();
         // La signature n'était pas dans le texte tapé : la laisser la doublerait au prochain envoi.
         // Changée depuis, elle ne se reconnaît plus, et reste alors dans le texte, sans être rejointe.

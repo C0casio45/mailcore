@@ -12,12 +12,14 @@
 
 pub mod addresses;
 pub mod attachtext;
+mod blobread;
 pub mod contacts;
 pub mod dedup;
 pub mod error;
 pub mod filters;
 pub mod fusion;
 pub mod index;
+pub mod mime;
 pub mod model;
 pub mod progress;
 pub mod query;
@@ -30,12 +32,13 @@ pub use error::{Error, Result};
 pub use model::{
     Account, AccountId, AccountKind, AuthKind, BlobHash, Filing, Folder, FolderId, FolderKind,
     Message, MessageFlags, MessageId, MessageRef, OutboxId, Outgoing, RemoteCopy, Rfc822MessageId,
-    Security, SendState, Server, SyncState, Thread, ThreadId, Unfiled,
+    SERVER_SAID, Security, SendState, Server, SyncState, Thread, ThreadId, Unfiled,
 };
 pub use progress::Progress;
 pub use query::{
-    Attachment, FolderSummary, Mailbox, MessageDetail, Rendered, SearchReady, SearchResult,
-    SearchState, attachment_bytes, attachments_bytes, calendar_parts, invitation_of,
+    Attachment, BodySource, ContactSearch, FolderSummary, Mailbox, MessageDetail, Rendered,
+    SearchReady, SearchResult, SearchState, attachment_bytes, attachments_bytes, calendar_parts,
+    invitation_of,
 };
 pub use source::Source;
 pub use store::Store;

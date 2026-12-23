@@ -211,7 +211,30 @@ fn with_conditions((mut filter, raw): (Filter, String)) -> Result<Filter> {
     Ok(filter)
 }
 
-/// Les règles d'une écriture, vérifiées avant de toucher au store. Rend la spécification nettoyée.
+/// Pourquoi un filtre ne range pas dans un dossier de ce rôle, ou `None` s'il le peut.
+///
+/// **Un filtre ne supprime jamais**, et la corbeille comme les indésirables sont vidés par le
+/// fournisseur, à son rythme : y ranger serait supprimer à terme, sur la foi d'un `From` que
+/// n'importe qui peut écrire. Un geste peut, lui, viser la corbeille — c'est l'utilisateur qui a
+/// regardé le message.
+///
+/// Demandé à l'écriture du filtre, à chaque mise en file et juste avant la poussée : le rôle d'un
+/// dossier peut changer entre les trois.
+#[must_use]
+pub const fn emptied_by_the_provider(kind: FolderKind) -> Option<&'static str> {
+    match kind {
+        FolderKind::Trash => Some(
+            "le dossier cible est la corbeille : le fournisseur la vide, et un filtre ne \
+             supprime jamais",
+        ),
+        FolderKind::Junk => Some(
+            "le dossier cible est celui des indésirables : le fournisseur le vide, et un \
+             filtre ne supprime jamais",
+        ),
+        _ => None,
+    }
+}
+
 /// La cible d'un filtre : un dossier du même compte, ni la boîte de réception, ni ce que le
 /// fournisseur vide. Lu par l'écriture, dans sa transaction, et par la vérification d'un brouillon.
 fn check_target(connection: &rusqlite::Connection, spec: &FilterSpec) -> Result<()> {
@@ -229,23 +252,13 @@ fn check_target(connection: &rusqlite::Connection, spec: &FilterSpec) -> Result<
         Some((_, kind)) if kind == FolderKind::Inbox.as_str() => Err(refused(
             "le dossier cible est la boîte de réception : il n'y aurait rien à déplacer",
         )),
-        // **Un filtre ne supprime jamais**, et la corbeille comme les indésirables sont
-        // vidés par le fournisseur, à son rythme : y ranger serait supprimer à terme, sur la
-        // foi d'un `From` que n'importe qui peut écrire. Un geste peut, lui, viser la
-        // corbeille — c'est l'utilisateur qui a regardé le message.
-        Some((_, kind)) if kind == FolderKind::Trash.as_str() => Err(refused(
-            "le dossier cible est la corbeille : le fournisseur la vide, et un filtre ne \
-                 supprime jamais",
-        )),
-        Some((_, kind)) if kind == FolderKind::Junk.as_str() => Err(refused(
-            "le dossier cible est celui des indésirables : le fournisseur le vide, et un \
-                 filtre ne supprime jamais",
-        )),
-        Some(_) => Ok(()),
+        Some((_, kind)) => emptied_by_the_provider(FolderKind::from_str_lossy(&kind))
+            .map_or(Ok(()), |it| Err(refused(it))),
         None => Err(refused("le dossier cible n'existe pas")),
     }
 }
 
+/// Les règles d'une écriture, vérifiées avant de toucher au store. Rend la spécification nettoyée.
 fn validated(spec: &FilterSpec) -> Result<FilterSpec> {
     let name = spec.name.trim();
     if name.is_empty() {
@@ -287,6 +300,15 @@ fn validated(spec: &FilterSpec) -> Result<FilterSpec> {
         conditions,
         target: spec.target,
     })
+}
+
+/// Ce qu'une poussée a laissé derrière elle — voir [`Store::filter_leftovers`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// Messages encore à déplacer, ou dont le sort chez le serveur reste à vérifier.
+    pub waiting: u64,
+    /// Messages que le serveur a refusé de déplacer : ils restent où ils étaient.
+    pub refused: u64,
 }
 
 impl Store {
@@ -483,6 +505,31 @@ impl Store {
         Ok(rows)
     }
 
+    /// Ce qui reste des déplacements qu'un filtre a demandés depuis `since`.
+    ///
+    /// Une ligne partie n'existe plus : ce qui est encore là n'est pas chez le serveur. Des
+    /// messages et non des lignes — un message copié deux fois dans la boîte en a deux.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn filter_leftovers(&self, id: FilterId, since: i64) -> Result<Leftovers> {
+        let count = |refused: bool| -> Result<u64> {
+            let found: i64 = self
+                .connection()
+                .prepare_cached(
+                    "SELECT count(DISTINCT message_id) FROM moves
+                      WHERE filter_id = ?1 AND asked_at >= ?2 AND (state = 'refused') = ?3",
+                )?
+                .query_row(params![id.0, since, refused], |row| row.get(0))?;
+            Ok(found.unsigned_abs())
+        };
+        Ok(Leftovers {
+            waiting: count(false)?,
+            refused: count(true)?,
+        })
+    }
+
     /// Les boîtes de réception d'un compte, ou de tous.
     ///
     /// # Errors
@@ -561,7 +608,9 @@ impl Store {
     ///
     /// Une copie dont le message est promis à un déplacement depuis ce dossier n'est jamais
     /// rendue : c'est la définition de `shown_refs`, sans laquelle un filtre remplacerait la
-    /// cible d'un geste fait à la main.
+    /// cible d'un geste fait à la main. Un geste **refusé** compte aussi : il attend une réponse de
+    /// l'utilisateur, pas d'un filtre. Ce qui est écrit après cette lecture est gardé par
+    /// l'écriture elle-même — le `WHERE` de `store::moves::stage`.
     ///
     /// # Errors
     ///
@@ -582,7 +631,7 @@ impl Store {
                 AND NOT EXISTS (SELECT 1 FROM moves mv
                                  WHERE mv.folder_id = u.folder_id
                                    AND mv.message_id = u.message_id
-                                   AND mv.state <> 'refused')
+                                   AND (mv.state <> 'refused' OR mv.filter_id IS NULL))
               ORDER BY u.uid
               LIMIT ?4",
         )?;
@@ -635,7 +684,9 @@ impl Store {
             TransactionBehavior::Immediate,
         )?;
         {
-            let mut mark = tx.prepare_cached("UPDATE messages SET filtered = 1 WHERE id = ?1")?;
+            let mut mark = tx.prepare_cached(
+                "UPDATE messages SET filtered = 1 WHERE id = ?1 AND filtered = 0",
+            )?;
             for message in examined {
                 mark.execute(params![message.0])?;
             }

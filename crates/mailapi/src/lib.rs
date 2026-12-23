@@ -16,25 +16,27 @@
 //! écrire les réponses côté démon et à les relire côté UI, ce qui fait qu'un champ renommé
 //! casse à la compilation plutôt qu'à l'exécution.
 //!
-//! ## Lecture seule, sauf les tâches de fond
+//! ## Ce que le jeton permet
 //!
-//! **Aucune méthode ne touche au courrier.** Répondre, envoyer, supprimer : phase 3, et
-//! toujours derrière une confirmation explicite de l'utilisateur.
+//! **Qui tient le jeton tient la boîte.** Il peut lire tout le courrier, mais aussi agir dessus :
 //!
-//! Une exception s'est ajoutée et il faut la nommer plutôt que de la laisser passer :
-//! `jobs.start` **écrit**, parce qu'importer et indexer sont des écritures. Sans elle, la
-//! première action de tout utilisateur — importer son profil — exigerait un shell sur la
-//! machine du démon, ce qui rendrait le déploiement de référence inutilisable.
+//! - envoyer un message au nom d'un compte déclaré (`outbox.send`), et trancher la file ;
+//! - marquer lu ou non lu, et déplacer chez le serveur, corbeille comprise (`messages.*`) ;
+//! - écrire et appliquer des filtres, ce qui déplace (`filters.*`) ;
+//! - écrire des brouillons et des signatures, lancer des tâches (`jobs.start`).
 //!
-//! La surface nouvelle est bornée par construction :
+//! Le serveur MCP, lui, ne fait que lire : sa liste d'outils est close (`mailmcp`).
 //!
-//! - un client ne nomme **jamais** un chemin, il choisit un rang dans `jobs.sources` ;
-//! - cette liste est déclarée par l'opérateur au démarrage du démon, et **vide par
-//!   défaut** — sans `--profile`, aucun import n'est possible ;
-//! - une tâche ne peut ni supprimer ni modifier un message : elle ajoute des contenus
-//!   adressés par leur hash, reconstruit un index dérivé, ou reconstruit des fils dérivés.
+//! Ce que personne ne peut faire par ici est borné par construction :
 //!
-//! Sans le premier point, quiconque détient le jeton pourrait faire lire n'importe quel
+//! - aucune méthode ne supprime définitivement un message : « supprimer » est un déplacement vers
+//!   la corbeille ;
+//! - aucune ne rend ni ne reçoit un secret, un hôte ou un port ;
+//! - un client ne nomme **jamais** un chemin, il choisit un rang dans `jobs.sources`. Cette liste
+//!   est déclarée par l'opérateur au démarrage du démon, et **vide par défaut** — sans
+//!   `--profile`, aucun import n'est possible.
+//!
+//! Sans ce dernier point, quiconque détient le jeton pourrait faire lire n'importe quel
 //! fichier de la machine du démon, le ranger dans le store, puis le relire par
 //! `search.query` — une lecture de fichiers arbitraires déguisée en fonctionnalité d'import.
 //!
@@ -55,6 +57,7 @@
 pub mod client;
 pub mod dispatch;
 pub mod dto;
+pub mod filename;
 pub mod filing;
 pub mod human;
 pub mod jsonrpc;

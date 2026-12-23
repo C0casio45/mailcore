@@ -4997,6 +4997,9 @@ dependencies = [
 [[package]]
 name = "mailcal"
 version = "0.1.0"
+dependencies = [
+ "mailbound",
+]
 
 [[package]]
 name = "mailcore"
@@ -5006,8 +5009,10 @@ dependencies = [
  "camino",
  "directories",
  "mail-parser",
+ "mailbound",
  "mailcal",
  "mailhtml",
+ "memchr",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5029,6 +5034,7 @@ dependencies = [
  "clap",
  "directories",
  "getrandom 0.4.3",
+ "hyper-util",
  "lopdf",
  "mail-parser",
  "mailapi",
@@ -5053,6 +5059,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tower-http",
+ "tower-layer",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5070,6 +5077,7 @@ version = "0.1.0"
 dependencies = [
  "ammonia",
  "html5ever 0.39.0",
+ "mailbound",
  "serde",
  "thiserror 2.0.20",
  "tracing",
@@ -5081,6 +5089,7 @@ version = "0.1.0"
 dependencies = [
  "camino",
  "mail-parser",
+ "mailbound",
  "mailcore",
  "memchr",
  "tempfile",
@@ -5092,10 +5101,12 @@ dependencies = [
 name = "mailmcp"
 version = "0.1.0"
 dependencies = [
+ "camino",
  "mailcore",
  "rmcp",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -5145,6 +5156,7 @@ dependencies = [
  "base64 0.22.1",
  "camino",
  "mail-parser",
+ "mailbound",
  "mailcore",
  "mailfake",
  "rustls",
@@ -5191,9 +5203,11 @@ dependencies = [
  "mail-parser",
  "mailbound",
  "mailhtml",
+ "parley",
  "resvg",
  "serde",
  "serde_json",
+ "stylo",
  "sysinfo",
  "thiserror 2.0.20",
  "tracing",
@@ -11291,6 +11305,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]

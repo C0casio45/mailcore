@@ -6,7 +6,9 @@
 #        mail --store <chemin> import --profile <profil>
 #        mail --store <chemin> index
 #        mail --store <chemin> thread
-#   2. Générer un jeton :  docker compose run --rm maild token
+#   2. Construire l'image et générer un jeton — sans compose, qui exige déjà le jeton :
+#        docker build -t mailcore .
+#        docker run --rm mailcore token
 #   3. Le poser dans un fichier `.env` à côté de ce compose :
 #        MAILCORE_TOKEN=...
 #        MAILCORE_STORE_PATH=/chemin/vers/le/store
@@ -41,8 +43,7 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
 
     volumes:
-      # Le store, rempli ailleurs. En lecture-écriture : le démon ne modifie pas le courrier
-      # en phase 1, mais SQLite écrit son WAL même pour lire.
+      # Le store. En lecture-écriture : le démon moissonne, indexe et tient la file d'envoi.
       - ${MAILCORE_STORE_PATH:?chemin du store absent}:/store
 
     # Le conteneur n'a besoin d'écrire que dans le store.
@@ -54,13 +55,24 @@ services:
     cap_drop:
       - ALL
 
+    # Un envoi en cours va au bout avant l'arrêt : coupé, son message devient douteux. Docker tue
+    # au bout de dix secondes par défaut. Voir docs/ARCHITECTURE.md, « Transports ».
+    stop_grace_period: 5m
+
     healthcheck:
-      # Sans jeton, la réponse attendue est 401 : ça prouve que le service écoute **et** que
-      # l'authentification est active. Un 200 ici serait une alerte, pas un succès.
+      # Une vraie requête sans jeton, et la réponse attendue est 401 : le service répond **et**
+      # l'authentification est active. Un 200 serait une alerte. Un démon figé accepte encore la
+      # connexion mais n'écrit rien : la lecture attend, et `timeout` conclut.
+      # `bash` et non `sh` : l'image n'a pas de client HTTP, et `/dev/tcp` est à lui.
       test:
-        - CMD-SHELL
+        - CMD
+        - bash
+        - -c
         - >-
-          maild check --listen 127.0.0.1:7847 >/dev/null 2>&1 || exit 1
+          exec 3<>/dev/tcp/127.0.0.1/7847
+          && printf 'POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >&3
+          && read -r status <&3
+          && [[ $$status == *' 401 '* ]]
       interval: 30s
       timeout: 5s
       retries: 3

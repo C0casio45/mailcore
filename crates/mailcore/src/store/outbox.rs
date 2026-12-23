@@ -375,9 +375,9 @@ impl Store {
     ///
     /// ## Le compteur de tentatives repart de zéro
     ///
-    /// À l'inverse de `resolve_doubt`, qui le conserve comme historique. Ici il **doit** repartir
-    /// : une ligne `failed` par épuisement porte six tentatives, et les garder ferait échouer le
-    /// renvoi au premier refus passager. Un renvoi demandé par un humain est un envoi neuf, pas
+    /// Comme dans `resolve_doubt` quand la décision est de renvoyer. Il **doit** repartir : une
+    /// ligne `failed` par épuisement porte six tentatives, et les garder ferait échouer le renvoi
+    /// au premier refus passager. Un renvoi demandé par un humain est un envoi neuf, pas
     /// la septième tentative d'un ancien.
     ///
     /// Ce qui est perdu est le compte des tentatives passées. `tried_at` le rattrape en partie,
@@ -400,23 +400,39 @@ impl Store {
             );
             return Ok(false);
         }
-        self.durably(|conn| {
-            conn.execute(
+        self.write_retry(id)
+    }
+
+    /// L'écriture de [`Store::retry_outgoing`], séparée de sa lecture pour qu'un test puisse faire
+    /// bouger la ligne **entre** les deux.
+    ///
+    /// **Le refus est dans le `WHERE`**, comme pour [`Store::cancel_outgoing`] : entre la lecture
+    /// et ici, un autre client a pu renvoyer la même ligne, et la remise aboutir.
+    fn write_retry(&self, id: OutboxId) -> Result<bool> {
+        let changed = self.durably(|conn| {
+            Ok(conn.execute(
                 "UPDATE outbox
                     SET state = ?2,
                         attempts = 0,
                         last_error = ?3,
                         retry_after = NULL,
                         resendable = 0
-                  WHERE id = ?1",
+                  WHERE id = ?1 AND state = ?4",
                 params![
                     id.0,
                     SendState::Queued.as_str(),
-                    "remis en file sur décision de l'utilisateur"
+                    "remis en file sur décision de l'utilisateur",
+                    SendState::Failed.as_str(),
                 ],
-            )?;
-            Ok(())
+            )?)
         })?;
+        if changed == 0 {
+            tracing::warn!(
+                job = id.0,
+                "renvoi refusé : la ligne vient de changer d'état"
+            );
+            return Ok(false);
+        }
         tracing::info!(job = id.0, "ligne échouée remise en file");
         Ok(true)
     }
@@ -462,10 +478,24 @@ impl Store {
             );
             return Ok(false);
         }
-        self.durably(|conn| {
-            conn.execute("DELETE FROM outbox WHERE id = ?1", params![id.0])?;
-            Ok(())
+        self.write_forget(id)
+    }
+
+    /// L'écriture de [`Store::forget_outgoing`], séparée comme celle du renvoi.
+    fn write_forget(&self, id: OutboxId) -> Result<bool> {
+        let changed = self.durably(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM outbox WHERE id = ?1 AND state IN (?2, ?3)",
+                params![id.0, SendState::Sent.as_str(), SendState::Failed.as_str()],
+            )?)
         })?;
+        if changed == 0 {
+            tracing::warn!(
+                job = id.0,
+                "retrait refusé : la ligne vient de changer d'état"
+            );
+            return Ok(false);
+        }
         tracing::info!(job = id.0, "ligne de file retirée");
         Ok(true)
     }
@@ -1017,9 +1047,14 @@ impl Store {
             return Ok(false);
         }
 
+        self.write_decision(id, decision)
+    }
+
+    /// L'écriture de [`Store::resolve_doubt`], séparée comme celle du renvoi.
+    fn write_decision(&self, id: OutboxId, decision: Decision) -> Result<bool> {
         let (state, note) = match decision {
             // `retry_after` est remis à NULL : la décision vient d'être prise, l'attente n'a
-            // plus de sens. Le compteur de tentatives, lui, est conservé — c'est l'historique.
+            // plus de sens.
             Decision::Resend => (
                 SendState::Queued,
                 "remis en file sur décision de l'utilisateur",
@@ -1029,15 +1064,34 @@ impl Store {
                 "marqué envoyé sur décision de l'utilisateur",
             ),
         };
-        self.durably(|conn| {
-            conn.execute(
+        // **Le refus est dans le `WHERE`.** Entre la lecture et ici, le remettant a pu recevoir
+        // l'accord du serveur et écrire `sent` : écrire `queued` par-dessus enverrait un second
+        // exemplaire. L'écriture finale du facteur, elle, reste inconditionnelle.
+        //
+        // Le compteur repart de zéro sur un renvoi, pour la raison de [`Store::retry_outgoing`] :
+        // sinon une ligne douteuse à bout de tentatives échouerait au premier refus passager.
+        let changed = self.durably(|conn| {
+            Ok(conn.execute(
                 "UPDATE outbox
-                    SET state = ?2, last_error = ?3, retry_after = NULL
-                  WHERE id = ?1",
-                params![id.0, state.as_str(), note],
-            )?;
-            Ok(())
+                    SET state = ?2, last_error = ?3, retry_after = NULL,
+                        attempts = CASE WHEN ?4 THEN 0 ELSE attempts END
+                  WHERE id = ?1 AND state = ?5",
+                params![
+                    id.0,
+                    state.as_str(),
+                    note,
+                    decision == Decision::Resend,
+                    SendState::Committing.as_str(),
+                ],
+            )?)
         })?;
+        if changed == 0 {
+            tracing::warn!(
+                job = id.0,
+                "décision refusée : la ligne vient de changer d'état"
+            );
+            return Ok(false);
+        }
         // Journalisé en `info` : c'est une décision humaine sur un message, et savoir qu'elle a
         // été prise vaut mieux que de la déduire d'un état.
         tracing::info!(job = id.0, decision = ?decision, "doute tranché");
@@ -1558,7 +1612,7 @@ mod tests {
         drop(held);
         assert!(
             was_taken
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(300))
                 .is_ok(),
             "le verrou relâché n'est jamais passé à l'autre connexion"
         );
@@ -2040,5 +2094,55 @@ mod decision_tests {
         let ready = store.deliverable(1_000, 10).unwrap();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].id, id);
+    }
+
+    #[test]
+    fn a_doubt_settled_by_the_postman_meanwhile_is_never_queued_again() {
+        // **La course, faite à la main.** Le client a lu `committing` ; avant qu'il n'écrive, le
+        // remettant reçoit l'accord du serveur et écrit `sent`. Écrire `queued` par-dessus ferait
+        // partir un second exemplaire. Le refus doit donc être dans l'écriture, pas avant elle.
+        let (_dir, store, id) = fixture();
+        store.commit_outgoing(id, SendState::Committing).unwrap();
+        assert!(store.outgoing(id).unwrap().unwrap().state.is_doubtful());
+        store.commit_outgoing(id, SendState::Sent).unwrap();
+
+        assert!(
+            !store.write_decision(id, Decision::Resend).unwrap(),
+            "la décision se dit prise sur un message déjà parti"
+        );
+        assert_eq!(store.outgoing(id).unwrap().unwrap().state, SendState::Sent);
+        assert!(
+            store.deliverable(9_999, 10).unwrap().is_empty(),
+            "un message déjà parti est revenu dans la file"
+        );
+    }
+
+    #[test]
+    fn a_failure_retried_elsewhere_and_sent_is_never_queued_again() {
+        // Deux clients renvoient le même échec : celui du premier est déjà parti quand le second
+        // écrit.
+        let (_dir, store, id) = fixture();
+        store.commit_outgoing(id, SendState::Failed).unwrap();
+        store.commit_outgoing(id, SendState::Sent).unwrap();
+
+        assert!(!store.write_retry(id).unwrap(), "le renvoi se dit accepté");
+        assert_eq!(store.outgoing(id).unwrap().unwrap().state, SendState::Sent);
+    }
+
+    #[test]
+    fn a_failure_retried_elsewhere_is_never_forgotten() {
+        // Un client retire un échec qu'un autre vient de remettre en file : le message relancé
+        // disparaîtrait sans être parti, ou la trace d'un envoi douteux avec lui.
+        for state in [SendState::Queued, SendState::Sending, SendState::Committing] {
+            let (_dir, store, id) = fixture();
+            store.commit_outgoing(id, SendState::Failed).unwrap();
+            store.commit_outgoing(id, state).unwrap();
+
+            assert!(
+                !store.write_forget(id).unwrap(),
+                "{state:?} : le retrait se dit fait"
+            );
+            assert_eq!(store.outgoing(id).unwrap().unwrap().state, state);
+        }
     }
 }

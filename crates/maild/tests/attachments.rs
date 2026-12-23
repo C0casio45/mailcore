@@ -182,6 +182,18 @@ fn pass(extractor: &mut Extractor, store: &Store) -> Passed {
     )
 }
 
+/// Attend un état, cinq minutes au plus ; faux s'il n'est jamais venu.
+fn wait_for(mut reached: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    while !reached() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 fn hooked(dir: &Utf8Path) -> Extractor {
     let witnesses = dir.join("témoins");
     std::fs::create_dir_all(&witnesses).unwrap();
@@ -289,6 +301,10 @@ fn a_single_death_accuses_nothing() {
     );
     let mut extractor = hooked(&root);
     pass(&mut extractor, &store);
+    // Il y a bien eu une mort : sans elle, la pièce serait lue du premier coup, et l'état final serait
+    // le même.
+    assert!(root.join("témoins").join("crashed-once").exists());
+    assert!(store.message_pdfs(id).unwrap().is_empty());
     pass(&mut extractor, &store);
     assert_eq!(store.message_pdfs(id).unwrap(), [(0, PdfState::Text)]);
     assert_eq!(store.unscanned_total().unwrap(), 0);
@@ -475,7 +491,7 @@ fn the_background_thread_reads_a_pdf_and_the_index_follows_by_itself() {
         let _ = follow_jobs.follow();
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         let found = mailbox
             .lock()
@@ -517,20 +533,36 @@ fn a_silent_message_is_set_aside_and_the_older_ones_are_read() {
         &store,
         &message("silencieux", &[pdf("jamais lu", Some("sleep"))]),
     );
-    let mut extractor = hooked(&root).with_limits(Limits {
-        silence: Duration::from_secs(2),
-        backoff: Duration::from_millis(10),
-        ..Limits::default()
-    });
+    let slot = std::sync::Arc::new(Mutex::new(maild::attachments::Status::Waiting));
+    let mut extractor = hooked(&root)
+        .with_limits(Limits {
+            // Le démarrage d'un enfant y tient aussi, sur une machine chargée.
+            silence: Duration::from_secs(10),
+            backoff: Duration::from_millis(10),
+            ..Limits::default()
+        })
+        .publishing_to(std::sync::Arc::clone(&slot));
     assert_eq!(
         pass(&mut extractor, &store),
         Passed::Failed(Failure::Silent)
     );
     std::thread::sleep(Duration::from_millis(50));
+    // Le silence n'est plus le sujet : trop court, il tuerait aussi l'enfant qui lit le message ancien.
+    extractor = extractor.with_limits(Limits {
+        backoff: Duration::from_millis(10),
+        ..Limits::default()
+    });
     assert!(matches!(
         pass(&mut extractor, &store),
         Passed::Advanced { .. }
     ));
+    // Il ne reste que lui : la phrase ne dit pas que tout est lu.
+    assert_eq!(pass(&mut extractor, &store), Passed::Nothing);
+    let status = *slot.lock().unwrap();
+    assert_eq!(status, maild::attachments::Status::SetAside { messages: 1 });
+    let said = maild::attachments::describe(status);
+    assert_eq!(said.pending, 1);
+    assert!(said.sentence.contains("mis de côté"), "{}", said.sentence);
     assert_eq!(store.message_pdfs(older).unwrap(), [(0, PdfState::Text)]);
     // Et le silencieux n'est accusé de rien : il reste à lire.
     assert!(store.message_pdfs(silent).unwrap().is_empty());
@@ -556,7 +588,7 @@ fn the_state_is_published_while_the_child_works() {
     let watcher = {
         let slot = std::sync::Arc::clone(&slot);
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + Duration::from_secs(300);
             while std::time::Instant::now() < deadline {
                 if matches!(
                     *slot.lock().unwrap(),
@@ -627,9 +659,14 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
     let activity = Activity::default();
     let child = Mutex::new(None);
     let holder = activity.clone();
-    // Assez pour que le message lu soit validé — une validation toutes les deux secondes.
+    // La recherche arrive une fois le message lu validé, et pas après une durée : sur une machine
+    // chargée, l'enfant met plus de trois secondes à démarrer.
+    let seen = Store::open(&root).unwrap();
     let search = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(3_500));
+        let patience = std::time::Instant::now() + Duration::from_secs(300);
+        while seen.message_pdfs(read).unwrap().is_empty() && std::time::Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         holder.hold()
     });
     let passed = extractor.pass(
@@ -653,4 +690,64 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
         0,
         "le compte n'a pas été remis à zéro"
     );
+}
+
+/// L'interruption tombe **entre le texte d'une pièce et la fin de son message**. Le texte est gardé,
+/// le message reste à lire et rien n'est encore dû ; le passage suivant le finit sans relire la
+/// pièce, compte la remise, et le texte entre dans la recherche.
+#[test]
+fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_the_next_one() {
+    let (_dir, root, store) = store();
+    let id = insert(
+        &store,
+        &message("relevé", &[pdf("le pamplemousse du mois", Some("linger"))]),
+    );
+    let mut extractor = hooked(&root);
+    let witness = root.join("témoins").join("lingering");
+    // Le témoin dit que l'enfant a écrit le texte, pas que le parent l'a reçu : interrompu juste
+    // avant, il ne garde rien, et on recommence.
+    let mut pause = Duration::from_millis(100);
+    let kept = wait_for(|| {
+        let _ = std::fs::remove_file(&witness);
+        let stop = AtomicBool::new(false);
+        let activity = Activity::default();
+        let child = Mutex::new(None);
+        let (holder, seen) = (activity.clone(), witness.clone());
+        let search = std::thread::spawn(move || {
+            let written = wait_for(|| seen.exists());
+            std::thread::sleep(pause);
+            (holder.hold(), written)
+        });
+        let passed = extractor.pass(
+            &store,
+            &Watch {
+                stop: &stop,
+                activity: &activity,
+                child: &child,
+            },
+        );
+        let (_held, written) = search.join().unwrap();
+        assert!(written, "l'enfant n'a jamais rendu le texte");
+        assert_eq!(passed, Passed::Stopped);
+        pause *= 2;
+        !store.message_pdfs(id).unwrap().is_empty()
+    });
+    assert!(kept, "le texte n'a jamais été gardé");
+    assert_eq!(store.message_pdfs(id).unwrap(), [(0, PdfState::Text)]);
+    assert_eq!(store.unscanned_total().unwrap(), 1, "le message est fini");
+    assert_eq!(extractor.take_remarked(), 0);
+
+    // Le passage suivant ne relit pas la pièce : elle l'arrêterait au même endroit.
+    assert_eq!(
+        pass(&mut extractor, &store),
+        Passed::Advanced {
+            marked: 1,
+            remarked: 1
+        }
+    );
+    assert_eq!(extractor.take_remarked(), 1, "la remise n'est pas due");
+    assert_eq!(store.unscanned_total().unwrap(), 0);
+    mailcore::index::update(&store, &mailcore::Progress::new()).unwrap();
+    let mailbox = mailcore::Mailbox::open(&root).unwrap();
+    assert_eq!(mailbox.search("pamplemousse", 10).unwrap().len(), 1);
 }

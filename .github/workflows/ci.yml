@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -130,3 +133,18 @@ jobs:
       - name: Étage 2 — le vrai moteur de rendu (Windows)
         if: runner.os == 'Windows'
         run: cargo run --release --package mailprivacy
+
+  # L'image de `Dockerfile`. Elle est restée des semaines impossible à construire sans que rien ne le
+  # dise. Construite, puis lancée : le binaire démarre avec les bibliothèques de l'image finale, et
+  # `maild` refuse de servir sans jeton.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t mailcore .
+      - run: docker run --rm mailcore --version
+      - name: Sans jeton, l'image ne sert pas
+        run: |
+          if timeout 20 docker run --rm mailcore; then exit 1; else code=$?; fi
+          test "$code" -ne 124

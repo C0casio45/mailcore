@@ -17,7 +17,7 @@
 //! le stockage, ce que `docs/PRIVACY.md` et le bon sens déconseillent tous les deux. La
 //! commande refuse en mode distant, et dit pourquoi.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use mailapi::client::Client;
@@ -51,41 +51,34 @@ pub fn connect(daemon: &str) -> Result<Client> {
 ///
 /// # Errors
 ///
-/// Si l'entrée standard est vide ou si le trousseau est inutilisable.
+/// Si le jeton est vide, si le démon le refuse ou ne répond pas, ou si le trousseau est inutilisable.
 pub fn login(daemon: &str) -> Result<()> {
-    eprint!("Jeton pour {daemon} (entrée standard) : ");
-    std::io::stderr().flush().ok();
+    let token = super::secret::read(&format!("Jeton pour {daemon}"))?;
+    let hello = login_with(daemon, &token, || {
+        Ok(mailapi::token::store(daemon, &token)?)
+    })?;
+    println!("Jeton enregistré pour {daemon} dans le trousseau du système.");
+    println!(
+        "Démon joignable : {} messages, protocole {}.",
+        hello["messages"], hello["protocol"]
+    );
+    Ok(())
+}
 
-    let mut token = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut token)
-        .context("lecture du jeton")?;
-    let token = token.trim();
-
+/// Essaie le jeton, puis le range par `keep`. Un jeton refusé ne remplace pas celui qui marchait.
+fn login_with(
+    daemon: &str,
+    token: &str,
+    keep: impl FnOnce() -> Result<()>,
+) -> Result<serde_json::Value> {
     if token.is_empty() {
         bail!("jeton vide : rien n'a été enregistré");
     }
-
-    mailapi::token::store(daemon, token)?;
-    println!("Jeton enregistré pour {daemon} dans le trousseau du système.");
-
-    // Vérifier tout de suite plutôt que de laisser découvrir à la prochaine commande qu'on a
-    // enregistré un jeton qui ne marche pas.
-    match connect(daemon).and_then(|mut client| Ok(client.call("server.hello", json!(null))?)) {
-        Ok(hello) => {
-            println!(
-                "Démon joignable : {} messages, protocole {}.",
-                hello["messages"], hello["protocol"]
-            );
-            Ok(())
-        }
-        Err(source) => {
-            println!("Attention : le jeton est enregistré mais le démon n'a pas répondu.");
-            println!("  {source}");
-            Ok(())
-        }
-    }
+    let hello = Client::connect(daemon, token)
+        .and_then(|mut client| client.call("server.hello", json!(null)))
+        .context("le démon n'a pas accepté ce jeton : rien n'a été enregistré")?;
+    keep()?;
+    Ok(hello)
 }
 
 /// `mail daemon logout` : oublie le jeton d'un démon.
@@ -215,8 +208,8 @@ pub fn search(daemon: &str, query: &str, limit: usize) -> Result<()> {
         println!(
             "{}  {}  {meaning}{}",
             human::date(row.date),
-            truncate(who, 28),
-            row.subject
+            truncate(&human::line(who), 28),
+            human::line(&row.subject)
         );
     }
     if results.truncated {
@@ -327,12 +320,12 @@ pub fn job(daemon: &str, request: &JobRequest<'_>) -> Result<()> {
             println!("Durée              {:.1?}", started.elapsed());
             println!("État               {}", job.state);
             if let Some(message) = &job.message {
-                println!("Bilan              {message}");
+                println!("Bilan              {}", human::line(message));
             }
-            return if job.state == "failed" {
-                bail!("la tâche a échoué")
-            } else {
-                Ok(())
+            return match job.state.as_str() {
+                "done" => Ok(()),
+                "cancelled" => bail!("la tâche a été annulée"),
+                _ => bail!("la tâche a échoué"),
             };
         }
 
@@ -401,6 +394,31 @@ mod tests {
             finished_at: None,
             filter: None,
         }
+    }
+
+    #[test]
+    fn a_refused_token_is_not_kept() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0_u8; 4096]).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let mut kept = false;
+        let outcome = login_with(&daemon, "faux", || {
+            kept = true;
+            Ok(())
+        });
+        server.join().unwrap();
+        assert!(outcome.is_err());
+        assert!(!kept, "un jeton refusé a été rangé");
     }
 
     #[test]

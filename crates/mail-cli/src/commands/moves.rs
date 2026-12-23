@@ -22,6 +22,8 @@ use mailcore::store::moves::{Destination, MovePlan, MoveRequest, MoveState, Move
 use mailcore::{AccountId, Folder, FolderId, MessageId, Store};
 use serde_json::json;
 
+use mailapi::human;
+
 /// Ce que l'utilisateur a demandé.
 #[derive(Debug)]
 pub struct Request<'a> {
@@ -54,9 +56,9 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
     // **En lecture pour `--dry-run`** : ni la base ni son `-wal` ne bougent, et un store d'une
     // version plus ancienne est refusé au lieu d'être migré.
     let store = if request.dry_run {
-        open_reader(&root)?
+        super::open_reader(Some(&root))?
     } else {
-        Store::open(&root).with_context(|| format!("ouverture du store {root}"))?
+        super::open_existing(Some(&root))?
     };
 
     let account = AccountId(request.account);
@@ -100,7 +102,7 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
             request.dry_run,
         )
         .map_err(|source| match source {
-            mailcore::Error::MoveRefused { reason } => anyhow::anyhow!("{reason}"),
+            mailcore::Error::MoveRefused { reason } => anyhow::anyhow!("{}", for_terminal(&reason)),
             other => anyhow::Error::new(other),
         })?;
 
@@ -127,10 +129,34 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
             state_label(row.state),
             row.last_error
                 .as_deref()
-                .unwrap_or("en attente du passage suivant")
+                .map_or_else(|| "en attente du passage suivant".to_owned(), for_terminal)
         );
     }
     Ok(synced && plan.refused.is_empty() && pending.is_empty())
+}
+
+/// La phrase d'un refus, avec l'option de `mail move` qui en sort.
+///
+/// Le store et la poussée écrivent des phrases sans option : une coquille les affiche aussi. C'est
+/// donc le terminal qui ajoute la sienne — en local comme contre un démon, qui rend la même phrase.
+fn for_terminal(reason: &str) -> String {
+    use mailcore::store::moves as store;
+    use mailsync::moves as push;
+    let option = if [push::NO_TARGET, push::TARGET_GONE].contains(&reason) {
+        "--create"
+    } else if reason == push::MARKED_DELETED {
+        "--retry"
+    } else if [push::COPY_UNVERIFIED, push::COPY_NOT_FOUND].contains(&reason) {
+        "--cancel"
+    } else if reason == store::SEVERAL_SOURCES {
+        "--from"
+    } else if [store::NO_TRASH, store::SEVERAL_TRASHES].contains(&reason) {
+        "--to"
+    } else {
+        // Le reste peut porter ce qu'un serveur a répondu.
+        return human::line(reason);
+    };
+    format!("{reason} (`mail move {option}`)")
 }
 
 /// Le bilan d'un geste après la poussée : les messages déplacés, et les lignes qui restent.
@@ -165,8 +191,7 @@ fn tally(
 ///
 /// Un store illisible.
 pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
-    let root = crate::store_root(root)?;
-    let store = open_reader(&root)?;
+    let store = super::open_reader(root)?;
     let rows = store.all_moves()?;
     if rows.is_empty() {
         println!("Aucun déplacement en attente.");
@@ -191,7 +216,7 @@ pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
             truncate(&subject, 50)
         );
         if let Some(error) = &row.last_error {
-            println!("       {error}");
+            println!("       {}", for_terminal(error));
         }
     }
     Ok(())
@@ -205,8 +230,7 @@ pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
 ///
 /// Un store illisible, ou une ligne qui n'est plus annulable.
 pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
-    let root = crate::store_root(root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(root)?;
     let id = mailcore::store::moves::MoveId(id);
     let state = store.move_by_id(id)?.map(|it| it.state);
     match store.cancel_move_saying(id)? {
@@ -253,8 +277,19 @@ fn copy_may_remain(id: i64) -> String {
 ///
 /// Un store illisible, ou une ligne qui n'est pas refusée.
 pub fn retry(root: Option<&Utf8PathBuf>, id: i64) -> Result<bool> {
+    retry_with(root, id, |root, account| {
+        super::sync::run(Some(root), Some(account))
+    })
+}
+
+/// [`retry`], la poussée donnée par l'appelant.
+fn retry_with(
+    root: Option<&Utf8PathBuf>,
+    id: i64,
+    push: impl FnOnce(&Utf8PathBuf, i64) -> Result<bool>,
+) -> Result<bool> {
     let root = crate::store_root(root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(Some(&root))?;
     let id = mailcore::store::moves::MoveId(id);
     let Some(row) = store.move_by_id(id)? else {
         bail!("aucun déplacement #{}", id.0);
@@ -274,15 +309,33 @@ pub fn retry(root: Option<&Utf8PathBuf>, id: i64) -> Result<bool> {
         .map(|it| it.account.0)
         .context("le dossier source a disparu du store")?;
     println!("Déplacement #{} remis en file.", id.0);
-    super::sync::run(Some(&root), Some(account))
+    let synced = push(&root, account)?;
+    // Le verdict vient de la ligne, pas de la synchronisation : un second refus du serveur ne la
+    // fait pas échouer. Cherchée par message, son numéro peut avoir changé.
+    let left = store
+        .all_moves()?
+        .into_iter()
+        .find(|it| (it.folder, it.message) == (row.folder, row.message));
+    if let Some(left) = &left {
+        println!(
+            "Déplacement #{} {} : {}",
+            left.id.0,
+            state_label(left.state),
+            left.last_error
+                .as_deref()
+                .map_or_else(|| "en attente du passage suivant".to_owned(), human::line)
+        );
+    }
+    Ok(synced && left.is_none())
 }
 
-/// Le geste contre un démon : `messages.move`, puis le suivi de la synchronisation.
+/// Le geste contre un démon : `messages.move`, puis le suivi de la synchronisation. Rend faux si un
+/// message a été refusé.
 ///
 /// # Errors
 ///
 /// Un démon injoignable, un compte ou un dossier inconnu, un refus du démon.
-pub fn remote(daemon: &str, request: &Request<'_>) -> Result<()> {
+pub fn remote(daemon: &str, request: &Request<'_>) -> Result<bool> {
     if request.dry_run {
         bail!(
             "`--dry-run` lit le store sans l'écrire ni rien ouvrir : il n'a de sens qu'en local, \
@@ -320,7 +373,11 @@ pub fn remote(daemon: &str, request: &Request<'_>) -> Result<()> {
     let moved: mailapi::dto::Moved = client.typed("messages.move", params)?;
     println!("Mis en file         {}", moved.staged.len());
     for refusal in &moved.refused {
-        println!("Refusé  #{:<6} {}", refusal.message, refusal.reason);
+        println!(
+            "Refusé  #{:<6} {}",
+            refusal.message,
+            for_terminal(&refusal.reason)
+        );
     }
     match moved.job {
         Some(job) => {
@@ -329,7 +386,7 @@ pub fn remote(daemon: &str, request: &Request<'_>) -> Result<()> {
         None if moved.staged.is_empty() => {}
         None => println!("Synchronisation     déjà en file : elle poussera"),
     }
-    Ok(())
+    Ok(moved.refused.is_empty())
 }
 
 /// `--pending`, `--cancel`, `--retry` contre un démon.
@@ -377,28 +434,10 @@ pub fn remote_queue(daemon: &str, cancel: Option<i64>, retry: Option<i64>) -> Re
             )
         );
         if let Some(error) = row.last_error {
-            println!("        {error}");
+            println!("        {}", for_terminal(&error));
         }
     }
     Ok(())
-}
-
-/// Le store en lecture, pour `--dry-run` et `--pending` : rien n'y est écrit, donc rien n'y est
-/// migré.
-///
-/// Un store d'un schéma plus ancien est refusé, et le refus dit **quoi faire** : c'est le cas du
-/// premier essai à blanc après une mise à jour, celui que l'aide recommande. Une migration est
-/// sans retour, et une coquille compilée avant elle refuse ensuite le store : la phrase le dit
-/// avant que la commande qui migre ne soit lancée.
-fn open_reader(root: &camino::Utf8Path) -> Result<Store> {
-    Store::open_reader(root).map_err(|source| match source {
-        mailcore::Error::SchemaBehind { .. } => anyhow::anyhow!(
-            "{source}\n\nL'essai à blanc n'écrit rien, donc ne migre pas. `mail doctor` ouvre le \
-             store en écriture et le migre — sans retour : une application compilée avant cette \
-             version refusera ensuite ce store, recompilez-la d'abord."
-        ),
-        other => anyhow::Error::new(other).context(format!("ouverture du store {root}")),
-    })
 }
 
 /// Un dossier du compte par son chemin, tel que `mail account list` et la coquille l'affichent.
@@ -453,11 +492,15 @@ fn show_plan(store: &Store, folders: &[Folder], plan: &MovePlan, dry_run: bool) 
             date,
             truncate(&from, 24),
             truncate(&subject, 30),
-            target_label(folders, &row.target)
+            human::line(&target_label(folders, &row.target))
         );
     }
     for refusal in &plan.refused {
-        println!("Refusé  #{:<6} {}", refusal.message.0, refusal.reason);
+        println!(
+            "Refusé  #{:<6} {}",
+            refusal.message.0,
+            for_terminal(&refusal.reason)
+        );
     }
     println!();
     println!(
@@ -514,9 +557,11 @@ fn day(unix: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Un texte reçu, réduit à une colonne.
 fn truncate(text: &str, width: usize) -> String {
+    let text = human::line(text);
     if text.chars().count() <= width {
-        return text.to_owned();
+        return text;
     }
     let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
     out.push('…');
@@ -632,6 +677,29 @@ mod tests {
         );
     }
 
+    /// Un écran affiche ces phrases telles quelles ; le terminal y retrouve l'option.
+    #[test]
+    fn a_refusal_names_an_option_only_at_the_terminal() {
+        use mailcore::store::moves as store;
+        use mailsync::moves as push;
+        for (reason, option) in [
+            (push::NO_TARGET, "--create"),
+            (push::TARGET_GONE, "--create"),
+            (push::MARKED_DELETED, "--retry"),
+            (push::COPY_UNVERIFIED, "--cancel"),
+            (push::COPY_NOT_FOUND, "--cancel"),
+            (store::SEVERAL_SOURCES, "--from"),
+            (store::NO_TRASH, "--to"),
+            (store::SEVERAL_TRASHES, "--to"),
+        ] {
+            assert!(!reason.contains("--"), "{reason}");
+            assert!(!reason.contains("mail move"), "{reason}");
+            assert!(for_terminal(reason).contains(option), "{reason}");
+        }
+        assert_eq!(for_terminal("quota plein"), "quota plein");
+        assert!(!for_terminal("quota\u{1b}[2J plein").contains('\u{1b}'));
+    }
+
     #[test]
     fn an_unknown_target_names_create_and_a_known_one_resolves() {
         let (_dir, root, account, message) = store();
@@ -708,6 +776,7 @@ mod tests {
             last_error: None,
             witness: None,
             copied: None,
+            filter: None,
         }];
 
         let (done, pending) = tally(&staged, &left);
@@ -747,6 +816,43 @@ mod tests {
         let error = cancel(Some(&root), row.id.0).unwrap_err().to_string();
         assert!(error.contains("aucun déplacement"), "{error}");
         assert!(store.all_moves().unwrap().is_empty());
+    }
+
+    /// Le serveur refuse une seconde fois, et la synchronisation elle-même s'est bien passée.
+    #[test]
+    fn a_retry_refused_again_is_not_a_success() {
+        let (_dir, root, account, message) = store();
+        let store = Store::open(&root).unwrap();
+        store
+            .request_moves(
+                &MoveRequest {
+                    account: AccountId(account),
+                    from: None,
+                    messages: &[MessageId(message)],
+                    to: Destination::Trash,
+                    filter: None,
+                },
+                1,
+                false,
+            )
+            .unwrap();
+        let id = store.all_moves().unwrap()[0].id;
+        let refuse = || {
+            let rows = store.all_moves().unwrap();
+            assert_eq!(store.refuse_moves(&rows, "non", 2).unwrap(), 1);
+        };
+        refuse();
+        let again = retry_with(Some(&root), id.0, |_, _| {
+            refuse();
+            Ok(true)
+        });
+        assert!(!again.unwrap());
+        // La ligne partie, c'est un succès.
+        let done = retry_with(Some(&root), id.0, |_, _| {
+            store.cancel_move_saying(id)?;
+            Ok(true)
+        });
+        assert!(done.unwrap());
     }
 
     /// Une ligne copiée s'annule tant qu'aucune copie n'est désignée, et la phrase dit qu'une

@@ -4,10 +4,11 @@
 //!
 //! 1. compose le message et le **refuse** s'il n'est pas envoyable — une adresse qui porte un
 //!    retour à la ligne, aucun destinataire — ce qui n'ouvre aucune connexion ;
-//! 2. écrit les octets dans le magasin de blobs, puis la ligne de file, **et valide** ;
-//! 3. seulement ensuite, essaie de remettre.
+//! 2. cherche le secret du compte, et s'arrête là s'il manque ;
+//! 3. écrit les octets dans le magasin de blobs, puis la ligne de file, **et valide** ;
+//! 4. seulement ensuite, essaie de remettre.
 //!
-//! Entre 2 et 3, un `Ctrl-C` ne perd rien : le message est en file, et le passage suivant le
+//! Entre 3 et 4, un `Ctrl-C` ne perd rien : le message est en file, et le passage suivant le
 //! reprend. C'est l'inverse d'une commande qui enverrait puis enregistrerait, où le même
 //! `Ctrl-C` perdrait le message ou le doublerait.
 //!
@@ -19,12 +20,12 @@
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8PathBuf;
-use mailcore::{SendState, Store};
+use mailcore::{AuthKind, SendState, Server, Store};
 use mailsmtp::client::Credential;
 use mailsmtp::compose::{Address, Draft};
 
 use mailapi::human;
-use mailsmtp::queue::{Outcome, deliver_one};
+use mailsmtp::queue::{Outcome, Transport, deliver_one};
 use mailsmtp::submit::Submitter;
 
 /// Ce que la ligne de commande dit du message à envoyer.
@@ -61,6 +62,17 @@ pub struct Message {
 /// si le store est illisible. **Un refus du serveur n'est pas une erreur de cette fonction** :
 /// il est écrit dans la file et affiché ; le code de sortie le dit.
 pub fn run(root: Option<&Utf8PathBuf>, it: &Message) -> Result<()> {
+    run_with(root, it, &|reading, auth, now| {
+        mailauth::session::secret_for(&reading.host, &reading.username, auth.as_str(), now)
+    })
+}
+
+/// [`run`], avec la source du secret en paramètre : les tests n'ouvrent pas le trousseau.
+fn run_with(
+    root: Option<&Utf8PathBuf>,
+    it: &Message,
+    secret: &dyn Fn(&Server, AuthKind, i64) -> mailauth::Result<String>,
+) -> Result<()> {
     let store = open(root)?;
     let accounts = store.full_accounts()?;
     let account = accounts
@@ -132,6 +144,19 @@ pub fn run(root: Option<&Utf8PathBuf>, it: &Message) -> Result<()> {
         )
     })?;
 
+    // **Le secret d'abord.** Cherché après la mise en file, son absence faisait échouer la commande
+    // en laissant le message : relancée une fois le compte réparé, elle l'envoyait, et le facteur
+    // envoyait aussi le premier.
+    //
+    // Le secret est celui de la lecture, et le branchement sur le mécanisme est chez
+    // `mailauth` : deux copies finiraient par ne plus lire la même entrée de trousseau.
+    let secret = secret(reading, submission.auth, now).with_context(|| {
+        format!(
+            "secret du compte #{} — rien n'a été mis en file, la commande se relance",
+            it.account
+        )
+    })?;
+
     // **Une seule fonction assemble et met en file**, partagée avec `outbox.send` : deux copies
     // divergeaient déjà le jour où l'assemblage est devenu streamé.
     // **Sans maintien, parce que cette commande remet elle-même** : la connexion s'ouvre trois
@@ -142,26 +167,56 @@ pub fn run(root: Option<&Utf8PathBuf>, it: &Message) -> Result<()> {
         .context("mise en file du message")?;
     println!("Message #{} en file ({}).", id.0, human::bytes(size));
 
-    // Le secret est celui de la lecture, et le branchement sur le mécanisme est chez
-    // `mailauth` : deux copies finiraient par ne plus lire la même entrée de trousseau.
-    let secret = mailauth::session::secret_for(
-        &reading.host,
-        &reading.username,
-        submission.auth.as_str(),
-        now,
-    )
-    .with_context(|| format!("secret du compte #{}", it.account))?;
+    let mut renew = renewal(reading);
+    let mut transport = Submitter::new(submission, Credential::for_auth(submission.auth, &secret))
+        .renewing(&mut renew);
+    hand_over(&store, &mut transport, id, now)
+}
 
-    let job = store
-        .outgoing(id)?
-        .context("la ligne de file vient de disparaître")?;
-    let mut transport = Submitter {
-        server: submission,
-        credential: Credential::for_auth(submission.auth, &secret),
-    };
+/// Remet la ligne qui vient d'être mise en file.
+///
+/// **Toute erreur d'ici dit ce qu'est devenu le message**, parce qu'il est en file et que relancer
+/// la commande en ferait un second.
+fn hand_over(
+    store: &Store,
+    transport: &mut dyn Transport,
+    id: mailcore::OutboxId,
+    now: i64,
+) -> Result<()> {
+    let outcome = store
+        .outgoing(id)
+        .map_err(anyhow::Error::from)
+        .and_then(|it| it.context("la ligne de file vient de disparaître"))
+        .and_then(|job| deliver_one(store, transport, &job, now).context("remise"))
+        .with_context(|| whereabouts(store, id))?;
+    report(store, id, outcome)
+}
 
-    let outcome = deliver_one(&store, &mut transport, &job, now).context("remise")?;
-    report(&store, id, outcome)
+/// Où en est un message dont la remise a échoué sans verdict, et quoi en faire.
+fn whereabouts(store: &Store, id: mailcore::OutboxId) -> String {
+    let id_text = id.0;
+    match store.outgoing(id).map(|it| it.map(|it| it.state)) {
+        Ok(Some(SendState::Queued | SendState::Sending)) => format!(
+            "le message #{id_text} reste en file et partira de lui-même — ne relancez pas la \
+             commande, il partirait deux fois ; `mail outbox --cancel {id_text}` pour y renoncer"
+        ),
+        Ok(Some(SendState::Sent)) => format!("le message #{id_text} est parti"),
+        Ok(None) => format!("le message #{id_text} n'est plus en file"),
+        // Douteux, échoué ou illisible : la file en sait plus que cette phrase.
+        _ => format!(
+            "le message #{id_text} est dans la file, dans un état à regarder avant de relancer : \
+             `mail outbox`"
+        ),
+    }
+}
+
+/// De quoi remplacer un jeton que le serveur d'envoi refuse. Voir `Submitter::renewing`.
+fn renewal(reading: &Server) -> impl FnMut(&str) -> Option<String> + '_ {
+    |refused| {
+        mailauth::session::renew_access(&reading.host, &reading.username, refused, now())
+            .inspect_err(|source| tracing::warn!(%source, "jeton refusé, non remplacé"))
+            .ok()
+    }
 }
 
 /// Vide la file : tout ce qui est remettable, une fois chacun.
@@ -179,8 +234,7 @@ pub fn run(root: Option<&Utf8PathBuf>, it: &Message) -> Result<()> {
 pub fn flush(root: Option<&Utf8PathBuf>) -> Result<()> {
     let store = open(root)?;
     let accounts = store.full_accounts()?;
-    let now = now();
-    let pending = store.deliverable(now, 100)?;
+    let pending = store.deliverable(now(), 100)?;
 
     if pending.is_empty() {
         let doubtful = store.doubtful()?.len();
@@ -196,6 +250,8 @@ pub fn flush(root: Option<&Utf8PathBuf>) -> Result<()> {
 
     let mut failures = 0_usize;
     for job in pending {
+        // Relue à chaque message : cent pièces jointes durent plus qu'un jeton.
+        let now = now();
         let Some(account) = accounts.iter().find(|it| it.id == job.account) else {
             println!("#{} : compte inconnu, ignoré.", job.id.0);
             failures += 1;
@@ -222,10 +278,10 @@ pub fn flush(root: Option<&Utf8PathBuf>) -> Result<()> {
                 continue;
             }
         };
-        let mut transport = Submitter {
-            server: submission,
-            credential: Credential::for_auth(submission.auth, &secret),
-        };
+        let mut renew = renewal(reading);
+        let mut transport =
+            Submitter::new(submission, Credential::for_auth(submission.auth, &secret))
+                .renewing(&mut renew);
         match deliver_one(&store, &mut transport, &job, now) {
             Ok(outcome) => {
                 if report(&store, job.id, outcome).is_err() {
@@ -340,12 +396,15 @@ fn report(store: &Store, id: mailcore::OutboxId, outcome: Outcome) -> Result<()>
                 id.0,
                 error.unwrap_or_else(|| "refus passager".to_owned())
             );
-            println!("`mail send --flush` réessaiera quand le recul sera écoulé.");
+            println!(
+                "Il reste en file : ne relancez pas la commande. `mail send --flush` réessaiera \
+                 quand le recul sera écoulé."
+            );
             Ok(())
         }
         Outcome::Failed => {
             bail!(
-                "#{} refusé : {}",
+                "#{} non envoyé : {}",
                 id.0,
                 error.unwrap_or_else(|| "refus définitif".to_owned())
             )
@@ -358,10 +417,17 @@ fn report(store: &Store, id: mailcore::OutboxId, outcome: Outcome) -> Result<()>
                 println!("    {error}");
             }
             println!();
-            println!(
-                "La coupure est tombée entre le point final et la réponse du serveur. Il a \
-                 peut-être le message."
-            );
+            if line.as_ref().is_some_and(|it| it.server_reply().is_some()) {
+                println!(
+                    "Le serveur a répondu ainsi après avoir reçu le message entier. Il l'a \
+                     peut-être gardé."
+                );
+            } else {
+                println!(
+                    "La coupure est tombée entre le point final et la réponse du serveur. Il a \
+                     peut-être le message."
+                );
+            }
             println!(
                 "Rien ne sera renvoyé automatiquement : le renvoyer risque un doublon chez le \
                  destinataire."
@@ -776,5 +842,85 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    /// Un store à un compte complet, et le message à envoyer.
+    fn ready() -> (tempfile::TempDir, Utf8PathBuf, Message) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let store = Store::open(&root).unwrap();
+        let server = |host: &str, port| Server {
+            host: host.to_owned(),
+            port,
+            username: "marie@exemple.fr".to_owned(),
+            auth: AuthKind::Password,
+            security: mailcore::Security::Tls,
+        };
+        let writer = store.writer().unwrap();
+        let account = writer
+            .upsert_imap_account("marie@exemple.fr", &server("imap.exemple.invalid", 993))
+            .unwrap();
+        writer
+            .set_submission(account, Some(&server("smtp.exemple.invalid", 465)))
+            .unwrap();
+        writer.commit().unwrap();
+        let message = Message {
+            account: account.0,
+            to: vec!["jean@ailleurs.fr".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Essai".to_owned(),
+            body: Some("Bonjour.".to_owned()),
+            dry_run: false,
+            attach: Vec::new(),
+            signature: false,
+        };
+        (dir, root, message)
+    }
+
+    #[test]
+    fn a_missing_secret_leaves_nothing_in_the_queue() {
+        // **Le message partait deux fois.** Il était mis en file avant que le secret ne soit
+        // cherché : la commande échouait, on la relançait, et le premier partait aussi.
+        let (_dir, root, message) = ready();
+        let error = run_with(Some(&root), &message, &|_, _, _| {
+            Err(mailauth::Error::Empty)
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rien n'a été mis en file"),
+            "{error:#}"
+        );
+        let store = Store::open(&root).unwrap();
+        assert!(
+            store.outbox().unwrap().is_empty(),
+            "le message est resté en file"
+        );
+    }
+
+    #[test]
+    fn a_failure_after_the_queue_says_that_the_message_is_still_there() {
+        struct Never;
+        impl Transport for Never {
+            fn deliver(
+                &mut self,
+                _: &mailcore::Outgoing,
+                _: &mut dyn std::io::Read,
+                _: &mut dyn FnMut() -> mailsmtp::Result<()>,
+            ) -> mailsmtp::Result<()> {
+                panic!("rien ne devait être remis");
+            }
+        }
+        // Le corps de cette ligne n'est pas dans le magasin : la remise échoue sans verdict.
+        let (_dir, store, id) = line_in(Some(SendState::Queued));
+        let error = hand_over(&store, &mut Never, id, 2_000).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("#{} reste en file", id.0)), "{text}");
+        assert!(text.contains("ne relancez pas"), "{text}");
+        assert!(text.contains(&format!("--cancel {}", id.0)), "{text}");
+
+        // Et la phrase ne le dit pas d'une ligne douteuse, qui ne repart jamais seule.
+        let (_dir, store, id) = line_in(Some(SendState::Committing));
+        assert!(!whereabouts(&store, id).contains("partira"));
     }
 }

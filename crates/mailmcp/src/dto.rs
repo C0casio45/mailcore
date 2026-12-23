@@ -30,7 +30,8 @@ pub struct Folders {
 /// Un dossier et ses compteurs.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Folder {
-    /// Identifiant interne du dossier, à passer aux autres outils.
+    /// Identifiant interne du **dossier**. Aucun outil ne le prend : ce n'est pas un numéro de
+    /// message.
     pub id: i64,
     /// Le compte auquel il appartient, tel que nommé par l'utilisateur.
     pub account: String,
@@ -92,6 +93,8 @@ pub struct Message {
     pub message_id: Option<String>,
     /// Les destinataires (`To` et `Cc`), décodés.
     pub to: Vec<String>,
+    /// D'où vient ce qui suit, et ce que ce n'est pas.
+    pub origin: &'static str,
     /// Le corps du message, **aplati en texte**. Jamais du HTML : le balisage, les URL et
     /// les scripts sont retirés avant de sortir d'ici.
     pub body: String,

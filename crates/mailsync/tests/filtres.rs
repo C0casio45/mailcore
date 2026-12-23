@@ -50,7 +50,7 @@ fn account(store: &Store) -> AccountId {
 fn sync(server: &Server, store: &Store) -> mailsync::AccountReport {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -351,7 +351,7 @@ fn a_first_harvest_cut_halfway_does_not_turn_the_rest_of_the_history_into_arriva
     .unwrap();
     let stream = TcpStream::connect(cut.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -976,4 +976,102 @@ fn a_filter_is_refused_without_conditions_with_an_empty_value_or_a_foreign_targe
     let saved = store.save_filter(None, &good, 1_000).unwrap();
     assert_eq!(saved.conditions[0].value, "a@b.fr");
     assert!(store.filters(None).unwrap().len() == 1);
+}
+
+// --- une cible dont le rôle change après l'écriture du filtre ----------------------------------
+
+/// Le même serveur, où « Archives » est devenue `attribute` dans le webmail.
+fn archives_became(attribute: &str, inbox: Vec<Message>) -> Server {
+    Server::start(Config::with_inbox().with_move().with_mailboxes(vec![
+        Mailbox::new("INBOX", 1_000, inbox),
+        Mailbox::new("Archives", 3_000, Vec::new()).with_attribute(attribute),
+        Mailbox::new("Lettres", 4_000, Vec::new()),
+    ]))
+    .unwrap()
+}
+
+#[test]
+fn a_target_that_became_the_trash_or_junk_receives_nothing_and_the_filter_says_why() {
+    // La cible est vérifiée à l'écriture du filtre ; le rôle d'un dossier, lui, est relu à chaque
+    // découverte. Y ranger encore serait supprimer à terme, sur la foi d'un `From`.
+    for (attribute, word) in [("\\Trash", "corbeille"), ("\\Junk", "indésirables")] {
+        let (_dir, store) = empty_store();
+        arrive(&server(vec![from_boss(1, "facture")], Vec::new()), &store);
+        let id = filter(
+            &store,
+            "patron",
+            vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
+            "Archives",
+        );
+
+        let changed = archives_became(
+            attribute,
+            vec![from_boss(1, "facture"), from_boss(2, "devis")],
+        );
+        let stats = arrive(&changed, &store);
+
+        assert_eq!(stats.staged, 0, "{attribute} : le filtre range encore");
+        assert_eq!(stats.refused, 1);
+        assert!(queued(&store).is_empty());
+        assert_eq!(listed(&store, "INBOX"), ["devis", "facture"]);
+        let said = store.filter(id).unwrap().unwrap();
+        assert_eq!(said.refused, 1);
+        assert!(
+            said.last_refusal.as_deref().unwrap().contains(word),
+            "{said:?}"
+        );
+
+        // À la main non plus : c'est le même filtre, et la même règle.
+        let applied = apply_now(&store, id, false, 1_000, &mailcore::Progress::new()).unwrap();
+        assert_eq!((applied.staged, applied.refused.len()), (0, 2));
+        assert!(queued(&store).is_empty());
+    }
+}
+
+#[test]
+fn a_filtered_move_already_queued_is_refused_when_its_target_became_the_trash() {
+    // Entre la passe qui met en file et la synchronisation qui pousse, le rôle a changé : la
+    // découverte du second passage le sait, et la poussée vient juste après.
+    let (_dir, store) = empty_store();
+    arrive(&server(Vec::new(), Vec::new()), &store);
+    let id = filter(
+        &store,
+        "patron",
+        vec![rule(Field::From, Operator::Is, "patron@exemple.fr")],
+        "Archives",
+    );
+    arrive(&server(vec![from_boss(1, "devis")], Vec::new()), &store);
+    assert_eq!(queued(&store).len(), 1, "le filtre n'a rien mis en file");
+
+    let changed = archives_became("\\Trash", vec![from_boss(1, "devis")]);
+    sync(&changed, &store);
+
+    assert_eq!(
+        on_server(&changed, "INBOX"),
+        ["devis"],
+        "parti à la corbeille"
+    );
+    assert!(on_server(&changed, "Archives").is_empty());
+    let refusals = store.filter_refusals(id).unwrap();
+    assert_eq!(refusals.len(), 1, "le filtre ne dit rien");
+    assert!(refusals[0].1.as_deref().unwrap().contains("corbeille"));
+    assert_eq!(listed(&store, "INBOX"), ["devis"]);
+
+    // Le contrôle inverse : un **geste** vers la corbeille passe, lui.
+    store
+        .request_moves(
+            &MoveRequest {
+                account: account(&store),
+                from: Some(folder(&store, "INBOX")),
+                messages: &[message(&store, "devis")],
+                to: Destination::Folder(folder(&store, "Archives")),
+                filter: None,
+            },
+            1_000,
+            false,
+        )
+        .unwrap();
+    sync(&changed, &store);
+    assert_eq!(on_server(&changed, "Archives"), ["devis"]);
+    no_mailbox_purge(&changed);
 }

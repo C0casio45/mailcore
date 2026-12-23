@@ -46,6 +46,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
+use mailcore::store::filters::emptied_by_the_provider;
 use mailcore::store::moves::{CopiedAs, Move, MoveState, MoveTarget, Witness};
 use mailcore::{AccountId, BlobHash, FolderId, Store};
 
@@ -58,18 +59,21 @@ use crate::sync::Discovered;
 /// certains serveurs refusent.
 const BATCH: usize = 100;
 
+// Ces phrases vont autant à un écran qu'à un terminal : aucune ne cite d'option de commande.
+// `mail move` ajoute la sienne (`commands::moves::for_terminal`).
+
 /// Ni `MOVE` ni `UIDPLUS` : la seule façon de retirer de la source serait une purge de boîte.
 pub const NO_EXTENSION: &str = "le serveur n'annonce ni MOVE ni UIDPLUS : déplacer demanderait une \
      purge qui emporterait aussi les messages qu'un autre client a marqués supprimés. Rien n'a été \
      touché.";
 
 /// La cible n'existe pas chez le serveur, et le geste n'a pas demandé de la créer.
-pub const NO_TARGET: &str =
-    "le dossier n'existe pas sur le serveur ; relancez avec --create. Rien n'a été touché.";
+pub const NO_TARGET: &str = "le dossier n'existe pas sur le serveur, et le geste ne demandait pas de le créer. Rien n'a été \
+     touché.";
 
 /// La cible connue du store n'est plus dans le `LIST` du passage.
 pub const TARGET_GONE: &str = "le dossier cible n'est plus annoncé par le serveur ; choisissez-en \
-     un autre, ou relancez avec --create. Rien n'a été touché.";
+     un autre, ou créez-le de nouveau. Rien n'a été touché.";
 
 /// Gmail : sortir de « Tous les messages » autrement que vers la corbeille.
 pub const GMAIL_FROM_ALL: &str = "Gmail : un message ne sort de « Tous les messages » que vers la \
@@ -95,7 +99,7 @@ const READ_ONLY_TAKEN: &str = "le serveur n'ouvre plus le dossier source qu'en l
 /// La copie source porte un `\Deleted` qui n'est pas le nôtre.
 pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre client, sans être \
      purgé : le déplacer emporterait la marque, et la cible le perdrait à la première purge. \
-     Retirez la marque dans ce client, puis --retry. Rien n'a été touché.";
+     Retirez la marque dans ce client, puis relancez le déplacement. Rien n'a été touché.";
 
 /// La cible, une fois résolue, est le dossier source.
 pub const SAME_AS_SOURCE: &str =
@@ -106,9 +110,9 @@ const COPY_VANISHED: &str = "la copie faite dans la cible a disparu — supprim�
      client ? La source a été laissée intacte, et le déplacement repart du début.";
 
 /// Une ligne `copied` dont la copie n'a pas pu être cherchée dans la cible.
-const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vérifiée — la cible \
+pub const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vérifiée — la cible \
      n'annonce pas de validité, ou le store n'a plus le contenu du message : la source n'est ni \
-     purgée ni recopiée, le passage suivant redemandera. mail move --cancel rend le message à la \
+     purgée ni recopiée, le passage suivant redemandera. Annuler le déplacement rend le message à la \
      source ; une copie peut alors rester dans la cible.";
 
 /// Une ligne `copied` dont la copie n'a été retrouvée ni par son UID, ni par sa taille et son
@@ -116,7 +120,7 @@ const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vé
 pub const COPY_NOT_FOUND: &str = "le serveur n'a pas dit où il a copié ce message, et la cible \
      n'en montre aucune copie identique — ni par la taille, ni par le Message-ID : elle y est \
      peut-être sous une forme qu'on ne reconnaît pas. La source n'est ni purgée ni recopiée ; le \
-     passage suivant cherchera encore. mail move --cancel rend le message à la source ; une copie \
+     passage suivant cherchera encore. Annuler le déplacement rend le message à la source ; une copie \
      peut alors rester dans la cible.";
 
 /// Le plus de candidats qu'une recherche par `Message-ID` télécharge pour une ligne. Les plus
@@ -141,6 +145,9 @@ const COPY_UNSAID: &str = "le serveur n'a pas cité ce message dans le COPYUID d
 pub struct MovesReport {
     /// Lignes terminées : la source n'a plus la copie.
     pub finished: usize,
+    /// Lignes closes sans que rien ait été envoyé : la source n'avait déjà plus la copie. Un autre
+    /// client l'a déplacée ou supprimée, et rien ne dit qu'elle est dans la cible demandée.
+    pub elsewhere: usize,
     /// Lignes refusées, avant toute écriture chez le serveur.
     pub refused: usize,
     /// Lignes laissées dans leur état, une erreur rangée : une purge refusée, une validité
@@ -157,6 +164,7 @@ pub struct MovesReport {
 impl MovesReport {
     fn add(&mut self, other: &Self) {
         self.finished += other.finished;
+        self.elsewhere += other.elsewhere;
         self.refused += other.refused;
         self.waiting += other.waiting;
         self.locked |= other.locked;
@@ -297,11 +305,26 @@ fn push_folder<S: Read + Write>(
     // --- 3. présence : un UID absent est déjà parti, par nous avant une coupure ou par un
     // autre client. La source ne l'a plus ; la ligne se termine sans commande. Les drapeaux
     // viennent avec : `\Deleted` décide plus bas. ---
-    let mut marked = present_copies(client, &live)?;
+    let Presence {
+        mut marked,
+        unsure: silent,
+    } = present_copies(client, &live)?;
+    // Une copie dont le serveur ne parle pas mais qu'il n'a pas perdue : ses drapeaux sont
+    // inconnus, donc rien ne part. Sa ligne attend.
+    let (doubtful, live): (Vec<Move>, Vec<Move>) =
+        live.into_iter().partition(|it| silent.contains(&it.uid));
+    report.waiting += doubtful.len();
     let (live, gone): (Vec<Move>, Vec<Move>) = live
         .into_iter()
         .partition(|it| marked.contains_key(&it.uid));
-    report.finished += store.finish_moves(source.folder, &gone, &HashMap::new())?;
+    // Une ligne jamais prise n'a rien envoyé : si sa copie n'est plus là, ce n'est pas nous. Elle se
+    // ferme — ne rien refaire est le bon choix —, mais le bilan n'annonce pas un déplacement.
+    let (elsewhere, ours): (Vec<Move>, Vec<Move>) = gone
+        .iter()
+        .cloned()
+        .partition(|it| it.state == MoveState::Pending);
+    report.finished += store.finish_moves(source.folder, &ours, &HashMap::new())?;
+    report.elsewhere += store.finish_moves(source.folder, &elsewhere, &HashMap::new())?;
     if !gone.is_empty() {
         tracing::info!(
             folder = source.folder.0,
@@ -436,6 +459,7 @@ fn push_folder<S: Read + Write>(
     tracing::info!(
         folder = source.folder.0,
         termines = report.finished,
+        partis_ailleurs = report.elsewhere,
         refuses = report.refused,
         en_attente = report.waiting,
         "déplacements poussés"
@@ -451,6 +475,14 @@ fn refusal_without_command(
     folders: &[Discovered],
 ) -> Option<&'static str> {
     if let Some(reason) = no_path(can) {
+        return Some(reason);
+    }
+    // Le rôle de la cible a pu changer depuis la mise en file, et la découverte de ce passage
+    // vient de le relire : un filtre ne range pas dans ce que le fournisseur vide.
+    if let (Some(_), MoveTarget::Folder(id)) = (row.filter, &row.target)
+        && let Some(target) = folders.iter().find(|it| it.folder == *id)
+        && let Some(reason) = emptied_by_the_provider(target.kind)
+    {
         return Some(reason);
     }
     if can.gmail {
@@ -581,26 +613,61 @@ fn select_source<S: Read + Write>(
     }
 }
 
+/// Ce que la source dit des copies demandées.
+struct Presence {
+    /// Celles qu'elle a encore, et si elles portent `\Deleted`.
+    marked: HashMap<u32, bool>,
+    /// Celles que le `FETCH` a tues et que la recherche ne dit pas parties.
+    unsure: HashSet<u32>,
+}
+
+impl Presence {
+    /// Vrai si la copie n'est pas **démontrée** partie.
+    fn has(&self, uid: u32) -> bool {
+        self.marked.contains_key(&uid) || self.unsure.contains(&uid)
+    }
+}
+
 /// Les UID que la source a encore, parmi ceux des lignes, et pour chacun s'il porte `\Deleted`.
 /// `UID FETCH (UID FLAGS)` ne rend que ceux qui existent, et ne dépend pas de la façon dont un
 /// serveur répond à un `MOVE` sur un absent. `FLAGS` ne pose pas `\Seen`.
-fn present_copies<S: Read + Write>(
-    client: &mut Client<S>,
-    rows: &[Move],
-) -> Result<HashMap<u32, bool>> {
-    let mut present = HashMap::new();
+///
+/// ## Un silence n'est pas une disparition
+///
+/// Conclure « la source n'a plus cet UID » termine la ligne et **oublie la copie** : un message
+/// que le serveur a seulement omis de sa réponse disparaissait de l'application. Une seconde
+/// question, d'une autre forme, confirme l'absence ; un serveur qui la refuse ne la confirme pas.
+fn present_copies<S: Read + Write>(client: &mut Client<S>, rows: &[Move]) -> Result<Presence> {
+    let mut marked = HashMap::new();
+    let mut unsure = HashSet::new();
     let uids: Vec<u32> = rows.iter().map(|it| it.uid).collect();
     for chunk in uids.chunks(BATCH) {
         let Some(set) = crate::sync::uid_set(chunk) else {
             continue;
         };
         for fetched in client.uid_fetch(&set, "UID FLAGS")? {
-            present.insert(fetched.uid, marked_deleted(&fetched));
+            marked.insert(fetched.uid, marked_deleted(&fetched));
+        }
+        let silent: Vec<u32> = chunk
+            .iter()
+            .copied()
+            .filter(|uid| !marked.contains_key(uid))
+            .collect();
+        match client.uid_search_present(&silent) {
+            Ok(there) => unsure.extend(there),
+            Err(error) if error.is_refusal() => unsure.extend(silent),
+            Err(error) => return Err(error),
         }
     }
     // Un serveur peut rendre plus que demandé (`n:*`, RFC 3501 §9) : on ne garde que les nôtres.
-    present.retain(|uid, _| uids.contains(uid));
-    Ok(present)
+    marked.retain(|uid, _| uids.contains(uid));
+    if !unsure.is_empty() {
+        tracing::warn!(
+            copies = unsure.len(),
+            "copies tues par le serveur et non parties : leurs déplacements attendent"
+        );
+    }
+    Ok(Presence { marked, unsure })
 }
 
 /// Cherche dans la cible la copie de lignes `copying` — la réponse au `COPY` s'est perdue — et
@@ -752,6 +819,14 @@ fn locate_copies<S: Read + Write>(
             .min()
             .unwrap_or(1)
             .max(1);
+        // Une copie de la cible ne compte que pour **une** ligne, par la taille comme par le
+        // `Message-ID` : deux copies source du même message ne se purgent pas sur la foi d'un seul
+        // exemplaire. Celles que le `COPYUID` désigne sont déjà prises.
+        let mut taken: HashSet<u32> = by_uid
+            .iter()
+            .filter_map(|it| found.get(&it.id.0))
+            .map(|it| it.uid)
+            .collect();
         // `n:*` rend le dernier message quand `n` le dépasse (RFC 3501 §9) : un candidat de
         // trop, que la comparaison de contenu écarte.
         let candidates = client.uid_fetch(&format!("{from}:*"), "UID RFC822.SIZE FLAGS")?;
@@ -762,7 +837,7 @@ fn locate_copies<S: Read + Write>(
             let Some(size) = candidate.size else {
                 continue;
             };
-            if marked_deleted(&candidate) {
+            if marked_deleted(&candidate) || taken.contains(&candidate.uid) {
                 continue;
             }
             let matching: Vec<usize> = wanted
@@ -785,6 +860,7 @@ fn locate_copies<S: Read + Write>(
             let hash = BlobHash::of(&body);
             if let Some(index) = matching.iter().copied().find(|it| wanted[*it].1 == hash) {
                 let (row, _, _) = wanted.remove(index);
+                taken.insert(candidate.uid);
                 found.insert(
                     row.id.0,
                     CopiedAs {
@@ -795,15 +871,7 @@ fn locate_copies<S: Read + Write>(
             }
         }
         let by_size = searched - wanted.len();
-        // Ce que la taille n'a pas désigné, par le `Message-ID` — et les mêmes octets. Une copie
-        // de la cible ne compte que pour **une** ligne, comme par la taille : deux copies source
-        // du même message ne se purgent pas sur la foi d'un seul exemplaire.
-        let mut taken: HashSet<u32> = by_uid
-            .iter()
-            .chain(rows.iter())
-            .filter_map(|it| found.get(&it.id.0))
-            .map(|it| it.uid)
-            .collect();
+        // Ce que la taille n'a pas désigné, par le `Message-ID` — et les mêmes octets.
         let mut by_id = 0_usize;
         for (row, blob, _) in wanted {
             match by_message_id(client, store, row, blob, &taken)? {
@@ -907,6 +975,7 @@ fn marked_deleted(fetched: &crate::client::Fetched) -> bool {
     fetched
         .flags
         .iter()
+        .flatten()
         .any(|it| it.eq_ignore_ascii_case("\\Deleted"))
 }
 
@@ -1273,9 +1342,8 @@ fn transfer_by_move<S: Read + Write>(
         Ok(copyuid) => {
             let copied = copied_map(copyuid.as_ref());
             let present = present_copies(client, &claimed)?;
-            let (kept, gone): (Vec<Move>, Vec<Move>) = claimed
-                .into_iter()
-                .partition(|it| present.contains_key(&it.uid));
+            let (kept, gone): (Vec<Move>, Vec<Move>) =
+                claimed.into_iter().partition(|it| present.has(it.uid));
             report.finished += store.finish_moves(source.folder, &gone, &copied)?;
             if !kept.is_empty() {
                 report.waiting += store.note_move_errors(&kept, MOVE_SAID_OK, now)?;
@@ -1294,9 +1362,8 @@ fn transfer_by_move<S: Read + Write>(
         Err(error) if error.is_refusal() => {
             let reason = refusal_reason(&error);
             let present = present_copies(client, &claimed)?;
-            let (kept, gone): (Vec<Move>, Vec<Move>) = claimed
-                .into_iter()
-                .partition(|it| present.contains_key(&it.uid));
+            let (kept, gone): (Vec<Move>, Vec<Move>) =
+                claimed.into_iter().partition(|it| present.has(it.uid));
             report.finished += store.finish_moves(source.folder, &gone, &HashMap::new())?;
             report.refused += store.refuse_moves(&kept, &reason, now)?;
             tracing::warn!(
@@ -1452,10 +1519,8 @@ fn purge<S: Read + Write>(
             // `copied`, la phrase rangée, et le passage suivant revérifie la copie puis purge.
             Ok(()) => {
                 let present = present_copies(client, chunk)?;
-                let (kept, gone): (Vec<Move>, Vec<Move>) = chunk
-                    .iter()
-                    .cloned()
-                    .partition(|it| present.contains_key(&it.uid));
+                let (kept, gone): (Vec<Move>, Vec<Move>) =
+                    chunk.iter().cloned().partition(|it| present.has(it.uid));
                 let copied: HashMap<u32, CopiedAs> = gone
                     .iter()
                     .filter_map(|it| it.copied.map(|copy| (it.uid, copy)))
@@ -1601,6 +1666,7 @@ mod purge_guard {
             last_error: None,
             witness: None,
             copied: None,
+            filter: None,
         };
         let can = Can {
             move_ext: false,

@@ -36,8 +36,8 @@ use crate::error::{Error, Result};
 use crate::model::{AccountId, Folder, FolderId, FolderKind, MessageId};
 use crate::store::Store;
 use crate::store::moves::{
-    COLUMNS, Destination, IN_PROGRESS, MARKED_DELETED, Move, MoveId, MovePlan, MoveRequest,
-    MoveState, MoveTarget, collect_moves, plan_moves, row_of, stage,
+    COLUMNS, Destination, IN_PROGRESS, KEEP_IN_INBOX, MARKED_DELETED, Move, MoveId, MovePlan,
+    MoveRequest, MoveState, MoveTarget, cancel_row, collect_moves, plan_moves, row_of, stage,
 };
 
 /// Combien de temps un geste reste annulable sans que le serveur en sache rien, en secondes.
@@ -827,7 +827,7 @@ impl Store {
         let tx = self.immediate()?;
         let mut cancelled = Vec::new();
         for &id in ids {
-            if let Some(state) = self.cancel_move_saying(id)? {
+            if let Some(state) = cancel_row(&tx, id)? {
                 cancelled.push((id, state));
             }
         }
@@ -1094,12 +1094,8 @@ fn undo_one(
 
 /// Un message rendu à une boîte de réception y reste : aucun filtre ne le prendra pour une arrivée.
 fn keep_from_filters(tx: &Transaction<'_>, place: Place) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE messages SET filtered = 1
-          WHERE id = ?1 AND filtered = 0
-            AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')",
-    )?
-    .execute(params![place.message.0, place.folder.0])?;
+    tx.prepare_cached(KEEP_IN_INBOX)?
+        .execute(params![place.message.0, place.folder.0])?;
     Ok(())
 }
 

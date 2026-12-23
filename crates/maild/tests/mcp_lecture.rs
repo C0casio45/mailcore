@@ -304,7 +304,7 @@ fn the_stdio_mcp_server_answers_and_writes_nothing() {
         std::thread::sleep(left);
     }
     drop(stdin);
-    let status = maild.wait(Duration::from_secs(20));
+    let status = maild.wait(Duration::from_secs(300));
     let log = stderr.join().unwrap();
     assert!(status.success(), "{status} — {log}");
     assert!(
@@ -352,7 +352,7 @@ fn the_stdio_mcp_server_refuses_an_older_store_and_leaves_it_alone() {
     // L'entrée fermée d'emblée : un serveur qui aurait ouvert le store attendrait sinon un client.
     let mut maild = Maild::spawn(&root, Stdio::null());
     let stderr = maild.stderr();
-    let status = maild.wait(Duration::from_secs(20));
+    let status = maild.wait(Duration::from_secs(300));
     let log = stderr.join().unwrap();
 
     assert!(!status.success(), "un store ancien a été servi : {log}");

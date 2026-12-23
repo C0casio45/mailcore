@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::Store;
 
 use mailapi::human;
 
@@ -20,7 +19,7 @@ use mailapi::human;
 /// Si le store est introuvable ou l'index inaccessible en écriture.
 pub fn run(store_root: Option<&Utf8PathBuf>) -> Result<()> {
     let root = crate::store_root(store_root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(Some(&root))?;
 
     println!("Store   {root}");
     println!("indexation en cours...\n");
@@ -39,6 +38,12 @@ pub fn run(store_root: Option<&Utf8PathBuf>) -> Result<()> {
         println!(
             "MIME illisible     {} — indexés sur leurs métadonnées",
             stats.degraded
+        );
+    }
+    if stats.unreadable > 0 {
+        println!(
+            "Blobs illisibles   {} — indexés sur leurs métadonnées",
+            stats.unreadable
         );
     }
     if stats.missing_blobs > 0 {

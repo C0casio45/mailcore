@@ -47,7 +47,7 @@ const HEADER_LINE_LIMIT: usize = 16 * 1024;
 const HEADER_COUNT_LIMIT: usize = 100;
 
 /// Ce qu'un serveur a répondu.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Response {
     /// Le code d'état.
     pub status: u16,
@@ -58,6 +58,16 @@ pub struct Response {
     /// invalides deviennent des caractères de remplacement plutôt que de faire échouer la
     /// lecture — un message d'erreur à moitié lisible vaut mieux que pas de message.
     pub body: String,
+}
+
+/// Écrit à la main : la réponse d'un échange de jeton **est** le jeton.
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("body", &format_args!("{} octets", self.body.len()))
+            .finish()
+    }
 }
 
 /// Encode un formulaire `application/x-www-form-urlencoded`.
@@ -329,7 +339,12 @@ fn read_chunked<S: Read>(io: &mut BufReader<S>) -> crate::Result<Vec<u8>> {
             // Le morceau vide termine le corps ; ce qui suit est une remorque qu'on ignore.
             return Ok(out);
         }
-        if out.len() + size > BODY_LIMIT {
+        // `checked_add` : la taille vient du serveur, et une somme qui déborde passerait la borne.
+        if out
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > BODY_LIMIT)
+        {
             return Err(Error::Protocol {
                 reason: format!("corps découpé de plus de {BODY_LIMIT} octets"),
             });
@@ -596,6 +611,20 @@ mod tests {
     fn an_unreadable_chunk_size_is_refused() {
         let canned =
             Canned::new("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\npas-un-nombre\r\n");
+        assert!(matches!(
+            post_form(canned, "x", "/token", &[]),
+            Err(Error::Protocol { .. })
+        ));
+    }
+
+    #[test]
+    fn a_chunk_size_that_overflows_the_sum_is_refused() {
+        // Le premier morceau fait déborder l'addition du second : la somme repassait **sous** le
+        // plafond en version finale, et paniquait en développement.
+        let canned = Canned::new(&format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n{:x}\r\n",
+            usize::MAX
+        ));
         assert!(matches!(
             post_form(canned, "x", "/token", &[]),
             Err(Error::Protocol { .. })

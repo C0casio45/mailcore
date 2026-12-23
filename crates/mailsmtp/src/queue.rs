@@ -44,11 +44,12 @@
 //! `maild` fournit le transport et la boucle ; il ne décide de rien.
 
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use mailcore::{Outgoing, SendState, Store};
 
 use crate::client::Stage;
-use crate::error::{Error, Refusal, Result};
+use crate::error::{Error, RETRY_COMING, Refusal, Result};
 
 /// Le recul minimal entre deux tentatives, en secondes.
 ///
@@ -62,9 +63,18 @@ const BACKOFF: i64 = 60;
 /// le soir sans que rien ne l'explique à l'utilisateur.
 const BACKOFF_CAP: i64 = 7_200;
 
-/// Combien de tentatives avant de rendre le message à l'utilisateur.
+/// Le plafond du recul après une **panne**, en secondes.
 ///
-/// Six, ce qui couvre environ une heure de reculs successifs. Un serveur qui refuse six fois de
+/// Un quart d'heure : rien ne dit quand le réseau revient, et un essai qui ne joint personne ne
+/// coûte rien. Une coupure **pendant** le corps garde [`BACKOFF_CAP`], parce que chaque essai y
+/// téléverse le message.
+const OUTAGE_CAP: i64 = 900;
+
+/// Combien de **refus** avant de rendre le message à l'utilisateur.
+///
+/// Une panne n'épuise pas ce crédit : voir [`Error::is_outage`].
+///
+/// Six, ce qui couvre une demi-heure de reculs successifs. Un serveur qui refuse six fois de
 /// suite ne refuse plus passagèrement, quoi que dise son code.
 const MAX_ATTEMPTS: u32 = 6;
 
@@ -79,6 +89,20 @@ const MAX_ATTEMPTS: u32 = 6;
 /// change rien — `docs/PHASE-3.md` refusait « un envoi qui part quand l'application se ferme »,
 /// et le facteur du démon rend cette objection sans objet.
 pub const HOLD: i64 = 10;
+
+/// Combien de temps réessayer d'écrire qu'un message est parti.
+///
+/// Un import tient la base une douzaine de secondes par lot et la reprend aussitôt : les cinq
+/// secondes de `busy_timeout` n'y suffisent pas. Rien d'autre ne peut s'écrire pendant ce temps, donc
+/// attendre ne retarde aucun autre envoi.
+const SENT_PATIENCE: Duration = Duration::from_secs(300);
+
+/// La même attente, une fois l'arrêt demandé : celle que l'arrêt laisse au job en cours, qui est le
+/// plus souvent celui qui tient la base.
+const SENT_PATIENCE_STOPPING: Duration = Duration::from_secs(20);
+
+/// Le temps entre deux essais, pour une erreur rendue sans attendre.
+const SENT_PAUSE: Duration = Duration::from_millis(250);
 
 /// Ce que la file a besoin de savoir faire pour remettre un message.
 ///
@@ -196,6 +220,24 @@ pub fn deliver_one(
     job: &Outgoing,
     now: i64,
 ) -> Result<Outcome> {
+    deliver_one_until(store, transport, job, now, &|| false)
+}
+
+/// [`deliver_one`], pour un appelant qui peut être arrêté.
+///
+/// `stopping` ne coupe jamais une remise. Il raccourcit une seule attente : celle d'une base occupée,
+/// au moment d'écrire que le message est parti.
+///
+/// # Errors
+///
+/// Les mêmes que [`deliver_one`].
+pub fn deliver_one_until(
+    store: &Store,
+    transport: &mut dyn Transport,
+    job: &Outgoing,
+    now: i64,
+    stopping: &dyn Fn() -> bool,
+) -> Result<Outcome> {
     // **Un seul remettant à la fois**, tenu jusqu'au retour de cette fonction : la ligne est
     // relue, prise, remise et consignée sous le même verrou.
     let lock = store.lock_delivery().map_err(|source| Error::Unsendable {
@@ -262,16 +304,24 @@ pub fn deliver_one(
     // transfert laisse bien un doute — voir `Store::in_flight`.
     lock.announce(job.id);
 
-    let mut frontier_error = None;
+    // `Some` si la frontière n'a pas été franchie : avec la panne du store, ou `None` si c'est la
+    // ligne qui avait changé.
+    let mut uncrossed: Option<Option<String>> = None;
     let outcome = {
         let mut frontier = || -> Result<()> {
-            let refusal = match store.cross_frontier(job.id) {
+            let unwritten = match store.cross_frontier(job.id) {
                 Ok(true) => return Ok(()),
-                Ok(false) => "la ligne n'était plus en cours d'envoi au moment du corps".to_owned(),
-                Err(source) => format!("la frontière du doute n'a pas pu être écrite : {source}"),
+                Ok(false) => None,
+                Err(source) => Some(source.to_string()),
             };
-            frontier_error = Some(refusal.clone());
-            Err(Error::Unsendable { reason: refusal })
+            let reason = match &unwritten {
+                None => "la ligne n'était plus en cours d'envoi au moment du corps".to_owned(),
+                Some(source) => {
+                    format!("la frontière du doute n'a pas pu être écrite : {source}")
+                }
+            };
+            uncrossed = Some(unwritten);
+            Err(Error::Unsendable { reason })
         };
         transport.deliver(job, &mut body, &mut frontier)
     };
@@ -284,22 +334,168 @@ pub fn deliver_one(
             // vers le doute, et l'utilisateur peut alors trancher. S'il a cliqué « Renvoyer », une
             // écriture conditionnée à `committing` ne s'appliquerait pas : la ligne resterait en
             // file, et le message — qui vient de partir — repartirait.
-            store
-                .record_attempt(job.id, SendState::Sent, now, None, None, false)
-                .map_err(|source| Error::Unsendable {
-                    reason: format!("envoi réussi, écriture de l'état impossible : {source}"),
-                })?;
+            record_sent(store, job, now, stopping)?;
             tracing::info!(job = job.id.0, "message remis");
             Ok(Outcome::Sent)
         }
-        Err(failure) => Ok(settle(
-            store,
-            job,
-            now,
-            &failure,
-            frontier_error.as_deref(),
-        )?),
+        // Le doute passe avant tout le reste, même contre un transport qui aurait ignoré le refus
+        // de la frontière.
+        Err(failure) if failure.may_have_been_sent() => settle(store, job, now, &failure),
+        Err(failure) => match uncrossed {
+            None => settle(store, job, now, &failure),
+            Some(Some(unwritten)) => postpone(store, job, now, &unwritten),
+            // Quelqu'un d'autre a décidé de cette ligne : son écriture reste la dernière.
+            Some(None) => {
+                tracing::warn!(
+                    job = job.id.0,
+                    "ligne changée avant le corps : rien n'est parti, rien n'est réécrit"
+                );
+                Ok(Outcome::NoLongerDue)
+            }
+        },
     }
+}
+
+/// Remet en attente un message que **notre** store a empêché de partir.
+///
+/// La frontière n'a pas pu s'écrire — un import tient le verrou plus de cinq secondes, le disque est
+/// plein —, donc le transport a renoncé avant le corps. Personne n'a refusé : le premier incident de
+/// ce genre donnait pourtant `failed`, sans bouton. Comme une panne de réseau, il ne compte pas vers
+/// l'abandon.
+///
+/// Une écriture qui rend une erreur a pu aboutir quand même. Si la ligne se relit `committing`, elle
+/// y reste : c'est un faux doute, et la règle est qu'aucun `committing` ne repart seul.
+fn postpone(store: &Store, job: &Outgoing, now: i64, unwritten: &str) -> Result<Outcome> {
+    let crossed = store
+        .outgoing(job.id)
+        .is_ok_and(|it| it.is_some_and(|it| it.state == SendState::Committing));
+    if crossed {
+        tracing::warn!(job = job.id.0, "frontière écrite malgré l'erreur : doute");
+        return Ok(Outcome::Doubtful);
+    }
+    let attempts = job.attempts.saturating_add(1);
+    let lasting = if attempts >= MAX_ATTEMPTS {
+        " Si ça dure, vérifiez la place sur le disque, ou annulez le message."
+    } else {
+        ""
+    };
+    let text = format!(
+        "La file d'envoi était occupée ou illisible : le message n'est pas parti. \
+         {RETRY_COMING}{lasting} ({unwritten})"
+    );
+    defer(
+        store,
+        job,
+        now,
+        &text,
+        attempts,
+        backoff(attempts).min(OUTAGE_CAP),
+    )
+}
+
+/// Remet la ligne en file, avec sa phrase et son échéance.
+fn defer(
+    store: &Store,
+    job: &Outgoing,
+    now: i64,
+    text: &str,
+    attempts: u32,
+    delay: i64,
+) -> Result<Outcome> {
+    store
+        .record_attempt(
+            job.id,
+            SendState::Queued,
+            now,
+            Some(text),
+            Some(now.saturating_add(delay)),
+            false,
+        )
+        .map_err(|source| Error::Unsendable {
+            reason: format!("report non consigné : {source}"),
+        })?;
+    tracing::info!(job = job.id.0, attempts, delay, "envoi reporté");
+    Ok(Outcome::Deferred)
+}
+
+/// Écrit qu'un message est parti, en réessayant tant que la base est occupée.
+///
+/// **La seule écriture dont l'échec fait croire à un doute** : le serveur a le message, et la ligne
+/// resterait `committing` sans remettant. L'utilisateur pourrait la « renvoyer », et le destinataire
+/// recevrait deux fois. L'appelant tient le verrou de remise pendant toute l'attente : la ligne est
+/// donc montrée « en cours », et personne ne peut la trancher. Le serveur n'est jamais rappelé.
+fn record_sent(store: &Store, job: &Outgoing, now: i64, stopping: &dyn Fn() -> bool) -> Result<()> {
+    let started = Instant::now();
+    let mut stopped: Option<Instant> = None;
+    let mut said = false;
+    loop {
+        let source = match store.record_attempt(job.id, SendState::Sent, now, None, None, false) {
+            Ok(()) => return Ok(()),
+            Err(source) => source,
+        };
+        if stopped.is_none() && stopping() {
+            stopped = Some(Instant::now());
+        }
+        let over = started.elapsed() >= SENT_PATIENCE
+            || stopped.is_some_and(|it| it.elapsed() >= SENT_PATIENCE_STOPPING);
+        if over {
+            return Err(Error::Unsendable {
+                reason: format!("envoi réussi, écriture de l'état impossible : {source}"),
+            });
+        }
+        // Une fois, pas à chaque essai : il peut y en avoir plus de mille.
+        if !std::mem::replace(&mut said, true) {
+            tracing::warn!(job = job.id.0, %source, "message parti, base occupée : l'écriture est réessayée");
+        }
+        std::thread::sleep(SENT_PAUSE);
+    }
+}
+
+/// La réponse complète que le serveur a donnée après le point final, s'il en a donné une.
+///
+/// Elle remplace la phrase de la famille du refus : celle-là dit « renvoyez le message », et sur un
+/// doute c'est le conseil qui fait un doublon. L'état ne change pas pour autant — critère 2.
+fn said_after_the_message(failure: &Error) -> Option<String> {
+    match failure {
+        Error::Transient {
+            stage: Stage::Committing,
+            code,
+            reason,
+        }
+        | Error::Rejected {
+            stage: Stage::Committing,
+            code,
+            reason,
+        } => Some(format!(
+            "{}{code} {}",
+            mailcore::SERVER_SAID,
+            displayable(reason)
+        )),
+        _ => None,
+    }
+}
+
+/// Le texte d'un serveur, tel qu'on peut le montrer : une seule ligne, bornée, sans rien qui efface
+/// l'écran ou change le sens de lecture.
+fn displayable(text: &str) -> String {
+    /// Assez pour une phrase et une adresse de page d'aide.
+    const SHOWN: usize = 300;
+
+    let hidden = |it: char| {
+        matches!(it, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let visible: String = text
+        .chars()
+        .filter(|it| !hidden(*it))
+        .map(|it| if it.is_control() { ' ' } else { it })
+        .collect();
+    let words = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut shown: String = words.chars().take(SHOWN).collect();
+    if shown.len() < words.len() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// Écrit ce qu'un échec veut dire, et rend le verdict.
@@ -309,13 +505,7 @@ pub fn deliver_one(
 /// [`Error::may_have_been_sent`] est vrai pour [`Stage::Committing`] et pour rien d'autre. Un
 /// `451` avant le `DATA` et un `451` après le point final portent le même code et n'ont pas le
 /// même sens : le premier se réessaie, le second ne se réessaie jamais.
-fn settle(
-    store: &Store,
-    job: &Outgoing,
-    now: i64,
-    failure: &Error,
-    frontier_error: Option<&str>,
-) -> Result<Outcome> {
+fn settle(store: &Store, job: &Outgoing, now: i64, failure: &Error) -> Result<Outcome> {
     // **La phrase se compose après la décision, pas avant.** « L'envoi est réessayé
     // automatiquement » n'est vrai que si la file va vraiment réessayer, et elle ne le sait
     // qu'ici. Composer d'abord était le défaut trouvé par
@@ -323,13 +513,17 @@ fn settle(
     // survivait à l'épuisement des tentatives, sur une ligne `failed` que rien ne bougerait
     // plus.
     let attempts = job.attempts.saturating_add(1);
-    let retrying = !failure.may_have_been_sent() && failure.retryable() && attempts < MAX_ATTEMPTS;
-    let text = message_for_user(failure, frontier_error, retrying);
+    // **Une panne n'abandonne jamais.** Compter les essais sans réseau comme des refus rendait
+    // `failed` un message que personne n'avait refusé, après une demi-heure hors ligne. Le doute
+    // passe avant tout : une panne après le point final ne se réessaie pas.
+    let retrying = !failure.may_have_been_sent()
+        && failure.retryable()
+        && (failure.is_outage() || attempts < MAX_ATTEMPTS);
+    let text = said_after_the_message(failure)
+        .unwrap_or_else(|| message_for_user(failure, retrying, attempts));
     // Le bit que l'interface consulte avant d'offrir « Renvoyer ». Il n'a de sens que sur une
     // ligne finie : tant que la file réessaie, il n'y a rien à renvoyer à la main.
-    let resendable = !retrying
-        && !failure.may_have_been_sent()
-        && failure.refusal().is_some_and(Refusal::worth_retrying);
+    let resendable = !retrying && failure.worth_resending();
 
     if failure.may_have_been_sent() {
         // **La ligne du critère 2.** L'état reste `committing` : il y a été écrit avant le point
@@ -352,21 +546,14 @@ fn settle(
     }
 
     if retrying {
-        let delay = backoff(attempts);
-        store
-            .record_attempt(
-                job.id,
-                SendState::Queued,
-                now,
-                Some(&text),
-                Some(now.saturating_add(delay)),
-                false,
-            )
-            .map_err(|source| Error::Unsendable {
-                reason: format!("report non consigné : {source}"),
-            })?;
-        tracing::info!(job = job.id.0, attempts, delay, "envoi reporté");
-        return Ok(Outcome::Deferred);
+        let delay = match failure {
+            _ if !failure.is_outage() => backoff(attempts),
+            Error::Network {
+                stage: Stage::Data, ..
+            } => backoff(attempts),
+            _ => backoff(attempts).min(OUTAGE_CAP),
+        };
+        return defer(store, job, now, &text, attempts, delay);
     }
 
     store
@@ -405,19 +592,47 @@ fn backoff(attempts: u32) -> i64 {
 ///
 /// `retrying` dit si la file va réessayer d'elle-même. C'est ce qui décide de la fin de la
 /// phrase — voir [`Refusal::advice`].
-fn message_for_user(failure: &Error, frontier_error: Option<&str>, retrying: bool) -> String {
-    if let Some(reason) = frontier_error {
-        // La frontière n'a pas pu être écrite, donc l'envoi a été abandonné **avant** le point
-        // final. Dire l'échec du store, pas l'échec réseau qui n'en est que la conséquence.
-        return reason.to_owned();
+fn message_for_user(failure: &Error, retrying: bool, attempts: u32) -> String {
+    if failure.is_outage() {
+        let what = match failure {
+            Error::Tls { .. } => "La connexion chiffrée au serveur d'envoi a échoué",
+            Error::Network {
+                stage: Stage::Greeting,
+                ..
+            } => "Le serveur d'envoi n'a pas pu être joint",
+            _ => "La connexion au serveur d'envoi s'est coupée",
+        };
+        // Au-delà, ce n'est plus un trajet en train : la configuration peut être en cause, et un
+        // message qui réessaie sans fin doit dire comment en sortir.
+        let lasting = if attempts >= MAX_ATTEMPTS || matches!(failure, Error::Tls { .. }) {
+            " Si ça dure, vérifiez le serveur d'envoi du compte, ou annulez le message."
+        } else {
+            ""
+        };
+        return format!("{what} : le message n'est pas parti. {RETRY_COMING}{lasting} ({failure})");
     }
     // **La phrase d'abord, le détail ensuite.** L'affichage de `Error` nomme l'étape et le code
     // — utile pour enquêter, insuffisant pour agir. Le critère 8 demande que l'utilisateur voie
     // *quoi faire* ; la famille du refus le dit, et le texte du serveur reste derrière pour qui
     // veut regarder.
     match failure.refusal() {
+        // Un refus passager qui a épuisé son crédit : rien n'est à corriger, quelle que soit la
+        // famille. « Vérifiez l'adresse » sur un `450` enverrait chercher une faute de frappe.
+        Some(family) if !retrying && matches!(failure, Error::Transient { .. }) => {
+            format!("{} {} ({failure})", family.cause(), Refusal::Quota.action())
+        }
         Some(family) => format!("{} ({failure})", family.advice(retrying)),
-        None => failure.to_string(),
+        None => match failure {
+            Error::Malformed { .. } if !failure.may_have_been_sent() => format!(
+                "Le serveur d'envoi a répondu de façon illisible : le message n'est pas parti. \
+                 Renvoyez-le plus tard. ({failure})"
+            ),
+            Error::MissingCapability { .. } | Error::InvalidHost { .. } => format!(
+                "Le serveur d'envoi du compte ne convient pas : le message n'est pas parti. \
+                 Vérifiez ce serveur, puis renvoyez le message. ({failure})"
+            ),
+            _ => failure.to_string(),
+        },
     }
 }
 
@@ -440,8 +655,7 @@ fn message_for_user(failure: &Error, frontier_error: Option<&str>, retrying: boo
 /// Le message assemblé contient leur base64, qui n'est pas le même contenu que le fichier
 /// brut : les deux blobs coexistent, et celui de la pièce devient orphelin dès la mise en file.
 /// `Store::orphan_blobs` le compte et `mail doctor` le dit. Le supprimer ici demanderait de
-/// savoir qu'aucun autre brouillon ne l'utilise, ce qui suppose des brouillons persistés — ils
-/// n'existent pas encore.
+/// savoir qu'aucun brouillon rangé ne l'utilise (`draft_attachments`) ; la purge, elle, le sait.
 ///
 /// ## `hold` est la fenêtre pendant laquelle l'utilisateur peut encore se rétracter
 ///
@@ -753,6 +967,60 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_after_the_final_dot_is_shown_and_decides_nothing() {
+        for code in [451, 554] {
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            let hostile = format!(
+                "5.7.1 refus\u{e9}\u{1b}[2J\r\nX\u{202e}y\u{200b}z {}",
+                "w".repeat(5_000)
+            );
+            let failure = if code < 500 {
+                Error::Transient {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            } else {
+                Error::Rejected {
+                    stage: Stage::Committing,
+                    code,
+                    reason: hostile,
+                }
+            };
+            let outcome =
+                deliver_one(&store, &mut Scripted::failing(failure, true), &job, 2_000).unwrap();
+
+            // Rien n'a bougé : en doute, hors de la file, sans « Renvoyer ».
+            assert_eq!(outcome, Outcome::Doubtful);
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.state, SendState::Committing);
+            assert!(!line.resendable);
+            assert!(line.retry_after.is_none());
+            assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+
+            let said = line.server_reply().unwrap();
+            assert!(
+                said.starts_with(&format!("{code} 5.7.1 refusé [2J Xyz www")),
+                "{said}"
+            );
+            assert!(said.chars().count() <= 310 && said.ends_with('…'), "{said}");
+            assert!(!line.last_error.unwrap().contains("envoyez"));
+        }
+
+        // Le contrôle : une coupure n'a pas de réponse à montrer.
+        let (_dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let mut cut = Scripted::failing(outage(Stage::Committing), true);
+        deliver_one(&store, &mut cut, &job, 2_000).unwrap();
+        let line = store.outgoing(job.id).unwrap().unwrap();
+        assert_eq!(
+            (line.state, line.server_reply()),
+            (SendState::Committing, None)
+        );
+    }
+
+    #[test]
     fn a_transient_failure_before_the_body_goes_back_to_the_queue_with_a_delay() {
         // Le contrôle négatif du test ci-dessus : un `451` **avant** le corps porte le même code
         // et n'a pas le même sens. Sans ce test, une implémentation qui rendrait tout douteux
@@ -1029,6 +1297,252 @@ mod tests {
         let ready = store.deliverable(1_000 + HOLD, 10).unwrap();
         assert_eq!(ready.len(), 1, "à l'échéance, la ligne devient remettable");
         assert_eq!(ready[0].id, id);
+    }
+
+    #[test]
+    fn a_line_changed_during_its_transfer_still_ends_in_sent() {
+        // **L'écriture finale est inconditionnelle, et doit le rester.** Pendant le corps, la ligne
+        // peut être montrée douteuse et « renvoyée » : elle est alors `queued`. Écrire `sent` à la
+        // condition de trouver `committing` la laisserait en file, et le message qui vient de partir
+        // repartirait.
+        struct Meanwhile<'a>(&'a Store, SendState);
+        impl Transport for Meanwhile<'_> {
+            fn deliver(
+                &mut self,
+                job: &Outgoing,
+                body: &mut dyn Read,
+                frontier: &mut dyn FnMut() -> Result<()>,
+            ) -> Result<()> {
+                frontier()?;
+                std::io::copy(body, &mut std::io::sink()).unwrap();
+                self.0.commit_outgoing(job.id, self.1).unwrap();
+                Ok(())
+            }
+        }
+        for meanwhile in [SendState::Queued, SendState::Failed, SendState::Committing] {
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            let outcome =
+                deliver_one(&store, &mut Meanwhile(&store, meanwhile), &job, 2_000).unwrap();
+            assert_eq!(outcome, Outcome::Sent);
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.state, SendState::Sent, "depuis {meanwhile:?}");
+            assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+        }
+    }
+
+    /// Un transport qui fait quelque chose juste avant la frontière, et note si le corps est lu.
+    struct Before<F: FnMut(&Outgoing) -> G, G>(F, bool);
+
+    impl<F: FnMut(&Outgoing) -> G, G> Transport for Before<F, G> {
+        fn deliver(
+            &mut self,
+            job: &Outgoing,
+            body: &mut dyn Read,
+            frontier: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            let held = (self.0)(job);
+            frontier()?;
+            drop(held);
+            self.1 = true;
+            std::io::copy(body, &mut std::io::sink()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_busy_store_at_the_frontier_postpones_instead_of_giving_up() {
+        // Un import tient le verrou d'écriture au-delà des cinq secondes d'attente, juste avant le
+        // corps. Le message finissait « REFUSÉ », sans bouton, dès la première fois. Le test attend
+        // ces cinq secondes pour de vrai.
+        let (dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let importer = Store::open(camino::Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        let import = |_: &Outgoing| {
+            // Une transaction ne prend le verrou qu'à sa première écriture.
+            let writer = importer.writer().unwrap();
+            writer
+                .upsert_account(AccountKind::Imap.as_str(), "autre")
+                .unwrap();
+            writer
+        };
+        let mut transport = Before(import, false);
+        let outcome = deliver_one(&store, &mut transport, &job, 2_000).unwrap();
+
+        assert_eq!(outcome, Outcome::Deferred);
+        assert!(!transport.1, "le corps est parti sans frontière");
+        let line = store.outgoing(job.id).unwrap().unwrap();
+        assert_eq!(line.state, SendState::Queued);
+        assert_eq!(line.retry_after, Some(2_000 + BACKOFF));
+        let text = line.last_error.unwrap();
+        assert!(text.contains("réessayé automatiquement"), "{text}");
+
+        let mut next = Scripted::succeeding();
+        let outcome = deliver_one(&store, &mut next, &job, 2_000 + BACKOFF).unwrap();
+        assert_eq!(outcome, Outcome::Sent);
+    }
+
+    #[test]
+    fn a_line_decided_by_someone_else_before_the_body_is_left_alone() {
+        // Le contrôle qui borne la règle ci-dessus : la remettre en file effacerait la décision —
+        // et rejouerait un `committing`.
+        for decided in [SendState::Committing, SendState::Failed, SendState::Sent] {
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            let mut transport = Before(
+                |job: &Outgoing| store.commit_outgoing(job.id, decided).unwrap(),
+                false,
+            );
+            let outcome = deliver_one(&store, &mut transport, &job, 2_000).unwrap();
+            assert_eq!(outcome, Outcome::NoLongerDue, "{decided:?}");
+            assert!(!transport.1);
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!((line.state, line.attempts), (decided, 0));
+            assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Une panne n'est pas un refus
+    // ------------------------------------------------------------------------------------
+
+    fn outage(stage: Stage) -> Error {
+        Error::Network {
+            stage,
+            source: std::io::ErrorKind::TimedOut.into(),
+        }
+    }
+
+    #[test]
+    fn an_outage_never_makes_the_queue_give_up() {
+        // **Une demi-heure sans réseau perdait le message.** Six essais en trente et une minutes,
+        // puis `failed`, sans bouton, sous le mot « REFUSÉ » — aucun serveur n'avait rien dit.
+        let (_dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let mut at = 2_000;
+        let mut delays = Vec::new();
+        for turn in 0..40 {
+            let failure = if turn % 2 == 0 {
+                outage(Stage::Greeting)
+            } else {
+                Error::Tls {
+                    reason: "certificat du portail de la gare".to_owned(),
+                }
+            };
+            let outcome =
+                deliver_one(&store, &mut Scripted::failing(failure, false), &job, at).unwrap();
+            assert_eq!(outcome, Outcome::Deferred, "abandonné au passage {turn}");
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.state, SendState::Queued);
+            let text = line.last_error.unwrap();
+            assert!(text.contains("n'est pas parti"), "{text}");
+            assert!(text.contains("réessayé automatiquement"), "{text}");
+            assert!(!text.contains("refus"), "aucun serveur n'a refusé : {text}");
+            let due = line.retry_after.unwrap();
+            delays.push(due - at);
+            at = due;
+        }
+        assert!(
+            delays.windows(2).all(|it| it[0] <= it[1]) && delays[0] < delays[3],
+            "le recul doit croître : {delays:?}"
+        );
+        // Le réseau revient : le message part, une fois.
+        let mut back = Scripted::succeeding();
+        assert_eq!(
+            deliver_one(&store, &mut back, &job, at).unwrap(),
+            Outcome::Sent
+        );
+    }
+
+    #[test]
+    fn an_outage_after_the_final_dot_still_leaves_a_doubt_and_never_leaves_again() {
+        // **Le contrôle qui borne la règle ci-dessus.** Une panne sans fin d'essais ne vaut que
+        // tant que rien n'est parti.
+        let (_dir, store, account, blob) = fixture();
+        let job = enqueue(&store, account, blob);
+        let mut transport = Scripted::failing(outage(Stage::Committing), true);
+        assert_eq!(
+            deliver_one(&store, &mut transport, &job, 2_000).unwrap(),
+            Outcome::Doubtful
+        );
+        let line = store.outgoing(job.id).unwrap().unwrap();
+        assert_eq!(line.state, SendState::Committing);
+        assert!(!line.resendable);
+        assert!(line.retry_after.is_none());
+        assert!(!line.last_error.unwrap().contains("automatiquement"));
+        assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_line_offers_the_resend_unless_the_server_said_a_definite_no() {
+        // Sans le bit, la coquille n'a aucun geste à offrir sur une ligne `failed` : ni renvoyer,
+        // ni annuler. Il n'est retiré que là où renvoyer tel quel échouerait à coup sûr.
+        let transient = |stage| refusal(stage, 451);
+        let cases = [
+            (transient(Stage::Greeting), true),
+            (transient(Stage::Sender), true),
+            (refusal(Stage::Recipient, 450), true),
+            (refusal(Stage::Recipient, 471), true),
+            (
+                Error::Malformed {
+                    stage: Some(Stage::Ehlo),
+                    reason: "réponse illisible".to_owned(),
+                },
+                true,
+            ),
+            (
+                Error::MissingCapability {
+                    capability: "AUTH PLAIN".to_owned(),
+                },
+                true,
+            ),
+            (
+                Error::InvalidHost {
+                    host: "pas un hôte".to_owned(),
+                },
+                true,
+            ),
+            // Le mot de passe se répare **hors** du message, qui n'a rien à changer.
+            (
+                Error::AuthRefused {
+                    reason: "535".to_owned(),
+                },
+                true,
+            ),
+            (refusal(Stage::Recipient, 550), false),
+            (refusal(Stage::Data, 552), false),
+            (Error::TooLarge { size: 2, limit: 1 }, false),
+            (
+                Error::Unsendable {
+                    reason: "aucun destinataire".to_owned(),
+                },
+                false,
+            ),
+        ];
+        for (failure, offered) in cases {
+            let what = failure.to_string();
+            let (_dir, store, account, blob) = fixture();
+            let job = enqueue(&store, account, blob);
+            for _ in 0..MAX_ATTEMPTS {
+                store
+                    .record_attempt(job.id, SendState::Queued, 1_500, None, None, false)
+                    .unwrap();
+            }
+            let mut transport = Scripted::failing(failure, false);
+            assert_eq!(
+                deliver_one(&store, &mut transport, &job, 2_000).unwrap(),
+                Outcome::Failed,
+                "{what}"
+            );
+            let line = store.outgoing(job.id).unwrap().unwrap();
+            assert_eq!(line.resendable, offered, "{what}");
+            let text = line.last_error.unwrap();
+            assert!(!text.contains("automatiquement"), "{text}");
+            // La phrase et le bouton disent la même chose.
+            if offered {
+                assert!(text.to_lowercase().contains("renvoyez"), "{text}");
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------------

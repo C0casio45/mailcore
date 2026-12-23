@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 mod commands;
-use mailapi::human;
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
@@ -215,9 +214,15 @@ enum AccountCommand {
     ///
     /// Le courrier déjà téléchargé reste : retirer le compte du store retirerait ses
     /// dossiers, donc leurs références, donc ferait disparaître du courrier.
+    ///
+    /// Le secret est commun à tous les stores de cette machine : un autre store qui déclare ce
+    /// compte le perd aussi. La commande le redit et demande confirmation.
     Forget {
         /// Le numéro du compte, tel que `mail account list` l'affiche.
         id: i64,
+        /// Ne pas demander de confirmation. Nécessaire dans un script.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -513,7 +518,10 @@ enum Command {
         /// Enregistrer la pièce jointe de ce rang, tel que la liste l'affiche.
         #[arg(long)]
         save: Option<usize>,
-        /// Où l'écrire. Par défaut, son propre nom, réduit à son dernier segment.
+        /// Où l'écrire. Par défaut, son propre nom, assaini, dans le répertoire courant.
+        ///
+        /// Rien n'est jamais remplacé : un nom déjà pris reçoit « (2) », et un chemin donné ici
+        /// est refusé s'il existe.
         #[arg(long)]
         out: Option<Utf8PathBuf>,
     },
@@ -529,9 +537,9 @@ enum Command {
     Stats,
     /// Diagnostic : cohérence du store, blobs orphelins, dérive de l'index.
     Doctor {
-        /// Supprime les blobs que plus aucun message et plus aucune ligne de file ne désignent.
+        /// Supprime les blobs que plus rien ne désigne, et les temporaires abandonnés.
         ///
-        /// ## À n'utiliser que quand rien n'écrit
+        /// ## Refusé tant qu'une application a le store ouvert
         ///
         /// Un import ou une moisson écrit ses blobs **avant** les lignes qui les désignent —
         /// c'est l'ordre qui évite qu'une ligne pointe vers un blob absent. Un blob
@@ -748,9 +756,8 @@ fn main() -> Result<()> {
                 ..
             },
             Some(daemon),
-        ) => commands::moves::remote(
-            daemon,
-            &commands::moves::Request {
+        ) => {
+            let request = commands::moves::Request {
                 account: account.context("`--account` est obligatoire")?,
                 from: from.as_deref(),
                 to: to.as_deref(),
@@ -759,8 +766,13 @@ fn main() -> Result<()> {
                 all: *all,
                 dry_run: *dry_run,
                 ids,
-            },
-        ),
+            };
+            if commands::moves::remote(daemon, &request)? {
+                Ok(())
+            } else {
+                anyhow::bail!("au moins un déplacement a été refusé")
+            }
+        }
         (Command::Doctor { .. }, Some(_)) => anyhow::bail!(
             "`doctor` inspecte les blobs, les orphelins et la dérive de l'index : ça demande \
              un accès au store, pas une API. L'exposer voudrait dire ouvrir un chemin de \
@@ -785,7 +797,11 @@ fn main() -> Result<()> {
             let profile = profile.as_ref().context(
                 "chemin du profil requis en local : --profile <chemin>, ou MAILCORE_TB_PROFILE",
             )?;
-            commands::import::run(profile, store, *dry_run, *include_feeds, *include_orphans)
+            if commands::import::run(profile, store, *dry_run, *include_feeds, *include_orphans)? {
+                Ok(())
+            } else {
+                anyhow::bail!("du courrier manque à cet import : voir « À signaler »")
+            }
         }
         (Command::Attach { id, save, out }, None) => {
             commands::attach::run(store, *id, *save, out.as_ref())
@@ -936,7 +952,7 @@ fn main() -> Result<()> {
                     clear: *clear,
                 },
             ),
-            AccountCommand::Forget { id } => commands::account::forget(store, *id),
+            AccountCommand::Forget { id, yes } => commands::account::forget(store, *id, *yes),
         },
         (
             Command::Move {
@@ -960,7 +976,9 @@ fn main() -> Result<()> {
                 if commands::moves::retry(store, *id)? {
                     Ok(())
                 } else {
-                    anyhow::bail!("la synchronisation qui devait pousser a échoué")
+                    anyhow::bail!(
+                        "le déplacement n'est pas fait : `mail move --pending` dit où il en est"
+                    )
                 }
             }
             (false, None, None) => {

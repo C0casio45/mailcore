@@ -202,6 +202,11 @@ pub enum Gap {
         /// Le fuseau nommé.
         id: String,
     },
+    /// Un fuseau que le fichier définit par une règle qu'on ne sait pas lire.
+    UnreadableZone {
+        /// Le fuseau nommé.
+        id: String,
+    },
     /// Une heure sans fuseau : elle désigne « l'heure locale », donc aucun instant précis.
     ///
     /// **Une remarque, pas un refus.** RFC 5545 §3.3.5 : une heure flottante est celle de qui
@@ -241,6 +246,7 @@ impl Gap {
             Self::UnreadableDate { property, .. } => property.eq_ignore_ascii_case("DTSTART"),
             // L'heure murale et le nom du fuseau restent lisibles ; seul l'instant manque.
             Self::UnknownZone { .. }
+            | Self::UnreadableZone { .. }
             | Self::FloatingTime { .. }
             | Self::NoEnd
             | Self::UnreadableDuration { .. } => false,
@@ -262,6 +268,11 @@ impl std::fmt::Display for Gap {
             Self::UnreadableDate { property, value } => {
                 write!(f, "la date {property} est illisible : « {value} »")
             }
+            Self::UnreadableZone { id } => write!(
+                f,
+                "le fuseau « {id} » suit une règle que mailcore ne sait pas lire : l'heure affichée \
+                 est celle écrite par l'organisateur, dans ce fuseau"
+            ),
             Self::UnknownZone { id } => write!(
                 f,
                 "le fuseau « {id} » est nommé mais pas défini dans l'invitation : \
@@ -479,15 +490,17 @@ pub fn read(text: &str) -> Invitation {
 
     let end = match (&end_raw, &duration, &start) {
         (Some(property), _, _) => moment(property, &zones, &mut gaps),
-        (None, Some(text), Some(start)) => match parse_duration(text) {
-            Some(seconds) => Some(shift(start, seconds)),
-            None => {
-                gaps.push(Gap::UnreadableDuration {
-                    value: text.clone(),
-                });
-                None
+        (None, Some(text), Some(start)) => {
+            match parse_duration(text).and_then(|seconds| shift(start, seconds)) {
+                Some(end) => Some(end),
+                None => {
+                    gaps.push(Gap::UnreadableDuration {
+                        value: text.clone(),
+                    });
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
     if end.is_none() && events > 0 && start.is_some() {
@@ -497,12 +510,12 @@ pub fn read(text: &str) -> Invitation {
     // Les URL que la description porte sont relevées aussi : c'est là que les producteurs
     // mettent le lien de visioconférence, et c'est ce que l'utilisateur cherche.
     if let Some(text) = &description {
-        for found in urls_in(text) {
-            if !urls.contains(&found) {
-                urls.push(found);
-            }
-        }
+        urls.extend(urls_in(text));
     }
+    // Une seule passe, à la fin : comparer chaque URL à toutes les précédentes prend des
+    // minutes sur une description qui n'est faite que de liens.
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
 
     let recurrence_id = recurrence_raw
         .as_ref()
@@ -563,12 +576,14 @@ fn moment(property: &Property, zones: &[Timezone], gaps: &mut Vec<Gap>) -> Optio
     }
     match property.parameter("TZID") {
         Some(id) => {
-            let offset = zones
-                .iter()
-                .find(|zone| zone.id.eq_ignore_ascii_case(id))
-                .and_then(|zone| zone.offset_at(&wall));
+            let zone = zones.iter().find(|zone| zone.id.eq_ignore_ascii_case(id));
+            let offset = zone.and_then(|zone| zone.offset_at(&wall));
             if offset.is_none() {
-                gaps.push(Gap::UnknownZone { id: id.to_owned() });
+                let id = id.to_owned();
+                gaps.push(match zone {
+                    Some(zone) if !zone.observances.is_empty() => Gap::UnreadableZone { id },
+                    _ => Gap::UnknownZone { id },
+                });
             }
             Some(Moment {
                 wall,
@@ -601,24 +616,35 @@ fn moment(property: &Property, zones: &[Timezone], gaps: &mut Vec<Gap>) -> Optio
 /// le dernier dimanche de mars — et le corriger demanderait de porter le fuseau entier dans
 /// chaque `Moment` au lieu d'un décalage. L'instant, lui, reste juste dans tous les cas : c'est
 /// lui qui compte pour placer le rendez-vous.
-fn shift(from: &Moment, seconds: i64) -> Moment {
+///
+/// `None` quand la date obtenue ne s'écrit pas dans ce format, qui a quatre chiffres pour l'année.
+fn shift(from: &Moment, seconds: i64) -> Option<Moment> {
+    /// De l'an 0 à la fin de 9999, en secondes Unix.
+    const WRITABLE: std::ops::Range<i64> = -62_167_219_200..253_402_300_800;
+
     let offset = match &from.zone {
         Zone::Named { offset, .. } => offset.map_or(0, i64::from),
         _ => 0,
     };
-    let unix = from.unix.map(|it| it + seconds);
+    let unix = match from.unix {
+        Some(unix) => Some(unix.checked_add(seconds)?),
+        None => None,
+    };
     // L'heure murale se recalcule depuis l'instant décalé : sans ça, une réunion d'une heure
     // commencée à 14:00 finirait « à 14:00 ». Sans instant — heure flottante — l'arithmétique
     // se fait sur l'heure murale elle-même, qui est tout ce qu'on a.
     let wall = match unix {
-        Some(unix) => civil_from_unix(unix + offset),
-        None => civil_from_unix(from.wall.as_unix_utc() + seconds),
+        Some(unix) => unix.checked_add(offset)?,
+        None => from.wall.as_unix_utc().checked_add(seconds)?,
     };
-    Moment {
-        wall,
+    if !WRITABLE.contains(&wall) {
+        return None;
+    }
+    Some(Moment {
+        wall: civil_from_unix(wall),
         zone: from.zone.clone(),
         unix,
-    }
+    })
 }
 
 /// La date civile d'un instant traité comme de l'UTC.
@@ -723,6 +749,10 @@ struct Partial {
     starts: Option<Civil>,
     month: Option<u32>,
     weekday: Option<(i32, u32)>,
+    /// `UNTIL` tel qu'écrit, et s'il est en UTC.
+    until: Option<(Civil, bool)>,
+    dates: Vec<Civil>,
+    unreadable: bool,
 }
 
 /// Les fuseaux définis par le fichier.
@@ -774,13 +804,25 @@ fn timezones(lines: &[String]) -> Vec<Timezone> {
                         // n'y a rien à appliquer. Elle est jetée, et la date qui s'y réfère
                         // tombera dans `Gap::UnknownZone` — ce qui est la bonne réponse.
                         if let Some(offset_to) = partial.offset_to {
+                            let offset_from = partial.offset_from.unwrap_or(offset_to);
                             observances.push(Observance {
                                 offset_to,
-                                offset_from: partial.offset_from.unwrap_or(offset_to),
+                                offset_from,
                                 starts: partial.starts.unwrap_or_default(),
                                 month: partial.month,
                                 weekday: partial.weekday,
                                 is_dst: partial.is_dst,
+                                until: partial.until.map(|(until, utc)| {
+                                    if utc {
+                                        civil_from_unix(
+                                            until.as_unix_utc() + i64::from(offset_from),
+                                        )
+                                    } else {
+                                        until
+                                    }
+                                }),
+                                dates: partial.dates,
+                                unreadable: partial.unreadable,
                             });
                         }
                     }
@@ -803,10 +845,14 @@ fn timezones(lines: &[String]) -> Vec<Timezone> {
             "TZOFFSETTO" => state.offset_to = parse_offset(&property.value),
             "TZOFFSETFROM" => state.offset_from = parse_offset(&property.value),
             "DTSTART" => state.starts = Civil::parse(&property.value).map(|(civil, _, _)| civil),
-            "RRULE" => {
-                let (month, weekday) = yearly_rule(&property.value);
-                state.month = month;
-                state.weekday = weekday;
+            "RRULE" => yearly_rule(&property.value, state),
+            "RDATE" => {
+                for date in property.value.split(',') {
+                    match Civil::parse(date.trim()) {
+                        Some((date, _, _)) => state.dates.push(date),
+                        None => state.unreadable = true,
+                    }
+                }
             }
             _ => {}
         }
@@ -814,32 +860,42 @@ fn timezones(lines: &[String]) -> Vec<Timezone> {
     out
 }
 
-/// Lit le mois et le jour visés d'une `RRULE` annuelle de fuseau.
+/// Lit une `RRULE` annuelle de fuseau.
 ///
-/// Seule la forme utilisée par les fuseaux est lue : `FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU`. Une
-/// autre forme rend `(None, None)`, donc une observance sans répétition — et
-/// [`Observance::transition`] retombe alors sur son `DTSTART`, ce qui est le comportement
-/// honnête pour une règle qu'on ne comprend pas.
-fn yearly_rule(value: &str) -> (Option<u32>, Option<(i32, u32)>) {
-    let mut month = None;
-    let mut weekday = None;
-    for piece in value.split(';') {
-        let Some((key, raw)) = piece.split_once('=') else {
-            continue;
-        };
-        match key.trim().to_ascii_uppercase().as_str() {
+/// Seule la forme utilisée par les fuseaux est lue : `FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU`, avec ou
+/// sans `UNTIL`. Une autre est **marquée illisible** : l'appliquer à moitié donnerait une heure
+/// fausse, sans que rien ne le dise.
+fn yearly_rule(value: &str, into: &mut Partial) {
+    let mut understood = true;
+    for piece in value.split(';').filter(|it| !it.trim().is_empty()) {
+        let (key, raw) = piece.split_once('=').unwrap_or((piece, ""));
+        let raw = raw.trim();
+        understood &= match key.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => raw.eq_ignore_ascii_case("YEARLY"),
+            "INTERVAL" => raw == "1",
+            // Le premier jour de la semaine ne change rien à une règle annuelle de ce genre.
+            "WKST" => true,
             "BYMONTH" => {
-                month = raw
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|it| (1..=12).contains(it))
+                into.month = raw.parse::<u32>().ok().filter(|it| (1..=12).contains(it));
+                into.month.is_some()
             }
-            "BYDAY" => weekday = parse_byday(raw.trim()),
-            _ => {}
-        }
+            "BYDAY" => {
+                into.weekday = parse_byday(raw);
+                into.weekday.is_some()
+            }
+            "UNTIL" => {
+                into.until = Civil::parse(raw).map(|(mut until, utc, all_day)| {
+                    if all_day {
+                        (until.hour, until.minute, until.second) = (23, 59, 59);
+                    }
+                    (until, utc)
+                });
+                into.until.is_some()
+            }
+            _ => false,
+        };
     }
-    (month, weekday)
+    into.unreadable |= !understood || into.month.is_none() || into.weekday.is_none();
 }
 
 /// Lit un `BYDAY` de fuseau : `-1SU`, `2SU`, `SU`.
@@ -848,7 +904,9 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
     // producteur qui écrit autre chose qu'une règle de fuseau.
     let value = value.split(',').next()?.trim();
     let at = value.len().checked_sub(2)?;
-    let (rank, day) = value.split_at(at);
+    // Deux octets ne sont pas deux caractères : une valeur qui n'est pas un jour peut finir ici au
+    // milieu de l'un d'eux.
+    let (rank, day) = value.split_at_checked(at)?;
     let weekday = match day.to_ascii_uppercase().as_str() {
         "SU" => 0,
         "MO" => 1,
@@ -869,20 +927,14 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
 
 /// Relève l'URL d'une propriété — la valeur elle-même, ou son paramètre.
 fn collect_url(property: &Property, urls: &mut Vec<String>) {
-    let mut candidates = Vec::new();
     if is_web_url(property.value.trim()) {
-        candidates.push(property.value.trim().to_owned());
+        urls.push(property.value.trim().to_owned());
     }
     // Les producteurs mettent le lien de visioconférence dans un paramètre `X-` de
     // l'organisateur, ou dans `ALTREP`.
     for (_, value) in &property.params {
         if is_web_url(value.trim()) {
-            candidates.push(value.trim().to_owned());
-        }
-    }
-    for url in candidates {
-        if !urls.contains(&url) {
-            urls.push(url);
+            urls.push(value.trim().to_owned());
         }
     }
 }
@@ -960,6 +1012,212 @@ mod tests {
             "END:VCALENDAR",
         ]
         .join("\r\n")
+    }
+
+    /// Une invitation dont le fuseau porte ces observances : `(été, avant, après, début, reste)`.
+    fn offset_of(
+        observances: &[(bool, &str, &str, &str, &str)],
+        start: &str,
+    ) -> (Option<i32>, Vec<Gap>) {
+        let mut lines = vec!["BEGIN:VCALENDAR", "BEGIN:VTIMEZONE", "TZID:Zone"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for (dst, from, to, starts, rest) in observances {
+            let name = if *dst { "DAYLIGHT" } else { "STANDARD" };
+            lines.push(format!("BEGIN:{name}"));
+            lines.push(format!("DTSTART:{starts}"));
+            lines.push(format!("TZOFFSETFROM:{from}"));
+            lines.push(format!("TZOFFSETTO:{to}"));
+            if !rest.is_empty() {
+                lines.push((*rest).to_owned());
+            }
+            lines.push(format!("END:{name}"));
+        }
+        lines.extend(
+            [
+                "END:VTIMEZONE",
+                "BEGIN:VEVENT",
+                &format!("DTSTART;TZID=Zone:{start}"),
+                "DURATION:PT1H",
+                "END:VEVENT",
+                "END:VCALENDAR",
+            ]
+            .map(str::to_owned),
+        );
+        let read = read(&lines.join("\r\n"));
+        let Some(Zone::Named { offset, .. }) = read.start.map(|it| it.zone) else {
+            panic!("début illisible");
+        };
+        (offset, read.gaps)
+    }
+
+    const NEW_YORK: &[(bool, &str, &str, &str, &str)] = &[
+        (
+            false,
+            "-0400",
+            "-0500",
+            "19671029T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20061029T060000Z",
+        ),
+        (
+            true,
+            "-0500",
+            "-0400",
+            "19870405T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=1SU;UNTIL=20060402T070000Z",
+        ),
+        (
+            true,
+            "-0500",
+            "-0400",
+            "20070311T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU",
+        ),
+        (
+            false,
+            "-0400",
+            "-0500",
+            "20071104T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU",
+        ),
+    ];
+
+    #[test]
+    fn a_rule_that_has_ended_no_longer_applies() {
+        const PARIS: &[(bool, &str, &str, &str, &str)] = &[
+            (
+                false,
+                "+0200",
+                "+0100",
+                "19790930T030000",
+                "RRULE:FREQ=YEARLY;UNTIL=19950924T010000Z;BYMONTH=9;BYDAY=-1SU",
+            ),
+            (
+                true,
+                "+0100",
+                "+0200",
+                "19810329T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+            ),
+            (
+                false,
+                "+0200",
+                "+0100",
+                "19961027T030000",
+                "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+            ),
+        ];
+        // Éteinte au milieu d'une année : son mois d'octobre 2007 n'a pas eu lieu.
+        const MID_YEAR: &[(bool, &str, &str, &str, &str)] = &[
+            (
+                false,
+                "-0400",
+                "-0500",
+                "19671029T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20070615T060000Z",
+            ),
+            NEW_YORK[2],
+            NEW_YORK[3],
+        ];
+        for (zone, start, hours) in [
+            (MID_YEAR, "20071030T100000", -4),
+            (MID_YEAR, "20071105T100000", -5),
+            (NEW_YORK, "20261028T100000", -4),
+            (NEW_YORK, "20261102T100000", -5),
+            (NEW_YORK, "20260315T100000", -4),
+            // Du temps de l'ancienne règle, c'est elle qui vaut, sa dernière année comprise.
+            (NEW_YORK, "20061030T100000", -5),
+            (NEW_YORK, "20061028T100000", -4),
+            (NEW_YORK, "20070315T100000", -4),
+            (NEW_YORK, "20070115T100000", -5),
+            (PARIS, "20261010T100000", 2),
+            (PARIS, "20261026T100000", 1),
+            (PARIS, "19951010T100000", 1),
+        ] {
+            let (offset, gaps) = offset_of(zone, start);
+            assert_eq!(offset, Some(hours * 3_600), "{start}");
+            assert!(gaps.is_empty(), "{start} : {gaps:?}");
+        }
+    }
+
+    #[test]
+    fn an_observance_that_happened_once_does_not_win_every_january() {
+        let zone = [
+            (false, "+0200", "+0000", "19450916T030000", ""),
+            (
+                true,
+                "+0100",
+                "+0200",
+                "19810329T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+            ),
+            (
+                false,
+                "+0200",
+                "+0100",
+                "19961027T030000",
+                "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+            ),
+        ];
+        assert_eq!(offset_of(&zone, "20260115T090000").0, Some(3_600));
+        // Avant toutes : le décalage que la première a remplacé.
+        assert_eq!(offset_of(&zone, "19400115T090000").0, Some(7_200));
+    }
+
+    #[test]
+    fn the_dates_written_one_by_one_are_followed() {
+        let zone = [
+            (
+                true,
+                "+0100",
+                "+0200",
+                "20250330T020000",
+                "RDATE:20260329T020000",
+            ),
+            (
+                false,
+                "+0200",
+                "+0100",
+                "20251026T030000",
+                "RDATE:20261025T030000,20271031T030000",
+            ),
+        ];
+        assert_eq!(offset_of(&zone, "20260710T090000").0, Some(7_200));
+        assert_eq!(offset_of(&zone, "20261110T090000").0, Some(3_600));
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_read_gives_a_reserve_and_no_offset() {
+        let odd = |rule| {
+            [
+                (true, "+0100", "+0200", "19810329T020000", rule),
+                (
+                    false,
+                    "+0200",
+                    "+0100",
+                    "19961027T030000",
+                    "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+                ),
+            ]
+        };
+        for rule in [
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=8,9,10,11,12,13,14;BYDAY=SU",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=SU;BYSETPOS=-1",
+            "RRULE:FREQ=MONTHLY;BYMONTH=3;BYDAY=-1SU",
+            "RRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=3;BYDAY=-1SU",
+            "RRULE:FREQ=YEARLY",
+        ] {
+            let (offset, gaps) = offset_of(&odd(rule), "20260710T090000");
+            assert_eq!(offset, None, "{rule}");
+            assert!(
+                matches!(gaps.as_slice(), [Gap::UnreadableZone { .. }]),
+                "{rule} : {gaps:?}"
+            );
+        }
+        // Éteinte depuis longtemps, une règle illisible ne met plus rien en doute.
+        let old = odd("RRULE:FREQ=YEARLY;BYMONTH=3;BYSETPOS=1;BYDAY=SU;UNTIL=19900101T000000Z");
+        assert_eq!(offset_of(&old, "20261110T090000").0, Some(3_600));
     }
 
     #[test]
@@ -1416,5 +1674,21 @@ mod tests {
         let it = read(&text);
         assert_eq!(it.attendees[0].address, None);
         assert_eq!(it.attendees[0].label(), "urn:x-resource:salle-12");
+    }
+
+    #[test]
+    fn a_description_made_of_links_is_read_in_one_pass() {
+        let links: String = (0..100_000)
+            .map(|it| format!("https://exemple.invalid/{it:06} "))
+            .collect();
+        let text = format!(
+            "BEGIN:VEVENT\r\nURL:https://exemple.invalid/000001\r\nDESCRIPTION:{links}\r\nEND:VEVENT\r\n"
+        );
+        let started = mailbound::ThreadClock::start();
+        let it = read(&text);
+        // L'ordre de rencontre est gardé, et un lien donné deux fois ne compte qu'une.
+        assert_eq!(it.urls.len(), 100_000);
+        assert!(it.urls[0].ends_with("000001") && it.urls[1].ends_with("000000"));
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }

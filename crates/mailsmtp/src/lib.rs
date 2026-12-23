@@ -41,6 +41,7 @@
 
 pub mod client;
 pub mod compose;
+mod encoding;
 pub mod error;
 pub mod queue;
 pub mod reply;
@@ -49,7 +50,7 @@ pub mod tls;
 
 pub use client::{Client, Stage};
 pub use error::{Error, Refusal, Result};
-pub use queue::{Outcome, Transport, deliver_one};
+pub use queue::{Outcome, Transport, deliver_one, deliver_one_until};
 pub use reply::Reply;
 pub use submit::Submitter;
 pub use tls::connect;

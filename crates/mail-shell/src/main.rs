@@ -255,6 +255,7 @@ fn main() -> Result<()> {
                 .with_filter(filter),
         )
         .with(file_layer)
+        .with(maild::logging::barrier())
         .init();
     maild::panics::install();
     // Le répertoire, pas le fichier : le fichier change à chaque mégaoctet, et la page de

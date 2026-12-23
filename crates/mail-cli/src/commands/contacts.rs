@@ -6,7 +6,6 @@
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::Store;
 
 /// Reconstruit le carnet depuis tous les messages du store.
 ///
@@ -14,7 +13,7 @@ use mailcore::Store;
 ///
 /// Si le store est illisible.
 pub fn rebuild(root: Option<&Utf8PathBuf>) -> Result<()> {
-    let store = open(root)?;
+    let store = super::open_existing(root)?;
     let progress = mailcore::Progress::default();
     let started = std::time::Instant::now();
 
@@ -47,7 +46,7 @@ pub fn rebuild(root: Option<&Utf8PathBuf>) -> Result<()> {
 ///
 /// Si le store est illisible.
 pub fn complete(root: Option<&Utf8PathBuf>, prefix: &str, limit: usize) -> Result<()> {
-    let store = open(root)?;
+    let store = super::open_reader(root)?;
     let started = std::time::Instant::now();
     let found = store.complete(prefix, limit).context("complétion")?;
     let elapsed = started.elapsed();
@@ -66,7 +65,7 @@ pub fn complete(root: Option<&Utf8PathBuf>, prefix: &str, limit: usize) -> Resul
             contact.score(),
             contact.seen_to,
             contact.seen_from,
-            contact.label(),
+            mailapi::human::line(&contact.label()),
         );
     }
     Ok(())
@@ -78,7 +77,7 @@ pub fn complete(root: Option<&Utf8PathBuf>, prefix: &str, limit: usize) -> Resul
 ///
 /// Si le store est illisible.
 pub fn stats(root: Option<&Utf8PathBuf>) -> Result<()> {
-    let store = open(root)?;
+    let store = super::open_reader(root)?;
     let count = store.contact_count().context("carnet")?;
     println!("Adresses connues {count}");
     if count == 0 {
@@ -93,14 +92,8 @@ pub fn stats(root: Option<&Utf8PathBuf>) -> Result<()> {
             contact.score(),
             contact.seen_to,
             contact.seen_from,
-            contact.label(),
+            mailapi::human::line(&contact.label()),
         );
     }
     Ok(())
-}
-
-/// Ouvre le store local.
-fn open(root: Option<&Utf8PathBuf>) -> Result<Store> {
-    let root = crate::store_root(root)?;
-    Store::open(&root).with_context(|| format!("ouverture du store {root}"))
 }

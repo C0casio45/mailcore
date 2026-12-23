@@ -33,6 +33,17 @@ pub enum Error {
     /// sans laisser croire que le moteur est cassé.
     #[error("requête invalide")]
     Query(#[from] tantivy::query::QueryParserError),
+
+    /// Le store est ouvert ailleurs, et l'opération demande d'y être seul.
+    #[error(
+        "le store {root} est utilisé par une autre application — mailcore, son démon ou une \
+         commande `mail` : fermez-la, puis recommencez. Rien n'a été touché"
+    )]
+    StoreInUse {
+        /// La racine du store.
+        root: camino::Utf8PathBuf,
+    },
+
     /// Le blob demandé n'existe pas dans le store.
     #[error("blob absent : {0}")]
     BlobNotFound(crate::model::BlobHash),
@@ -260,6 +271,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// Vrai si le store a été migré par un binaire plus récent que celui-ci.
+    #[must_use]
+    pub const fn is_newer_schema(&self) -> bool {
+        matches!(self, Self::UnsupportedSchema { .. })
+    }
+
     /// Vrai si l'échec est une **contention passagère** sur l'index, et non un refus définitif.
     ///
     /// ## Pourquoi ça mérite une méthode

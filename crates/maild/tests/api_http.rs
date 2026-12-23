@@ -230,8 +230,9 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
         // --workspace` : seize démons se lancent en parallèle, et l'un d'eux n'avait pas ouvert
         // sa socket en cinq secondes. La suite repassait seule et en bloc, ce qui dit que c'est
         // le budget et non le démon. Un test qui échoue une fois sur vingt selon la charge
-        // coûte plus cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais.
-        for _ in 0..400 {
+        // coûte plus cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais. Cinq minutes
+        // depuis le 2026-12-23, pour la même raison : seul un démon mort, vu tout de suite, les épuise.
+        for _ in 0..6_000 {
             if child.0.try_wait().ok().flatten().is_some() {
                 // Mort avant d'être prêt : le port était pris. Un autre.
                 break;
@@ -241,7 +242,7 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
                 "/api",
                 Some(&token),
                 &rpc("server.hello", "null"),
-                Some(std::time::Duration::from_secs(2)),
+                Some(std::time::Duration::from_secs(60)),
             );
             if hello.is_ok_and(|it| it.status == 200) {
                 return (dir, address, token, child);
@@ -641,7 +642,7 @@ fn a_background_job_runs_and_can_be_followed() {
     assert_eq!(started["result"]["kind"], "index");
 
     // Suivre jusqu'à la fin, comme le ferait une barre de progression.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let job = loop {
         let response = post(
             address,
@@ -712,7 +713,7 @@ fn indexing_through_the_api_makes_search_work_without_a_restart() {
     let started: serde_json::Value = serde_json::from_str(&started.body).expect(&started.body);
     let id = started["result"]["id"].as_u64().expect("un identifiant");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
         let response = post(
             address,
@@ -747,6 +748,39 @@ fn indexing_through_the_api_makes_search_work_without_a_restart() {
     );
 }
 
+/// Ce que `store.wait` répond, pour une révision et un délai.
+fn wait_for_change(address: SocketAddr, token: &str, revision: &str, timeout_ms: u32) -> bool {
+    let waited = post(
+        address,
+        "/api",
+        Some(token),
+        &rpc(
+            "store.wait",
+            &format!(r#"{{"revision":"{revision}","timeout_ms":{timeout_ms}}}"#),
+        ),
+    );
+    let waited: serde_json::Value = serde_json::from_str(&waited.body).expect(&waited.body);
+    waited["result"]["changed"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("{waited}"))
+}
+
+/// Une révision qui **tient** : rien ne la change pendant une seconde et demie.
+///
+/// Au démarrage elle bouge seule, quand l'index a fini de s'ouvrir dans son fil. Un essai parti
+/// d'avant ce moment verrait un changement quoi que fasse la tâche.
+fn settled_revision(address: SocketAddr, token: &str) -> String {
+    for _ in 0..20 {
+        let said = post(address, "/api", Some(token), &rpc("store.revision", "null"));
+        let said: serde_json::Value = serde_json::from_str(&said.body).expect(&said.body);
+        let revision = said["result"]["revision"].as_str().expect("une révision");
+        if !wait_for_change(address, token, revision, 1_500) {
+            return revision.to_owned();
+        }
+    }
+    panic!("la révision ne se pose pas : l'essai ne dirait rien de la tâche");
+}
+
 #[test]
 fn a_job_changes_the_revision_so_waiting_clients_wake_up() {
     // Le mécanisme d'abonnement de l'étape 7 doit marcher pour les tâches de fond sans qu'on
@@ -754,17 +788,7 @@ fn a_job_changes_the_revision_so_waiting_clients_wake_up() {
     // que voient les lecteurs change.
     let (_dir, address, token, _daemon) = daemon();
 
-    let before = post(
-        address,
-        "/api",
-        Some(&token),
-        &rpc("store.revision", "null"),
-    );
-    let before: serde_json::Value = serde_json::from_str(&before.body).expect(&before.body);
-    let revision = before["result"]["revision"]
-        .as_str()
-        .expect("une révision")
-        .to_owned();
+    let revision = settled_revision(address, &token);
 
     let started = post(
         address,
@@ -776,19 +800,9 @@ fn a_job_changes_the_revision_so_waiting_clients_wake_up() {
     assert!(started["result"]["id"].is_u64(), "{started}");
 
     // Un long-poll court : si la révision ne bougeait pas, il expirerait avec `changed:false`.
-    let waited = post(
-        address,
-        "/api",
-        Some(&token),
-        &rpc(
-            "store.wait",
-            &format!(r#"{{"revision":"{revision}","timeout_ms":20000}}"#),
-        ),
-    );
-    let waited: serde_json::Value = serde_json::from_str(&waited.body).expect(&waited.body);
-    assert_eq!(
-        waited["result"]["changed"], true,
-        "la tâche n'a pas réveillé le client : {waited}"
+    assert!(
+        wait_for_change(address, &token, &revision, 20_000),
+        "la tâche n'a pas réveillé le client"
     );
 }
 
@@ -928,7 +942,7 @@ fn a_cut_or_oversized_deposit_leaves_nothing_behind() {
     assert_eq!(huge.status, 413);
 
     // Le temporaire part avec l'écriture, qui finit juste après la réponse.
-    for _ in 0..100 {
+    for _ in 0..6_000 {
         if files(&dir.path().join("tmp")) == 0 {
             break;
         }

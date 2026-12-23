@@ -41,9 +41,9 @@ Conséquences, et c'est pour ça qu'on le fait :
 
 ### Deux déploiements, tous les deux de phase 1
 
-**Local.** Démon et UI sur la même machine, socket locale — named pipe sur Windows,
-socket Unix ailleurs. C'est le déploiement par défaut d'une installation neuve, et
-celui qu'un contributeur obtient sans rien configurer.
+**Local.** Le service est embarqué dans la coquille : un seul processus, ni socket ni jeton. Un client
+MCP, lui, démarre `maild` en processus fils et lui parle par stdio. C'est le déploiement par défaut
+d'une installation neuve, et celui qu'un contributeur obtient sans rien configurer.
 
 **Distant.** Le démon sur une machine dédiée, les clients ailleurs sur le réseau
 local. Même protocole, transport différent. Ce n'est **pas** repoussé à une phase
@@ -82,6 +82,12 @@ mailcore/
 │   ├── mail-cli/      bin   client CLI (import, requête, debug)
 │   ├── mail-shell/    bin   **la coquille native egui** — l'interface livrée
 │   ├── mail-ui/       bin   coquille Tauri — gardée, plus lente au démarrage
+│   ├── mailsmtp/      lib   composition RFC 5322, file d'envoi, client de soumission
+│   ├── mailcal/       lib   lecture d'une invitation (RFC 5545), sans dépendance
+│   ├── mailvec/       lib   le modèle d'embeddings local et la passe de vectorisation
+│   ├── mailpdf/       lib   le texte d'un PDF joint, lu dans un enfant
+│   ├── mailbound/     lib   la borne de mémoire d'un enfant — le seul `unsafe`
+│   ├── mailview/      lib   le rendu fidèle d'un mail HTML, dans un enfant borné
 │   ├── mailprivacy/   bin   les deux étages du critère 8, message piégé compris
 │   ├── mailsync/      lib   IMAP → store : client, moisson, TLS
 │   ├── mailfake/      lib   serveur IMAP de test, sait répondre faux
@@ -90,10 +96,10 @@ mailcore/
 └── docs/
 ```
 
-Trois sondes jetables — `mail-spike-native`, `mail-spike-software`,
-`mail-spike-webview` — ont servi à isoler le plancher de démarrage de chaque pile
-graphique. Elles restent dans l'arbre parce qu'un chiffre qu'on ne peut plus refaire n'est
-pas un chiffre.
+Quatre sondes jetables — `mail-spike-native`, `mail-spike-software`,
+`mail-spike-webview`, et `mail-spike-richtext` pour l'éditeur riche — ont servi à isoler le
+plancher de démarrage de chaque pile graphique. Elles restent dans l'arbre parce qu'un chiffre
+qu'on ne peut plus refaire n'est pas un chiffre.
 
 ### La coquille écrit deux choses sans passer par l'API — 2026-09-11
 
@@ -120,7 +126,7 @@ porte de sortie si le rendu natif d'un mail très mis en page devenait insuffisa
 sont clientes du **même** `mailapi`, donc aucune logique n'existe en double.
 
 `mailhtml` existe séparément parce que ses barrières servent deux appelants qui ne se
-connaissent pas : `mailcore` compte les traceurs à l'indexation, le front assainit avant
+connaissent pas : `mailcore` compte les traceurs à l'ouverture d'un message, le front assainit avant
 le rendu. Sans crate partagé, la chaîne CSP et la liste blanche `ammonia` existeraient
 en deux copies — exactement le point de défaillance unique que `docs/PRIVACY.md` cherche
 à écarter.
@@ -210,8 +216,10 @@ Phase 4 : index vectoriel à côté, un embedding par message.
 ## L'API du démon
 
 Protocole : JSON-RPC 2.0, le même que MCP — une seule couche de sérialisation à
-maintenir. Contrat dans le crate `mailapi`, transports dans `maild`. Lecture seule en
-phase 1 : aucune méthode n'écrit, donc aucun client ne peut abîmer un store.
+maintenir. Contrat dans le crate `mailapi`, transports dans `maild`. En lecture seule en
+phase 1, elle écrit depuis la phase 3 : envoyer, ranger, marquer lu. Un client qui détient le jeton
+peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que lire. Cette table et
+`mailapi::method::ALL` sont comparées par `xtask/tests/promesses.rs`.
 
 | Méthode | Ce qu'elle rend |
 |---|---|
@@ -222,14 +230,31 @@ phase 1 : aucune méthode n'écrit, donc aucun client ne peut abîmer un store.
 | `messages.inbox` | la même, pour toutes les boîtes de réception réunies ; chaque ligne porte son dossier |
 | `messages.get` | un message ouvert : en-têtes, corps en texte, pièces jointes listées |
 | `messages.thread` | le fil d'un message |
+| `messages.mark_read` / `messages.mark_unread` | marque un message, ici puis chez le serveur |
+| `messages.stage_part` | range une pièce reçue au magasin, pour la joindre à un autre message |
+| `messages.move` | met un déplacement en file, corbeille comprise — `docs/design-deplacement.md` |
+| `messages.file` / `moves.undo` | range un lot, tous comptes confondus, avec un reçu et dix secondes de retenue ; annule d'après ce reçu |
+| `moves.list` / `moves.cancel` / `moves.retry` | la file des déplacements, et ses deux sorties |
+| `moves.cancel_many` / `moves.retry_many` | les mêmes sorties, pour un groupe de lignes |
+| `moves.attention` | les déplacements refusés, ou pas partis depuis deux minutes |
+| `filters.list` / `filters.save` / `filters.delete` / `filters.reorder` | les filtres d'un compte — `docs/design-filtres.md` |
+| `filters.apply` / `filters.count` | applique un filtre à l'existant, ou compte ce qu'il prendrait ; rendent un job |
 | `messages.source` | les octets RFC 5322 d'un message reçu, rendus lisibles |
+| `outbox.send` | met un message en file ; le facteur du démon l'envoie |
+| `outbox.list` | la file d'envoi, états compris |
+| `outbox.cancel` / `outbox.retry` / `outbox.decide` | les trois sorties de la file : pas parti, échoué, douteux |
 | `outbox.source` | les octets **qu'on a composés**, tels qu'ils ont été remis au `DATA` — voir `docs/PRIVACY.md` §6 bis |
-| `search.query` | recherche plein texte |
+| `search.query` | recherche, par les mots et par le sens |
+| `semantic.status` | où en est la recherche par le sens |
+| `accounts.list` | les comptes, et lesquels peuvent envoyer — ni hôte, ni port |
+| `accounts.signature` / `accounts.set_signature` | lit et écrit la signature d'un compte |
+| `contacts.complete` | complète un début de destinataire |
+| `drafts.list` / `drafts.save` / `drafts.delete` | les brouillons |
 | `store.stats` | l'état du store |
 | `store.revision` | la révision courante |
 | `store.wait` | attend qu'elle change — l'abonnement |
 | `jobs.sources` | les profils que l'opérateur autorise à importer |
-| `jobs.start` | met une tâche de fond en file : `import`, `index`, `thread` |
+| `jobs.start` | met une tâche de fond en file : `import`, `index`, `thread`, `contacts`, `sync` |
 | `jobs.list` / `jobs.get` | les tâches connues, avec leur progression |
 | `jobs.cancel` | demande l'arrêt d'une tâche |
 
@@ -257,7 +282,19 @@ authentification que sur une interface qu'il est seul à pouvoir atteindre.**
 | Transport | Authentification | Chiffrement |
 |---|---|---|
 | stdio | permissions du système de fichiers | sans objet |
-| TCP | jeton porteur, obligatoire | TLS, obligatoire hors bouclage |
+| TCP | jeton porteur, obligatoire | TLS, obligatoire hors bouclage — sauf `--insecure-no-tls` |
+
+`--insecure-no-tls` est l'opérateur qui affirme qu'une barrière extérieure au démon chiffre ou isole :
+un tunnel, ou un conteneur dont le port n'est publié que sur le bouclage. Le démon ne peut pas le
+vérifier. Sans cette option, une écoute en clair hors bouclage refuse de démarrer.
+
+Un certificat sans sa clé, ou l'inverse, refuse aussi de démarrer (`Config::validate`) : quelle que soit
+l'adresse, et même avec `--insecure-no-tls`. Quelqu'un a voulu chiffrer, et servir en clair à la place
+ne se verrait pas.
+
+**Une connexion est bornée avant d'avoir montré son jeton** (`api::gate`) : trente secondes pour envoyer
+ses premiers en-têtes, une heure de repos entre deux requêtes, deux cent cinquante-six connexions à la
+fois. Au-delà, une nouvelle est refermée aussitôt.
 
 En TCP, les deux protocoles cohabitent sur le même port — `/mcp` et `/api`, plus `/attachments`
 pour les octets d'un fichier à joindre — derrière la **même** couche de jeton. Un seul port ouvert est un seul port à protéger, et une seule
@@ -547,7 +584,6 @@ touché », jamais « ne regarder que le nouveau ».
 | Rôle | Crate |
 |---|---|
 | Parsing MIME | `mail-parser` |
-| Construction MIME | `mail-builder` (phase 3) |
 | Assainissement HTML | `ammonia` |
 | Hash | `blake3` |
 | Compression | `zstd` |
@@ -558,11 +594,11 @@ touché », jamais « ne regarder que le nouveau ».
 | CLI | `clap` |
 | TLS du transport distant | `rustls` + `tokio-rustls` |
 | Trousseau du système | `keyring` |
-| Graphe en mémoire | `petgraph` (phase 4) |
-| IMAP | `async-imap` (phase 2) |
-| SMTP | `lettre` (phase 3) |
 | Logs | `tracing` + `tracing-subscriber` |
 | Erreurs | `thiserror` (libs) / `anyhow` (bins) |
+
+IMAP, SMTP et la composition MIME sont écrits ici (`mailsync`, `mailsmtp`) : les crates pressentis en
+phase 1 n'ont pas été pris.
 
 Pas d'OpenSSL : `rustls` évite une dépendance système à installer sur trois
 plateformes, et le démon n'a pas besoin d'interopérer avec un parc existant.

@@ -20,17 +20,30 @@ use mailapi::human;
 /// # Errors
 ///
 /// Si le profil est introuvable ou le store inutilisable. Une erreur sur un dossier ou un
-/// message n'interrompt pas l'import : elle est comptée et journalisée.
+/// message n'interrompt pas l'import : elle est comptée et journalisée, et la fonction rend faux.
 pub fn run(
     profile: &Utf8PathBuf,
     store_root: Option<&Utf8PathBuf>,
     dry_run: bool,
     include_feeds: bool,
     include_orphans: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let root = crate::store_root(store_root)?;
 
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    // Une simulation ne lit ni n'écrit le store : elle tourne sur un store jetable, et celui de
+    // l'utilisateur n'est ni créé ni migré.
+    let scratch = if dry_run {
+        Some(tempfile::tempdir().context("répertoire de simulation")?)
+    } else {
+        None
+    };
+    let opened = match &scratch {
+        Some(dir) => {
+            Utf8PathBuf::try_from(dir.path().to_path_buf()).context("répertoire de simulation")?
+        }
+        None => root.clone(),
+    };
+    let store = Store::open(&opened).with_context(|| format!("ouverture du store {opened}"))?;
     let mut options = ImportOptions::new(profile.as_std_path());
     options.dry_run = dry_run;
     options.include_feeds = include_feeds;
@@ -47,7 +60,7 @@ pub fn run(
     let stats = import_profile(&store, &options, &mailcore::Progress::new()).context("import")?;
     report(&stats, started.elapsed());
 
-    Ok(())
+    Ok(!stats.is_incomplete())
 }
 
 /// Affiche le bilan. C'est cette sortie que le critère 6 demande à voir.
@@ -88,9 +101,11 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
 
     let anomalies = stats.expunged
         + stats.degraded
+        + stats.costly
         + stats.undated
         + stats.unreadable_files
-        + stats.aborted_files;
+        + stats.aborted_files
+        + stats.oversized;
     if anomalies == 0 {
         return;
     }
@@ -107,6 +122,12 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
             stats.degraded
         );
     }
+    if stats.costly > 0 {
+        println!(
+            "  {} au contenu trop long à analyser — importés sur leurs en-têtes",
+            stats.costly
+        );
+    }
     if stats.undated > 0 {
         println!("  {} sans date exploitable", stats.undated);
     }
@@ -118,5 +139,33 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
             "  {} dossiers abandonnés en cours de lecture",
             stats.aborted_files
         );
+    }
+    if stats.oversized > 0 {
+        println!("  {} messages trop gros, sautés", stats.oversized);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dry_run_does_not_even_create_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let profile = base.join("profil");
+        let folder = profile.join("Mail").join("Local Folders");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("Inbox"),
+            "From - Thu Jan  1 00:00:00 2026\nFrom: a@exemple.invalid\nSubject: un\n\ncorps\n",
+        )
+        .unwrap();
+        let root = base.join("store");
+        assert!(run(&profile, Some(&root), true, false, true).unwrap());
+        assert!(!root.exists(), "la simulation a créé le store");
+        assert!(run(&profile, Some(&root), false, false, true).unwrap());
+        assert_eq!(Store::open(&root).unwrap().stats().unwrap().messages, 1);
     }
 }

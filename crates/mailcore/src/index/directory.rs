@@ -79,6 +79,9 @@ const WAITS: [Duration; 7] = [
 #[derive(Debug, Clone)]
 pub(crate) struct Patient {
     inner: MmapDirectory,
+    /// Pour [`release`], qui relâche ce qu'un test tient dans ce répertoire.
+    #[cfg(test)]
+    root: PathBuf,
 }
 
 impl Patient {
@@ -86,7 +89,62 @@ impl Patient {
     pub(crate) fn open(path: &Path) -> Result<Self, OpenDirectoryError> {
         Ok(Self {
             inner: MmapDirectory::open(path)?,
+            #[cfg(test)]
+            root: path.to_owned(),
         })
+    }
+
+    /// Un essai vient d'être refusé, et sera refait. Rien à faire hors des tests.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn refused(&self) {
+        #[cfg(test)]
+        release::refused(&self.root);
+    }
+}
+
+/// Un fichier ou un verrou tenu par un test, et relâché **après un nombre de refus**.
+///
+/// Un autre fil qui relâcherait au bout de 300 ms est une minuterie : sur une machine pleine, il
+/// n'obtient pas le processeur, et le fichier reste tenu des secondes — jusqu'à 8,5 s mesurées, contre
+/// 635 ms d'attente. Le test tombait alors sans que rien ne soit cassé.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod release {
+    use std::any::Any;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct Held {
+        root: PathBuf,
+        refusals: u32,
+        _what: Box<dyn Any + Send>,
+    }
+
+    /// Par répertoire : les validations de tantivy se font dans ses fils, pas dans celui du test.
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+    /// Tient `what` jusqu'au `refusals`-ième refus dans `root`.
+    pub(crate) fn after(refusals: u32, root: &Path, what: impl Any + Send) {
+        assert!(refusals > 0);
+        HELD.lock().unwrap().push(Held {
+            root: root.to_owned(),
+            refusals,
+            _what: Box::new(what),
+        });
+    }
+
+    /// Vrai si rien n'est plus tenu dans `root` : les refus demandés ont eu lieu.
+    pub(crate) fn done(root: &Path) -> bool {
+        HELD.lock().unwrap().iter().all(|it| it.root != root)
+    }
+
+    pub(super) fn refused(root: &Path) {
+        HELD.lock().unwrap().retain_mut(|it| {
+            if it.root == root {
+                it.refusals -= 1;
+            }
+            it.refusals > 0
+        });
     }
 }
 
@@ -274,14 +332,30 @@ impl Directory for Patient {
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
-        patiently(&WAITS, || self.inner.atomic_read(path), read_held_elsewhere)
+        patiently(
+            &WAITS,
+            || self.inner.atomic_read(path),
+            |error| {
+                let held = read_held_elsewhere(error);
+                if held {
+                    self.refused();
+                }
+                held
+            },
+        )
     }
 
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         patiently(
             &WAITS,
             || self.inner.atomic_write(path, data),
-            held_elsewhere,
+            |error| {
+                let held = held_elsewhere(error);
+                if held {
+                    self.refused();
+                }
+                held
+            },
         )
     }
 
@@ -291,7 +365,13 @@ impl Directory for Patient {
 
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
         // Un verrou bloquant attend déjà de lui-même.
-        let passing = |error: &LockError| !lock.is_blocking && matches!(error, LockError::LockBusy);
+        let passing = |error: &LockError| {
+            let held = !lock.is_blocking && matches!(error, LockError::LockBusy);
+            if held {
+                self.refused();
+            }
+            held
+        };
         patiently(&WAITS, || self.inner.acquire_lock(lock), passing)
     }
 
@@ -502,9 +582,8 @@ mod tests {
         assert_eq!(read, b"un");
     }
 
-    /// Le câblage : c'est bien `Patient` qui attend, en écriture. Un autre fil relâche le fichier
-    /// au bout de 300 ms ; le test ne pourrait passer à tort que si le premier essai durait plus
-    /// longtemps que ça — la reprise elle-même est établie sans course ci-dessus.
+    /// Le câblage : c'est bien `Patient` qui attend, en écriture. Le fichier est relâché au troisième
+    /// refus, quel que soit le temps que la machine y met.
     #[cfg(windows)]
     #[test]
     fn the_index_directory_waits_to_replace_a_file_held_elsewhere() {
@@ -523,12 +602,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
+        super::release::after(3, dir.path(), held);
         patient.atomic_write(meta, b"deux").unwrap();
-        releaser.join().unwrap();
+        assert!(super::release::done(dir.path()), "rien n'a été refusé");
         assert_eq!(patient.atomic_read(meta).unwrap(), b"deux");
     }
 
@@ -585,12 +661,9 @@ mod tests {
             Err(LockError::LockBusy)
         ));
 
-        let releasing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            drop(held);
-        });
+        super::release::after(3, dir.path(), held);
         drop(patient.acquire_lock(&INDEX_WRITER_LOCK).unwrap());
-        releasing.join().unwrap();
+        assert!(super::release::done(dir.path()), "rien n'a été refusé");
     }
 
     /// Le cas trouvé en relecture : un verrou qu'on ne peut pas écrire — store protégé en écriture.
@@ -647,11 +720,8 @@ mod tests {
             .unwrap_err();
         assert!(super::read_held_elsewhere(&refused), "{refused}");
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
+        super::release::after(3, dir.path(), held);
         assert_eq!(patient.atomic_read(meta).unwrap(), b"un");
-        releaser.join().unwrap();
+        assert!(super::release::done(dir.path()), "rien n'a été refusé");
     }
 }

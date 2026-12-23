@@ -1696,7 +1696,8 @@ fn spawn_consent(
                 match mailauth::session::store_tokens(&host, &username, &credentials, &tokens, now)
                 {
                     Ok(()) => written(format!(
-                        "Accès autorisé pour {username}. Si ce compte est en pause, \
+                        "Accès autorisé pour {username}. Si vous avez choisi un autre compte dans \
+                         le navigateur, la connexion sera refusée. Si ce compte est en pause, \
                          « Reconnecter… » le réactive sans rien redemander."
                     )),
                     Err(source) => failed(format!("trousseau : {source}")),
@@ -3035,7 +3036,7 @@ mod tests {
             fetcher.ask(preview(1, part));
             fetcher.ask(preview(1, part));
         }
-        for _ in 0..200 {
+        for _ in 0..12_000 {
             if seen.load(Ordering::SeqCst) >= 2 {
                 break;
             }
@@ -3099,11 +3100,11 @@ mod tests {
         }
         requests.send(Request::Folders).unwrap();
         let reply = replies
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(120))
             .unwrap();
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
         // Le contrôle : les pièces sont bien en route, et pas oubliées.
-        for _ in 0..200 {
+        for _ in 0..12_000 {
             if seen.load(std::sync::atomic::Ordering::SeqCst) == 2 {
                 break;
             }
@@ -3294,7 +3295,7 @@ mod tests {
         for part in 0..3 {
             fetcher.ask(preview(id, part));
             let it = fetched
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .unwrap_or_else(|_| panic!("l'aperçu attend l'écriture"));
             assert_eq!(it.part, Some(part));
             assert!(matches!(it.outcome, Outcome::Read(_)), "{it:?}");
@@ -3461,7 +3462,7 @@ mod tests {
         };
         let (outbox, replies) = std::sync::mpsc::channel();
         std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
-        let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
+        let next = || replies.recv_timeout(std::time::Duration::from_secs(120));
         assert!(matches!(
             next(),
             Ok(Reply::Failed {

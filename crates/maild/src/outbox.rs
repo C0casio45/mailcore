@@ -31,14 +31,15 @@
 //! fil se rendormait trente secondes. Le tic reste, comme filet : il rattrape ceux qu'un autre
 //! processus — `mail send` — a mis en file sans pouvoir nous prévenir.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use mailcore::{Account, AccountId, Outgoing, Store};
+use mailcore::{Account, AccountId, OutboxId, Outgoing, SendState, Store};
 use mailsmtp::client::Credential;
-use mailsmtp::queue::{Outcome, deliver_one};
+use mailsmtp::queue::{Outcome, deliver_one_until};
 use mailsmtp::submit::Submitter;
 
 /// Le filet : à quelle fréquence regarder la file sans avoir été réveillé.
@@ -62,6 +63,9 @@ const AFTER_DUE: Duration = Duration::from_millis(20);
 /// Dix, et la borne n'est pas là pour la mémoire : elle est là pour qu'un arrêt du démon
 /// n'attende pas la remise de cent messages. Entre deux lots, le drapeau d'arrêt est relu.
 const BATCH: u32 = 10;
+
+/// Ce qui remet un message et dit s'il est parti : [`deliver`], ou un essai.
+pub(crate) type Remit = dyn Fn(&Store, &[Account], &Outgoing, i64, &AtomicBool) -> bool + Send;
 
 /// Le fil qui vide la file d'envoi.
 pub struct Postman {
@@ -92,6 +96,20 @@ impl Postman {
     /// session IMAP, donc d'un job, jamais de ce fil.
     #[must_use]
     pub fn start(store: &Utf8Path, on_sent: impl Fn(AccountId) + Send + 'static) -> Self {
+        Self::start_with(store, on_sent, Box::new(deliver), TICK)
+    }
+
+    /// [`Self::start`], avec ce qui remet un message.
+    ///
+    /// [`deliver`] exige TLS et un secret du trousseau : sans cette couture, ni l'arrêt pendant un
+    /// transfert ni la reprise après une panique n'auraient de test. `tick` en est une autre : un
+    /// test le met hors d'atteinte pour qu'un réveil à l'heure ne se confonde pas avec un tic.
+    pub(crate) fn start_with(
+        store: &Utf8Path,
+        on_sent: impl Fn(AccountId) + Send + 'static,
+        remit: Box<Remit>,
+        tick: Duration,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let root: Utf8PathBuf = store.to_owned();
@@ -100,7 +118,7 @@ impl Postman {
 
         let started = std::thread::Builder::new()
             .name("mailcore-facteur".to_owned())
-            .spawn(move || run(&root, &thread_stop, &thread_wake, &on_sent));
+            .spawn(move || run(&root, &thread_stop, &thread_wake, &on_sent, &*remit, tick));
         let handle = match started {
             Ok(handle) => Some(handle),
             // Ne pas pouvoir créer un fil est une panne du système. La file reste remettable à
@@ -168,29 +186,61 @@ fn run(
     stop: &AtomicBool,
     wake: &(Mutex<bool>, Condvar),
     on_sent: &dyn Fn(AccountId),
+    remit: &Remit,
+    tick: Duration,
 ) {
     // Le store est ouvert **une fois**, dans ce fil. Le réouvrir à chaque passage coûterait une
     // migration de schéma vérifiée trente fois par minute.
-    let store = match Store::open(root) {
-        Ok(store) => store,
-        Err(source) => {
-            tracing::error!(%source, "store illisible : la file ne partira pas seule");
+    //
+    // **Et redemandé tant qu'il ne s'ouvre pas** : une panne d'une seconde ici laissait toute la file
+    // « en attente » jusqu'au redémarrage.
+    let mut said = false;
+    let store = loop {
+        if stop.load(Ordering::Relaxed) {
             return;
+        }
+        match Store::open(root) {
+            Ok(store) => break store,
+            Err(source) => {
+                if !std::mem::replace(&mut said, true) {
+                    tracing::error!(%source, "store illisible : le facteur réessaie à chaque tic");
+                }
+                sleep_unless_woken(stop, wake, tick);
+            }
         }
     };
 
     tracing::info!("facteur démarré");
+    let mut said = false;
     while !stop.load(Ordering::Relaxed) {
+        if outdated(&store) {
+            if !std::mem::replace(&mut said, true) {
+                tracing::error!("{}", crate::UPDATED);
+            }
+            sleep_unless_woken(stop, wake, tick);
+            continue;
+        }
         // Une seule heure pour le passage **et** pour le sommeil qui le suit : voir [`pause`].
         let looked = now();
-        let sent = round(&store, stop, looked);
-        announce(&sent, on_sent);
-        if !sent.is_empty() {
+        // Une panique hors d'une remise — la file, les comptes, l'annonce — ne concerne aucune
+        // ligne : le fil dort son tic et regarde de nouveau. Celle d'une remise est tranchée plus
+        // bas, par [`guarded`].
+        let passed = catch_unwind(AssertUnwindSafe(|| {
+            let sent = round(&store, stop, &now, remit);
+            announce(&sent, on_sent);
+            !sent.is_empty()
+        }));
+        let Ok(gone) = passed else {
+            tracing::error!("panique du facteur entre deux messages : il reprend au prochain tic");
+            sleep_unless_woken(stop, wake, tick);
+            continue;
+        };
+        if gone {
             // Quelque chose est parti : peut-être qu'il en reste. Reboucler sans dormir plutôt
             // que d'attendre trente secondes entre deux messages d'un même lot.
             continue;
         }
-        sleep_unless_woken(stop, wake, pause(&store, looked, SystemTime::now()));
+        sleep_unless_woken(stop, wake, pause(&store, looked, SystemTime::now(), tick));
     }
 }
 
@@ -213,19 +263,19 @@ fn announce(sent: &[AccountId], on_sent: &dyn Fn(AccountId)) {
 /// `looked` est l'heure à laquelle le passage a regardé la file, pas celle d'ici. Avec une seconde
 /// lecture de l'horloge, une ligne devenue due entre les deux n'était ni prise par le passage ni vue
 /// par le sommeil, et partait un tic plus tard.
-fn pause(store: &Store, looked: i64, at: SystemTime) -> Duration {
+fn pause(store: &Store, looked: i64, at: SystemTime, tick: Duration) -> Duration {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     match store.next_due(looked) {
         Ok(Some(due)) => {
             let due = Duration::from_secs(u64::try_from(due).unwrap_or(u64::MAX));
             due.saturating_sub(since)
                 .saturating_add(AFTER_DUE)
-                .min(TICK)
+                .min(tick)
         }
-        Ok(None) => TICK,
+        Ok(None) => tick,
         Err(source) => {
             tracing::warn!(%source, "file illisible : le facteur attend le tic");
-            TICK
+            tick
         }
     }
 }
@@ -234,8 +284,13 @@ fn pause(store: &Store, looked: i64, at: SystemTime) -> Duration {
 ///
 /// Les comptes sont relus à chaque passage. C'est une lecture SQLite locale, et ça fait qu'un
 /// compte configuré pendant que le démon tourne peut envoyer sans redémarrage.
-fn round(store: &Store, stop: &AtomicBool, now: i64) -> Vec<AccountId> {
-    let pending = match store.deliverable(now, BATCH) {
+fn round(
+    store: &Store,
+    stop: &AtomicBool,
+    clock: &dyn Fn() -> i64,
+    remit: &Remit,
+) -> Vec<AccountId> {
+    let pending = match store.deliverable(clock(), BATCH) {
         Ok(pending) => pending,
         Err(source) => {
             tracing::warn!(%source, "file illisible");
@@ -262,18 +317,109 @@ fn round(store: &Store, stop: &AtomicBool, now: i64) -> Vec<AccountId> {
             // remise en cours créerait un doute que personne n'a demandé.
             break;
         }
-        if deliver(store, &accounts, &job, now) {
+        // Relu entre deux messages aussi : une remise peut durer des minutes.
+        if outdated(store) {
+            break;
+        }
+        // **L'heure est relue à chaque message.** Un lot de dix pièces jointes dure plus qu'un
+        // jeton : l'heure du début du lot le faisait croire encore bon, et datait les reculs dans
+        // le passé.
+        let now = clock();
+        if guarded(store, job.id, now, || {
+            remit(store, &accounts, &job, now, stop)
+        }) {
             sent.push(job.account);
         }
     }
     sent
 }
 
+/// Vrai si un mailcore plus récent a migré le store : **plus rien ne part d'ici**. Deux générations
+/// de facteur sur une même file, dont une qui n'en connaît plus le schéma, c'est la porte d'un double
+/// envoi. Les lignes attendent, telles quelles, le facteur neuf.
+fn outdated(store: &Store) -> bool {
+    store
+        .require_current()
+        .is_err_and(|it| it.is_newer_schema())
+}
+
+/// Remet un message sans laisser une panique emporter le facteur. Vrai s'il est parti — y compris
+/// si la panique vient après : la copie dans « Envoyés » attend cette annonce.
+///
+/// Une panique dans une remise tuait le fil : plus aucun message ne partait, d'aucun compte, et la
+/// file continuait de dire « EN ATTENTE ». La reprise, elle, a un piège : la ligne est encore
+/// `sending`, donc remettable, et la même réponse du serveur ferait paniquer chaque passage.
+/// **La ligne en cause sort donc de la file, et l'utilisateur décide** — voir [`set_aside`].
+fn guarded(store: &Store, id: OutboxId, now: i64, remit: impl FnOnce() -> bool) -> bool {
+    match catch_unwind(AssertUnwindSafe(remit)) {
+        Ok(sent) => sent,
+        Err(_) => {
+            // La charge de la panique peut citer le serveur ou le message : ni le journal ni la
+            // ligne ne la reçoivent. Son emplacement est dit par `maild::panics`.
+            tracing::error!(
+                job = id.0,
+                "panique pendant une remise : aucune reprise automatique"
+            );
+            set_aside(store, id, now).unwrap_or_else(|source| {
+                // La ligne reste `sending`. Rien ne part pour autant tant que le store refuse
+                // d'écrire : une remise commence par une écriture, avant tout octet réseau.
+                tracing::error!(job = id.0, %source, "ligne interrompue non consignée");
+                false
+            })
+        }
+    }
+}
+
+/// La ligne dont la remise a paniqué avant le corps : le serveur n'a rien.
+const BROKE_BEFORE: &str = "Une erreur interne a interrompu cet envoi avant la remise du message : \
+                            rien n'est parti. Il ne repartira pas de lui-même — « Renvoyer » le \
+                            remet en file.";
+
+/// La ligne dont la remise a paniqué pendant ou après le corps.
+const BROKE_AFTER: &str = "Une erreur interne a interrompu cet envoi pendant la remise : le serveur \
+                           a peut-être le message. Il ne repartira pas de lui-même — vérifiez vos \
+                           messages envoyés avant de décider.";
+
+/// Consigne une remise interrompue par une panique, **sur ce que la ligne dit après**. Vrai si elle
+/// dit que le message est parti.
+///
+/// Sous le verrou de remise, comme toute remise : la ligne relue n'est alors celle de personne, et
+/// un autre remettant qui l'aurait prise puis envoyée entre-temps l'a déjà écrite `sent`.
+/// `committing` ne bouge pas — le critère 2 —, elle reçoit seulement sa phrase.
+fn set_aside(store: &Store, id: OutboxId, now: i64) -> mailcore::Result<bool> {
+    let _lock = store.lock_delivery()?;
+    let Some(line) = store.outgoing(id)? else {
+        return Ok(false);
+    };
+    match line.state {
+        SendState::Queued | SendState::Sending => {
+            store.record_attempt(id, SendState::Failed, now, Some(BROKE_BEFORE), None, true)?;
+        }
+        SendState::Committing => store.record_attempt(
+            id,
+            SendState::Committing,
+            now,
+            Some(BROKE_AFTER),
+            None,
+            false,
+        )?,
+        SendState::Sent => return Ok(true),
+        SendState::Failed => {}
+    }
+    Ok(false)
+}
+
 /// Remet un message. Vrai s'il est parti.
 ///
 /// Les échecs sont journalisés et **écrits dans la file** par `deliver_one` : c'est là que
 /// l'utilisateur les lira, pas dans le journal du démon.
-fn deliver(store: &Store, accounts: &[Account], job: &Outgoing, now: i64) -> bool {
+fn deliver(
+    store: &Store,
+    accounts: &[Account],
+    job: &Outgoing,
+    now: i64,
+    stop: &AtomicBool,
+) -> bool {
     let Some(account) = accounts.iter().find(|it| it.id == job.account) else {
         // Un compte supprimé emporte sa file par cascade, donc ce cas veut dire qu'un compte
         // existe sans être lisible. Le laisser en file plutôt que l'abandonner : le corriger
@@ -323,11 +469,25 @@ fn deliver(store: &Store, accounts: &[Account], job: &Outgoing, now: i64) -> boo
         }
     };
 
-    let mut transport = Submitter {
-        server: submission,
-        credential: Credential::for_auth(submission.auth, &secret),
+    let mut renew = |refused: &str| {
+        mailauth::session::renew_access(&reading.host, &reading.username, refused, now)
+            .inspect_err(
+                |source| tracing::warn!(job = job.id.0, %source, "jeton refusé, non remplacé"),
+            )
+            .ok()
     };
-    match deliver_one(store, &mut transport, job, now) {
+    let mut transport = Submitter::new(submission, Credential::for_auth(submission.auth, &secret))
+        .renewing(&mut renew);
+    // L'arrêt ne coupe pas une remise : il borne l'attente d'une base occupée après l'accord du serveur.
+    let outcome = deliver_one_until(store, &mut transport, job, now, &|| {
+        stop.load(Ordering::Relaxed)
+    });
+    settled(store, job, now, outcome)
+}
+
+/// Ce que le facteur fait de l'issue d'une remise. Vrai si le message est parti.
+fn settled(store: &Store, job: &Outgoing, now: i64, outcome: mailsmtp::Result<Outcome>) -> bool {
+    match outcome {
         Ok(Outcome::Sent) => true,
         Ok(Outcome::Doubtful) => {
             // Journalisé en `warn` parce que c'est le seul état qui demande un humain. Le
@@ -349,7 +509,18 @@ fn deliver(store: &Store, accounts: &[Account], job: &Outgoing, now: i64) -> boo
             false
         }
         Err(source) => {
+            // Rien n'est parti, et la ligne n'a pas bougé : sans la mettre de côté, elle revenait
+            // en tête de chaque lot, et dix de ces lignes arrêtaient tous les envois.
             tracing::warn!(job = job.id.0, %source, "remise impossible");
+            hold(
+                store,
+                job,
+                now,
+                &format!(
+                    "Ce message n'a pas pu être préparé pour l'envoi : {source}. Il réessaiera de \
+                     lui-même dans quelques minutes ; si ça dure, annulez-le et réécrivez-le."
+                ),
+            );
             false
         }
     }
@@ -368,8 +539,37 @@ const HELD_BACK: i64 = 5 * 60;
 /// « EN ATTENTE » pour toujours, sans phrase ni bouton, après avoir promis un départ dans dix
 /// secondes — et dix lignes ainsi bloquées empêchaient tout envoi, de tous les comptes.
 fn hold(store: &Store, job: &Outgoing, now: i64, note: &str) {
+    release(store, job);
     if let Err(source) = store.hold_queued(job.id, note, now.saturating_add(HELD_BACK)) {
         tracing::warn!(job = job.id.0, %source, "la raison de l'attente n'a pas pu être écrite");
+    }
+}
+
+/// Remet en attente une ligne `sending` dont le remettant est mort.
+///
+/// [`Store::hold_queued`] ne touche que les lignes `queued`, et une ligne `sending` est remettable
+/// elle aussi : sans ça, elle n'était jamais mise de côté et occupait chaque lot. C'est **sous le
+/// verrou de remise** seulement que `sending` veut dire « remettant mort » — un vivant le tient. Et
+/// jamais `committing`, qui est un doute.
+fn release(store: &Store, job: &Outgoing) {
+    let stuck = || {
+        store
+            .outgoing(job.id)
+            .is_ok_and(|it| it.is_some_and(|it| it.state == SendState::Sending))
+    };
+    // Une première lecture sans verrou : le prendre à chaque fois attendrait un autre remettant
+    // pour rien.
+    if !stuck() {
+        return;
+    }
+    let released = store.lock_delivery().and_then(|_lock| {
+        if stuck() {
+            store.commit_outgoing(job.id, SendState::Queued)?;
+        }
+        Ok(())
+    });
+    if let Err(source) = released {
+        tracing::warn!(job = job.id.0, %source, "ligne interrompue non remise en attente");
     }
 }
 
@@ -381,11 +581,13 @@ fn unauthenticated(error: &mailauth::Error) -> &'static str {
     match error {
         mailauth::Error::Consent { .. } => {
             "Le jeton de ce compte a expiré ou a été retiré : Paramètres → « Autoriser \
-             l'accès… », et le message repartira de lui-même. Ou annulez-le."
+             l'accès… » si le courrier est sur cet ordinateur, sinon sur la machine du démon, par \
+             `mail account add … --renew`. Le message repartira ensuite de lui-même. Ou annulez-le."
         }
         mailauth::Error::NotFound { .. } | mailauth::Error::Empty => {
-            "Aucun secret n'est enregistré pour ce compte : reconnectez-le dans Paramètres, \
-             et le message repartira de lui-même. Ou annulez-le."
+            "Aucun secret n'est enregistré pour ce compte : reconnectez-le dans Paramètres si le \
+             courrier est sur cet ordinateur, sinon sur la machine du démon, par \
+             `mail account add`. Le message repartira ensuite de lui-même. Ou annulez-le."
         }
         mailauth::Error::Network(_) | mailauth::Error::Tls { .. } => {
             "Le fournisseur n'a pas pu être joint pour renouveler le jeton : le message \
@@ -488,6 +690,420 @@ mod tests {
         (dir, root, store, account, blob)
     }
 
+    /// Un transport qui panique avant la frontière du doute, ou juste après l'avoir passée.
+    struct Exploding {
+        after_the_frontier: bool,
+    }
+
+    impl mailsmtp::queue::Transport for Exploding {
+        fn deliver(
+            &mut self,
+            _job: &mailcore::Outgoing,
+            _body: &mut dyn std::io::Read,
+            frontier: &mut dyn FnMut() -> mailsmtp::Result<()>,
+        ) -> mailsmtp::Result<()> {
+            if self.after_the_frontier {
+                frontier()?;
+            }
+            panic!("panique voulue par le test, avec un secret-du-serveur");
+        }
+    }
+
+    /// Un transport qui réussit.
+    struct Accepting;
+
+    impl mailsmtp::queue::Transport for Accepting {
+        fn deliver(
+            &mut self,
+            _job: &mailcore::Outgoing,
+            _body: &mut dyn std::io::Read,
+            frontier: &mut dyn FnMut() -> mailsmtp::Result<()>,
+        ) -> mailsmtp::Result<()> {
+            frontier()
+        }
+    }
+
+    #[test]
+    fn a_panic_costs_one_line_and_never_replays_it() {
+        // Le facteur entier, contre un transport qui panique : sur la première ligne avant le
+        // corps, sur la deuxième pendant. La troisième doit partir — le fil mourait à la première.
+        let (_dir, root, store, account, blob) = without_submission();
+        let queue = || {
+            store
+                .enqueue(
+                    account,
+                    blob,
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    super::now(),
+                    None,
+                )
+                .unwrap()
+        };
+        let (before, during, sound) = (queue(), queue(), queue());
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&tried);
+        let postman = Postman::start_with(
+            &root,
+            |_| {},
+            Box::new(move |store, _, job, now, _| {
+                told.lock().unwrap().push(job.id);
+                let mut exploding = Exploding {
+                    after_the_frontier: job.id == during,
+                };
+                let transport: &mut dyn mailsmtp::queue::Transport =
+                    if job.id == before || job.id == during {
+                        &mut exploding
+                    } else {
+                        &mut Accepting
+                    };
+                mailsmtp::queue::deliver_one(store, transport, job, now)
+                    .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
+            }),
+            TICK,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let sent = |id| {
+            while store.outgoing(id).unwrap().unwrap().state != mailcore::SendState::Sent {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "le facteur ne remet plus rien"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        sent(sound);
+
+        // **Aucune boucle.** Une quatrième ligne fait faire au facteur un passage entier de plus :
+        // il ne reprend ni l'une ni l'autre.
+        let last = queue();
+        postman.nudge();
+        sent(last);
+        postman.stop();
+        assert_eq!(*tried.lock().unwrap(), [before, during, sound, last]);
+
+        // Avant le corps : rien n'est parti, un clic renvoie. Pendant : le doute reste un doute.
+        let line = store.outgoing(before).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Failed);
+        assert!(line.resendable);
+        let said = line.last_error.unwrap();
+        assert!(
+            said.contains("rien n'est parti") && said.contains("Renvoyer"),
+            "{said}"
+        );
+        assert!(!said.contains("secret-du-serveur"), "{said}");
+
+        let line = store.outgoing(during).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Committing);
+        assert!(!line.resendable);
+        assert!(line.last_error.unwrap().contains("peut-être"));
+
+        // Le geste promis marche : la ligne renvoyée est de nouveau remettable.
+        assert!(store.retry_outgoing(before).unwrap());
+        assert_eq!(store.deliverable(super::now(), 10).unwrap()[0].id, before);
+    }
+
+    /// Une ligne en file, remise par un transport qui panique. Rend la ligne telle qu'elle reste.
+    fn after_a_panic(after_the_frontier: bool) -> (mailcore::Outgoing, Vec<mailcore::Outgoing>) {
+        let (_dir, _root, store, account, blob) = without_submission();
+        let id = store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                1_000,
+                None,
+            )
+            .unwrap();
+        let job = store.outgoing(id).unwrap().unwrap();
+        assert!(!super::guarded(&store, id, 1_000, || {
+            let mut transport = Exploding { after_the_frontier };
+            mailsmtp::queue::deliver_one(&store, &mut transport, &job, 1_000).is_ok()
+        }));
+        let left = store.deliverable(i64::from(u32::MAX), 10).unwrap();
+        (store.outgoing(id).unwrap().unwrap(), left)
+    }
+
+    #[test]
+    fn a_panic_before_the_frontier_fails_the_line_and_offers_to_resend() {
+        let (line, deliverable) = after_a_panic(false);
+        assert_eq!(line.state, mailcore::SendState::Failed);
+        assert!(line.resendable);
+        assert!(deliverable.is_empty(), "elle repartirait d'elle-même");
+    }
+
+    #[test]
+    fn a_panic_past_the_frontier_leaves_the_doubt_and_never_resends() {
+        let (line, deliverable) = after_a_panic(true);
+        assert_eq!(line.state, mailcore::SendState::Committing);
+        assert!(!line.resendable);
+        assert!(deliverable.is_empty(), "elle repartirait d'elle-même");
+    }
+
+    /// Un facteur dont le transport accepte tout.
+    fn accepting(root: &camino::Utf8Path) -> Postman {
+        Postman::start_with(
+            root,
+            |_| {},
+            Box::new(|store, _, job, now, _| {
+                mailsmtp::queue::deliver_one(store, &mut Accepting, job, now)
+                    .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
+            }),
+            TICK,
+        )
+    }
+
+    /// Réveille le facteur jusqu'à ce que la ligne soit partie.
+    fn wait_sent(postman: &Postman, store: &mailcore::Store, id: mailcore::OutboxId) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        while store.outgoing(id).unwrap().unwrap().state != mailcore::SendState::Sent {
+            assert!(std::time::Instant::now() < deadline, "rien n'est parti");
+            postman.nudge();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_base_held_after_an_acceptance_freezes_neither_a_cancellation_nor_another_account() {
+        // Le serveur a pris le premier message, et un autre écrivain tient la base : le facteur
+        // réessaie d'écrire « parti » pendant cinq minutes au plus. La base libérée, l'annulation
+        // d'un message en attente aboutit, et celui d'un autre compte part sans attendre un tic.
+        let (_dir, root, store, account, blob) = without_submission();
+        let other = {
+            let writer = store.writer().unwrap();
+            let id = writer
+                .upsert_account(mailcore::AccountKind::Imap.as_str(), "autre")
+                .unwrap();
+            writer.commit().unwrap();
+            id
+        };
+        let queue = |account, until| {
+            store
+                .enqueue(
+                    account,
+                    blob,
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    super::now(),
+                    until,
+                )
+                .unwrap()
+        };
+        let accepted = queue(account, None);
+        let recalled = queue(account, Some(super::now() + 86_400));
+        let elsewhere = queue(other, None);
+
+        let (taken, was_taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&tried);
+        let base = root.clone();
+        let postman = Postman::start_with(
+            &root,
+            |_| {},
+            Box::new(move |store, _, job, now, stop| {
+                told.lock().unwrap().push(job.id);
+                let mut transport = ThenHeld {
+                    root: base.clone(),
+                    taken: taken.clone(),
+                    released: released.lock().unwrap().take(),
+                };
+                mailsmtp::queue::deliver_one_until(store, &mut transport, job, now, &|| {
+                    stop.load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
+            }),
+            Duration::from_secs(900),
+        );
+        was_taken.recv_timeout(Duration::from_secs(300)).unwrap();
+        // Au-delà de l'attente de SQLite, cinq secondes : c'est bien le réessai qui travaille.
+        std::thread::sleep(Duration::from_millis(5_600));
+        assert_eq!(
+            store.outgoing(accepted).unwrap().unwrap().state,
+            mailcore::SendState::Committing
+        );
+        drop(release);
+
+        assert!(store.cancel_outgoing(recalled).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        while store.outgoing(elsewhere).unwrap().unwrap().state != mailcore::SendState::Sent {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "l'autre compte attend"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        postman.stop();
+        assert_eq!(
+            store.outgoing(accepted).unwrap().unwrap().state,
+            mailcore::SendState::Sent
+        );
+        assert_eq!(*tried.lock().unwrap(), [accepted, elsewhere]);
+    }
+
+    /// Accepte, puis fait tenir la base par un autre écrivain jusqu'à la fermeture du canal.
+    struct ThenHeld {
+        root: camino::Utf8PathBuf,
+        taken: std::sync::mpsc::Sender<()>,
+        released: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl mailsmtp::queue::Transport for ThenHeld {
+        fn deliver(
+            &mut self,
+            _job: &mailcore::Outgoing,
+            _body: &mut dyn std::io::Read,
+            frontier: &mut dyn FnMut() -> mailsmtp::Result<()>,
+        ) -> mailsmtp::Result<()> {
+            frontier()?;
+            let Some(released) = self.released.take() else {
+                return Ok(());
+            };
+            let (root, taken) = (self.root.clone(), self.taken.clone());
+            let (ready, is_ready) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let store = mailcore::Store::open(&root).unwrap();
+                let writer = store.writer().unwrap();
+                // La transaction est différée : c'est la première écriture qui prend le verrou.
+                writer
+                    .upsert_account(mailcore::AccountKind::Imap.as_str(), "écrivain")
+                    .unwrap();
+                ready.send(()).unwrap();
+                taken.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(250));
+                drop(writer);
+            });
+            is_ready.recv().unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_store_migrated_by_a_newer_binary_stops_the_postman() {
+        let (_dir, root, store, account, blob) = without_submission();
+        let queue = || {
+            store
+                .enqueue(
+                    account,
+                    blob,
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    super::now(),
+                    None,
+                )
+                .unwrap()
+        };
+        let postman = accepting(&root);
+        let first = queue();
+        wait_sent(&postman, &store, first);
+
+        // Un binaire plus récent passe par là, sur sa propre connexion.
+        let newer = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+        let ours: u32 = newer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        newer.pragma_update(None, "user_version", ours + 1).unwrap();
+        let second = queue();
+        for _ in 0..20 {
+            postman.nudge();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            store.outgoing(second).unwrap().unwrap().state,
+            mailcore::SendState::Queued,
+            "l'ancien facteur envoie encore"
+        );
+        // Et un lot déjà lu s'arrête avant son premier message.
+        let never = |_: &mailcore::Store,
+                     _: &[mailcore::Account],
+                     _: &mailcore::Outgoing,
+                     _: i64,
+                     _: &AtomicBool|
+         -> bool { panic!("une remise sur un store migré") };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(super::round(&store, &stop, &super::now, &never).is_empty());
+        assert_eq!(
+            store.outgoing(second).unwrap().unwrap().state,
+            mailcore::SendState::Queued
+        );
+
+        // Contrôle inverse : c'est bien la version qui le retenait.
+        newer.pragma_update(None, "user_version", ours).unwrap();
+        wait_sent(&postman, &store, second);
+        postman.stop();
+    }
+
+    #[test]
+    fn a_postman_whose_first_opening_fails_tries_again() {
+        let (dir, _root, store, account, blob) = without_submission();
+        let id = store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                super::now(),
+                None,
+            )
+            .unwrap();
+        // Le store n'est pas encore à sa place : un fichier occupe le nom du dossier.
+        let place = camino::Utf8PathBuf::from_path_buf(dir.path().join("ailleurs")).unwrap();
+        std::fs::write(&place, b"").unwrap();
+        drop(store);
+        let postman = accepting(&place);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(mailcore::Store::open(&place).is_err());
+        std::fs::remove_file(&place).unwrap();
+        std::fs::create_dir(&place).unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path() != place.as_std_path() {
+                std::fs::rename(
+                    entry.path(),
+                    place.join(entry.file_name().to_str().unwrap()),
+                )
+                .unwrap();
+            }
+        }
+        let store = mailcore::Store::open(&place).unwrap();
+        wait_sent(&postman, &store, id);
+        postman.stop();
+    }
+
+    #[test]
+    fn a_line_already_sent_when_the_panic_comes_stays_sent() {
+        // La panique est relue sur la ligne, pas supposée.
+        let (_dir, _root, store, account, blob) = without_submission();
+        let id = store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                1_000,
+                None,
+            )
+            .unwrap();
+        let sent = super::guarded(&store, id, 1_000, || {
+            store
+                .record_attempt(id, mailcore::SendState::Sent, 1_000, None, None, false)
+                .unwrap();
+            panic!("panique voulue par le test")
+        });
+        assert!(sent, "la copie dans « Envoyés » attendrait");
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Sent);
+        assert!(line.last_error.is_none());
+    }
+
     #[test]
     fn each_account_that_sent_is_told_once_in_the_order_of_departures() {
         let told = std::cell::RefCell::new(Vec::new());
@@ -522,7 +1138,13 @@ mod tests {
                 Some(held_until),
             )
             .unwrap();
-        let postman = Postman::start(&root, |_| {});
+        // Un tic d'un quart d'heure : la ligne prise avant cinq minutes ne l'est pas par lui.
+        let postman = Postman::start_with(
+            &root,
+            |_| {},
+            Box::new(super::deliver),
+            Duration::from_secs(900),
+        );
 
         let started = std::time::Instant::now();
         let taken = loop {
@@ -530,7 +1152,7 @@ mod tests {
             if line.last_error.is_some() {
                 break true;
             }
-            if started.elapsed() > Duration::from_secs(8) {
+            if started.elapsed() > Duration::from_secs(300) {
                 break false;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -567,7 +1189,7 @@ mod tests {
         };
 
         assert_eq!(
-            pause(&store, 1_000, at(1_000, 0)),
+            pause(&store, 1_000, at(1_000, 0), TICK),
             TICK,
             "file vide : le tic"
         );
@@ -575,12 +1197,12 @@ mod tests {
         // Une ligne due qui n'est pas partie ne raccourcit rien : sinon une ligne bloquée ferait
         // tourner la boucle à vide.
         hold(Some(1_000));
-        assert_eq!(pause(&store, 1_000, at(1_000, 400)), TICK);
+        assert_eq!(pause(&store, 1_000, at(1_000, 400), TICK), TICK);
 
         // Due à 1 010 : réveil juste après 1 010,000, pas à 1 010,400 ni à 1 011.
         hold(Some(1_010));
         assert_eq!(
-            pause(&store, 1_000, at(1_000, 400)),
+            pause(&store, 1_000, at(1_000, 400), TICK),
             Duration::from_millis(9_600) + AFTER_DUE
         );
 
@@ -597,7 +1219,7 @@ mod tests {
             Some(1_000 + 3_600),
         )
         .unwrap();
-        assert_eq!(pause(&far, 1_000, at(1_000, 0)), TICK);
+        assert_eq!(pause(&far, 1_000, at(1_000, 0), TICK), TICK);
     }
 
     #[test]
@@ -618,10 +1240,10 @@ mod tests {
             .unwrap();
         assert!(store.deliverable(1_002, 10).unwrap().is_empty());
         let after = UNIX_EPOCH + Duration::from_millis(1_003_100);
-        assert_eq!(pause(&store, 1_002, after), AFTER_DUE);
+        assert_eq!(pause(&store, 1_002, after, TICK), AFTER_DUE);
         // Le passage suivant la voit ; si elle reste bloquée, elle attend le tic, sans boucle à vide.
         assert_eq!(store.deliverable(1_003, 10).unwrap().len(), 1);
-        assert_eq!(pause(&store, 1_003, after), TICK);
+        assert_eq!(pause(&store, 1_003, after, TICK), TICK);
     }
 
     #[test]
@@ -636,9 +1258,9 @@ mod tests {
         let stop = AtomicBool::new(false);
 
         let started = std::time::Instant::now();
-        sleep_unless_woken(&stop, &wake, TICK);
+        sleep_unless_woken(&stop, &wake, Duration::from_secs(900));
         assert!(
-            started.elapsed() < TICK / 2,
+            started.elapsed() < Duration::from_secs(300),
             "le réveil posé d'avance a été perdu : {:?}",
             started.elapsed()
         );
@@ -675,9 +1297,9 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        sleep_unless_woken(&stop, &wake, TICK);
+        sleep_unless_woken(&stop, &wake, Duration::from_secs(900));
         assert!(
-            started.elapsed() < TICK / 2,
+            started.elapsed() < Duration::from_secs(300),
             "le dormeur n'a pas été réveillé : {:?}",
             started.elapsed()
         );
@@ -719,7 +1341,7 @@ mod tests {
             .collect();
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        assert!(super::round(&store, &stop, super::now()).is_empty());
+        assert!(super::round(&store, &stop, &super::now, &super::deliver).is_empty());
 
         for id in &ids[..10] {
             let line = store.outgoing(*id).unwrap().unwrap();
@@ -769,5 +1391,115 @@ mod tests {
         postman.nudge();
         postman.nudge();
         postman.stop();
+    }
+
+    /// Met une ligne en file, dont le corps est `blob`.
+    fn queue(
+        store: &mailcore::Store,
+        account: mailcore::AccountId,
+        blob: mailcore::BlobHash,
+    ) -> mailcore::OutboxId {
+        store
+            .enqueue(
+                account,
+                blob,
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                42,
+                1_000,
+                None,
+            )
+            .unwrap()
+    }
+
+    /// Un transport qui ne doit jamais servir.
+    struct Never;
+
+    impl mailsmtp::Transport for Never {
+        fn deliver(
+            &mut self,
+            _: &mailcore::Outgoing,
+            _: &mut dyn std::io::Read,
+            _: &mut dyn FnMut() -> mailsmtp::Result<()>,
+        ) -> mailsmtp::Result<()> {
+            panic!("rien ne devait être remis");
+        }
+    }
+
+    #[test]
+    fn messages_whose_body_is_gone_do_not_stop_the_others() {
+        // **Dix corps absents arrêtaient tous les envois de tous les comptes.** `deliver_one` rend
+        // une erreur sans toucher à la ligne, et le lot de dix se remplissait des mêmes pour
+        // toujours. L'une d'elles est restée `sending` d'une mort précédente.
+        let (_dir, _root, store, account, blob) = without_submission();
+        let gone = mailcore::BlobHash::from_bytes([9_u8; 32]);
+        let lost: Vec<_> = (0..10).map(|_| queue(&store, account, gone)).collect();
+        store
+            .commit_outgoing(lost[3], mailcore::SendState::Sending)
+            .unwrap();
+        let healthy = queue(&store, account, blob);
+
+        let first = store.deliverable(2_000, super::BATCH).unwrap();
+        assert!(
+            first.iter().all(|it| it.id != healthy),
+            "le cas n'est pas posé"
+        );
+        for job in &first {
+            assert!(!super::settled(
+                &store,
+                job,
+                2_000,
+                mailsmtp::deliver_one(&store, &mut Never, job, 2_000)
+            ));
+        }
+        let next = store.deliverable(2_000, super::BATCH).unwrap();
+        assert_eq!(
+            next.iter().map(|it| it.id).collect::<Vec<_>>(),
+            [healthy],
+            "le message sain attend toujours"
+        );
+        for id in lost {
+            let line = store.outgoing(id).unwrap().unwrap();
+            // Gardé, annulable, et sa raison écrite.
+            assert_eq!(line.state, mailcore::SendState::Queued);
+            assert_eq!(line.attempts, 0);
+            assert!(line.last_error.unwrap().contains("corps absent"));
+        }
+    }
+
+    #[test]
+    fn an_error_after_the_frontier_never_puts_the_message_back_in_the_queue() {
+        // `sent` n'a pas pu s'écrire : le serveur a le message, et la remise rend une erreur. La mise
+        // de côté des lignes sans corps passe par le même chemin, et ne doit pas toucher celle-ci.
+        let (_dir, _root, store, account, blob) = without_submission();
+        let id = queue(&store, account, blob);
+        let job = store.outgoing(id).unwrap().unwrap();
+        store
+            .commit_outgoing(id, mailcore::SendState::Committing)
+            .unwrap();
+        let unwritten = mailsmtp::Error::Unsendable {
+            reason: "envoi réussi, écriture impossible".to_owned(),
+        };
+        assert!(!super::settled(&store, &job, 2_000, Err(unwritten)));
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Committing);
+        assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_clock_is_read_again_for_each_message_of_a_batch() {
+        // Un lot dure le temps de ses transferts. À l'heure du début du lot, un jeton d'une heure
+        // paraissait encore bon une heure plus tard.
+        let (_dir, _root, store, account, blob) = without_submission();
+        let ids = [0; 3].map(|_| queue(&store, account, blob));
+        let at = std::cell::Cell::new(10_000);
+        let clock = || {
+            at.set(at.get() + 600);
+            at.get()
+        };
+        assert!(super::round(&store, &AtomicBool::new(false), &clock, &super::deliver).is_empty());
+        let held = ids.map(|id| store.outgoing(id).unwrap().unwrap().retry_after.unwrap());
+        assert_eq!(held[1] - held[0], 600, "{held:?}");
+        assert_eq!(held[2] - held[1], 600, "{held:?}");
     }
 }

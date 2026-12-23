@@ -21,9 +21,10 @@
 //! ## Ce qui ne sort pas d'ici
 //!
 //! Aucun `BlobHash`, aucun chemin de fichier, aucun HTML brut. Le hash révélerait la
-//! structure du stockage sans rien apporter ; le HTML fidèle est l'affaire du front, qui le
-//! rend dans une `<iframe>` sous CSP (`docs/PRIVACY.md`) — l'API sert du texte aplati
-//! jusqu'à ce que ce moteur de rendu existe.
+//! structure du stockage sans rien apporter — à une exception près, l'empreinte d'une pièce jointe
+//! qu'un client vient de ranger ([`Attached`]), qui la désigne à l'envoi. Le HTML d'un message ne
+//! sort qu'assaini (`mailhtml::sanitize`), et seulement quand le client le demande ; le rendu
+//! ordinaire est du texte aplati.
 
 use mailcore::{FolderSummary, ListItem, MessageFlags, StoreStats};
 use serde::{Deserialize, Serialize};
@@ -541,7 +542,7 @@ pub struct Source {
 pub struct Job {
     /// L'identifiant.
     pub id: u64,
-    /// `import`, `index` ou `thread`.
+    /// Le genre de tâche : `import`, `index`, `thread`, `contacts`, `sync`, `filter`…
     pub kind: String,
     /// `queued`, `running`, `done`, `cancelled` ou `failed`.
     pub state: String,
@@ -729,6 +730,12 @@ pub struct Outgoing {
     /// démon ancien. Une étiquette, jamais une décision : rien ne s'y lit pour choisir un geste.
     #[serde(default)]
     pub subject: Option<String>,
+    /// Ce que le serveur a répondu après la fin du message, sur une ligne [`Self::doubtful`].
+    ///
+    /// Montré à côté du doute, sans rien y changer : ni l'état, ni les gestes. Neutralisé et borné
+    /// par le service. Absent si le serveur n'a rien dit, ou si le service est antérieur au champ.
+    #[serde(default)]
+    pub server_reply: Option<String>,
 }
 
 impl Outgoing {
@@ -749,6 +756,7 @@ impl Outgoing {
         let in_flight = in_flight == Some(it.id);
         Self {
             subject,
+            server_reply: it.server_reply().filter(|_| !in_flight).map(str::to_owned),
             id: it.id.0,
             account: it.account.0,
             sender: it.sender.clone(),

@@ -22,9 +22,9 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use camino::Utf8PathBuf;
-use mailcore::{Account, AccountKind, AuthKind, Store};
+use mailcore::{Account, AccountKind, AuthKind};
 use mailsync::client::Listed;
 use mailsync::{Client, MailboxStatus};
 
@@ -86,8 +86,7 @@ struct Findings {
 /// Si le store est illisible. Un compte injoignable n'est **pas** une erreur rendue : il est
 /// affiché avec sa raison, et la fonction rend `Ok(false)` pour que l'appelant sorte en échec.
 pub fn run(root: Option<&Utf8PathBuf>, only: Option<i64>, detail: bool) -> Result<bool> {
-    let root = crate::store_root(root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_reader(root)?;
 
     let accounts = store.full_accounts()?;
     let wanted: Vec<&Account> = accounts
@@ -101,7 +100,8 @@ pub fn run(root: Option<&Utf8PathBuf>, only: Option<i64>, detail: bool) -> Resul
             Some(id) => println!("Aucun compte IMAP actif portant le numéro {id}."),
             None => println!("Aucun compte IMAP actif. Voir `mail account list`."),
         }
-        return Ok(true);
+        // Un compte **nommé** et pas interrogé n'est pas un succès.
+        return Ok(only.is_none());
     }
 
     let mut all_fine = true;
@@ -224,7 +224,7 @@ fn report(account: &Account, findings: &Findings, detail: bool) {
     println!("#{} {} — {host}", account.id.0, account.display_name);
 
     if let Some(reason) = &findings.failure {
-        println!("  échec : {reason}");
+        println!("  échec : {}", mailapi::human::line(reason));
         println!();
         return;
     }
@@ -274,7 +274,10 @@ fn report(account: &Account, findings: &Findings, detail: bool) {
             sorted[sorted.len() - 1],
         );
     }
-    println!("  capacités      {}", findings.capabilities.join(" "));
+    println!(
+        "  capacités      {}",
+        mailapi::human::line(&findings.capabilities.join(" "))
+    );
 
     // Les valeurs elles-mêmes, sur demande. C'est ce qui permet de répondre à « pourquoi ce
     // dossier-là n'a-t-il pas été sauté ? » en regardant, plutôt qu'en supposant : les trois
@@ -284,7 +287,7 @@ fn report(account: &Account, findings: &Findings, detail: bool) {
         for state in &findings.states {
             println!(
                 "    {:<40} messages {:>7}  uidnext {:>8}  uidvalidity {:>10}  modseq {}",
-                mailsync::mutf7::decode(&state.name),
+                mailapi::human::line(&mailsync::mutf7::decode(&state.name)),
                 show(state.messages),
                 show(state.uidnext),
                 show(state.uidvalidity),

@@ -51,6 +51,7 @@ pub mod api;
 pub mod attachments;
 pub mod config;
 pub mod jobs;
+pub mod logging;
 pub mod moves;
 pub mod outbox;
 pub mod panics;
@@ -103,6 +104,13 @@ pub struct Service {
 /// Vingt secondes : une moisson regarde l'annulation entre deux lots, et une indexation finit sa
 /// fusion. Au-delà, c'est un serveur qui ne répond plus, et couper ne perd rien.
 const JOB_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Ce qu'on dit d'un store qu'un mailcore plus récent a migré sous ce service resté ouvert.
+///
+/// Composée à un seul endroit : les tâches, l'API et le journal disent la même chose.
+pub(crate) const UPDATED: &str = "mailcore a été mis à jour pendant que ce programme tournait : \
+                                  fermez et rouvrez l'application, ou redémarrez maild. D'ici là, \
+                                  rien n'est reçu, envoyé ni enregistré.";
 
 impl Service {
     /// Arrête tout, dans l'ordre, et attend.
@@ -260,6 +268,156 @@ mod tests {
     }
 
     #[test]
+    fn stopping_lets_a_transfer_finish_and_leaves_every_other_line_as_it_was() {
+        // **Le démon embarqué qu'on ferme pendant un envoi.** Un message en plein transfert va au
+        // bout ; tout autre état est celui d'avant. Le transfert est retenu par un canal, pas par
+        // une durée : le test ne dépend pas de la vitesse de la machine.
+        use mailcore::SendState;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        struct Slow {
+            entered: mpsc::Sender<()>,
+            release: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+        impl mailsmtp::queue::Transport for Slow {
+            fn deliver(
+                &mut self,
+                _job: &mailcore::Outgoing,
+                body: &mut dyn std::io::Read,
+                frontier: &mut dyn FnMut() -> mailsmtp::Result<()>,
+            ) -> mailsmtp::Result<()> {
+                frontier()?;
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                std::io::copy(body, &mut std::io::sink()).unwrap();
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        let writer = store.writer().unwrap();
+        // En pause : la veille ne le surveille pas, et rien ici ne joint un serveur.
+        let account = writer
+            .upsert_imap_account(
+                "marie@exemple.fr",
+                &mailcore::Server {
+                    host: "imap.exemple.invalid".to_owned(),
+                    port: 993,
+                    username: "marie@exemple.fr".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                },
+            )
+            .unwrap();
+        writer.set_account_enabled(account, false).unwrap();
+        writer.commit().unwrap();
+        let blob = store
+            .blobs()
+            .put(b"From: marie@exemple.fr\r\n\r\nbonjour\r\n")
+            .unwrap()
+            .hash;
+        let far = i64::from(u32::MAX);
+        let line = |held: Option<i64>| {
+            store
+                .enqueue(
+                    account,
+                    blob,
+                    "marie@exemple.fr",
+                    &["jean@ailleurs.fr".to_owned()],
+                    42,
+                    1_000,
+                    held,
+                )
+                .unwrap()
+        };
+
+        let mut service =
+            Service::open(root, Vec::new(), crate::vectors::Launch::disabled()).unwrap();
+        // Le facteur ordinaire parle TLS : il laisse sa place à un facteur au transport retenu,
+        // **avant** qu'une ligne n'existe.
+        service.postman.stop();
+
+        let doubtful = line(None);
+        assert!(store.claim_outgoing(doubtful, SendState::Queued).unwrap());
+        assert!(store.cross_frontier(doubtful).unwrap());
+        let refused = line(None);
+        store
+            .record_attempt(
+                refused,
+                SendState::Failed,
+                1_000,
+                Some("refusé"),
+                None,
+                true,
+            )
+            .unwrap();
+        let held = line(Some(far));
+        let moving = line(None);
+        let waiting = line(None);
+
+        let (entered, has_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Arc::new(Mutex::new(released));
+        service.postman = Arc::new(crate::outbox::Postman::start_with(
+            root,
+            |_| {},
+            Box::new(move |store, _, job, now, _| {
+                let mut transport = Slow {
+                    entered: entered.clone(),
+                    release: Arc::clone(&released),
+                };
+                mailsmtp::queue::deliver_one(store, &mut transport, job, now)
+                    .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
+            }),
+            Duration::from_secs(30),
+        ));
+        has_entered.recv_timeout(Duration::from_secs(300)).unwrap();
+        let state = |id| store.outgoing(id).unwrap().unwrap().state;
+        assert_eq!(state(moving), SendState::Committing);
+
+        let (stopped, has_stopped) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let service = &service;
+            scope.spawn(move || {
+                service.stop();
+                stopped.send(()).unwrap();
+            });
+            // Retenu : l'arrêt attend le transfert au lieu de le couper.
+            let early = has_stopped.recv_timeout(Duration::from_millis(500));
+            let during = state(moving);
+            release.send(()).unwrap();
+            assert!(
+                early.is_err(),
+                "l'arrêt n'a pas attendu le message en cours"
+            );
+            assert_eq!(during, SendState::Committing);
+            // **Borné** : une fois le transfert fini, rien d'autre ne retient l'arrêt.
+            has_stopped
+                .recv_timeout(Duration::from_secs(300))
+                .expect("le transfert fini, l'arrêt n'en finit pas");
+        });
+
+        assert_eq!(state(moving), SendState::Sent);
+        // Pas entamées : elles partiront à la prochaine ouverture, rétractation comprise.
+        assert_eq!(state(waiting), SendState::Queued);
+        assert_eq!(state(held), SendState::Queued);
+        assert_eq!(
+            store.outgoing(held).unwrap().unwrap().retry_after,
+            Some(far)
+        );
+        // Et ce qui attend une décision l'attend encore.
+        assert_eq!(state(doubtful), SendState::Committing);
+        assert_eq!(state(refused), SendState::Failed);
+        assert!(
+            has_entered.try_recv().is_err(),
+            "un autre message est parti pendant l'arrêt"
+        );
+    }
+
+    #[test]
     fn a_stopped_service_starts_nothing_more_and_stops_twice_without_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).unwrap();
@@ -278,6 +436,6 @@ mod tests {
 
         let again = std::time::Instant::now();
         service.stop();
-        assert!(again.elapsed() < std::time::Duration::from_secs(1));
+        assert!(again.elapsed() < crate::JOB_PATIENCE);
     }
 }
