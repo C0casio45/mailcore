@@ -69,6 +69,7 @@ mod parts;
 mod pieces;
 mod plain;
 mod problem;
+mod recent;
 mod settings;
 mod settle;
 mod side;

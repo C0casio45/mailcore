@@ -44,6 +44,8 @@ mod pieces;
 mod plain;
 #[path = "../src/problem.rs"]
 mod problem;
+#[path = "../src/recent.rs"]
+mod recent;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/settle.rs"]

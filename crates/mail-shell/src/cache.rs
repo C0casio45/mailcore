@@ -108,6 +108,11 @@ pub fn folds(of: &str) -> Option<Utf8PathBuf> {
     named("plis", of)
 }
 
+/// Où retenir les derniers dossiers où l'on a rangé. Des numéros, aucun nom.
+pub fn recent(of: &str) -> Option<Utf8PathBuf> {
+    named("recents", of)
+}
+
 /// Où retenir la taille du texte et les couleurs, les mêmes pour toutes les boîtes.
 pub fn look() -> Option<Utf8PathBuf> {
     named("aspect", "coquille")

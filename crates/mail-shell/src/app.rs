@@ -534,6 +534,7 @@ pub struct Shell {
 
     /// Ce qui est déplié dans la colonne de gauche.
     folds: crate::side::Folds,
+    recent: crate::recent::Recent,
     /// La colonne, refaite seulement quand les dossiers ou les plis changent.
     side: Vec<crate::side::Line>,
     /// Ce que [`Self::home`] comptait quand sa liste s'est trouvée complète.
@@ -710,13 +711,12 @@ impl Shell {
         };
 
         // Un fichier par boîte : les numéros de dossiers de l'une ne disent rien de l'autre.
-        let folds = crate::side::Folds::load(
-            cache_host
-                .as_deref()
-                .or_else(|| store.as_ref().map(|it| it.as_str()))
-                .filter(|_| capture.is_none() && bench == Bench::None)
-                .and_then(crate::cache::folds),
-        );
+        let of = cache_host
+            .as_deref()
+            .or_else(|| store.as_ref().map(|it| it.as_str()))
+            .filter(|_| capture.is_none() && bench == Bench::None);
+        let folds = crate::side::Folds::load(of.and_then(crate::cache::folds));
+        let recent = crate::recent::Recent::load(of.and_then(crate::cache::recent));
 
         // Une par machine : la taille du texte ne dépend pas de la boîte.
         // Sans boîte — un test —, rien ne se lit ni ne s'écrit.
@@ -746,6 +746,7 @@ impl Shell {
             details_asked: false,
             counted: 0,
             folds,
+            recent,
             home: home_of(&folders),
             home_unknown: false,
             worker,

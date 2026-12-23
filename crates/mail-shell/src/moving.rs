@@ -175,6 +175,8 @@ struct Choosing {
     reason: Option<String>,
     /// Les dossiers proposés, et leur nom.
     places: Vec<(i64, String)>,
+    /// Combien d'entre eux, en tête, sont ceux où l'on a rangé en dernier.
+    recent: usize,
     /// Une archive à créer dans ce compte.
     create: Option<(i64, String)>,
 }
@@ -491,6 +493,36 @@ impl Shell {
             .into_iter()
             .map(|it| (it.id, full_name(it, &self.folders)))
             .collect()
+    }
+
+    /// Les mêmes, avec en tête ceux où l'on a rangé en dernier, et leur nombre. Une liste qui se lit
+    /// d'un coup d'œil garde son ordre.
+    fn places(&self, ids: &[i64]) -> (Vec<(i64, String)>, usize) {
+        const SHORT: usize = 5;
+        let mut places = self.destinations(ids);
+        let account = places.first().and_then(|it| self.folder_by_id(it.0));
+        let Some(account) = account.and_then(|it| it.account_id) else {
+            return (places, 0);
+        };
+        if places.len() <= SHORT {
+            return (places, 0);
+        }
+        let last = self.recent.of(account);
+        let rank = |id: i64| last.iter().position(|it| *it == id);
+        // Un tri stable : les autres gardent leur ordre.
+        places.sort_by_key(|it| rank(it.0).unwrap_or(usize::MAX));
+        let recent = places.iter().filter(|it| rank(it.0).is_some()).count();
+        (places, recent)
+    }
+
+    /// Un dossier choisi où le courrier est bien parti se propose en tête la fois suivante.
+    fn remember_place(&mut self, gesture: &Gesture) {
+        let Goal::Folder { id, .. } = gesture.goal else {
+            return;
+        };
+        if let Some(account) = self.folder_by_id(id).and_then(|it| it.account_id) {
+            self.recent.used(account, id);
+        }
     }
 
     /// Le geste, d'un bouton ou d'une touche.
@@ -844,6 +876,7 @@ impl Shell {
             self.reread();
         }
         gesture.taken = went;
+        self.remember_place(&gesture);
         self.say(tone, said);
         self.offer = Some(Offer::Undo {
             gesture: number,
@@ -1275,12 +1308,14 @@ impl Shell {
         let from = ids
             .first()
             .map_or(Origin::Anywhere, |it| self.origin_of(*it));
+        let (places, recent) = self.places(&ids);
         self.moving.choosing = Some(Choosing {
             from,
             query: String::new(),
             at: 0,
             reason: None,
-            places: self.destinations(&ids),
+            places,
+            recent,
             ids,
             create: None,
         });
@@ -1340,6 +1375,7 @@ impl Shell {
             at: 0,
             reason: Some(plain(&undecided.reason).to_owned()),
             places,
+            recent: 0,
             create: (none && gesture.goal == Goal::Archive)
                 .then(|| (undecided.account, path.to_owned())),
         });
@@ -1475,12 +1511,29 @@ impl Choosing {
             ui.weak("Aucun dossier de ce nom.");
         }
         let mut picked = enter.then_some(self.at);
+        // Une frappe cherche dans tous : le classement ne veut plus rien dire.
+        let created = usize::from(self.create.is_some());
+        let recent = if self.query.trim().is_empty() {
+            self.recent
+        } else {
+            0
+        };
         egui::ScrollArea::vertical()
             .max_height(300.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (rank, goal) in kept.iter().enumerate() {
+                    if recent > 0 && rank == created {
+                        let title = egui::RichText::new("Derniers utilisés").small().weak();
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(title);
+                        });
+                    }
+                    if recent > 0 && rank == created + recent {
+                        ui.add(egui::Separator::default().spacing(9.0));
+                    }
                     let label = match goal {
                         Goal::Create { path, .. } => {
                             format!("Créer « {} »", path.rsplit('/').next().unwrap_or(path))
@@ -2217,6 +2270,63 @@ pub(super) mod tests {
         });
         let asked = moves(&it);
         assert!(matches!(&asked[..], [Ask::Cancel { ids }] if *ids == [3]));
+    }
+
+    /// Le dernier dossier choisi se propose en tête, une fois la liste trop longue pour se lire d'un
+    /// coup, et seulement s'il est de ce compte.
+    #[test]
+    fn the_last_folder_used_comes_first_in_a_long_list() {
+        let mut it = played();
+        let chosen = |it: &mut Played| {
+            it.shell.file_aimed(Goal::Folder {
+                id: 8,
+                name: "Factures".to_owned(),
+            });
+            let id = it.shell.moving.last;
+            let open = it.shell.moving.asked[0].taken[0].id;
+            it.say(filed(id, taken(open)));
+        };
+        chosen(&mut it);
+        assert_eq!(it.shell.recent.of(1), [8]);
+        assert_eq!(
+            it.shell.places(&[1]).1,
+            0,
+            "quatre dossiers se lisent tels quels"
+        );
+        for id in 30..34 {
+            let more = folder(id, 1, &format!("Zone {id}"), "other");
+            it.shell.folders.push(more);
+        }
+        let (places, recent) = it.shell.places(&[1]);
+        assert_eq!((places[0].0, recent), (8, 1), "{places:?}");
+        assert_eq!(places.len(), it.shell.destinations(&[1]).len());
+        // Un refus et la corbeille ne comptent pas.
+        it.shell.file_aimed(Goal::Trash);
+        let (id, open) = (it.shell.moving.last, it.shell.moving.asked[0].taken[0].id);
+        it.say(filed(id, taken(open)));
+        it.shell.file_aimed(Goal::Folder {
+            id: 7,
+            name: "Fontaine".to_owned(),
+        });
+        it.say(filed(it.shell.moving.last, nothing()));
+        assert_eq!(it.shell.recent.of(1), [8]);
+        let texts = settled(&mut Screen::new(), |ui| {
+            it.shell.moving.choosing = None;
+            let (places, recent) = it.shell.places(&[1]);
+            let mut choosing = Choosing {
+                ids: vec![1],
+                from: Origin::Folder(INBOX),
+                query: String::new(),
+                at: 0,
+                reason: None,
+                places,
+                recent,
+                create: None,
+            };
+            choosing.draw(ui, &mut None);
+        });
+        let at = |label: &str| texts.iter().find(|it| it.0 == label).unwrap().1.y;
+        assert!(at("Derniers utilisés") < at("Factures") && at("Factures") < at("Zone 30"));
     }
 
     #[test]
