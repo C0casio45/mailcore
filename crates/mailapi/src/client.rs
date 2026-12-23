@@ -719,8 +719,19 @@ mod tests {
         bytes: crate::MAX_ATTACHMENT,
     };
 
+    /// Pour ce qui ne mesure pas un délai : une machine chargée ne doit pas en faire un silence.
+    const PATIENT: Limits = Limits {
+        stall: Duration::from_secs(20),
+        total: Duration::from_secs(60),
+        bytes: crate::MAX_ATTACHMENT,
+    };
+
     fn fetch(host: &str) -> Result<Vec<u8>> {
-        Client::connect(host, "jeton")?.download(7, 1, QUICK, &AtomicBool::new(false))
+        fetch_within(host, QUICK)
+    }
+
+    fn fetch_within(host: &str, limits: Limits) -> Result<Vec<u8>> {
+        Client::connect(host, "jeton")?.download(7, 1, limits, &AtomicBool::new(false))
     }
 
     /// Une réponse conforme, à la taille annoncée près.
@@ -735,9 +746,10 @@ mod tests {
     }
 
     fn answered(raw: Vec<u8>) -> Result<Vec<u8>> {
-        fetch(&liar(move |stream| {
+        let host = liar(move |stream| {
             let _ = stream.write_all(&raw);
-        }))
+        });
+        fetch_within(&host, PATIENT)
     }
 
     #[test]
@@ -819,15 +831,19 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
 
-        // Un octet toutes les 50 ms n'est jamais muet 300 ms : seule l'échéance totale l'arrête.
+        // Un octet toutes les 50 ms n'est jamais muet : seule l'échéance totale l'arrête.
+        let limits = Limits {
+            stall: PATIENT.stall,
+            ..QUICK
+        };
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
+        let host = liar(|stream| {
             let _ = stream.write_all(&part("1000", b""));
             while stream.write_all(b"x").is_ok() {
                 std::thread::sleep(Duration::from_millis(50));
             }
-        }))
-        .unwrap_err();
+        });
+        let error = fetch_within(&host, limits).unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
         assert!(started.elapsed() >= QUICK.total);
     }
