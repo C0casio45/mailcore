@@ -49,7 +49,17 @@ const LINE_LIMIT: usize = 16 * 1024;
 /// Un navigateur demande souvent `/favicon.ico` en plus de la redirection, et certains
 /// préchargent. Servir quelques requêtes inutiles évite d'abandonner sur un `favicon` ; en
 /// servir sans fin transformerait l'écouteur en service.
-const MAX_REQUESTS: usize = 10;
+///
+/// Cinquante, et non dix : une requête à l'état faux n'arrête plus l'attente, donc c'est cette
+/// borne seule qui arrête une page qui insisterait.
+const MAX_REQUESTS: usize = 50;
+
+/// Le temps laissé à une connexion pour dire ce qu'elle veut.
+///
+/// Un navigateur ouvre des connexions d'avance et n'y écrit rien. Elles sont servies une à une :
+/// sans cette borne, la première gardait l'écouteur pendant tout le délai du consentement, et la
+/// vraie redirection attendait derrière.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Pas de scrutation de l'`accept` non bloquant.
 ///
@@ -115,8 +125,10 @@ impl Loopback {
     ///
     /// ## L'état est vérifié avant tout
     ///
-    /// Un code arrivé avec un mauvais état, ou sans état, est **jeté**. C'est ce qui empêche
-    /// quelqu'un de nous faire échanger un code qu'il a obtenu ailleurs.
+    /// Un code arrivé avec un mauvais état, ou sans état, est **jeté** — et l'attente continue.
+    /// C'est ce qui empêche quelqu'un de nous faire échanger un code qu'il a obtenu ailleurs, ou
+    /// d'interrompre le consentement en appelant notre port. Un **refus** aussi doit porter l'état :
+    /// la RFC 6749 §4.1.2.1 l'y oblige.
     ///
     /// # Errors
     ///
@@ -170,9 +182,15 @@ impl Loopback {
             // Le socket accepté hérite du mode non bloquant sur certaines plateformes, et un
             // `read` sur un socket non bloquant rend `WouldBlock` au lieu d'attendre les
             // octets. On le remet en mode bloquant, avec un délai.
-            stream.set_nonblocking(false).map_err(Error::Network)?;
-            stream.set_read_timeout(Some(remaining)).ok();
-            stream.set_write_timeout(Some(remaining)).ok();
+            let patience = remaining.min(REQUEST_TIMEOUT);
+            let ready = stream
+                .set_nonblocking(false)
+                .and_then(|()| stream.set_read_timeout(Some(patience)))
+                .and_then(|()| stream.set_write_timeout(Some(patience)));
+            if ready.is_err() {
+                // Une connexion déjà morte. La suivante est peut-être la bonne.
+                continue;
+            }
 
             match self.serve(stream, expected_state) {
                 // Une requête sans code — un `favicon`, un préchargement — ne termine pas
@@ -193,11 +211,13 @@ impl Loopback {
             let mut reader = BufReader::new(&stream);
             let mut raw = Vec::new();
             use std::io::Read as _;
+            // Une connexion muette ou coupée n'a rien demandé : ce n'est pas un échec du
+            // consentement.
             let read = reader
                 .by_ref()
                 .take(LINE_LIMIT as u64 + 1)
                 .read_until(b'\n', &mut raw)
-                .map_err(Error::Network)?;
+                .unwrap_or(0);
             if read == 0 || read > LINE_LIMIT {
                 return Ok(None);
             }
@@ -208,6 +228,22 @@ impl Loopback {
             return Ok(None);
         };
         let params = query_params(&target);
+
+        if !params.contains_key("error") && params.get("code").is_none_or(String::is_empty) {
+            return Ok(None);
+        }
+
+        // **L'état d'abord**, sur un code comme sur un refus. Sans le bon, la requête vient
+        // d'ailleurs, et elle ne décide de rien : ni du code, ni de la fin de l'attente.
+        if params.get("state").is_none_or(|it| it != expected_state) {
+            tracing::warn!("redirection à l'état anti-rejeu absent ou faux : ignorée");
+            respond(
+                &mut stream,
+                "Requête rejetée",
+                "L'état de la requête ne correspond pas. Rien n'a été enregistré.",
+            );
+            return Ok(None);
+        }
 
         // L'utilisateur a refusé, ou le fournisseur a refusé pour lui. Sa description est la
         // seule information utile, et elle ne contient aucun secret.
@@ -224,30 +260,15 @@ impl Loopback {
                 reason: format!("{code} : {description}"),
             });
         }
-
-        let Some(code) = params.get("code").filter(|it| !it.is_empty()) else {
+        let Some(code) = params.get("code") else {
             return Ok(None);
         };
 
-        // **L'état d'abord.** Un code sans le bon état vient d'ailleurs.
-        match params.get("state") {
-            Some(state) if state == expected_state => {}
-            _ => {
-                respond(
-                    &mut stream,
-                    "Requête rejetée",
-                    "L'état de la requête ne correspond pas. Rien n'a été enregistré.",
-                );
-                return Err(Error::Consent {
-                    reason: "état anti-rejeu absent ou faux : redirection ignorée".to_owned(),
-                });
-            }
-        }
-
+        // L'échange du code reste à faire, et il peut échouer : la page ne l'annonce pas.
         respond(
             &mut stream,
-            "Compte autorisé",
-            "Vous pouvez fermer cet onglet et revenir au terminal.",
+            "Autorisation reçue",
+            "mailcore termine l'enregistrement. Vous pouvez fermer cet onglet et y revenir.",
         );
         Ok(Some(code.clone()))
     }
@@ -525,7 +546,7 @@ mod tests {
 
         let reply = caller.join().unwrap();
         assert!(reply.contains("200 OK"), "{reply}");
-        assert!(reply.contains("Compte autorisé"), "{reply}");
+        assert!(reply.contains("Autorisation reçue"), "{reply}");
     }
 
     #[test]
@@ -541,31 +562,49 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_state_is_rejected() {
+    fn a_request_with_a_wrong_state_neither_passes_nor_ends_the_wait() {
         // **Sans ça**, n'importe qui pourrait nous faire échanger un code obtenu ailleurs —
         // celui d'un autre compte, pour faire synchroniser une boîte qui n'est pas la nôtre.
-        let loopback = Loopback::open(None).unwrap();
-        let port = loopback.port;
-        let caller = std::thread::spawn(move || request(port, "/?code=vole&state=pas-le-bon"));
-
-        let error = loopback.wait_for_code("le-bon").unwrap_err();
-        assert!(matches!(error, Error::Consent { .. }), "{error:?}");
-        assert!(error.to_string().contains("anti-rejeu"), "{error}");
-
-        let reply = caller.join().unwrap();
-        assert!(reply.contains("rejetée"), "{reply}");
+        //
+        // Ces requêtes **arrêtaient** aussi l'attente, ce que ce test demandait : une page
+        // ouverte à côté annulait un consentement en appelant notre port. Un refus compris.
+        for stray in [
+            "/?code=vole&state=pas-le-bon",
+            "/?code=sans-etat",
+            "/?error=access_denied",
+            "/?error=access_denied&state=pas-le-bon",
+        ] {
+            let loopback = Loopback::open(None).unwrap();
+            let port = loopback.port;
+            let caller = std::thread::spawn(move || {
+                let rejected = request(port, stray);
+                request(port, "/?code=le-mien&state=le-bon");
+                rejected
+            });
+            let code = loopback.wait_until(
+                std::time::Instant::now() + std::time::Duration::from_secs(20),
+                "le-bon",
+            );
+            assert_eq!(code.unwrap(), "le-mien", "{stray}");
+            let reply = caller.join().unwrap();
+            assert!(reply.contains("rejetée"), "{stray} : {reply}");
+        }
     }
 
     #[test]
-    fn a_code_without_any_state_is_rejected() {
+    fn a_silent_connection_does_not_hold_the_listener() {
+        // Un navigateur ouvre des connexions d'avance. Une seule, muette, gardait l'écouteur
+        // jusqu'au bout du délai, et la redirection attendait derrière.
         let loopback = Loopback::open(None).unwrap();
         let port = loopback.port;
-        let caller = std::thread::spawn(move || request(port, "/?code=sans-etat"));
+        let silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let caller = std::thread::spawn(move || request(port, "/?code=c&state=etat"));
 
-        assert!(matches!(
-            loopback.wait_for_code("le-bon"),
-            Err(Error::Consent { .. })
-        ));
+        let started = std::time::Instant::now();
+        let code = loopback.wait_until(started + std::time::Duration::from_secs(20), "etat");
+        assert_eq!(code.unwrap(), "c");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop(silent);
         caller.join().unwrap();
     }
 
@@ -577,7 +616,8 @@ mod tests {
         let caller = std::thread::spawn(move || {
             request(
                 port,
-                "/?error=access_denied&error_description=L%27utilisateur%20a%20refus%C3%A9",
+                "/?error=access_denied&state=etat\
+                 &error_description=L%27utilisateur%20a%20refus%C3%A9",
             )
         });
 

@@ -181,12 +181,36 @@ impl Error {
         matches!(self.stage(), Some(Stage::Committing))
     }
 
+    /// Vrai si personne n'a **refusé** : le serveur n'a pas été joint, ou la connexion a lâché.
+    ///
+    /// Une panne ne se compte pas comme un refus. Six refus de suite disent quelque chose du
+    /// message ; six essais sans réseau disent que le portable était dans un train.
+    #[must_use]
+    pub const fn is_outage(&self) -> bool {
+        matches!(self, Self::Network { .. } | Self::Tls { .. }) && !self.may_have_been_sent()
+    }
+
+    /// Vrai si renvoyer le message **tel quel** a une chance, une fois la file ayant renoncé.
+    ///
+    /// Faux pour ce que le serveur a refusé définitivement, et pour un message qui ne peut pas
+    /// partir : il faut changer quelque chose **dans** le message. Un secret ou un serveur
+    /// d'envoi se répare à côté, et le message n'a alors rien à changer.
+    ///
+    /// Faux aussi pour un envoi douteux, dont la sortie est `Store::resolve_doubt`.
+    #[must_use]
+    pub const fn worth_resending(&self) -> bool {
+        match self {
+            Self::Rejected { .. } | Self::TooLarge { .. } | Self::Unsendable { .. } => false,
+            _ => !self.may_have_been_sent(),
+        }
+    }
+
     /// La famille du refus, quand cet échec en est un — **le critère 8**.
     ///
     /// ## Ce que ça donne à l'appelant
     ///
-    /// Une phrase actionnable par [`Refusal::advice`], et une décision par
-    /// [`Refusal::worth_retrying`]. Sans ça, la file d'envoi ne pouvait rendre que l'affichage
+    /// Une phrase actionnable par [`Refusal::advice`] ; la décision est à
+    /// [`Error::worth_resending`]. Sans ça, la file d'envoi ne pouvait rendre que l'affichage
     /// de cette erreur : « refus définitif à l'étape RCPT (550) : … », qui nomme l'étape et le
     /// code mais ne dit pas quoi faire — et le critère demande précisément le contraire.
     ///
@@ -254,6 +278,8 @@ pub enum Refusal {
     TooLarge,
     /// L'authentification a été refusée : le secret n'est plus valable.
     Authentication,
+    /// Le serveur ne **peut pas** authentifier pour l'instant. Le secret n'est pas en cause.
+    AuthUnavailable,
     /// Le serveur refuse d'expédier pour cet expéditeur — relais interdit, adresse non
     /// autorisée.
     Sender,
@@ -274,6 +300,7 @@ impl Refusal {
     #[must_use]
     pub fn classify(stage: Stage, code: u16) -> Self {
         match (stage, code) {
+            (Stage::Auth, 400..=499) => Self::AuthUnavailable,
             (Stage::Auth, _) => Self::Authentication,
             // RFC 5321 : 452 « insufficient system storage », 552 « exceeded storage
             // allocation ». À l'étape d'un destinataire, les deux parlent de sa boîte.
@@ -334,6 +361,7 @@ impl Refusal {
                 "Le serveur a refusé l'authentification : le mot de passe ou le jeton n'est \
                  peut-être plus valable."
             }
+            Self::AuthUnavailable => "Le serveur n'arrive pas à authentifier en ce moment.",
             Self::Sender => "Le serveur refuse d'expédier depuis cette adresse.",
             Self::Other => "Le serveur a refusé le message sans que la raison soit reconnue.",
         }
@@ -346,32 +374,19 @@ impl Refusal {
     #[must_use]
     pub fn action(self) -> &'static str {
         match self {
-            Self::Quota => "Renvoyez le message plus tard.",
+            Self::Quota | Self::AuthUnavailable => "Renvoyez le message plus tard.",
             Self::Recipient => "Vérifiez l'adresse, puis renvoyez le message.",
             Self::TooLarge => "Retirez une pièce jointe, ou envoyez-la par un autre moyen.",
-            Self::Authentication => "Reconfigurez le compte — `mail account submission`.",
+            // Les deux cas, parce que cette phrase est lue des deux côtés : la page Paramètres d'un
+            // client distant ne touche pas au trousseau de la machine du démon.
+            Self::Authentication => {
+                "Redonnez le mot de passe ou refaites le consentement du compte : dans Paramètres \
+                 si le courrier est sur cet ordinateur, sinon par `mail account add … --renew` \
+                 sur la machine du démon. Puis renvoyez le message."
+            }
             Self::Sender => "Vérifiez que le compte est autorisé à envoyer par ce serveur.",
             Self::Other => "Le détail rendu par le serveur est conservé à côté.",
         }
-    }
-
-    /// Vrai si renvoyer le message **tel quel** a une chance de marcher.
-    ///
-    /// ## À quoi ça sert, et pourquoi c'est écrit ici
-    ///
-    /// Une ligne `failed` peut être remise en file — le serveur n'a jamais pris le message,
-    /// donc il n'y a pas de risque de doublon, contrairement à un envoi douteux. Mais offrir
-    /// « Renvoyer » n'a de sens que si **rien n'a besoin de changer d'abord** : sur une adresse
-    /// qui n'existe pas, sur une pièce jointe trop grosse ou sur un mot de passe périmé, le
-    /// bouton renverrait exactement ce que le serveur vient de refuser. Un bouton qui échoue à
-    /// tous les coups est ce que le critère 8 interdit autant qu'un code numérique.
-    ///
-    /// `Other` rend `false` : la raison n'est pas reconnue, donc l'effet d'un renvoi n'est pas
-    /// prévisible, et proposer un geste dont on ignore l'effet est pire que de n'en proposer
-    /// aucun.
-    #[must_use]
-    pub fn worth_retrying(self) -> bool {
-        matches!(self, Self::Quota)
     }
 }
 
@@ -379,7 +394,8 @@ impl Refusal {
 ///
 /// « Pour l'instant » est là exprès : la phrase ne promet pas que l'envoi réussira, seulement
 /// qu'il repartira sans qu'on s'en occupe.
-const RETRY_COMING: &str = "L'envoi est réessayé automatiquement ; rien à faire pour l'instant.";
+pub(crate) const RETRY_COMING: &str =
+    "L'envoi est réessayé automatiquement ; rien à faire pour l'instant.";
 
 #[cfg(test)]
 mod tests {

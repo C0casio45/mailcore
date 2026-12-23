@@ -3299,6 +3299,8 @@ impl Shell {
                     match line.state.as_str() {
                         "queued" => ("EN ATTENTE", ui.visuals().weak_text_color()),
                         "sending" => ("EN COURS", ui.visuals().weak_text_color()),
+                        // Sans refus définitif, personne n'a dit non : le mot ne l'accuse pas.
+                        "failed" if line.resendable => ("NON ENVOYÉ", theme::error(ui.ctx())),
                         "failed" => ("REFUSÉ", theme::error(ui.ctx())),
                         other => (other, ui.visuals().weak_text_color()),
                     }
@@ -3357,8 +3359,8 @@ impl Shell {
                     if ui
                         .button("Renvoyer tel quel")
                         .on_hover_text(
-                            "Le serveur a refusé sans prendre le message : le renvoyer ne peut \
-                             pas faire de doublon. Il repart en file, le compteur de tentatives \
+                            "Le serveur n'a pas pris le message : le renvoyer ne peut pas faire \
+                             de doublon. Il repart en file, le compteur de tentatives \
                              remis à zéro.",
                         )
                         .clicked()

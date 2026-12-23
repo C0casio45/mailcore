@@ -67,9 +67,8 @@ pub struct Oauth2Record {
     pub access: Option<String>,
     /// L'instant Unix à partir duquel le jeton d'accès doit être rafraîchi.
     ///
-    /// `None` veut dire « on ne sait pas » : le fournisseur n'a pas annoncé de durée de vie. Le
-    /// jeton est alors utilisé jusqu'à ce que le serveur le refuse, ce qui est le seul
-    /// comportement correct quand on ignore l'échéance.
+    /// `None` n'est plus écrit : sans durée annoncée, [`oauth::DEFAULT_LIFETIME`] en tient lieu.
+    /// Un enregistrement d'avant qui le porte rafraîchit une fois, et prend une échéance.
     pub refresh_after: Option<i64>,
 }
 
@@ -91,14 +90,12 @@ impl std::fmt::Debug for Oauth2Record {
 impl Oauth2Record {
     /// Vrai si le jeton d'accès en cache est encore bon à `now`.
     ///
-    /// Sans échéance connue, rend `true` : on essaie, et un refus du serveur déclenchera le
-    /// rafraîchissement. L'inverse — rafraîchir à chaque fois par prudence — transformerait un
-    /// fournisseur silencieux sur `expires_in` en un aller-retour supplémentaire par
-    /// synchronisation.
+    /// Sans échéance connue, rend `false`. Rendre `true` supposait qu'un refus du serveur ferait
+    /// rafraîchir ; rien ne le faisait, et le jeton mort était présenté pour toujours.
     #[must_use]
     pub fn access_usable_at(&self, now: i64) -> bool {
         self.access.as_ref().is_some_and(|it| !it.is_empty())
-            && self.refresh_after.is_none_or(|after| now < after)
+            && self.refresh_after.is_some_and(|after| now < after)
     }
 
     /// L'objet JSON écrit au trousseau.
@@ -166,14 +163,46 @@ impl Oauth2Record {
 /// sans jeton exploitable est le pire des deux mondes. [`Error::Unavailable`] si le trousseau
 /// ne répond pas.
 pub fn store_oauth2(host: &str, username: &str, record: &Oauth2Record) -> Result<()> {
+    let _writes = writes();
+    write_oauth2(host, username, record)
+}
+
+/// L'écriture elle-même. L'appelant tient [`writes`].
+fn write_oauth2(host: &str, username: &str, record: &Oauth2Record) -> Result<()> {
     if record.refresh.is_empty() || record.client_id.is_empty() {
         return Err(Error::Empty);
     }
-    entry(host, username)?
-        .set_password(&record.to_json())
-        .map_err(|source| Error::Unavailable(source.to_string()))?;
+    let entry = entry(host, username)?;
+    write_fitting(record, |text| entry.set_password(text))?;
     tracing::info!(host, "jetons OAuth2 enregistrés dans le trousseau");
     Ok(())
+}
+
+/// Écrit l'enregistrement, **sans le jeton d'accès** s'il ne tient pas avec.
+///
+/// Le trousseau de Windows borne une entrée à 2 560 octets d'UTF-16, soit 1 280 caractères, et le
+/// jeton d'accès d'un compte professionnel les dépasse souvent à lui seul. Il n'est qu'un cache :
+/// s'en passer coûte un rafraîchissement par connexion, le garder coûtait le compte entier.
+fn write_fitting(
+    record: &Oauth2Record,
+    mut write: impl FnMut(&str) -> std::result::Result<(), keyring::Error>,
+) -> Result<()> {
+    let written = match write(&record.to_json()) {
+        Err(keyring::Error::TooLong(..)) if record.access.is_some() => {
+            tracing::info!("jeton d'accès trop long pour le trousseau : gardé sans lui");
+            let mut slim = record.clone();
+            slim.access = None;
+            slim.refresh_after = None;
+            write(&slim.to_json())
+        }
+        other => other,
+    };
+    written.map_err(|source| match source {
+        keyring::Error::TooLong(_, limit) => Error::Unavailable(format!(
+            "les jetons de ce compte dépassent ce qu'une entrée peut contenir ({limit})"
+        )),
+        other => Error::Unavailable(other.to_string()),
+    })
 }
 
 /// Relit ce qu'on garde d'un compte OAuth2.
@@ -205,6 +234,7 @@ pub fn load_oauth2(host: &str, username: &str) -> Result<Oauth2Record> {
 ///
 /// [`Error::Unavailable`] si le trousseau ne répond pas.
 pub fn forget_oauth2(host: &str, username: &str) -> Result<()> {
+    let _writes = writes();
     match entry(host, username)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {
             tracing::info!(host, "jetons OAuth2 oubliés");
@@ -244,13 +274,104 @@ pub fn has_oauth2(host: &str, username: &str) -> bool {
 /// [`Error::NotFound`] si le compte n'a jamais consenti, [`Error::Consent`] si le jeton de
 /// rafraîchissement est mort — l'utilisateur doit reconsentir, réessayer ne sert à rien.
 pub fn access_token(host: &str, username: &str, now: i64) -> Result<String> {
-    let mut record = load_oauth2(host, username)?;
-    if record.access_usable_at(now) {
-        // Pas de trace : dire « jeton pris au cache » à chaque synchronisation ne renseigne
-        // personne et rend le journal illisible là où le rafraîchissement, lui, compte.
-        return record.access.ok_or(Error::Empty);
+    let vault = Keyring { host, username };
+    let turn = turn(host, username);
+    let _turn = held(&turn);
+    access_from(&vault, now, |record| exchange(host, record))
+}
+
+/// Un jeton d'accès neuf, à la place d'un jeton que le serveur vient de **refuser**.
+///
+/// L'échéance rangée ne suffit pas : un jeton se révoque avant son terme, et l'horloge de la
+/// machine peut avoir reculé depuis. Sans cette fonction, le jeton refusé restait en cache et
+/// chaque connexion le présentait de nouveau.
+///
+/// Si le cache porte déjà **un autre** jeton — un autre fil l'a rafraîchi entre-temps —, c'est
+/// lui qui est rendu, sans rien redemander au fournisseur.
+///
+/// L'appelant n'essaie qu'**une** fois de plus : un second refus parle du compte, pas du jeton.
+///
+/// # Errors
+///
+/// Celles de [`access_token`].
+pub fn renew_access(host: &str, username: &str, refused: &str, now: i64) -> Result<String> {
+    let vault = Keyring { host, username };
+    let turn = turn(host, username);
+    let _turn = held(&turn);
+    renew_from(&vault, refused, now, |record| exchange(host, record))
+}
+
+/// Où l'enregistrement d'un compte se lit et s'écrit.
+///
+/// Un trait pour une seule raison : la décision — quand rafraîchir, quand ne **pas** réécrire —
+/// s'éprouve sans le trousseau de la machine.
+trait Vault {
+    fn load(&self) -> Result<Oauth2Record>;
+
+    /// Écrit sans condition. L'appelant tient [`writes`].
+    fn store(&self, record: &Oauth2Record) -> Result<()>;
+
+    /// Écrit `fresh`, **si le jeton de rafraîchissement rangé est encore `used`**.
+    ///
+    /// Rend ce qui est rangé après coup. [`Error::NotFound`] si l'entrée a disparu.
+    ///
+    /// Relire et écrire sous le verrou d'écriture : un « Oublier » ou un consentement neuf ne se
+    /// glisse pas entre les deux, dans ce processus. Entre deux processus, il reste la fraction de
+    /// milliseconde qui les sépare — le trousseau n'a pas de transaction.
+    fn replace(&self, used: &str, fresh: Oauth2Record) -> Result<Oauth2Record> {
+        let _writes = writes();
+        let current = self.load()?;
+        if current.refresh != used {
+            return Ok(current);
+        }
+        self.store(&fresh)?;
+        Ok(fresh)
+    }
+}
+
+/// Le trousseau du système.
+struct Keyring<'a> {
+    host: &'a str,
+    username: &'a str,
+}
+
+impl Vault for Keyring<'_> {
+    fn load(&self) -> Result<Oauth2Record> {
+        load_oauth2(self.host, self.username)
     }
 
+    fn store(&self, record: &Oauth2Record) -> Result<()> {
+        write_oauth2(self.host, self.username, record)
+    }
+}
+
+/// Tenu pendant une écriture du trousseau, jamais pendant un échange réseau.
+fn writes() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    held(&WRITES)
+}
+
+/// Le tour d'un compte : un seul rafraîchissement à la fois.
+///
+/// Le facteur, la moisson et la veille demandent un jeton ensemble. Chez un fournisseur dont le
+/// jeton de rafraîchissement tourne, le second échange présenterait celui que le premier vient
+/// de périmer.
+fn turn(host: &str, username: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Turns = std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>;
+    static TURNS: std::sync::LazyLock<std::sync::Mutex<Turns>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    let mut turns = held(&TURNS);
+    std::sync::Arc::clone(turns.entry(format!("{username}@{host}")).or_default())
+}
+
+/// Prend un verrou, empoisonné ou non : il ne protège aucune donnée qu'une panique abîmerait.
+fn held<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// L'échange avec le fournisseur : un jeton de rafraîchissement contre un jeton d'accès.
+fn exchange(host: &str, record: &Oauth2Record) -> Result<(u16, String)> {
     let provider = Provider::for_host(host).ok_or_else(|| Error::Provider {
         code: "unknown_provider".to_owned(),
         description: format!(
@@ -258,7 +379,6 @@ pub fn access_token(host: &str, username: &str, now: i64) -> Result<String> {
              de terminaison de jeton, qui n'est pas configurable"
         ),
     })?;
-
     let credentials = record.credentials();
     let fields = oauth::refresh_fields(&credentials, &record.refresh);
     let response = http::post_form_tls(
@@ -267,9 +387,64 @@ pub fn access_token(host: &str, username: &str, now: i64) -> Result<String> {
         provider.token_path,
         &fields,
     )?;
-    let access = apply_tokens(&mut record, response.status, &response.body, now)?;
-    store_oauth2(host, username, &record)?;
     tracing::info!(host, "jeton d'accès rafraîchi");
+    Ok((response.status, response.body))
+}
+
+/// La décision de [`access_token`].
+fn access_from(
+    vault: &dyn Vault,
+    now: i64,
+    exchange: impl FnOnce(&Oauth2Record) -> Result<(u16, String)>,
+) -> Result<String> {
+    let record = vault.load()?;
+    if record.access_usable_at(now) {
+        // Pas de trace : dire « jeton pris au cache » à chaque synchronisation ne renseigne
+        // personne et rend le journal illisible là où le rafraîchissement, lui, compte.
+        return record.access.ok_or(Error::Empty);
+    }
+    refreshed(vault, record, now, exchange)
+}
+
+/// La décision de [`renew_access`].
+fn renew_from(
+    vault: &dyn Vault,
+    refused: &str,
+    now: i64,
+    exchange: impl FnOnce(&Oauth2Record) -> Result<(u16, String)>,
+) -> Result<String> {
+    let record = vault.load()?;
+    if record.access_usable_at(now)
+        && let Some(other) = record.access.as_ref().filter(|it| *it != refused)
+    {
+        return Ok(other.clone());
+    }
+    refreshed(vault, record, now, exchange)
+}
+
+/// Échange, range, et rend le jeton d'accès.
+///
+/// ## Ce qui a changé pendant l'échange gagne
+///
+/// L'échange dure le temps d'un aller-retour réseau. Un compte **oublié** pendant ce temps ne
+/// doit pas revenir au trousseau, et un consentement **refait** ne doit pas être recouvert par
+/// l'enregistrement qu'il remplace : c'est [`Vault::replace`] qui le garantit.
+fn refreshed(
+    vault: &dyn Vault,
+    mut record: Oauth2Record,
+    now: i64,
+    exchange: impl FnOnce(&Oauth2Record) -> Result<(u16, String)>,
+) -> Result<String> {
+    let used = record.refresh.clone();
+    let (status, body) = exchange(&record)?;
+    let access = apply_tokens(&mut record, status, &body, now)?;
+    let kept = vault.replace(&used, record)?;
+    // Un consentement neuf a pris la place : son jeton à lui, s'il est bon.
+    if kept.access_usable_at(now)
+        && let Some(current) = kept.access
+    {
+        return Ok(current);
+    }
     Ok(access)
 }
 
@@ -307,7 +482,7 @@ fn apply_tokens(record: &mut Oauth2Record, status: u16, body: &str, now: i64) ->
     let tokens = oauth::parse_token_response(status, body)?;
 
     record.access = Some(tokens.access.clone());
-    record.refresh_after = tokens.refresh_after(now);
+    record.refresh_after = Some(tokens.refresh_after(now));
     if let Some(new_refresh) = tokens.refresh {
         record.refresh = new_refresh;
     }
@@ -474,7 +649,7 @@ pub fn store_tokens(
         client_secret: credentials.client_secret.clone(),
         refresh: tokens.refresh.clone().ok_or(Error::Empty)?,
         access: Some(tokens.access.clone()),
-        refresh_after: tokens.refresh_after(now),
+        refresh_after: Some(tokens.refresh_after(now)),
     };
     store_oauth2(host, username, &record)
 }
@@ -644,12 +819,14 @@ mod tests {
     }
 
     #[test]
-    fn a_token_without_a_known_deadline_is_tried_rather_than_refreshed() {
-        // Rafraîchir par prudence à chaque fois transformerait un fournisseur silencieux sur
-        // `expires_in` en un aller-retour de plus par synchronisation.
+    fn a_token_without_a_known_deadline_is_refreshed_once() {
+        // **Ce test disait l'inverse**, au motif qu'un refus du serveur ferait rafraîchir : rien
+        // ne le faisait, et un tel jeton servait pour toujours. Sa vraie crainte — un
+        // aller-retour par synchronisation — est couverte par `Tokens::refresh_after`, qui pose
+        // une heure quand le fournisseur se tait : `None` ne vient plus que d'une entrée d'avant.
         let mut record = record();
         record.refresh_after = None;
-        assert!(record.access_usable_at(i64::MAX));
+        assert!(!record.access_usable_at(0));
     }
 
     #[test]
@@ -965,5 +1142,137 @@ mod rotation_tests {
             let _ = apply_tokens(&mut it, 200, body, 0);
         }
         assert_eq!(it.refresh, before);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod refresh_tests {
+    //! Quand rafraîchir, et quand ne **pas** réécrire. Sans trousseau ni réseau.
+
+    use super::{Oauth2Record, Vault, access_from, renew_from, write_fitting};
+    use crate::{Error, Result};
+    use std::cell::{Cell, RefCell};
+
+    /// Un trousseau en mémoire.
+    struct Memory(RefCell<Option<Oauth2Record>>);
+
+    impl Vault for Memory {
+        fn load(&self) -> Result<Oauth2Record> {
+            self.0.borrow().clone().ok_or_else(|| Error::NotFound {
+                host: "imap.exemple.invalid".to_owned(),
+                username: "marie".to_owned(),
+            })
+        }
+
+        fn store(&self, record: &Oauth2Record) -> Result<()> {
+            *self.0.borrow_mut() = Some(record.clone());
+            Ok(())
+        }
+    }
+
+    fn record(access: &str, refresh: &str, after: Option<i64>) -> Oauth2Record {
+        Oauth2Record {
+            client_id: "app".to_owned(),
+            client_secret: None,
+            refresh: refresh.to_owned(),
+            access: Some(access.to_owned()),
+            refresh_after: after,
+        }
+    }
+
+    fn vault(access: &str, after: Option<i64>) -> Memory {
+        Memory(RefCell::new(Some(record(access, "R1", after))))
+    }
+
+    const FRESH: &str = r#"{"access_token":"neuf","expires_in":3600}"#;
+
+    #[test]
+    fn a_refused_token_is_exchanged_even_before_its_deadline() {
+        let vault = vault("refuse", Some(i64::MAX));
+        // Le contrôle : par le chemin ordinaire, le jeton refusé est rendu tel quel.
+        let kept = access_from(&vault, 0, |_| panic!("aucun échange attendu")).unwrap();
+        assert_eq!(kept, "refuse");
+
+        let asked = Cell::new(0);
+        let renewed = renew_from(&vault, "refuse", 0, |_| {
+            asked.set(asked.get() + 1);
+            Ok((200, FRESH.to_owned()))
+        });
+        assert_eq!(renewed.unwrap(), "neuf");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(vault.load().unwrap().access.as_deref(), Some("neuf"));
+    }
+
+    #[test]
+    fn a_token_already_replaced_by_someone_else_is_used_without_asking() {
+        let vault = vault("celui d'un autre fil", Some(1_000));
+        let token = renew_from(&vault, "refuse", 0, |_| panic!("aucun échange attendu"));
+        assert_eq!(token.unwrap(), "celui d'un autre fil");
+    }
+
+    #[test]
+    fn a_provider_silent_on_the_lifetime_does_not_give_an_eternal_token() {
+        let vault = vault("ancien", None);
+        let silent = r#"{"access_token":"neuf"}"#;
+        let token = access_from(&vault, 1_000, |_| Ok((200, silent.to_owned())));
+        assert_eq!(token.unwrap(), "neuf");
+        // Et pas un échange par synchronisation non plus : la suivante prend le cache.
+        let again = access_from(&vault, 1_001, |_| panic!("aucun échange attendu"));
+        assert_eq!(again.unwrap(), "neuf");
+        assert!(!vault.load().unwrap().access_usable_at(1_000 + 3_600));
+    }
+
+    #[test]
+    fn an_account_forgotten_during_the_exchange_stays_forgotten() {
+        // Le secret que l'utilisateur vient d'effacer ne revient pas par un rafraîchissement
+        // commencé avant son geste.
+        let vault = vault("ancien", Some(0));
+        let outcome = access_from(&vault, 10, |_| {
+            *vault.0.borrow_mut() = None;
+            Ok((200, FRESH.to_owned()))
+        });
+        assert!(
+            matches!(outcome, Err(Error::NotFound { .. })),
+            "{outcome:?}"
+        );
+        assert!(vault.0.borrow().is_none(), "le jeton est revenu");
+    }
+
+    #[test]
+    fn a_consent_redone_during_the_exchange_is_not_overwritten() {
+        let vault = vault("ancien", Some(0));
+        let consented = record("du consentement", "R2", Some(1_000));
+        let token = access_from(&vault, 10, |_| {
+            *vault.0.borrow_mut() = Some(consented.clone());
+            Ok((200, FRESH.to_owned()))
+        });
+        assert_eq!(token.unwrap(), "du consentement");
+        assert_eq!(vault.load().unwrap(), consented);
+    }
+
+    #[test]
+    fn a_long_access_token_does_not_cost_the_account() {
+        // La borne du trousseau de Windows, en caractères.
+        let written = RefCell::new(String::new());
+        let write = |text: &str| {
+            if text.len() > 1_280 {
+                return Err(keyring::Error::TooLong("password".to_owned(), 2_560));
+            }
+            *written.borrow_mut() = text.to_owned();
+            Ok(())
+        };
+        write_fitting(&record(&"j".repeat(2_000), "R1", Some(9)), write).unwrap();
+        let back = Oauth2Record::from_json(&written.borrow()).unwrap();
+        assert_eq!((back.refresh.as_str(), back.access), ("R1", None));
+
+        // Un jeton court est gardé : le contrôle qu'on ne le jette pas toujours.
+        write_fitting(&record("court", "R1", Some(9)), write).unwrap();
+        let back = Oauth2Record::from_json(&written.borrow()).unwrap();
+        assert_eq!(back.access.as_deref(), Some("court"));
+
+        // Et ce qui ne tient vraiment pas le dit.
+        let error = write_fitting(&record("a", &"r".repeat(2_000), None), write).unwrap_err();
+        assert!(error.to_string().contains("dépassent"), "{error}");
     }
 }
