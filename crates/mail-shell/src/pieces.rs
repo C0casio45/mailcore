@@ -1637,20 +1637,8 @@ mod tests {
         }
         // Loin du début aussi : la source s'arrête à un mégaoctet, pas la page.
         let long = format!("<p>{}</p><p>fin</p>", "mot ".repeat(MAX_BYTES / 3));
-        // `mailhtml` borne sa lecture en temps mural : sur une machine saturée, il refuse cette page
-        // sans que son contenu y soit pour rien. On recommence, et un vrai refus finit par tomber.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        let page = loop {
-            let page = web_page(Some("a.html"), long.as_bytes()).unwrap();
-            if page.refused.is_none() || std::time::Instant::now() > end {
-                break page;
-            }
-        };
-        assert!(
-            page.html.contains("fin") && !page.truncated,
-            "{:?}",
-            page.refused
-        );
+        let page = web_page(Some("a.html"), long.as_bytes()).unwrap();
+        assert!(page.html.contains("fin") && !page.truncated);
     }
 
     #[test]

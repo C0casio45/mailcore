@@ -64,6 +64,9 @@ const PER_COPY: usize = 16;
 
 /// Le temps laissé au compte lui-même : ce qui rattrape une règle coûteuse que personne n'a comptée.
 /// Un message ordinaire se compte en millisecondes.
+///
+/// En temps **processeur** : en temps mural, une machine occupée ailleurs rendait en texte un message
+/// que rien ne condamnait.
 const MAX_TIME: Duration = Duration::from_secs(5);
 
 /// Un morceau donné à l'analyseur : ce qui peut encore être lu une fois une borne dépassée.
@@ -107,8 +110,15 @@ fn measure(html: &str) -> Cost {
     measure_for(html, MAX_TIME)
 }
 
+/// Vrai si ce fil a **travaillé** trop longtemps. Le temps mural est toujours le plus long des deux : il
+/// ne tranche que si le système ne donne pas l'autre, qui vaut alors le plus grand.
+fn is_late(worked: Duration, waited: Duration, time: Duration) -> bool {
+    worked >= time && waited >= time
+}
+
 fn measure_for(html: &str, time: Duration) -> Cost {
-    let start = Instant::now();
+    let (worked, waited) = (mailbound::ThreadClock::start(), Instant::now());
+    let late = || is_late(worked.elapsed(), waited.elapsed(), time);
     let sink = Skeleton::default();
     // Le même contexte qu'`ammonia` : un fragment dans un `<div>`.
     let context = sink.create_element(
@@ -155,7 +165,7 @@ fn measure_for(html: &str, time: Duration) -> Cost {
         } else {
             cost.work = cost.work.saturating_add(pending);
         }
-        cost.late = start.elapsed() >= time;
+        cost.late = late();
         if !cost.within() {
             return cost;
         }
@@ -164,7 +174,7 @@ fn measure_for(html: &str, time: Duration) -> Cost {
     // pose qu'à la balise suivante ou ici.
     tokenizer.end();
     let mut cost = tokenizer.sink.builder.sink.cost.get();
-    cost.late = start.elapsed() >= time;
+    cost.late = late();
     cost
 }
 
@@ -823,6 +833,16 @@ mod tests {
         let html = "<p>x</p>".repeat(10);
         assert!(measure(&html).within());
         assert!(!measure_for(&html, Duration::ZERO).within());
+    }
+
+    #[test]
+    fn a_busy_machine_does_not_refuse_a_message() {
+        let seconds = Duration::from_secs;
+        assert!(!is_late(seconds(1), seconds(60), MAX_TIME));
+        assert!(is_late(seconds(6), seconds(60), MAX_TIME));
+        // Un système qui ne donne pas le temps processeur : la borne murale reste.
+        assert!(!is_late(Duration::MAX, seconds(1), MAX_TIME));
+        assert!(is_late(Duration::MAX, seconds(6), MAX_TIME));
     }
 
     /// Des mises en forme ouvertes, dont aucun attribut n'a le nom d'un autre.
