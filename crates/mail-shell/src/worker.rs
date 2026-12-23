@@ -880,6 +880,23 @@ fn refusal(code: Option<i64>, message: String) -> Outcome {
     }
 }
 
+/// Les comptes que Thunderbird connaît, et si le coffre a déjà leur mot de passe. `stored` ne rend
+/// que sa présence.
+fn known_accounts(
+    profiles: &[camino::Utf8PathBuf],
+    stored: impl Fn(&str, &str, &str) -> bool,
+) -> Vec<crate::settings::Known> {
+    maild::config::thunderbird_mailboxes(profiles)
+        .into_iter()
+        .map(|it| {
+            let mut known = crate::settings::Known::from(it);
+            let form = &known.form;
+            known.stored = stored(&form.host, &form.username, &form.auth);
+            known
+        })
+        .collect()
+}
+
 /// Le lien d'un fil vers le service. **Le seul endroit qui sait par où passe un appel.**
 enum Link {
     /// Le service dans le processus.
@@ -1145,7 +1162,7 @@ impl Link {
             (AuthKind::Password, true, true) => "secret déjà dans le trousseau, réutilisé",
             (AuthKind::Password, false, true) => {
                 return Err(
-                    "aucun secret dans le trousseau pour ce compte : il en faut un".to_owned(),
+                    "tapez le mot de passe de ce compte : aucun n'est enregistré".to_owned(),
                 );
             }
             (AuthKind::OAuth2, true, _) => "jeton OAuth2 déjà dans le trousseau, réadopté",
@@ -1790,10 +1807,9 @@ fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
         Request::KnownAccounts => Reply::KnownAccounts(match link {
             // Rien n'y serait déclaré : la question ne se pose pas.
             Link::Remote { .. } => Vec::new(),
-            Link::Embedded { profiles, .. } => maild::config::thunderbird_mailboxes(profiles)
-                .into_iter()
-                .map(crate::settings::Known::from)
-                .collect(),
+            Link::Embedded { profiles, .. } => {
+                known_accounts(profiles, mailauth::session::has_secret)
+            }
         }),
         Request::DeclareAccount(form) => wrote(AccountWork::Declare, link.declare_account(form)),
         Request::SetSubmission(form) => wrote(AccountWork::Submission, link.set_submission(form)),
@@ -2421,6 +2437,45 @@ mod tests {
         for (security, port) in [("", ""), ("none", ""), ("tls", "abc")] {
             assert!(written(security, port).is_err(), "{security} {port}");
         }
+    }
+
+    /// Le coffre est interrogé pour chaque compte trouvé, sous son serveur et son identifiant.
+    #[test]
+    fn the_vault_is_asked_about_each_account_thunderbird_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let mut prefs = String::from("user_pref(\"mail.accountmanager.accounts\", \"a1,a2\");\n");
+        for (rank, name) in [(1, "claire"), (2, "paul")] {
+            for (key, value) in [
+                (format!("mail.account.a{rank}.server"), format!("s{rank}")),
+                (format!("mail.server.s{rank}.type"), "imap".to_owned()),
+                (
+                    format!("mail.server.s{rank}.hostname"),
+                    "imap.exemple.invalid".to_owned(),
+                ),
+                (
+                    format!("mail.server.s{rank}.userName"),
+                    format!("{name}@exemple.invalid"),
+                ),
+            ] {
+                prefs.push_str(&format!("user_pref(\"{key}\", \"{value}\");\n"));
+            }
+        }
+        std::fs::write(profile.join("prefs.js"), prefs).unwrap();
+        let found = super::known_accounts(&[profile], |host, name, auth| {
+            (host, name, auth) == ("imap.exemple.invalid", "paul@exemple.invalid", "password")
+        });
+        let stored: Vec<_> = found
+            .iter()
+            .map(|it| (it.address.as_str(), it.stored))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("claire@exemple.invalid", false),
+                ("paul@exemple.invalid", true)
+            ]
+        );
     }
 
     /// Un compte repris des fichiers de Thunderbird n'a pas de serveur : la page le montre, avec les

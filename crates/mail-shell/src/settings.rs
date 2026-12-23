@@ -186,6 +186,8 @@ pub struct SubmissionForm {
 pub struct Known {
     pub address: String,
     pub form: AccountForm,
+    /// Le coffre du système a déjà son mot de passe. Sa présence, jamais sa valeur.
+    pub stored: bool,
 }
 
 impl From<maild::config::Mailbox> for Known {
@@ -197,6 +199,7 @@ impl From<maild::config::Mailbox> for Known {
         let port = port.filter(|it| *it != reading_port(security));
         Self {
             address: it.address,
+            stored: false,
             form: AccountForm {
                 host: it.reading.host,
                 port: port.unwrap_or_default(),
@@ -230,6 +233,8 @@ pub struct Entry {
     servers: bool,
     /// Le mot de passe se lit.
     visible: bool,
+    /// Le serveur et l'identifiant dont le coffre a déjà le mot de passe.
+    stored: Option<(String, String)>,
 }
 
 /// Ce que la page relève pendant le dessin, et que l'interface exécute après.
@@ -331,6 +336,20 @@ pub fn main_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     let on_accent = crate::theme::on_accent(ui.visuals().dark_mode);
     egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent))
         .fill(crate::theme::accent(ui.ctx()))
+}
+
+impl Entry {
+    /// Ce compte a déjà son mot de passe, et le formulaire n'en désigne pas un autre.
+    fn has_password(&self, form: &AccountForm) -> bool {
+        self.stored
+            .as_ref()
+            .is_some_and(|(host, name)| host == form.host.trim() && name == form.username.trim())
+    }
+}
+
+/// De qui le coffre a déjà le mot de passe, pour [`Entry::stored`].
+fn stored(form: &AccountForm, stored: bool) -> Option<(String, String)> {
+    stored.then(|| (form.host.trim().to_owned(), form.username.trim().to_owned()))
 }
 
 impl Page {
@@ -615,8 +634,9 @@ impl Page {
     }
 
     /// Une adresse connue, comme après « Reprendre cette adresse ».
-    fn take(&mut self, form: AccountForm) {
-        self.declaring = Some(form);
+    fn take(&mut self, known: Known) {
+        self.entry.stored = stored(&known.form, known.stored);
+        self.declaring = Some(known.form);
         self.entry.known = true;
         self.entry.address = false;
     }
@@ -625,7 +645,7 @@ impl Page {
     pub fn stage_new(&mut self, known: Known, password: bool) {
         self.add();
         if password {
-            self.take(known.form);
+            self.take(known);
         } else {
             self.known = vec![known];
         }
@@ -633,9 +653,13 @@ impl Page {
 
     /// Reprend un compte déclaré : il ne manque que son mot de passe.
     fn again(&mut self, account: &AccountDetail) {
-        self.declaring = Some(form_of(account));
+        let form = form_of(account);
         self.message = None;
-        self.entry = Entry::default();
+        self.entry = Entry {
+            stored: stored(&form, account.secret),
+            ..Entry::default()
+        };
+        self.declaring = Some(form);
     }
 
     /// Un compte : ce qui l'empêche de marcher, et ses boutons.
@@ -824,9 +848,12 @@ impl Page {
                 ui,
                 egui::TextEdit::singleline(&mut form.secret)
                     .password(!entry.visible)
-                    .desired_width(FIELD)
-                    .hint_text("vide s'il est déjà enregistré"),
+                    .desired_width(FIELD),
             );
+            if entry.has_password(form) {
+                ui.weak("Un mot de passe est déjà enregistré ; laissez vide pour le garder.");
+                ui.add_space(4.0);
+            }
             crate::theme::check(ui, &mut entry.visible, "Montrer le mot de passe");
             ui.weak("Il va dans le coffre du système, jamais dans un fichier.");
             ui.add_space(6.0);
@@ -918,7 +945,7 @@ impl Page {
                                 egui::Button::new(label)
                             };
                             if ui.add(button).clicked() {
-                                taken = Some(it.form.clone());
+                                taken = Some((*it).clone());
                             }
                         });
                     });
@@ -957,7 +984,7 @@ impl Page {
             let same = known
                 .iter()
                 .find(|it| it.address.eq_ignore_ascii_case(typed));
-            taken = same.map(|it| it.form.clone());
+            taken = same.map(|it| (*it).clone());
         }
         if let Some(taken) = taken {
             self.take(taken);
@@ -1725,6 +1752,43 @@ mod tests {
         page.known = vec![from_thunderbird(Some("tls"))];
         let (_, said) = after(&mut page, &["＋ Ajouter un compte…"]);
         assert!(!said.contains("Reprendre"), "{said}");
+    }
+
+    /// Le mot de passe déjà rangé se dit pour le compte qui en a un, et pour lui seul.
+    #[test]
+    fn a_stored_password_is_said_only_when_there_is_one() {
+        let kept = "Un mot de passe est déjà enregistré";
+        for stored in [false, true] {
+            let mut page = Page::default();
+            after(&mut page, &["＋ Ajouter un compte…"]);
+            page.known = vec![Known {
+                stored,
+                ..from_thunderbird(Some("tls"))
+            }];
+            let (_, said) = after(&mut page, &["Reprendre cette adresse"]);
+            assert!(said.contains("Mot de passe de dominique"), "{said}");
+            assert_eq!(said.contains(kept), stored, "{said}");
+            assert!(!said.contains("vide s'il"), "{said}");
+            // Un autre serveur, c'est un autre mot de passe.
+            page.declaring.as_mut().unwrap().host = "ailleurs.invalid".to_owned();
+            assert!(!after(&mut page, &[]).1.contains(kept));
+
+            let account = AccountDetail {
+                auth: "password".to_owned(),
+                enabled: false,
+                secret: stored,
+                ..an_account()
+            };
+            let (_, said) = after(&mut with(account), &["Reconnecter…"]);
+            assert_eq!(said.contains(kept), stored, "{said}");
+        }
+        // Une adresse tapée : personne n'a regardé le coffre pour elle.
+        let mut page = Page::default();
+        after(&mut page, &["＋ Ajouter un compte…"]);
+        page.declaring.as_mut().unwrap().username = "paul@exemple.invalid".to_owned();
+        let (_, said) = after(&mut page, &["Continuer"]);
+        assert!(said.contains("Mot de passe de paul"), "{said}");
+        assert!(!said.contains(kept), "{said}");
     }
 
     /// La liste dit « Atelier », comme la colonne de gauche ; le serveur est dans « Plus ».
