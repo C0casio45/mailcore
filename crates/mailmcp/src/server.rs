@@ -53,9 +53,6 @@ const NO_INDEX: &str = "l'index de recherche n'est pas disponible : la recherche
 const BAD_QUERY: &str = "requête invalide : vérifier les guillemets, les parenthèses et les noms de \
                          champs (subject, body, from, to, folder)";
 
-/// Toute autre panne.
-const FAILED: &str = "la lecture a échoué ; la cause est dans le journal de mailcore";
-
 /// Le serveur MCP.
 #[derive(Clone)]
 pub struct MailServer {
@@ -332,7 +329,7 @@ where
 fn refusal(source: &mailcore::Error) -> ErrorData {
     match source {
         mailcore::Error::Query(_) => ErrorData::invalid_params(BAD_QUERY, None),
-        _ => ErrorData::internal_error(FAILED, None),
+        _ => ErrorData::internal_error(source.for_client(), None),
     }
 }
 
@@ -636,7 +633,7 @@ mod tests {
             .get_message(Parameters(MessageParams { message_id: 1 }))
             .await;
         match opened {
-            Err(error) => assert_eq!(error.message, FAILED),
+            Err(error) => assert_eq!(error.message, source.for_client()),
             Ok(_) => panic!("lu quand même"),
         }
     }
@@ -703,6 +700,24 @@ mod tests {
             .unwrap_or_else(|it| panic!("{it:?}"));
         let message = opened.0.message.unwrap_or_else(|| panic!("absent"));
         assert_eq!(message.origin, FROM_OTHERS);
+    }
+
+    /// Le chemin du store porte souvent le nom de session, et un modèle peut être ailleurs.
+    #[tokio::test]
+    async fn a_failure_does_not_tell_the_model_where_the_store_is() {
+        let (dir, mailbox) = a_mailbox();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let blob = mailbox.store().message(MessageId(1)).unwrap().unwrap().blob;
+        let path = mailcore::store::blobs::FsBlobStore::open_reader(root).path_of(blob);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let opened = MailServer::new(mailbox)
+            .get_message(Parameters(MessageParams { message_id: 1 }))
+            .await;
+        let Err(error) = opened else {
+            panic!("le cas n'est pas posé");
+        };
+        assert_eq!(error.message, "le store est illisible");
     }
 
     #[test]

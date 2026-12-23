@@ -1330,7 +1330,7 @@ impl Mailbox {
         Ok(ContactSearch {
             address,
             limit,
-            blobs: self.store.blob_store(),
+            blobs: self.store.blobs_apart(),
             candidates: candidates
                 .into_iter()
                 .map(|hit| hit.id)

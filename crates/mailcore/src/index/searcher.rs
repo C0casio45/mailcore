@@ -240,6 +240,7 @@ impl Searcher {
 
     /// Analyse une requête déjà bornée et débarrassée de ses élisions.
     fn parse(&self, store: Option<&Store>, query: &str) -> Result<Box<dyn Query>> {
+        refuse_lone_star(query)?;
         let Some(store) = store.filter(|_| query.contains("folder")) else {
             return Ok(self.parser.parse_query(query)?);
         };
@@ -510,6 +511,68 @@ fn refuse_costly(query: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse, avant l'analyse, l'étoile qui la ferait **paniquer**.
+///
+/// Dans la grammaire de tantivy, `champ:*` demande les messages qui ont ce champ. Une étoile seule y
+/// est lue de même quand un guillemet, un crochet ou un deux-points la suit, et l'analyseur s'arrête
+/// alors faute de champ : `*"`, deux caractères tapés, arrêtait le fil qui sert la recherche.
+///
+/// Ne passent que l'étoile qui a son champ, celle qui finit un mot ou une phrase, et celle qui borne
+/// un intervalle. Dans le doute, la requête est refusée : un refus se corrige.
+fn refuse_lone_star(query: &str) -> Result<()> {
+    /// Ce qui, collé derrière l'étoile, en fait une étoile seule.
+    const AFTER: [char; 11] = ['^', '`', ':', '{', '}', '"', '\'', '[', ']', '(', '\\'];
+    // Une étoile entre guillemets n'est qu'un caractère. Savoir si elle y est demande de refaire la
+    // grammaire dès qu'autre chose peut citer.
+    let plain_quotes = !query.contains(['\'', '\\', '/']);
+    let mut quoted = false;
+    let mut open = false;
+    for (at, c) in query.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '[' | '{' => open = true,
+            ']' | '}' => open = false,
+            _ => {}
+        }
+        if c != '*' || (quoted && plain_quotes) {
+            continue;
+        }
+        let (before, after) = (&query[..at], &query[at + 1..]);
+        let next = after.chars().next();
+        let previous = before.chars().next_back();
+        let alone = match next {
+            // `*` seule vaut « tout », sauf derrière un signe et une espace.
+            None | Some(')') => signed(before),
+            Some(it) if it.is_whitespace() => signed(before),
+            Some(it) => AFTER.contains(&it),
+        };
+        // Elle finit un mot, ou suit la phrase qu'elle prolonge.
+        let suffix = previous.is_some_and(|it| it.is_alphanumeric() || it == '"');
+        let bounds = open && !query.contains(['"', '\'', '\\', '/']);
+        if alone && !suffix && !bounds && !names_a_field(before) {
+            return Err(QueryParserError::SyntaxError(
+                "une étoile suit un mot ou un champ".to_owned(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si ce qui précède finit par un signe détaché : `+ `, `- `.
+fn signed(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    trimmed.len() < before.len() && trimmed.ends_with(['+', '-'])
+}
+
+/// Vrai si ce qui précède finit par `champ:`.
+fn names_a_field(before: &str) -> bool {
+    before.trim_end().strip_suffix(':').is_some_and(|it| {
+        it.trim_end()
+            .ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// Remplace par une espace l'apostrophe droite d'une élision — celle qui suit une lettre ou un
 /// chiffre —, hors de toute chaîne citée.
 ///
@@ -640,8 +703,9 @@ fn without_apostrophes(query: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{Hit, put_under, without_apostrophes};
+    use super::{Hit, Order, Searcher, put_under, refuse_lone_star, without_apostrophes};
     use crate::model::MessageId;
 
     #[test]
@@ -668,6 +732,95 @@ mod tests {
         put_under(2.0, &mut low);
         assert!((low[0].score - 1.0).abs() < f32::EPSILON);
         put_under(2.0, &mut []);
+    }
+
+    /// Toutes les suites de `length` morceaux de cet alphabet.
+    fn typed(pieces: &[&str], length: usize, check: &mut dyn FnMut(&str)) {
+        let mut at = vec![0; length];
+        loop {
+            check(&at.iter().map(|&it| pieces[it]).collect::<String>());
+            let Some(next) = at.iter().rposition(|&it| it + 1 < pieces.len()) else {
+                return;
+            };
+            at[next] += 1;
+            at[next + 1..].fill(0);
+        }
+    }
+
+    /// Une requête à moitié tapée, dans tous les ordres : un refus, ou une recherche.
+    ///
+    /// Le balayage appelle la recherche entière, replis compris, et rend la main à chaque fois : une
+    /// panique ferait tomber le test avec elle. Sur les deux index : celui d'avant répond encore, par la
+    /// seule grammaire, pendant que l'autre se construit.
+    #[test]
+    fn no_half_typed_query_stops_the_search() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = camino::Utf8Path::from_path(folder.path()).unwrap();
+        let (current, _) = crate::index::open_or_create_in(&path.join("neuf")).unwrap();
+        let before = path.join("avant");
+        crate::index::upgrade::create_former_in(&before).unwrap();
+        let (former, _) = crate::index::open_existing_in(&before).unwrap();
+        let both = [&current, &former].map(|it| Searcher::open(it).unwrap());
+        assert!(both[0].tolerance.is_some() && both[1].tolerance.is_none());
+
+        // Le contrôle : ce que la garde écarte arrête vraiment l'analyseur.
+        let stopped = std::panic::catch_unwind(|| tantivy::query_grammar::parse_query("*\""));
+        assert!(stopped.is_err(), "la garde ne sert plus");
+
+        let pieces = [
+            "a", " ", "*", "\"", "'", "/", "[", "]", "{", "(", ")", ":", "+", "-", "\\", "^",
+        ];
+        let mut count = 0_usize;
+        for length in 1..=4 {
+            typed(&pieces, length, &mut |query| {
+                count += 1;
+                for searcher in &both {
+                    let _ = searcher.search(query, 1);
+                }
+            });
+        }
+        assert!(count > 69_000);
+        for query in [
+            "from:*\"",
+            "from: *\"",
+            "a\\: *\"",
+            "NOT *\"",
+            "a AND *\"b\"",
+            "[a TO b] *]",
+            "\"[\" *]",
+            "subject:(*\"a\")",
+            "a^2 *\"",
+            "+ * a",
+            "l'eau *'",
+        ] {
+            for searcher in &both {
+                let _ = searcher.search(query, 1);
+                let _ = searcher.search_by(None, query, 1, Order::Date);
+            }
+        }
+    }
+
+    /// La garde ne prend pas les étoiles que la grammaire comprend.
+    #[test]
+    fn a_star_with_a_meaning_is_not_refused() {
+        for query in [
+            "*",
+            "(*)",
+            "* AND a",
+            "fact*",
+            "from:*",
+            "from:* a",
+            "\"bon de comm\"*",
+            "\"a * b\" c",
+            "\"a *\"",
+            "date:[2026-01-01T00:00:00Z TO *]",
+            "date:{* TO 2026-01-01T00:00:00Z}",
+        ] {
+            assert!(refuse_lone_star(query).is_ok(), "{query}");
+        }
+        for query in ["*\"", "a *\"b\"", "*:", "*[", "*]", "+ *", "l'eau *'"] {
+            assert!(refuse_lone_star(query).is_err(), "{query}");
+        }
     }
 
     #[test]

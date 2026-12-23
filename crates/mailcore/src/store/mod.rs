@@ -283,11 +283,6 @@ impl Store {
         self.blobs.clone()
     }
 
-    /// Le magasin de contenus, à garder sans tenir le store.
-    pub(crate) fn blob_store(&self) -> FsBlobStore {
-        self.blobs.clone()
-    }
-
     /// La connexion à l'index.
     ///
     /// `pub(crate)` et pas `pub` : c'est la frontière décrite en tête de module. Aucun crate

@@ -472,14 +472,26 @@ fn is_bulleted(doc: &BaseDocument, item: NodeId) -> bool {
 /// Les numéros d'une liste en lettres ou en chiffres romains : le moteur ignore `type`, et ne
 /// connaît pas les romains, qu'il remplaçait par un carré. Un renvoi au « point b » ne désignait
 /// plus rien.
+///
+/// Il compte aussi sans signe, et retire un au départ : `start="0"` débordait, et une liste qui part de
+/// zéro ou d'en dessous était mal numérotée. Ces listes-là sont numérotées ici, elles aussi.
 pub(crate) fn numbering(doc: &mut BaseDocument) {
     let mut changes = Vec::new();
+    let mut unreadable = Vec::new();
     for id in elements(doc, |name| name == "ol") {
         let number = |id: NodeId, name| {
             doc.get_node(id)
                 .and_then(|it| it.attr(name))
                 .and_then(|it| it.trim().parse::<i32>().ok())
         };
+        let start = number(id, local_name!("start"));
+        let counted = start.is_none_or(|it| it > 0);
+        let said = doc
+            .get_node(id)
+            .is_some_and(|it| it.attr(local_name!("start")).is_some());
+        if said && (!counted || start.is_none()) {
+            unreadable.push(id);
+        }
         let own = style(doc, id);
         let declared = declaration(own, "list-style-type").or_else(|| {
             declaration(own, "list-style")?
@@ -494,22 +506,32 @@ pub(crate) fn numbering(doc: &mut BaseDocument) {
                 Some("A") => "upper-alpha".to_owned(),
                 Some("i") => "lower-roman".to_owned(),
                 Some("I") => "upper-roman".to_owned(),
+                _ if !counted => "decimal".to_owned(),
                 _ => continue,
             },
             _ => continue,
         };
-        if !kind.ends_with("-roman") {
+        let marked = !counted
+            && matches!(
+                kind.as_str(),
+                "decimal" | "lower-alpha" | "upper-alpha" | "lower-latin" | "upper-latin"
+            );
+        if !kind.ends_with("-roman") && !marked {
             changes.push((id, "list-style-type", kind));
             continue;
         }
-        let mut at = number(id, local_name!("start")).unwrap_or(1);
+        let mut at = start.unwrap_or(1);
         let children = doc.get_node(id).map(|it| it.children.clone());
         for item in children.into_iter().flatten() {
             if tag(doc, item) != "li" {
                 continue;
             }
             at = number(item, local_name!("value")).unwrap_or(at);
-            let mark = roman(at);
+            let mark = match kind.as_str() {
+                "decimal" => at.to_string(),
+                it if it.ends_with("-roman") => roman(at),
+                _ => letters(at),
+            };
             let mark = if kind.starts_with("upper") {
                 mark.to_ascii_uppercase()
             } else {
@@ -519,7 +541,27 @@ pub(crate) fn numbering(doc: &mut BaseDocument) {
             at = at.saturating_add(1);
         }
     }
+    let mut mutator = doc.mutate();
+    for id in unreadable {
+        mutator.clear_attribute(id, attribute(local_name!("start")));
+    }
+    drop(mutator);
     apply(doc, changes);
+}
+
+/// Un nombre en lettres : a, b… z, aa ; en chiffres quand il n'y a pas de lettre pour lui.
+fn letters(number: i32) -> String {
+    let mut left = match u32::try_from(number) {
+        Ok(it) if it > 0 => it,
+        _ => return number.to_string(),
+    };
+    let mut out = Vec::new();
+    while left > 0 {
+        left -= 1;
+        out.extend(char::from_digit(left % 26 + 10, 36));
+        left /= 26;
+    }
+    out.iter().rev().collect()
 }
 
 /// Un nombre en chiffres romains ; en chiffres arabes hors de ce qu'ils savent écrire.
@@ -693,7 +735,7 @@ pub(crate) fn merged_grids(doc: &mut BaseDocument) {
             let at = u16::try_from(at).unwrap_or(u16::MAX);
             row.iter().map(move |&id| (id, at))
         });
-        let Some(places) = places(doc, numbered) else {
+        let Some(places) = places(doc, numbered, crate::columns::SPAN_CAP) else {
             continue;
         };
         changes.push((table, "border-collapse", "separate".to_owned()));
@@ -717,7 +759,21 @@ mod tests {
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
 
-    use super::{TABS_CAP, roman, tabs};
+    use super::{TABS_CAP, letters, roman, tabs};
+
+    #[test]
+    fn numbers_are_written_in_letters() {
+        for (number, expected) in [
+            (1, "a"),
+            (26, "z"),
+            (27, "aa"),
+            (52, "az"),
+            (0, "0"),
+            (-3, "-3"),
+        ] {
+            assert_eq!(letters(number), expected);
+        }
+    }
 
     #[test]
     fn numbers_are_written_in_roman() {

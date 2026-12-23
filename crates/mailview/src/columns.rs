@@ -15,13 +15,19 @@ use std::sync::Arc;
 use blitz_dom::node::SpecialElementData;
 use blitz_dom::{BaseDocument, NodeId, QualName, local_name, ns};
 
-use crate::engine::{attribute, declaration};
+use crate::Failure;
+use crate::engine::{Role, attribute, declaration, elements, role};
 use crate::lengths::LIMIT;
 
 /// Le plafond d'un `colspan`, et celui des cases d'un tableau : un message hostile annonce 65 535
 /// colonnes sur chacune de ses cellules. Au-delà, le moteur garde sa propre répartition.
-const SPAN_CAP: usize = 1_000;
+pub(crate) const SPAN_CAP: usize = 1_000;
 const SLOTS_CAP: usize = 200_000;
+/// La largeur, en colonnes, sous laquelle un tableau est ramené en réduisant ses `colspan`.
+const WIDE_CAP: usize = 2_000;
+/// Au-delà, le moteur ne sait plus numéroter une ligne ou une colonne : il compte sur seize bits, signe
+/// compris, et s'arrête quand le compte déborde.
+const TRACKS_CAP: usize = 30_000;
 
 /// Les éléments en ligne qu'un texte traverse.
 pub(crate) const INLINE: [&str; 15] = [
@@ -629,8 +635,12 @@ impl Survey<'_> {
         .map(|it| it.value())
         .sum::<f32>();
         let laid = node.unrounded_layout();
-        let listed =
-            places(doc, context.cells.iter().map(|it| (it.node_id, it.row))).unwrap_or_default();
+        let listed = places(
+            doc,
+            context.cells.iter().map(|it| (it.node_id, it.row)),
+            SPAN_CAP,
+        )
+        .unwrap_or_default();
         let count = listed
             .iter()
             .map(|it| it.column + it.span)
@@ -909,6 +919,7 @@ pub(crate) struct Place {
 pub(crate) fn places(
     doc: &BaseDocument,
     cells: impl Iterator<Item = (NodeId, u16)>,
+    span_cap: usize,
 ) -> Option<Vec<Place>> {
     let span = |id: NodeId, name| {
         doc.get_node(id)
@@ -928,7 +939,7 @@ pub(crate) fn places(
             column += 1;
             slots += 1;
         }
-        let wide = span(id, local_name!("colspan")).clamp(1, SPAN_CAP);
+        let wide = span(id, local_name!("colspan")).clamp(1, span_cap);
         let tall = match span(id, local_name!("rowspan")) {
             0 => usize::from(u16::MAX),
             it => it.min(usize::from(u16::MAX)),
@@ -952,6 +963,159 @@ pub(crate) fn places(
     Some(found)
 }
 
+/// Ramène les `colspan`, `rowspan` et `span` à ce que le moteur sait compter. À appeler **avant** la
+/// première mise en page.
+///
+/// Il numérote les colonnes sur seize bits et additionne sans contrôle : `colspan="65535"` suivi d'une
+/// cellule arrêtait l'enfant, donc le message ne se dessinait pas. Borner chaque cellule ne suffit
+/// pas : soixante-six cellules de mille colonnes débordent autant. Tout le tableau est donc compté.
+/// Ce qui reste de trop, [`trim_spans`] le retire ensuite.
+///
+/// # Errors
+///
+/// Un tableau de plus de lignes ou de colonnes que le moteur n'en compte, cellules simples comprises.
+pub(crate) fn bound_spans(doc: &mut BaseDocument) -> Result<(), Failure> {
+    let mut changes = Vec::new();
+    for id in elements(doc, |_| true) {
+        if doc
+            .get_node(id)
+            .and_then(|it| it.element_data())
+            .is_some_and(|it| part(it) == Part::Table)
+        {
+            bound_table(doc, id, &mut changes)?;
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, name, value) in changes {
+        mutator.set_attribute(id, attribute(name), &value.to_string());
+    }
+    Ok(())
+}
+
+/// Ce qu'un élément est dans le compte d'un tableau. C'est son `display` qui décide, comme pour le
+/// moteur : un `<div>` peut être une cellule, et un `<table>` s'effacer dans celui qui l'entoure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Table,
+    Row,
+    Cell,
+    Column,
+    Hidden,
+    /// Un groupe, ou ce qui ne compte pas mais dont les enfants comptent.
+    Through,
+}
+
+fn part(element: &blitz_dom::node::ElementData) -> Part {
+    let name = &*element.name.local;
+    let style = element.attr(local_name!("style")).unwrap_or_default();
+    let display = declaration(style, "display");
+    if display.as_deref() == Some("contents") {
+        return Part::Through;
+    }
+    match role(element) {
+        Role::Table => Part::Table,
+        Role::Row => Part::Row,
+        Role::Cell => Part::Cell,
+        Role::Hidden => Part::Hidden,
+        Role::Other if name == "col" || display.as_deref() == Some("table-column") => Part::Column,
+        // Sortie de son rôle, une ligne y est remise.
+        Role::Flow if name == "tr" => Part::Row,
+        Role::Flow if name == "table" => Part::Table,
+        Role::Other | Role::Group | Role::Flow => Part::Through,
+    }
+}
+
+fn bound_table(
+    doc: &BaseDocument,
+    table: NodeId,
+    changes: &mut Vec<(NodeId, blitz_dom::LocalName, usize)>,
+) -> Result<(), Failure> {
+    let number = |id: NodeId, name| {
+        doc.get_node(id)
+            .and_then(|it| it.attr(name))
+            .and_then(|it| it.trim().parse::<usize>().ok())
+    };
+    let parent = |id: NodeId| doc.get_node(id).and_then(|it| it.parent);
+
+    // Les lignes, les cellules et les `<col>`, sans entrer dans les tableaux contenus.
+    let (mut rows, mut cells, mut cols) = (Vec::new(), Vec::new(), Vec::new());
+    let mut stack = vec![table];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        match node.element_data().map(part) {
+            Some(Part::Cell) => cells.push((id, rows.len().saturating_sub(1))),
+            Some(Part::Column) => cols.push(id),
+            Some(Part::Table) if id != table => {}
+            None | Some(Part::Hidden) => {}
+            Some(it) => {
+                if it == Part::Row {
+                    rows.push(id);
+                }
+                stack.extend(node.children.iter().rev());
+            }
+        }
+    }
+    if rows.len() > TRACKS_CAP || cols.len() > TRACKS_CAP {
+        return Err(Failure::TooComplex);
+    }
+
+    // Une cellule s'arrête à la fin de son groupe de lignes. Le moteur place l'en-tête d'abord et le
+    // pied en dernier : sans dépassement, cet ordre ne change rien au compte des colonnes.
+    let mut left = vec![1_usize; rows.len()];
+    for at in (0..rows.len().saturating_sub(1)).rev() {
+        if parent(rows[at]) == parent(rows[at + 1]) {
+            left[at] = left[at + 1] + 1;
+        }
+    }
+    for &(id, row) in &cells {
+        let most = left.get(row).copied().unwrap_or(1);
+        if number(id, local_name!("rowspan")).is_some_and(|it| it > most) {
+            changes.push((id, local_name!("rowspan"), most));
+        }
+    }
+
+    let caps = || std::iter::successors(Some(SPAN_CAP), |it| (*it > 1).then_some(it / 2));
+    let width = |cap| {
+        let placed = cells
+            .iter()
+            .map(|&(id, row)| (id, u16::try_from(row).unwrap_or(u16::MAX)));
+        let places = places(doc, placed, cap)?;
+        places
+            .iter()
+            .map(|it| it.column + it.span)
+            .max()
+            .or(Some(0))
+    };
+    let cap = caps()
+        .find(|&cap| width(cap).is_some_and(|it| it <= WIDE_CAP))
+        .unwrap_or(1);
+    // Une colonne suppose une cellule, quand aucune n'en couvre plusieurs.
+    if cap == 1 && cells.len() > TRACKS_CAP && width(1).is_none_or(|it| it > TRACKS_CAP) {
+        return Err(Failure::TooComplex);
+    }
+    for &(id, _) in &cells {
+        if let Some(wide) = number(id, local_name!("colspan")).filter(|it| !(1..=cap).contains(it))
+        {
+            changes.push((id, local_name!("colspan"), wide.clamp(1, cap)));
+        }
+    }
+
+    let spans = |cap: usize| {
+        cols.iter()
+            .map(|&id| number(id, local_name!("span")).unwrap_or(1).clamp(1, cap))
+            .sum::<usize>()
+    };
+    let cap = caps().find(|&cap| spans(cap) <= WIDE_CAP).unwrap_or(1);
+    for &id in &cols {
+        if number(id, local_name!("span")).is_some_and(|it| it > cap) {
+            changes.push((id, local_name!("span"), cap));
+        }
+    }
+    Ok(())
+}
+
 /// Réduit les `colspan` et les `rowspan` à ce que le tableau contient.
 ///
 /// Le moteur crée les colonnes et les lignes annoncées, chacune avec son espacement : un
@@ -969,7 +1133,11 @@ pub(crate) fn trim_spans(doc: &mut BaseDocument) -> bool {
         if !context.columns.is_empty() {
             continue;
         }
-        let Some(places) = places(doc, context.cells.iter().map(|it| (it.node_id, it.row))) else {
+        let Some(places) = places(
+            doc,
+            context.cells.iter().map(|it| (it.node_id, it.row)),
+            SPAN_CAP,
+        ) else {
             continue;
         };
         let starts: HashSet<usize> = places.iter().map(|it| it.column).collect();

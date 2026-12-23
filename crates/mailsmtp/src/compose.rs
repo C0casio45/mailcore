@@ -254,6 +254,9 @@ fn is_plain_ascii(value: &str) -> bool {
 ///
 /// Un `<` ou un `>` **au milieu** est jeté pour la même raison.
 ///
+/// Un caractère de contrôle aussi, octet nul compris : l'identifiant vient d'un message reçu, et la
+/// réponse l'aurait porté dans son propre en-tête.
+///
 /// Publique parce que le banc du critère 1 en a besoin : il doit comparer la chaîne écrite à
 /// celle qui **pouvait légitimement** être écrite, et refaire la règle de son côté serait en
 /// avoir deux.
@@ -261,9 +264,8 @@ fn is_plain_ascii(value: &str) -> bool {
 pub fn canonical_msg_id(value: &str) -> Option<String> {
     let bare = value.trim().trim_start_matches('<').trim_end_matches('>');
     if bare.is_empty()
-        || bare.contains(char::is_whitespace)
         || bare.contains(['<', '>'])
-        || !bare.is_ascii()
+        || !bare.bytes().all(|it| it.is_ascii_graphic())
         || bare.len() > MSG_ID_MAX
     {
         return None;
@@ -604,15 +606,10 @@ impl Draft {
     /// casse, la partie locale peut-être — on ne réunit donc que ce qui est sûr.
     #[must_use]
     pub fn envelope_recipients(&self) -> Vec<&Address> {
-        let same = |a: &Address, b: &Address| {
-            let split = |it: &'_ Address| it.addr.rfind('@').unwrap_or(0);
-            let (local_a, domain_a) = a.addr.split_at(split(a));
-            let (local_b, domain_b) = b.addr.split_at(split(b));
-            local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
-        };
         let mut envelope: Vec<&Address> = Vec::new();
         for address in self.to.iter().chain(&self.cc).chain(&self.bcc) {
-            if !envelope.iter().any(|it| same(it, address)) {
+            let known = |it: &&Address| mailcore::addresses::same_mailbox(&it.addr, &address.addr);
+            if !envelope.iter().any(known) {
                 envelope.push(address);
             }
         }
@@ -1701,6 +1698,37 @@ mod draft_tests {
             let fold = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
             assert_eq!(fold(read), fold(subject), "sujet abîmé : {read:?}");
         }
+    }
+
+    /// L'identifiant vient du message reçu : un octet nul s'y glissait jusque dans la réponse.
+    #[test]
+    fn a_control_character_never_enters_a_message_id() {
+        assert_eq!(
+            super::canonical_msg_id("a.b+c/d=e@exemple.invalid").as_deref(),
+            Some("<a.b+c/d=e@exemple.invalid>")
+        );
+        for code in (0..=0x20).chain([0x7f, 0x80, 0x9f, 0xa0, 0x2028, 0xfeff]) {
+            let held = char::from_u32(code).unwrap();
+            let id = format!("a{held}b@exemple.invalid");
+            assert_eq!(super::canonical_msg_id(&id), None, "{id:?}");
+        }
+
+        let mut it = draft();
+        it.in_reply_to = Some("a\0b@exemple.invalid".to_owned());
+        it.references = vec![
+            "sain@exemple.invalid".to_owned(),
+            "a\u{1b}b@exemple.invalid".to_owned(),
+        ];
+        let out = it.assemble(1_790_000_000).unwrap();
+        let end = out.windows(4).position(|it| it == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&out[..end]).unwrap();
+        assert!(
+            head.contains("References: <sain@exemple.invalid>"),
+            "{head}"
+        );
+        assert!(!head.contains("In-Reply-To"), "{head}");
+        let stray = |it: char| it.is_control() && !matches!(it, '\r' | '\n' | '\t');
+        assert!(!head.contains(stray), "{head:?}");
     }
 
     #[test]
