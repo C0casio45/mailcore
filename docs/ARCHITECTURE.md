@@ -151,7 +151,8 @@ C'est la règle qui rend tout le reste remplaçable.
 <data_dir>/
 ├── blobs/<aa>/<bb>/<hash>        message RFC 5322 brut, compressé zstd
 ├── index.sqlite                  métadonnées, références, fils, comptes
-├── search/                       index tantivy
+├── search-2/                     index tantivy
+├── search/                       index d'avant la recherche tolérante, s'il existe
 └── tmp/                          temporaires d'écriture, même volume que blobs/
 ```
 
@@ -205,11 +206,12 @@ condamne SQLite, on remplace un module, pas le projet.
 `journal_mode=WAL`, `synchronous=NORMAL`. WAL est ce qui permet aux clients de lire
 pendant que le démon écrit — prérequis de « l'UI ne bloque jamais ».
 
-### search/
+### search-2/
 
 tantivy sur `subject`, `body_text`, `from`, `to`, `folder`, `date`. Le corps est
 aplati en texte à l'indexation ; on stocke les postings, pas le contenu — il se
-relit depuis le blob.
+relit depuis le blob. `search/`, l'index d'avant, est tenu à jour tant qu'il existe :
+`docs/design-recherche-mots.md`, § 4.
 
 Phase 4 : index vectoriel à côté, un embedding par message.
 
@@ -333,9 +335,9 @@ irréversible et y a lancé moisson et passes de fond. Le lecteur :
 
 - **ne migre jamais** : un schéma plus ancien est refusé, avec ce qu'il faut faire — ouvrir le store
   une fois avec l'application ou la commande `mail` ;
-- **ne crée rien** : ni la racine, ni `blobs/`, ni `tmp/`, ni `search/` ; un store absent est une
+- **ne crée rien** : ni la racine, ni `blobs/`, ni `tmp/`, ni index ; un store absent est une
   erreur qui le nomme, un index plein texte absent ou illisible laisse la boîte sans recherche —
-  jusqu'à ce que l'application le crée ou le répare : une recherche le rouvre si `search/` a
+  jusqu'à ce que l'application le crée ou le répare : une recherche le rouvre si l'index a
   changé depuis l'essai précédent, sans quoi le lecteur répondrait « aucun résultat » pendant
   toute la session de son client ;
 - **n'écrit rien**, et c'est tenu au point d'ouverture : SQLite en lecture seule au niveau du système,

@@ -78,6 +78,9 @@ pub enum Kind {
     },
     /// Reconstruit l'index plein texte.
     Index,
+    /// Mettre en service l'index plein texte construit à côté de l'ancien. Demandé par
+    /// [`crate::improve`] ; le travail long est fait avant, hors de la file.
+    Upgrade,
     /// Reconstruit les fils de discussion.
     Thread,
     /// Reconstruit le carnet d'adresses depuis le corpus.
@@ -164,7 +167,7 @@ impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Import { .. } => "import",
-            Self::Index => "index",
+            Self::Index | Self::Upgrade => "index",
             Self::Thread => "thread",
             Self::Contacts => "contacts",
             Self::Sync { .. } => "sync",
@@ -1096,6 +1099,25 @@ impl Worker {
                         "indisponible"
                     }
                 ))
+            }
+
+            // Construit hors de la file, à côté de l'ancien : ici, seulement la fin.
+            Kind::Upgrade => {
+                let ready = mailcore::index::upgrade::finish(&store, progress).map_err(|source| {
+                    tracing::error!(%source, "index tolérant non mis en service");
+                    "l'index n'a pas pu être amélioré, l'ancien reste en service : voir le journal \
+                     du démon"
+                        .to_owned()
+                })?;
+                if ready {
+                    self.reload_search();
+                }
+                Ok(if ready {
+                    "la recherche tolère les accents et les pluriels"
+                } else {
+                    "du courrier est arrivé entre-temps : l'index sera fini plus tard"
+                }
+                .to_owned())
             }
 
             Kind::Thread => {

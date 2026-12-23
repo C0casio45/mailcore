@@ -13,6 +13,7 @@
 
 use crate::progress::Progress;
 
+use tantivy::directory::error::LockError;
 use tantivy::directory::error::OpenReadError;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexSettings, IndexWriter, ReloadPolicy, TantivyError, doc};
@@ -20,7 +21,9 @@ use tantivy::{Index, IndexSettings, IndexWriter, ReloadPolicy, TantivyError, doc
 use crate::blobread::{self, Content};
 use crate::error::Result;
 use crate::index::directory::Patient;
+use crate::index::place::{Building, Place, answering_dir, pending};
 use crate::index::schema::{self, Fields};
+use crate::index::upgrade::open_former_or_reset;
 use crate::model::MessageId;
 use crate::store::Store;
 
@@ -31,6 +34,9 @@ use crate::store::Store;
 /// le critère 3 plafonne. 128 Mio laisse de la marge sous les 500 Mo tout en produisant des
 /// segments d'une taille raisonnable.
 const WRITER_HEAP: usize = 128 * 1024 * 1024;
+
+/// La même mémoire, partagée entre l'index d'avant et celui d'aujourd'hui.
+const SHARED_HEAP: usize = WRITER_HEAP / 2;
 
 /// Messages indexés avant de rendre la main au compteur de progression.
 const PROGRESS_EVERY: u64 = 5_000;
@@ -69,76 +75,142 @@ pub struct IndexStats {
 /// [`crate::Error::Tantivy`] si l'index ne peut pas être écrit, [`crate::Error::Sqlite`] si
 /// le store est illisible. Un message qui échoue individuellement est compté, pas propagé.
 pub fn rebuild(store: &Store, progress: &Progress) -> Result<IndexStats> {
-    let (index, fields) = match open_or_create(store) {
-        Ok(opened) => opened,
-        // **Une reconstruction répare aussi un index illisible.** `open_or_create` refuse, à raison,
-        // d'écraser un index qu'elle n'a pas su ouvrir : elle sert des chemins de lecture. Une
-        // reconstruction efface l'index de toute façon — c'est ce qu'on lui demande —, donc elle
-        // peut repartir d'un répertoire vide. Sans ça, « Reconstruire l'index », que la coquille
-        // propose quand la recherche manque, échouait précisément là où il devait servir, et seul
-        // un effacement de `search/` à la main en sortait. Trouvé par une relecture le 2026-10-18.
-        // Une erreur d'entrée-sortie, elle, n'efface rien : un fichier tenu ou un disque plein
-        // passent, et l'index était peut-être sain.
-        Err(error) if unreadable(&error) => {
-            tracing::warn!(
-                ?error,
-                "index illisible : la reconstruction repart d'un répertoire vide"
-            );
-            let dir = store.search_dir();
-            std::fs::remove_dir_all(&dir).map_err(|source| crate::Error::Io {
-                path: dir.clone(),
-                source,
-            })?;
-            open_or_create(store)?
-        }
-        Err(error) => return Err(error),
-    };
-    if document_count(&index)? == 0 {
-        store.reset_indexed()?;
-        return advance(store, &index, fields, progress);
+    let place = Place::of(store);
+    let mut sinks = Vec::with_capacity(2);
+    let mut documents = 0;
+    if let Some(dir) = &place.former {
+        let (index, fields) = open_former_or_reset(dir)?;
+        documents += document_count(&index)?;
+        sinks.push(Sink::new(index.writer(SHARED_HEAP)?, fields));
     }
-    replace(store, &index, fields, progress)
+    let Some(claim) = Building::take(store)? else {
+        // Un fil est en train de le construire ([`super::upgrade`]) : il le finira, et l'ancien,
+        // qui répond, est refait ici.
+        if sinks.is_empty() {
+            return Err(TantivyError::LockFailure(LockError::LockBusy, None).into());
+        }
+        tracing::info!("index tolérant en construction ailleurs : seul l'ancien est refait");
+        return replace(store, sinks, progress);
+    };
+    let (index, fields) = claim.open()?;
+    documents += document_count(&index)?;
+    let heap = if sinks.is_empty() {
+        WRITER_HEAP
+    } else {
+        SHARED_HEAP
+    };
+    sinks.push(Sink::new(index.writer(heap)?, fields));
+    // Relu : un index illisible vient d'être vidé, et l'ancien répond à sa place.
+    let building = pending(store);
+    if documents == 0 && !building {
+        store.reset_indexed()?;
+        return fill(store, sinks, progress);
+    }
+    let stats = replace(store, sinks, progress)?;
+    if building && !progress.is_cancelled() {
+        claim.unmark()?;
+    }
+    Ok(stats)
 }
 
-/// Remplace tout le contenu de l'index en **une** validation — voir [`rebuild`].
+/// Un index en service, et son écrivain. Chaque message est écrit dans tous.
+pub(super) struct Sink {
+    pub(super) writer: IndexWriter,
+    fields: Fields,
+}
+
+impl Sink {
+    pub(super) const fn new(writer: IndexWriter, fields: Fields) -> Self {
+        Self { writer, fields }
+    }
+}
+
+/// Ouvre les index que le courrier alimente : celui d'avant s'il existe, celui d'aujourd'hui s'il
+/// est en service. Le second nombre est le plus petit compte de documents des deux.
+fn open_sinks(store: &Store) -> Result<(Vec<Sink>, u64)> {
+    let place = Place::of(store);
+    let mut sinks = Vec::with_capacity(2);
+    let mut fewest = u64::MAX;
+    if let Some(dir) = &place.former {
+        match open_or_create_in(dir) {
+            Ok((index, fields)) => {
+                fewest = document_count(&index)?;
+                sinks.push(Sink::new(index.writer(SHARED_HEAP)?, fields));
+            }
+            // Le programme d'avant le dira illisible, et saura le reconstruire. Le courrier, lui,
+            // n'attend pas.
+            Err(error) if place.ready() && unreadable(&error) => {
+                tracing::warn!(
+                    ?error,
+                    "index d'avant illisible : il n'est plus tenu à jour"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // **Relu sous le verrou de l'ancien**, que la mise en service tient jusqu'au bout : sans ça, un
+    // message pouvait être marqué sans être dans l'index qui venait de prendre la place.
+    let place = Place::of(store);
+    if place.ready() {
+        let (index, fields) = open_or_create_in(&place.current)?;
+        let held = document_count(&index)?;
+        // Un index d'avant **vide** à côté d'un index plein : un programme d'avant vient de le créer.
+        // Le remplir referait tout le store dans la file ; il sait le faire lui-même, il compare lui
+        // aussi son index vide aux drapeaux.
+        if fewest == 0 && held > 0 {
+            sinks.clear();
+            fewest = held;
+        }
+        fewest = fewest.min(held);
+        let heap = if sinks.is_empty() {
+            WRITER_HEAP
+        } else {
+            SHARED_HEAP
+        };
+        sinks.push(Sink::new(index.writer(heap)?, fields));
+    }
+    Ok((sinks, fewest))
+}
+
+/// Remplace tout le contenu des index en **une** validation chacun — voir [`rebuild`].
 ///
 /// L'effacement et les documents neufs restent invisibles jusqu'au `commit` : une sortie par `?`
 /// lâche l'écrivain, et `meta.json` désigne toujours les anciens segments. Les drapeaux ne sont
 /// touchés qu'ensuite, et sous la révision lue avec chaque texte : un message arrivé ou un PDF lu
 /// pendant la passe reste à indexer.
-fn replace(
-    store: &Store,
-    index: &Index,
-    fields: Fields,
-    progress: &Progress,
-) -> Result<IndexStats> {
+fn replace(store: &Store, mut sinks: Vec<Sink>, progress: &Progress) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
     let mut text = String::with_capacity(64 * 1024);
     let rows = store.all_for_indexing()?;
     progress.set_total(rows.len() as u64);
 
-    let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
-    writer.delete_all_documents()?;
+    for sink in &mut sinks {
+        sink.writer.delete_all_documents()?;
+    }
     let mut done: Vec<(MessageId, i64)> = Vec::with_capacity(rows.len());
     for row in &rows {
         if progress.is_cancelled() {
             tracing::info!("reconstruction interrompue : l'ancien index est gardé");
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-            // Rien n'est validé : on attend seulement les fils de l'écrivain.
-            if let Err(error) = writer.wait_merging_threads() {
-                tracing::warn!(%error, "écrivain de l'index mal arrêté");
+            for sink in sinks {
+                sink.writer.set_merge_policy(Box::new(NoMergePolicy));
+                // Rien n'est validé : on attend seulement les fils de l'écrivain.
+                if let Err(error) = sink.writer.wait_merging_threads() {
+                    tracing::warn!(%error, "écrivain de l'index mal arrêté");
+                }
             }
             return Ok(IndexStats::default());
         }
-        let revision = index_one(store, &writer, fields, row, &mut text, &mut stats)?;
+        let revision = index_one(store, &mut sinks, row, &mut text, &mut stats)?;
         done.push((row.id, revision));
         progress.advance(1);
     }
-    writer.commit()?;
+    for sink in &mut sinks {
+        sink.writer.commit()?;
+    }
     for marked in done.chunks(ROWS) {
         store.mark_indexed(marked)?;
     }
-    finish(writer, &stats);
+    finish(sinks, &stats);
     Ok(stats)
 }
 
@@ -156,12 +228,14 @@ fn document_count(index: &Index) -> Result<u64> {
     Ok(reader.searcher().num_docs())
 }
 
-/// Attend les fusions de l'écrivain, et dit ce que la passe a fait.
-fn finish(writer: IndexWriter, stats: &IndexStats) {
-    if let Err(error) = writer.wait_merging_threads() {
-        // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
-        // message, et la suivante la retentera.
-        tracing::warn!(%error, "fusion des segments de l'index interrompue");
+/// Attend les fusions des écrivains, et dit ce que la passe a fait.
+fn finish(sinks: Vec<Sink>, stats: &IndexStats) {
+    for sink in sinks {
+        if let Err(error) = sink.writer.wait_merging_threads() {
+            // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
+            // message, et la suivante la retentera.
+            tracing::warn!(%error, "fusion des segments de l'index interrompue");
+        }
     }
     tracing::info!(
         indexed = stats.indexed,
@@ -215,16 +289,20 @@ pub fn update(store: &Store, progress: &Progress) -> Result<IndexStats> {
         return Ok(IndexStats::default());
     }
 
-    let (index, fields) = open_or_create(store)?;
+    let (sinks, fewest) = open_sinks(store)?;
+    if sinks.is_empty() {
+        // Le seul index du store est en construction : c'est elle qui prendra ces messages.
+        return Ok(IndexStats::default());
+    }
 
-    if document_count(&index)? == 0 && store.indexed_count()? > 0 {
+    if fewest == 0 && store.indexed_count()? > 0 {
         tracing::warn!(
             "index vide alors que des messages se disent indexés : réindexation complète"
         );
         store.reset_indexed()?;
     }
 
-    advance(store, &index, fields, progress)
+    fill(store, sinks, progress)
 }
 
 /// La boucle partagée : indexe les messages non indexés, les marque, et rend le bilan.
@@ -262,12 +340,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<IndexStats> {
 /// un échec en chemin, par `?`, laisse encore une fusion se perdre : rare, et sans perte de
 /// document. La première version de cette correction croyait que `Drop` arrêtait la fusion, et
 /// n'attendait pas sur une annulation — lu dans tantivy 0.26.1 par une relecture le même jour.
-fn advance(
-    store: &Store,
-    index: &Index,
-    fields: Fields,
-    progress: &Progress,
-) -> Result<IndexStats> {
+fn fill(store: &Store, mut sinks: Vec<Sink>, progress: &Progress) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
     let mut text = String::with_capacity(64 * 1024);
 
@@ -277,7 +350,6 @@ fn advance(
     let pending = store.unindexed_total()?;
     progress.set_total(pending);
     let mut remaining = pending;
-    let mut writer: Option<IndexWriter> = None;
     let mut cancelled = false;
 
     while remaining > 0 {
@@ -287,10 +359,6 @@ fn advance(
         }
         remaining = remaining.saturating_sub(rows.len() as u64);
 
-        let writer = match &mut writer {
-            Some(writer) => writer,
-            None => writer.insert(index.writer(WRITER_HEAP)?),
-        };
         let mut done: Vec<(crate::MessageId, i64)> = Vec::with_capacity(rows.len());
 
         for row in &rows {
@@ -299,7 +367,7 @@ fn advance(
                 cancelled = true;
                 break;
             }
-            let revision = index_one(store, writer, fields, row, &mut text, &mut stats)?;
+            let revision = index_one(store, &mut sinks, row, &mut text, &mut stats)?;
             done.push((row.id, revision));
             progress.advance(1);
 
@@ -310,19 +378,19 @@ fn advance(
 
         // Ce qui a été écrit est validé même sur une annulation : une interruption arrête le
         // travail, elle ne le jette pas. Mais ce `commit`-là ne lance aucune fusion.
-        if cancelled {
-            writer.set_merge_policy(Box::new(NoMergePolicy));
+        for sink in &mut sinks {
+            if cancelled {
+                sink.writer.set_merge_policy(Box::new(NoMergePolicy));
+            }
+            sink.writer.commit()?;
         }
-        writer.commit()?;
         store.mark_indexed(&done)?;
         if cancelled {
             break;
         }
     }
 
-    if let Some(writer) = writer {
-        finish(writer, &stats);
-    }
+    finish(sinks, &stats);
     Ok(stats)
 }
 
@@ -333,14 +401,14 @@ fn advance(
 /// Chaque paquet est un `commit` de tantivy, ce qui borne aussi la mémoire du writer.
 const ROWS: usize = 2_000;
 
-/// Ouvre l'index sur le disque, ou le crée s'il n'existe pas.
+/// Ouvre l'index **qui répond** ([`answering_dir`]), ou le crée si le store n'en a aucun.
 ///
 /// # Errors
 ///
 /// [`crate::Error::Io`] si le répertoire ne peut pas être créé, [`crate::Error::Tantivy`]
 /// si l'index existant est illisible ou son schéma incompatible.
 pub fn open_or_create(store: &Store) -> Result<(Index, Fields)> {
-    open_or_create_in(&store.search_dir())
+    open_or_create_in(&answering_dir(store))
 }
 
 /// [`open_or_create`] sur un répertoire d'index donné — pour qu'un fil l'ouvre sans tenir de
@@ -361,6 +429,7 @@ pub fn open_or_create_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
     let directory = Patient::open(dir.as_std_path()).map_err(TantivyError::from)?;
     match Index::open(directory.clone()) {
         Ok(index) => {
+            super::tolerant::register(&index);
             let fields = schema::resolve(&index.schema())?;
             Ok((index, fields))
         }
@@ -376,6 +445,7 @@ pub fn open_or_create_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
             }
             let (schema, fields) = schema::build();
             let index = Index::create(directory, schema, IndexSettings::default())?;
+            super::tolerant::register(&index);
             Ok((index, fields))
         }
     }
@@ -385,7 +455,7 @@ pub fn open_or_create_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
 /// cette fois-ci : `meta.json` abîmé ou écrit par une autre version, un schéma qui ne se résout
 /// plus. Une erreur d'entrée-sortie ou de verrou n'en est pas une — elle passe, et l'index était
 /// peut-être sain : [`rebuild`] ne l'efface pas pour elle.
-fn unreadable(error: &crate::Error) -> bool {
+pub(super) fn unreadable(error: &crate::Error) -> bool {
     matches!(
         error,
         crate::Error::Tantivy(
@@ -399,10 +469,9 @@ fn unreadable(error: &crate::Error) -> bool {
 }
 
 /// Indexe un message. Une défaillance individuelle est comptée, jamais propagée.
-fn index_one(
+pub(super) fn index_one(
     store: &Store,
-    writer: &IndexWriter,
-    fields: Fields,
+    sinks: &mut [Sink],
     row: &crate::store::read::IndexRow,
     text: &mut String,
     stats: &mut IndexStats,
@@ -472,16 +541,28 @@ fn index_one(
     // C'est aussi ce qui rend l'ordre de la passe incrémentale sûr — valider l'index, puis
     // marquer : une coupure entre les deux fait réindexer, et réindexer ne fait rien de plus.
     // Sans objet lors d'une reconstruction, où l'index vient d'être vidé.
-    writer.delete_term(tantivy::Term::from_field_i64(fields.id, row.id.0));
-    writer.add_document(doc!(
-        fields.id => row.id.0,
-        fields.subject => row.subject.as_str(),
-        fields.body => text.as_str(),
-        fields.from => sender,
-        fields.to => recipients,
-        fields.folder => row.folders.as_str(),
-        fields.date => row.date,
-    ))?;
+    for Sink { writer, fields } in sinks {
+        writer.delete_term(tantivy::Term::from_field_i64(fields.id, row.id.0));
+        let mut document = doc!(
+            fields.id => row.id.0,
+            fields.subject => row.subject.as_str(),
+            fields.body => text.as_str(),
+            fields.from => sender.as_str(),
+            fields.to => recipients.as_str(),
+            fields.folder => row.folders.as_str(),
+            fields.date => row.date,
+        );
+        if let Some(tolerant) = fields.tolerant {
+            document.add_text(tolerant.subject, &row.subject);
+            document.add_text(tolerant.body, &text);
+            document.add_text(tolerant.from, &sender);
+            document.add_text(tolerant.to, &recipients);
+        }
+        if let Some(stamp) = fields.stamp {
+            document.add_i64(stamp, schema::stamp(row.blob, revision));
+        }
+        writer.add_document(document)?;
+    }
     stats.indexed += 1;
     Ok(revision)
 }

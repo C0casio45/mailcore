@@ -135,6 +135,11 @@ pub struct Hello {
     /// suivant — la fin de l'ouverture en est un. Absent d'un démon plus ancien.
     #[serde(default)]
     pub search_opening: bool,
+    /// Vrai tant que l'index plein texte est de la forme d'avant : la recherche répond, sans
+    /// tolérer les accents oubliés ni les pluriels. Le démon le refait en tâche de fond, et la fin
+    /// change la révision. Absent d'un démon plus ancien.
+    #[serde(default)]
+    pub search_upgrading: bool,
     /// La révision du store. Voir [`Revision`].
     pub revision: String,
     /// Nombre de messages, pour afficher quelque chose immédiatement.

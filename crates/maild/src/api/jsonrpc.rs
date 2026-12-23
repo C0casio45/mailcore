@@ -129,6 +129,8 @@ pub struct Api {
     watchers: Option<Arc<crate::watch::Watchers>>,
     /// Le berger des déplacements, à réveiller après un geste, et tenu ici pour la même raison.
     shepherd: Option<Arc<crate::moves::Shepherd>>,
+    /// Tenu, jamais appelé : le lâcher arrêterait la construction de l'index.
+    improver: Option<Arc<crate::improve::Improver>>,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -170,6 +172,7 @@ impl Api {
             vectoriser: None,
             watchers: None,
             shepherd: None,
+            improver: None,
             semantic: None,
         }
     }
@@ -208,6 +211,21 @@ impl Api {
             shepherd: Some(shepherd),
             ..self
         }
+    }
+
+    /// Attache le fil qui construit l'index, pour qu'il vive autant que l'API.
+    #[must_use]
+    pub fn with_improver(self, improver: Arc<crate::improve::Improver>) -> Self {
+        Self {
+            improver: Some(improver),
+            ..self
+        }
+    }
+
+    /// Vrai si le fil qui construit l'index est attaché et tourne.
+    #[must_use]
+    pub fn improver_running(&self) -> bool {
+        self.improver.as_ref().is_some_and(|it| it.is_running())
     }
 
     /// Vrai si le berger des déplacements est attaché et tourne.
@@ -280,6 +298,8 @@ impl Api {
             self.transport_method(&request.method, request.params.clone())
                 .await
         } else if request.method == mailapi::method::SEARCH_QUERY
+            // Par date, le sens n'a rien à dire : il n'a que des voisins, jamais un oui ou un non.
+            && request.params.get("sort").and_then(Value::as_str) != Some("date")
             && let Some(engine) = self.semantic.clone()
         {
             self.index_ready().await;

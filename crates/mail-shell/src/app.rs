@@ -1850,7 +1850,11 @@ impl Shell {
         }
         // Et la présentation, tant que l'index s'ouvrait quand elle a été donnée : la fin de
         // l'ouverture est un changement, et c'est elle qui dit si l'index répond.
-        if self.hello.as_ref().is_some_and(|it| it.search_opening) {
+        if self
+            .hello
+            .as_ref()
+            .is_some_and(|it| it.search_opening || it.search_upgrading)
+        {
             self.worker.ask(Request::Hello);
         }
         if let Some(id) = self.current {
@@ -2257,6 +2261,11 @@ impl Shell {
                         ui.weak("La recherche se prépare…");
                     } else if !hello.search_available {
                         ui.weak("Recherche indisponible");
+                    } else if hello.search_upgrading {
+                        ui.weak("Recherche en cours d'amélioration").on_hover_text(
+                            "Elle répond déjà. Les accents oubliés et les pluriels seront reconnus \
+                             à la fin de l'indexation, en tâche de fond.",
+                        );
                     }
                 }
                 if self.searching.is_some() || self.loading_page || self.opening {

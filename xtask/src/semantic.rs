@@ -36,7 +36,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 fn mib(bytes: u64) -> String {
     crate::model::mib(usize::try_from(bytes).unwrap_or(usize::MAX))
 }
-use crate::vectors::{Linked, copy_index, copy_tree, link_blobs, work_dir_in};
+use crate::vectors::{Linked, copy_index, copy_search, copy_tree, link_blobs, work_dir_in};
 
 /// Le seuil du critère 2 : celui du critère 4 de la phase 1.
 const SEARCH_BUDGET: Duration = Duration::from_millis(50);
@@ -90,7 +90,7 @@ impl Replica {
         )
         .context("copie du magasin de vecteurs")?;
         if with_search {
-            copy_tree(&sources.store.join("search"), &root.join("search"))?;
+            copy_search(&sources.store, &root)?;
         }
         Ok(Self {
             _linked: linked,
