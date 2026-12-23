@@ -378,6 +378,11 @@ ce qui la tient.
   plafond, parce que leurs lignes sont recopiées par le parent sans leur niveau.
 - **Une panique n'y laisse que son emplacement** (`maild::panics`). Un message écrit dans le
   source est gardé ; un message formaté à l'exécution est remplacé par sa longueur, parce qu'il
+- **`RUST_LOG` ne passe pas cette règle** (`maild::logging`). À `debug`, la bibliothèque MCP écrit
+  chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
+  barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
+  demande ; seuls nos propres crates descendent sous `info`. `crates/maild/tests/journal_contenu.rs`
+  ouvre un message par le vrai binaire, à `trace`, et cherche le corps dans le journal.
   peut citer la donnée en cause.
 - **Le répertoire personnel y devient `~`**, au point d'écriture et dans ses trois graphies.
   C'est une barrière, pas une liste d'appelants vigilants : un chemin de store, de modèle ou de

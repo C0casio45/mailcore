@@ -51,6 +51,7 @@ pub mod api;
 pub mod attachments;
 pub mod config;
 pub mod jobs;
+pub mod logging;
 pub mod outbox;
 pub mod panics;
 pub mod semantic;
