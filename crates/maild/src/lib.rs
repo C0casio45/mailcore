@@ -553,11 +553,12 @@ mod tests {
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
 
-        struct Slow {
+        struct Slow<'a> {
             entered: mpsc::Sender<()>,
             release: Arc<Mutex<mpsc::Receiver<()>>>,
+            stop: &'a std::sync::atomic::AtomicBool,
         }
-        impl mailsmtp::queue::Transport for Slow {
+        impl mailsmtp::queue::Transport for Slow<'_> {
             fn deliver(
                 &mut self,
                 _job: &mailcore::Outgoing,
@@ -566,7 +567,17 @@ mod tests {
             ) -> mailsmtp::Result<()> {
                 frontier()?;
                 self.entered.send(()).unwrap();
-                self.release.lock().unwrap().recv().unwrap();
+                // Rendu, ou plus personne pour le rendre : un message de trop fait tomber le test au
+                // lieu de le pendre.
+                let _ = self.release.lock().unwrap().recv();
+                // **Pas fini avant que l'arrêt ne soit demandé.** Sur une machine chargée, le fil qui
+                // le demande peut tarder : le facteur prenait alors le message suivant.
+                let asked = std::time::Instant::now();
+                while !self.stop.load(std::sync::atomic::Ordering::Relaxed)
+                    && asked.elapsed() < Duration::from_secs(60)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 std::io::copy(body, &mut std::io::sink()).unwrap();
                 Ok(())
             }
@@ -641,10 +652,11 @@ mod tests {
         service.postman = Arc::new(crate::outbox::Postman::start_with(
             root,
             |_| {},
-            Box::new(move |store, _, job, now, _| {
+            Box::new(move |store, _, job, now, stop| {
                 let mut transport = Slow {
                     entered: entered.clone(),
                     release: Arc::clone(&released),
+                    stop,
                 };
                 mailsmtp::queue::deliver_one(store, &mut transport, job, now)
                     .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
@@ -666,6 +678,7 @@ mod tests {
             let early = has_stopped.recv_timeout(Duration::from_millis(500));
             let during = state(moving);
             release.send(()).unwrap();
+            drop(release);
             assert!(
                 early.is_err(),
                 "l'arrêt n'a pas attendu le message en cours"
