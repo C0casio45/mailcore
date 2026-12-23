@@ -12,6 +12,15 @@
 //! Pas dans la mémoire de qui a envoyé : l'annulation marche aussi depuis le panneau de la file après
 //! un redémarrage, ou en ligne de commande. Les octets portent tout — destinataires, objet, texte, fil
 //! et pièces —, et les copies cachées sont les destinataires de l'enveloppe qu'aucun en-tête ne nomme.
+//!
+//! ## Trois temps, pour ne pas tenir la boîte
+//!
+//! Relire décompresse tout le message et range ses pièces : avec vingt-cinq mégaoctets, les autres
+//! clients d'un démon attendaient. [`Store::start_recall`] note de quoi relire, [`Recall::reread`]
+//! relit **sans le store**, [`Store::finish_recall`] tranche. C'est sûr face au facteur parce que rien
+//! n'est décidé avant le dernier temps : une ligne prise entre-temps n'est plus `queued`, et le `WHERE`
+//! la refuse. Un numéro de file ne resert jamais (`AUTOINCREMENT`) et un contenu est nommé par son
+//! empreinte : ce qui a été relu est bien ce message-là.
 
 use mail_parser::MessageParser;
 use rusqlite::params;
@@ -19,6 +28,7 @@ use rusqlite::params;
 use crate::error::Result;
 use crate::model::{OutboxId, Outgoing, SendState};
 use crate::store::Store;
+use crate::store::blobs::{BlobStore as _, FsBlobStore};
 use crate::store::drafts::{Draft, DraftAttachment, DraftId, write_draft};
 use crate::{addresses, query};
 
@@ -34,6 +44,42 @@ pub enum Recalled {
     Unreadable,
 }
 
+/// De quoi relire un envoi à annuler, sans tenir le store. Voir [`Store::start_recall`].
+pub struct Recall {
+    id: OutboxId,
+    /// `None` si la ligne elle-même ne se lit pas.
+    line: Option<Outgoing>,
+    /// La signature du compte, en texte.
+    signature: Option<String>,
+    /// La signature n'a pas pu être lue : si le texte en porte une, elle y reste.
+    signature_unread: bool,
+    blobs: FsBlobStore,
+}
+
+/// Un envoi relu, pas encore annulé. Voir [`Store::finish_recall`].
+pub struct Reread {
+    id: OutboxId,
+    draft: Option<Draft>,
+}
+
+// À la main : un `Debug` dérivé écrirait les destinataires et le texte du message.
+impl std::fmt::Debug for Recall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recall")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Reread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reread")
+            .field("id", &self.id)
+            .field("lisible", &self.draft.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Store {
     /// Annule un envoi pas commencé, et en refait un brouillon.
     ///
@@ -45,21 +91,58 @@ impl Store {
     ///
     /// [`crate::Error`] si l'annulation elle-même ne s'écrit pas. Rien n'est alors annulé.
     pub fn recall_outgoing(&self, id: OutboxId, now: i64) -> Result<Recalled> {
+        match self.start_recall(id)? {
+            Some(recall) => self.finish_recall(recall.reread(), now),
+            None => Ok(Recalled::TooLate),
+        }
+    }
+
+    /// Le premier temps : ce qu'il faut pour relire. `None` si la ligne n'est plus en attente.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error`] si le store n'est pas lisible.
+    pub fn start_recall(&self, id: OutboxId) -> Result<Option<Recall>> {
         let line = match self.outgoing(id) {
-            Ok(Some(line)) if line.state == SendState::Queued => line,
-            Ok(_) => return Ok(Recalled::TooLate),
+            Ok(Some(line)) if line.state == SendState::Queued => Some(line),
+            Ok(_) => return Ok(None),
             // La ligne est abîmée : son état ne se lit pas ici, le `WHERE` le lira.
             Err(source @ crate::Error::CorruptRow { .. }) => {
-                return self.cancel_unread(id, &source);
+                tracing::warn!(job = id.0, %source, "ligne à annuler illisible");
+                None
             }
             Err(other) => return Err(other),
         };
-        // Relire — décompresser, ranger les pièces — se fait avant la transaction : le facteur peut
-        // prendre la ligne pendant ce temps, et c'est le `WHERE` qui le voit.
-        let draft = match self.draft_of(&line) {
-            Ok(Some(draft)) => draft,
-            Ok(None) => return self.cancel_unread(id, &"ce n'est pas un message"),
-            Err(source) => return self.cancel_unread(id, &source),
+        let signature = line
+            .as_ref()
+            .map_or(Ok(None), |it| self.signature(it.account));
+        let signature_unread = signature
+            .as_ref()
+            .inspect_err(|source| tracing::warn!(%source, "signature illisible"))
+            .is_err();
+        Ok(Some(Recall {
+            id,
+            line,
+            signature: signature.ok().flatten().map(|it| it.to_text()),
+            signature_unread,
+            blobs: self.blob_store(),
+        }))
+    }
+
+    /// Le dernier temps : annule, et range le brouillon dans la même écriture.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error`] si l'annulation elle-même ne s'écrit pas. Rien n'est alors annulé.
+    pub fn finish_recall(&self, reread: Reread, now: i64) -> Result<Recalled> {
+        let Reread { id, draft } = reread;
+        let Some(draft) = draft else {
+            return Ok(if self.cancel_outgoing(id)? {
+                tracing::warn!(job = id.0, "envoi annulé sans brouillon");
+                Recalled::Unreadable
+            } else {
+                Recalled::TooLate
+            });
         };
         let kept = self.durably(|conn| {
             let changed = conn.execute(
@@ -82,19 +165,28 @@ impl Store {
             None => Recalled::TooLate,
         })
     }
+}
 
-    /// Annule sans rendre de brouillon. Le refus est dans le `WHERE` de [`Store::cancel_outgoing`].
-    fn cancel_unread(&self, id: OutboxId, why: &dyn std::fmt::Display) -> Result<Recalled> {
-        if !self.cancel_outgoing(id)? {
-            return Ok(Recalled::TooLate);
-        }
-        tracing::warn!(job = id.0, %why, "envoi annulé sans brouillon : contenu illisible");
-        Ok(Recalled::Unreadable)
+impl Recall {
+    /// Le temps long : relit le message et range ses pièces. **Rien n'est annulé ici**, et un message
+    /// qui ne se relit pas n'est pas une erreur — il s'annulera sans brouillon.
+    #[must_use]
+    pub fn reread(self) -> Reread {
+        let draft = self.line.as_ref().and_then(|line| {
+            let draft = self.draft_of(line);
+            draft
+                .inspect_err(|source| {
+                    tracing::warn!(job = self.id.0, %source, "envoi à annuler illisible");
+                })
+                .ok()
+                .flatten()
+        });
+        Reread { id: self.id, draft }
     }
 
     /// Le brouillon que ces octets étaient. `None` s'ils ne se lisent pas comme un message.
     fn draft_of(&self, line: &Outgoing) -> Result<Option<Draft>> {
-        let raw = self.blobs().read(line.blob)?;
+        let raw = self.blobs.read(line.blob)?;
         let Some(parsed) = MessageParser::default().parse(&raw) else {
             return Ok(None);
         };
@@ -119,11 +211,8 @@ impl Store {
             .unwrap_or_default();
         // La signature n'était pas dans le texte tapé : la laisser la doublerait au prochain envoi.
         // Changée depuis, elle ne se reconnaît plus, et reste alors dans le texte, sans être rejointe.
-        let signature = self
-            .signature(line.account)
-            .map(|it| it.map(|it| it.to_text()));
-        let sign = match signature {
-            Ok(Some(signature)) if !signature.trim().is_empty() => {
+        let sign = match &self.signature {
+            Some(signature) if !signature.trim().is_empty() => {
                 match body.trim_end().strip_suffix(signature.trim_end()) {
                     Some(typed) if typed.is_empty() || typed.ends_with("\n\n") => {
                         body = typed.strip_suffix("\n\n").unwrap_or(typed).to_owned();
@@ -133,10 +222,7 @@ impl Store {
                 }
             }
             // Une signature illisible ne vaut pas de perdre le texte : elle y reste, si elle y est.
-            Err(source) => {
-                tracing::warn!(%source, "signature illisible, laissée dans le brouillon rendu");
-                false
-            }
+            _ if self.signature_unread => false,
             // Rien à joindre : la case garde sa valeur d'un message neuf.
             _ => true,
         };
@@ -144,7 +230,7 @@ impl Store {
         let mut attachments = Vec::new();
         for (filename, mime, bytes) in query::attached_files(&raw, &parsed) {
             attachments.push(DraftAttachment {
-                blob: self.blobs().put(&bytes)?.hash,
+                blob: self.blobs.put(&bytes)?.hash,
                 filename,
                 mime,
                 size: bytes.len() as u64,
