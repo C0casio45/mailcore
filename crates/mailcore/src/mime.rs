@@ -19,7 +19,9 @@
 //! lui-même, sur ce seul champ : une seconde lecture écrite ici finirait par comprendre autre chose
 //! que lui.
 
-use mail_parser::{Encoding, HeaderName, Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{
+    Encoding, HeaderName, HeaderValue, Message, MessageParser, MimeHeaders, PartType,
+};
 use memchr::memmem;
 
 /// Les octets qu'on accepte de faire relire.
@@ -59,6 +61,42 @@ pub fn headers(raw: &[u8]) -> Option<Message<'_>> {
         .with_message_ids()
         .header_text(HeaderName::Subject)
         .parse_headers(raw)
+}
+
+/// Tous les en-têtes d'un message, `Content-Type` compris, sans lire son contenu.
+///
+/// Le second terme est vrai si ceux qui décrivent le contenu coûteraient trop cher : les autres se
+/// lisent alors par [`headers`], et `Content-Type` garde son type sans ses paramètres.
+#[must_use]
+pub fn headers_and_type(raw: &[u8]) -> (Option<Message<'_>>, bool) {
+    // L'analyseur ne reçoit que ce qui a été compté.
+    let head = &raw[..end_of_headers(raw, 0)];
+    let counted = boundaries(head, &head.to_ascii_lowercase(), &mut { MAX_SCANNED });
+    if counted.is_ok() {
+        return (MessageParser::default().parse_headers(head), false);
+    }
+    tracing::warn!(octets = raw.len(), "en-têtes trop coûteux à analyser");
+    let mut parsed = headers(head);
+    for header in parsed.iter_mut().flat_map(|it| &mut it.parts) {
+        for header in &mut header.headers {
+            if header.name == HeaderName::ContentType {
+                header.value = type_alone(&header.value);
+            }
+        }
+    }
+    (parsed, true)
+}
+
+/// Le type que déclare un `Content-Type` laissé brut, lu par l'analyseur sur ce qui précède le
+/// premier paramètre.
+fn type_alone(value: &HeaderValue<'_>) -> HeaderValue<'static> {
+    let declared = value.as_text().unwrap_or_default();
+    let kind = declared.split(';').next().unwrap_or_default();
+    let alone = format!("Content-Type: {}\r\n\r\n", kind.trim());
+    MessageParser::default()
+        .parse_headers(&alone)
+        .and_then(|it| it.header(HeaderName::ContentType).cloned())
+        .map_or(HeaderValue::Empty, HeaderValue::into_owned)
 }
 
 /// Le message passe une borne.
@@ -435,6 +473,31 @@ pub(crate) mod tests {
         let read = parse(raw.as_bytes()).unwrap();
         let kind = read.parts[0].content_type().unwrap();
         assert_eq!(kind.attribute("name").map(str::len), Some(40));
+    }
+
+    /// Un type trop coûteux à lire se connaît quand même, et rien d'autre ne se perd.
+    #[test]
+    fn a_costly_type_is_known_without_its_parameters() {
+        let pieces: String = (0..60_000).map(|i| format!(" a{i}*1=b;\r\n")).collect();
+        for (written, expected) in [
+            ("multipart/mixed; boundary=z;", Some("mixed")),
+            ("Multipart/MIXED (a) ;", Some("mixed")),
+            ("text/plain;", Some("plain")),
+            (";", None),
+        ] {
+            let raw =
+                format!("Content-Type: {written}\r\n{pieces} x=y\r\nSubject: devis\r\n\r\nx\r\n");
+            let (read, costly) = headers_and_type(raw.as_bytes());
+            let read = read.unwrap();
+            assert!(costly, "{written}");
+            assert_eq!(read.subject(), Some("devis"));
+            let kind = read.content_type().and_then(|it| it.subtype());
+            assert_eq!(
+                kind.map(str::to_ascii_lowercase).as_deref(),
+                expected,
+                "{written}"
+            );
+        }
     }
 
     /// Un gros envoi ordinaire : mille messages transférés, chacun avec son `multipart` et ses
