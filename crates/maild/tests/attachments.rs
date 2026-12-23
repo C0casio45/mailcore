@@ -182,9 +182,9 @@ fn pass(extractor: &mut Extractor, store: &Store) -> Passed {
     )
 }
 
-/// Attend un état, une minute au plus ; faux s'il n'est jamais venu.
+/// Attend un état, cinq minutes au plus ; faux s'il n'est jamais venu.
 fn wait_for(mut reached: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     while !reached() {
         if std::time::Instant::now() >= deadline {
             return false;
@@ -491,7 +491,7 @@ fn the_background_thread_reads_a_pdf_and_the_index_follows_by_itself() {
         let _ = follow_jobs.follow();
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         let found = mailbox
             .lock()
@@ -547,6 +547,11 @@ fn a_silent_message_is_set_aside_and_the_older_ones_are_read() {
         Passed::Failed(Failure::Silent)
     );
     std::thread::sleep(Duration::from_millis(50));
+    // Le silence n'est plus le sujet : trop court, il tuerait aussi l'enfant qui lit le message ancien.
+    extractor = extractor.with_limits(Limits {
+        backoff: Duration::from_millis(10),
+        ..Limits::default()
+    });
     assert!(matches!(
         pass(&mut extractor, &store),
         Passed::Advanced { .. }
@@ -583,7 +588,7 @@ fn the_state_is_published_while_the_child_works() {
     let watcher = {
         let slot = std::sync::Arc::clone(&slot);
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + Duration::from_secs(300);
             while std::time::Instant::now() < deadline {
                 if matches!(
                     *slot.lock().unwrap(),
@@ -658,7 +663,7 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
     // chargée, l'enfant met plus de trois secondes à démarrer.
     let seen = Store::open(&root).unwrap();
     let search = std::thread::spawn(move || {
-        let patience = std::time::Instant::now() + Duration::from_secs(60);
+        let patience = std::time::Instant::now() + Duration::from_secs(300);
         while seen.message_pdfs(read).unwrap().is_empty() && std::time::Instant::now() < patience {
             std::thread::sleep(Duration::from_millis(20));
         }

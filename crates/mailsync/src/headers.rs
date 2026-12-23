@@ -277,7 +277,7 @@ mod tests {
         message.extend(std::iter::repeat_n(b'x', 1024 * 1024));
         message.extend_from_slice(b"\r\nFrom: a@b.c\r\n\r\ncorps\r\n");
 
-        let at = std::time::Instant::now();
+        let at = mailbound::ThreadClock::start();
         let described = parse(&message).unwrap();
         assert!(
             at.elapsed() < std::time::Duration::from_secs(2),
@@ -297,7 +297,7 @@ mod tests {
         }
         message.extend_from_slice(b"From: a@b.c\r\n\r\ncorps\r\n");
 
-        let at = std::time::Instant::now();
+        let at = mailbound::ThreadClock::start();
         assert_eq!(parse(&message).unwrap().from_addr, "a@b.c");
         assert!(at.elapsed() < std::time::Duration::from_secs(2));
     }

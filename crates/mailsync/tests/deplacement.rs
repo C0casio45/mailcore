@@ -50,7 +50,7 @@ fn root(dir: &tempfile::TempDir) -> &camino::Utf8Path {
 fn connect(server: &Server) -> Client<TcpStream> {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();

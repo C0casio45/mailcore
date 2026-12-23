@@ -47,7 +47,7 @@ fn account(store: &Store) -> AccountId {
 fn stream(server: &Server) -> TcpStream {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     stream
 }

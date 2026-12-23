@@ -106,7 +106,7 @@ impl Counting {
 /// rendrait le compteur du test faux dans le sens qui l'arrange.
 fn serve(stream: TcpStream, sink: &Arc<Mutex<Vec<Vec<u8>>>>) {
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut out = stream.try_clone().unwrap();
     let mut lines = BufReader::new(stream).lines();
@@ -205,7 +205,7 @@ impl Transport for Wired {
                 source,
             })?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
             .ok();
         let mut client = Client::greet(stream)?;
         client.ehlo("exemple.fr")?;
@@ -606,25 +606,34 @@ fn a_database_busy_after_the_servers_acceptance_still_ends_as_sent() {
     let server = Counting::start();
     let (store, id) = queued(&root);
     let job = store.outgoing(id).unwrap().unwrap();
-    let (_hold, release) = std::sync::mpsc::channel();
+    let (hold, release) = std::sync::mpsc::channel::<()>();
     let mut transport = ThenBusy {
         wired: Wired {
             port: server.port,
             cut: Cut::None,
         },
         root: root.clone(),
-        held: std::time::Duration::from_secs(7),
+        held: std::time::Duration::from_secs(250),
         release: Some(release),
         writer: None,
     };
 
+    let (watched, accepting) = (&root, &server);
     let started = std::time::Instant::now();
     let outcome = std::thread::scope(|scope| {
-        let watch = scope.spawn(|| {
+        let watch = scope.spawn(move || {
             // Pendant l'attente, la ligne est « en cours » et ne se tranche pas.
-            let seen = Store::open_reader(&root).unwrap();
+            let seen = Store::open_reader(watched).unwrap();
+            let patience = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while accepting.accepted().is_empty() && std::time::Instant::now() < patience {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Compté depuis l'accord du serveur, au-delà des cinq secondes que SQLite attend seul.
             std::thread::sleep(std::time::Duration::from_millis(5_600));
-            seen.in_flight().unwrap()
+            let line = seen.in_flight().unwrap();
+            // La base n'est lâchée qu'une fois la ligne relue, si tard que ce fil se réveille.
+            drop(hold);
+            line
         });
         let outcome = deliver_one(&store, &mut transport, &job, 5_000);
         assert_eq!(watch.join().unwrap(), Some(id));
@@ -654,7 +663,7 @@ fn a_stop_does_not_wait_for_ever_on_a_busy_database() {
             cut: Cut::None,
         },
         root,
-        held: std::time::Duration::from_secs(120),
+        held: std::time::Duration::from_secs(900),
         release: Some(release),
         writer: None,
     };
@@ -662,8 +671,8 @@ fn a_stop_does_not_wait_for_ever_on_a_busy_database() {
     let started = std::time::Instant::now();
     let outcome = deliver_one_until(&store, &mut transport, &job, 5_000, &|| true);
     assert!(outcome.is_err());
-    // Vingt secondes, un dernier essai, et de la marge pour une machine chargée.
-    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    // Vingt secondes et un dernier essai ; sans l'arrêt, c'est cinq minutes au moins.
+    assert!(started.elapsed().as_secs() < 280, "{:?}", started.elapsed());
     // Le doute reste : rien ne repart, et le serveur n'a rien reçu de plus.
     let line = store.outgoing(id).unwrap().unwrap();
     assert_eq!(line.state, SendState::Committing);

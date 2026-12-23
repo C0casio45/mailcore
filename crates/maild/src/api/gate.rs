@@ -236,7 +236,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     /// La borne d'un test qui échoue, jamais celle de ce qu'il mesure.
-    const PATIENCE: Duration = Duration::from_secs(60);
+    const PATIENCE: Duration = Duration::from_secs(300);
 
     /// Un serveur monté comme `http::serve`, sur les bornes données et derrière le même contrôle du
     /// jeton. `/lent` répond après le double du délai ; `/ouvert` ne demande pas de jeton, comme les

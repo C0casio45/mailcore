@@ -230,8 +230,9 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
         // --workspace` : seize démons se lancent en parallèle, et l'un d'eux n'avait pas ouvert
         // sa socket en cinq secondes. La suite repassait seule et en bloc, ce qui dit que c'est
         // le budget et non le démon. Un test qui échoue une fois sur vingt selon la charge
-        // coûte plus cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais.
-        for _ in 0..400 {
+        // coûte plus cher à diagnostiquer que les quinze secondes qu'il n'utilisera jamais. Cinq minutes
+        // depuis le 2026-12-23, pour la même raison : seul un démon mort, vu tout de suite, les épuise.
+        for _ in 0..6_000 {
             if child.0.try_wait().ok().flatten().is_some() {
                 // Mort avant d'être prêt : le port était pris. Un autre.
                 break;
@@ -241,7 +242,7 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
                 "/api",
                 Some(&token),
                 &rpc("server.hello", "null"),
-                Some(std::time::Duration::from_secs(2)),
+                Some(std::time::Duration::from_secs(60)),
             );
             if hello.is_ok_and(|it| it.status == 200) {
                 return (dir, address, token, child);
@@ -641,7 +642,7 @@ fn a_background_job_runs_and_can_be_followed() {
     assert_eq!(started["result"]["kind"], "index");
 
     // Suivre jusqu'à la fin, comme le ferait une barre de progression.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let job = loop {
         let response = post(
             address,
@@ -712,7 +713,7 @@ fn indexing_through_the_api_makes_search_work_without_a_restart() {
     let started: serde_json::Value = serde_json::from_str(&started.body).expect(&started.body);
     let id = started["result"]["id"].as_u64().expect("un identifiant");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
         let response = post(
             address,
@@ -941,7 +942,7 @@ fn a_cut_or_oversized_deposit_leaves_nothing_behind() {
     assert_eq!(huge.status, 413);
 
     // Le temporaire part avec l'écriture, qui finit juste après la réponse.
-    for _ in 0..100 {
+    for _ in 0..6_000 {
         if files(&dir.path().join("tmp")) == 0 {
             break;
         }

@@ -314,7 +314,7 @@ mod tests {
         store.file_messages(&items, &to, written, 2).unwrap();
         shepherd.nudge();
         assert_eq!(
-            asked.recv_timeout(Duration::from_secs(20)).unwrap(),
+            asked.recv_timeout(Duration::from_secs(300)).unwrap(),
             account
         );
         assert!(clock() >= written + 2, "demandé pendant la retenue");
