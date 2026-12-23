@@ -51,6 +51,7 @@ pub mod api;
 pub mod attachments;
 pub mod config;
 pub mod jobs;
+pub mod moves;
 pub mod outbox;
 pub mod panics;
 pub mod semantic;
@@ -87,6 +88,8 @@ pub struct Service {
     /// Partagé avec l'API, qui le réveille quand un client met un message en file. Le
     /// détruire l'arrête.
     pub postman: Arc<outbox::Postman>,
+    /// Le berger des déplacements : la synchronisation à la fin du délai d'annulation.
+    pub shepherd: Arc<moves::Shepherd>,
     /// La passe de fond des vecteurs. Partagée avec l'API, qui la garde en vie — voir
     /// [`vectors`].
     pub vectoriser: Arc<vectors::Vectoriser>,
@@ -123,6 +126,7 @@ impl Service {
         self.jobs.close();
         self.watchers.halt();
         self.postman.halt();
+        self.shepherd.halt();
         self.semantic.stop();
 
         self.vectoriser.stop();
@@ -130,6 +134,7 @@ impl Service {
             tracing::warn!("un job tourne encore : il est coupé, et reprendra au démarrage");
         }
         self.watchers.stop();
+        self.shepherd.stop();
         self.postman.stop();
     }
 
@@ -187,12 +192,17 @@ impl Service {
         let postman = Arc::new(outbox::Postman::start(store, move |account| {
             watch::trigger(account.0, &sent_jobs);
         }));
+        let due_jobs = jobs.clone();
+        let shepherd = Arc::new(moves::Shepherd::start(store, move |account| {
+            watch::trigger(account.0, &due_jobs);
+        }));
         // Les veilleurs aussi, depuis le 2026-10-08 : la coquille embarquée ne garde que l'API et
         // la boîte, et des veilleurs tenus seulement par `Service` mouraient à son démarrage —
         // le courrier n'y arrivait que sur une moisson demandée. Une relecture l'a trouvé.
         let api = api
             .with_postman(Arc::clone(&postman))
-            .with_watchers(Arc::clone(&watchers));
+            .with_watchers(Arc::clone(&watchers))
+            .with_shepherd(Arc::clone(&shepherd));
 
         // La passe de fond des vecteurs, **accrochée à l'API** comme le facteur : la coquille
         // embarquée ne garde que l'API et la boîte, et un fil tenu ailleurs mourrait au démarrage
@@ -220,6 +230,7 @@ impl Service {
             jobs,
             watchers,
             postman,
+            shepherd,
             vectoriser,
             semantic,
         })
@@ -244,6 +255,10 @@ mod tests {
         assert!(
             api.watchers_running(),
             "les veilleurs sont morts avec le service"
+        );
+        assert!(
+            api.shepherd_running(),
+            "le berger des déplacements est mort avec le service"
         );
         assert!(
             api.vectors_status().is_some(),
@@ -410,6 +425,7 @@ mod tests {
 
         service.stop();
         assert!(!service.watchers.running());
+        assert!(!service.shepherd.running());
         assert!(format!("{:?}", service.postman).contains("en_vie: false"));
         assert!(matches!(
             service.jobs.enqueue(crate::jobs::Kind::Contacts),

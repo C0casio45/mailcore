@@ -169,7 +169,8 @@ pub struct Move {
     pub target: MoveTarget,
     /// L'état.
     pub state: MoveState,
-    /// Le geste, en secondes Unix.
+    /// **Pas avant** cette heure, en secondes Unix : celle du geste, ou celle du geste plus son
+    /// délai d'annulation. Voir [`Move::held`].
     pub asked_at: i64,
     /// La dernière tentative — ou, quand la même erreur se répète, depuis quand elle dure :
     /// [`Store::note_move_errors`] ne réécrit pas une phrase identique.
@@ -186,6 +187,18 @@ pub struct Move {
 }
 
 impl Move {
+    /// Vrai si la ligne est **retenue** : rien n'est parti, et le délai d'annulation court encore.
+    /// La poussée ne la voit pas ; la liste, elle, l'a déjà quittée.
+    ///
+    /// La même règle que [`DUE`], pour qui tient déjà la ligne ; un test vérifie qu'elles sont
+    /// d'accord, seconde par seconde.
+    #[must_use]
+    pub const fn held(&self, now: i64) -> bool {
+        matches!(self.state, MoveState::Pending)
+            && now < self.asked_at
+            && self.asked_at <= now.saturating_add(HOLD_BOUND)
+    }
+
     /// Vrai si [`Store::cancel_move`] retirera cette ligne. **La même règle que son `WHERE`**,
     /// dite ici pour un client qui doit savoir quel geste proposer sans connaître la machine
     /// d'états ; un test vérifie qu'elles sont d'accord, état par état.
@@ -294,15 +307,39 @@ pub struct MovesLock {
     _file: std::fs::File,
 }
 
+/// Le plus loin qu'une ligne peut être retenue, en secondes. Au-delà, l'heure écrite est celle
+/// d'une horloge qui a reculé depuis : la ligne part, elle ne reste pas en file pour toujours.
+const HOLD_BOUND: i64 = 60;
+
+/// Une ligne que la poussée peut regarder à l'heure `?2` : tout, sauf une ligne `pending` dont le
+/// délai d'annulation court encore. **L'inverse de [`Move::held`]**, `60` étant [`HOLD_BOUND`].
+///
+/// Le délai est porté par la ligne, pas par qui met la synchronisation en file : une moisson déjà
+/// en file, ou lancée par un autre processus, ne pousse pas trop tôt. La forme de
+/// `outbox.retry_after`.
+const DUE: &str = "NOT (state = 'pending' AND asked_at > ?2 AND asked_at <= ?2 + 60)";
+
+/// Les copies d'un message dans un dossier, avec l'état de leur ligne.
+///
+/// **L'index est nommé.** Laissé libre, SQLite prend la clé primaire pour servir l'`ORDER BY`, et lit
+/// le dossier entier à **chaque** message : une milliseconde par message sur une boîte de trente
+/// mille, une seconde sous le verrou pour un lot de mille (`cargo xtask measure-gestures`).
+pub(super) const COPIES_IN_FOLDER: &str = "
+    SELECT u.uid, m.state, u.flags FROM remote_uids u INDEXED BY remote_uids_message
+      LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
+     WHERE u.folder_id = ?1 AND u.message_id = ?2
+     ORDER BY u.uid";
+
 /// Le fichier du verrou de poussée, à la racine du store.
 const MOVES_LOCK: &str = "moves.lock";
 
-const COLUMNS: &str = "id, folder_id, uid, uidvalidity, message_id, target_id, target_path, state,
+pub(super) const COLUMNS: &str =
+    "id, folder_id, uid, uidvalidity, message_id, target_id, target_path, state,
      asked_at, tried_at, last_error, target_validity_before, target_uidnext_before, copied_uid,
      copied_validity, filter_id";
 
 /// Lit une ligne de `moves` dans l'ordre de [`COLUMNS`].
-fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
+pub(super) fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
     let target = match (
         row.get::<_, Option<i64>>(5)?,
         row.get::<_, Option<String>>(6)?,
@@ -353,7 +390,7 @@ fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
 }
 
 /// Les deux colonnes de la cible, pour un `WHERE … IS ?` ou un `INSERT`.
-fn target_columns(target: &MoveTarget) -> (Option<i64>, Option<&str>) {
+pub(super) fn target_columns(target: &MoveTarget) -> (Option<i64>, Option<&str>) {
     match target {
         MoveTarget::Folder(id) => (Some(id.0), None),
         MoveTarget::Create(path) => (None, Some(path.as_str())),
@@ -423,7 +460,7 @@ impl Store {
 /// transaction immédiate de [`Store::request_moves`], c'est impossible, et la planification refuse
 /// déjà une ligne prise. Ce `WHERE` est la seconde barrière, et sans ce découpage aucun test ne
 /// pourrait tomber s'il manquait.
-fn stage(
+pub(super) fn stage(
     tx: &rusqlite::Connection,
     mut plan: MovePlan,
     now: i64,
@@ -506,17 +543,18 @@ fn stage(
 }
 
 impl Store {
-    /// Les intentions d'un dossier source que la poussée doit regarder : tout sauf `refused`,
-    /// par numéro croissant.
+    /// Les intentions d'un dossier source que la poussée doit regarder à l'heure `now` : tout sauf
+    /// `refused` et les lignes retenues ([`Move::held`]), par numéro croissant.
     ///
     /// # Errors
     ///
     /// [`Error::Sqlite`], [`Error::CorruptRow`].
-    pub fn moves_in(&self, folder: FolderId) -> Result<Vec<Move>> {
+    pub fn moves_in(&self, folder: FolderId, now: i64) -> Result<Vec<Move>> {
         let mut statement = self.connection().prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM moves WHERE folder_id = ?1 AND state <> 'refused' ORDER BY id"
+            "SELECT {COLUMNS} FROM moves
+              WHERE folder_id = ?1 AND state <> 'refused' AND {DUE} ORDER BY id"
         ))?;
-        let rows = statement.query_map(params![folder.0], row_of)?;
+        let rows = statement.query_map(params![folder.0, now], row_of)?;
         collect_moves(rows)
     }
 
@@ -546,7 +584,7 @@ impl Store {
         Ok(collect_moves(rows)?.into_iter().next())
     }
 
-    /// Vrai si le dossier a une intention que la poussée doit regarder.
+    /// Vrai si le dossier a une intention que la poussée doit regarder à l'heure `now`.
     ///
     /// C'est la question de `mailsync::sync::up_to_date` : avec `\Seen`, la seule raison
     /// **locale** de ne pas sauter un dossier.
@@ -554,13 +592,14 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::Sqlite`].
-    pub fn has_moves(&self, folder: FolderId) -> Result<bool> {
+    pub fn has_moves(&self, folder: FolderId, now: i64) -> Result<bool> {
         Ok(self
             .connection()
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM moves WHERE folder_id = ?1 AND state <> 'refused')",
-            )?
-            .query_row(params![folder.0], |row| row.get(0))?)
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM moves
+                                 WHERE folder_id = ?1 AND state <> 'refused' AND {DUE})"
+            ))?
+            .query_row(params![folder.0, now], |row| row.get(0))?)
     }
 
     /// Le nombre de lignes de la file, refusées comprises. Pour `mail doctor`.
@@ -610,11 +649,13 @@ impl Store {
     }
 
     /// Prend des lignes pour les pousser : `to`, **pour celles qui sont encore telles qu'elles ont
-    /// été lues** — état **et** cible. Rend les lignes prises, dans leur nouvel état.
+    /// été lues** — état, cible **et** heure. Rend les lignes prises, dans leur nouvel état.
     ///
     /// L'état seul ne suffit pas : une ligne **reciblée** entre la lecture et la prise reste
     /// `pending`, et partirait vers l'ancienne cible. Une ligne qui a bougé n'est pas prise ; la
-    /// condition est dans le `WHERE`, pour la raison de `Store::claim_outgoing`.
+    /// condition est dans le `WHERE`, pour la raison de `Store::claim_outgoing`. L'heure compte
+    /// aussi : une ligne redemandée vers la même cible est de nouveau retenue, et la prendre
+    /// ferait partir un geste que l'utilisateur peut encore annuler.
     ///
     /// Écrit **durablement**, et en **une** transaction pour le lot : c'est la transition qu'une
     /// coupure ne doit pas défaire, puisqu'elle précède la commande qu'elle décrit — et une par
@@ -639,7 +680,8 @@ impl Store {
                 "UPDATE moves SET state = ?5, tried_at = ?6,
                         target_validity_before = coalesce(?7, target_validity_before),
                         target_uidnext_before  = coalesce(?8, target_uidnext_before)
-                  WHERE id = ?1 AND state = ?2 AND target_id IS ?3 AND target_path IS ?4",
+                  WHERE id = ?1 AND state = ?2 AND target_id IS ?3 AND target_path IS ?4
+                    AND asked_at = ?9",
             )?;
             let mut taken = Vec::with_capacity(seen.len());
             for row in seen {
@@ -653,6 +695,7 @@ impl Store {
                     now,
                     witness.map(|it| it.uidvalidity),
                     witness.map(|it| it.uidnext),
+                    row.asked_at,
                 ])?;
                 if changed == 1 {
                     let mut claimed = row.clone();
@@ -1334,7 +1377,7 @@ impl Store {
 }
 
 /// La phrase d'une ligne déjà prise par une poussée.
-const IN_PROGRESS: &str =
+pub(super) const IN_PROGRESS: &str =
     "déplacement en cours : la poussée a déjà commencé, attendez qu'elle se termine";
 
 /// La phrase d'un message qu'un autre client a marqué supprimé sans le purger. La poussée a la
@@ -1344,7 +1387,7 @@ pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre 
      Retirez la marque dans ce client d'abord";
 
 /// Relit l'état de chaque ligne, en refusant une valeur inconnue.
-fn collect_moves(
+pub(super) fn collect_moves(
     rows: impl Iterator<Item = rusqlite::Result<(Move, String)>>,
 ) -> Result<Vec<Move>> {
     let mut out = Vec::new();
@@ -1357,7 +1400,10 @@ fn collect_moves(
 }
 
 /// La planification, **en lecture seule** : commune au geste et à `--dry-run`.
-fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<MovePlan> {
+pub(super) fn plan_moves(
+    conn: &rusqlite::Connection,
+    request: &MoveRequest<'_>,
+) -> Result<MovePlan> {
     let target = resolve_destination(conn, request.account, &request.to)?;
     // **Un filtre ne supprime jamais.** Sa cible a été vérifiée quand il a été écrit ; le rôle du
     // dossier est relu à chaque découverte, et a pu changer depuis.
@@ -1395,12 +1441,7 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
           WHERE u.message_id = ?1 AND f.account_id = ?2
           ORDER BY u.folder_id",
     )?;
-    let mut uids = conn.prepare_cached(
-        "SELECT u.uid, m.state, u.flags FROM remote_uids u
-           LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
-          WHERE u.folder_id = ?1 AND u.message_id = ?2
-          ORDER BY u.uid",
-    )?;
+    let mut uids = conn.prepare_cached(COPIES_IN_FOLDER)?;
     let mut path_of = conn.prepare_cached("SELECT path FROM folders WHERE id = ?1")?;
 
     for &message in request.messages {
@@ -1902,7 +1943,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let read = f.store.moves_in(f.inbox).unwrap();
+        let read = f.store.moves_in(f.inbox, 1_000).unwrap();
         // Le geste arrive entre la lecture et la prise.
         f.store
             .request_moves(
@@ -2214,7 +2255,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let row = f.store.moves_in(f.inbox).unwrap()[0].clone();
+        let row = f.store.moves_in(f.inbox, 1_000).unwrap()[0].clone();
         assert_eq!(row.target, MoveTarget::Folder(created));
     }
 
