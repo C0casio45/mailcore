@@ -770,8 +770,25 @@ pub fn compose(
     compose_with(store, row, budget).map(|(composed, _)| composed)
 }
 
-/// [`compose`] avec un analyseur déjà construit, pour la boucle — et la révision des pièces jointes
-/// que le texte composé porte, celle que le marquage redonnera.
+/// Lit le contenu d'un message ; rien si la lecture a paniqué.
+///
+/// La passe tourne dans un processus enfant, et une panique le tuait avant qu'il ne marque quoi que ce
+/// soit : le message revenait en tête du passage suivant, et aucun message après lui n'était jamais
+/// vectorisé. Seule la lecture passe par ici, ni le store ni l'écrivain des vecteurs, donc rien ne
+/// reste à moitié écrit.
+fn contained<T>(id: mailcore::MessageId, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        // Ni la charge de la panique ni le sujet : elle peut citer le message.
+        tracing::error!(
+            id = id.0,
+            "lecture impossible, message vectorisé sur son sujet"
+        );
+        None
+    })
+}
+
+/// [`compose`], et la révision des pièces jointes que le texte composé porte : celle que le marquage
+/// redonnera.
 fn compose_with(
     store: &Store,
     row: &mailcore::store::read::VectorRow,
@@ -800,18 +817,26 @@ fn compose_with(
     // que l'index plein texte, `Store::attachment_texts`. Le plafond est la part qui revient aux
     // pièces dans le budget : décompresser 256 Kio pour en garder mille octets ne servirait à rien.
     let (revision, stored) = store.attachment_texts(row.id, budget.body / 2)?;
-    let composed = Composed::Text(match mailcore::mime::parse(&raw) {
-        Some(parsed) => crate::text::from_message(
+    let read = contained(row.id, || {
+        #[cfg(test)]
+        assert!(
+            !raw.windows(9).any(|it| it == b"X-Panique"),
+            "panique demandée par le test"
+        );
+        let parsed = mailcore::mime::parse(&raw)?;
+        Some(crate::text::from_message(
             &parsed,
             &stored,
             &row.subject,
             row.from_name.as_deref(),
             budget,
-        ),
-        // En-têtes illisibles : on vectorise sur ce que SQLite sait déjà. Un message
-        // introuvable serait pire qu'un message mal placé.
-        None => crate::text::compose(&row.subject, row.from_name.as_deref(), ""),
+        ))
     });
+    // En-têtes illisibles : on vectorise sur ce que SQLite sait déjà. Un message introuvable serait
+    // pire qu'un message mal placé.
+    let composed = Composed::Text(
+        read.unwrap_or_else(|| crate::text::compose(&row.subject, row.from_name.as_deref(), "")),
+    );
     Ok((composed, revision))
 }
 
@@ -1380,6 +1405,29 @@ mod tests {
             follow(&store, &fake, budget(), &Progress::new()).unwrap(),
             Followed::Done(stats) if stats.vectorised == 3
         ));
+    }
+
+    /// Une lecture qui panique coûte le corps de ce message, pas la passe : il est vectorisé sur son
+    /// sujet, marqué, et les suivants passent.
+    #[test]
+    fn a_message_whose_reading_panics_does_not_stop_the_pass() {
+        let (_dir, store) = crate::testing::corpus_with(&[
+            ("un".to_owned(), "corps".to_owned()),
+            ("devis".to_owned(), "X-Panique".to_owned()),
+            ("trois".to_owned(), "corps".to_owned()),
+        ]);
+        let rows = store.unvectorised(3).unwrap();
+        let hostile = rows.iter().find(|it| it.subject == "devis").unwrap();
+        let read = super::compose(&store, hostile, budget()).unwrap();
+        assert!(
+            matches!(&read, super::Composed::Text(text)
+                if text.contains("devis") && !text.contains("X-Panique")),
+            "{read:?}"
+        );
+
+        let stats = update_with(&store, &Fake::new(8), budget(), &Progress::new()).unwrap();
+        assert_eq!((stats.vectorised, stats.unreadable), (3, 0));
+        assert_eq!(store.unvectorised_total().unwrap(), 0);
     }
 
     #[test]
