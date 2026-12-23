@@ -122,8 +122,11 @@ impl Block {
 ///
 /// Une borne, pas une élégance : un message peut contenir des centaines de milliers de balises,
 /// et une interface qui en construirait autant de blocs se figerait. Le corps est déjà tronqué
-/// en amont par le service ; ceci est la ceinture.
+/// en amont par le service ; ceci est la ceinture. Un bloc de plus, [`CUT`], dit la coupe.
 const MAX_BLOCKS: usize = 20_000;
+
+/// Le dernier bloc d'un message coupé à [`MAX_BLOCKS`].
+const CUT: &str = "Message tronqué : sa fin n'est pas affichée.";
 
 /// Profondeur maximale prise en compte pour les citations et les listes.
 ///
@@ -176,7 +179,25 @@ pub fn blocks(html: &str) -> Vec<Block> {
     }
 
     state.flush();
+    if state.out.len() >= MAX_BLOCKS && shows_something(html.get(index..).unwrap_or_default()) {
+        state.out.push(Block {
+            kind: Kind::Paragraph,
+            runs: vec![Run {
+                text: CUT.to_owned(),
+                style: Style {
+                    bold: true,
+                    ..Style::default()
+                },
+            }],
+            tight: false,
+        });
+    }
     state.out
+}
+
+/// Vrai si la suite du document avait de quoi faire un bloc : des fermetures ne manquent à personne.
+fn shows_something(rest: &str) -> bool {
+    rest.contains("<img") || !crate::text::to_text(rest).is_empty()
 }
 
 /// L'état du parcours.
@@ -804,7 +825,8 @@ mod tests {
         assert_eq!(lines("<br><br></ul>a"), ["a"]);
         assert_eq!(lines("</ul></ol>a<br></p></p>b"), ["a", "¶b"]);
         let many = "<br>x".repeat(MAX_BLOCKS + 10) + "<hr><img>";
-        assert_eq!(blocks(&many).len(), MAX_BLOCKS);
+        // Le dernier dit la coupe.
+        assert_eq!(blocks(&many).len(), MAX_BLOCKS + 1);
     }
 
     #[test]
@@ -1113,6 +1135,12 @@ mod tests {
     #[test]
     fn the_block_count_is_bounded() {
         let many = "<p>x</p>".repeat(MAX_BLOCKS + 500);
-        assert!(blocks(&many).len() <= MAX_BLOCKS);
+        let cut = blocks(&many);
+        assert_eq!(cut.len(), MAX_BLOCKS + 1);
+        assert_eq!(cut[MAX_BLOCKS].text(), CUT);
+        // Le contrôle : un message qui tient tout juste ne dit rien.
+        let whole = blocks(&format!("<div>{}</div>", "<p>x</p>".repeat(MAX_BLOCKS)));
+        assert_eq!(whole.len(), MAX_BLOCKS);
+        assert_eq!(whole[MAX_BLOCKS - 1].text(), "x");
     }
 }

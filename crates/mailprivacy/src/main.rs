@@ -272,6 +272,8 @@ struct Result {
     /// exactement le défaut qu'une relecture a trouvé le 2026-09-02, et le seul moyen qu'il ne
     /// revienne pas est de mesurer la durée au lieu de la supposer.
     settled: Duration,
+    /// Le nombre de vecteurs mis à l'épreuve : un seul sous `MAILPRIVACY_ONLY`.
+    vectors: usize,
 }
 
 impl Result {
@@ -280,23 +282,32 @@ impl Result {
         if self.phase.is_control() {
             // Un contrôle doit charger, et largement : un seul vecteur qui passe voudrait dire
             // que le moteur est à moitié mort.
-            return self.leaks.len() >= CONTROL_MINIMUM;
+            return self.leaks.len() >= self.control_minimum();
         }
         // Un zéro n'est un succès que si le moteur a eu le temps de demander…
         if self.settled < SETTLE {
             return false;
         }
         // … et une fuite n'est tolérée que si elle est **connue et nommée**.
-        self.leaks
-            .iter()
-            .all(|(name, _)| ENGINE_LEAKS.contains(name))
+        self.unexpected().is_empty()
+    }
+
+    /// Ce qu'un contrôle doit avoir chargé, sans demander plus qu'il n'y a de vecteurs.
+    fn control_minimum(&self) -> usize {
+        CONTROL_MINIMUM.min(self.vectors)
+    }
+
+    /// Une fuite du moteur n'est tolérée que là où il est seul. Avec l'assainisseur devant lui, rien
+    /// ne doit sortir : c'est justement ce que la phase C vérifie.
+    fn tolerates(&self, name: &str) -> bool {
+        self.phase == Phase::CspOnly && ENGINE_LEAKS.contains(&name)
     }
 
     /// Les fuites de cette phase qui ne sont pas dans la liste connue.
     fn unexpected(&self) -> Vec<&'static str> {
         self.leaks
             .iter()
-            .filter(|(name, _)| !ENGINE_LEAKS.contains(name))
+            .filter(|(name, _)| !self.tolerates(name))
             .map(|(name, _)| *name)
             .collect()
     }
@@ -425,6 +436,7 @@ impl Run {
             requests: leaks.iter().map(|(_, count)| count).sum(),
             leaks,
             settled,
+            vectors: self.spies_of(self.phase).len(),
         };
         println!(
             "  {:<18} {:>3} connexion(s) sur {:>2} vecteur(s)   décantation {:>6} ms   {}",
@@ -687,9 +699,10 @@ fn report(results: &[Result]) -> i32 {
         if !control.passed() {
             println!(
                 "Verdict : INVALIDE — {} n'a chargé que {} vecteur(s) sur un minimum de \
-                 {CONTROL_MINIMUM}.",
+                 {}.",
                 control.phase.label(),
-                control.leaks.len()
+                control.leaks.len(),
+                control.control_minimum()
             );
             println!("Le moteur n'a donc pas rendu, ou les serveurs instrumentés ne voient");
             println!("rien : les zéros des phases gardées ne prouvent rien. Ne pas cocher le");
@@ -758,4 +771,34 @@ fn report(results: &[Result]) -> i32 {
         println!("`ENGINE_LEAKS` et `docs/PRIVACY.md`.");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(phase: Phase, leaks: &[&'static str], vectors: usize) -> Result {
+        Result {
+            phase,
+            requests: leaks.len(),
+            leaks: leaks.iter().map(|name| (*name, 1)).collect(),
+            settled: SETTLE,
+            vectors,
+        }
+    }
+
+    #[test]
+    fn a_known_leak_is_tolerated_from_the_engine_alone() {
+        assert!(result(Phase::CspOnly, &["iframe"], 25).passed());
+        assert!(!result(Phase::CspOnly, &["img"], 25).passed());
+        assert!(!result(Phase::BothBelts, &["iframe"], 25).passed());
+        assert!(result(Phase::BothBelts, &[], 25).passed());
+    }
+
+    #[test]
+    fn a_control_does_not_ask_for_more_than_there_is() {
+        assert!(result(Phase::Control, &["img"], 1).passed());
+        assert!(!result(Phase::Control, &[], 1).passed());
+        assert!(!result(Phase::Control, &["img"], 25).passed());
+    }
 }

@@ -1483,8 +1483,12 @@ fn links(
         if rects.is_empty() {
             continue;
         }
-        if out.len() >= LINKS_CAP || rects.len() > rects_left || url.len() > urls_left {
+        if out.len() >= LINKS_CAP {
             break;
+        }
+        // Un lien démesuré ne se clique pas ; ceux qui le suivent, si.
+        if rects.len() > rects_left || url.len() > urls_left {
+            continue;
         }
         rects_left -= rects.len();
         urls_left -= url.len();
@@ -1527,6 +1531,19 @@ mod tests {
         Engine::default()
             .lay_out(html, Vec::new(), 400, 1.0)
             .unwrap()
+    }
+
+    /// Les adresses qui ne tiennent plus se perdent seules, sans emporter la fin du message.
+    #[test]
+    fn a_link_beyond_the_caps_does_not_silence_the_next_ones() {
+        let long = |n: usize| {
+            let path = "a".repeat(8_000);
+            format!("<a href=\"https://x.invalid/{path}\">x</a> ").repeat(n)
+        };
+        let html = format!("{}<a href=\"https://fin.invalid/\">fin</a>", long(140));
+        let links = page(&html).links;
+        assert!(links.len() < 141, "le plafond doit avoir servi");
+        assert_eq!(links.last().unwrap().0, "https://fin.invalid/");
     }
 
     fn painted(page: &mut Page, band: u32) -> Vec<u8> {
