@@ -107,6 +107,8 @@ pub struct Mailbox {
     /// L'état de `search/` au dernier essai d'ouverture d'un lecteur : un essai qui a échoué ne
     /// se refait que si quelque chose y a changé depuis.
     tried: std::cell::Cell<Option<Footprint>>,
+    /// Voir [`Self::give_up_upgrade`].
+    upgrade_given_up: bool,
 }
 
 /// Ce qu'un lecteur regarde de `search/`, en deux `stat`, avant de réessayer d'en ouvrir l'index.
@@ -408,7 +410,7 @@ fn open_searcher(dir: &Utf8Path, reader: bool) -> Option<Searcher> {
 fn open_searcher_in_background(store: &Store) -> Arc<OnceLock<Option<Searcher>>> {
     let search = Arc::new(OnceLock::new());
     let slot = Arc::clone(&search);
-    let dir = store.search_dir();
+    let dir = index::answering_dir(store);
     let reader = store.is_reader();
     let spawned = std::thread::Builder::new()
         .name("mailcore-index-ouverture".to_owned())
@@ -429,7 +431,10 @@ fn open_searcher_in_background(store: &Store) -> Arc<OnceLock<Option<Searcher>>>
         });
     if spawned.is_err() {
         // Pas de fil : l'ouverture se fait ici, comme avant.
-        let _ = search.set(open_searcher(&store.search_dir(), store.is_reader()));
+        let _ = search.set(open_searcher(
+            &index::answering_dir(store),
+            store.is_reader(),
+        ));
     }
     search
 }
@@ -444,7 +449,10 @@ impl Mailbox {
     /// [`crate::Error::Io`] ou [`crate::Error::Sqlite`] si le store est inutilisable.
     pub fn open(root: impl AsRef<Utf8Path>) -> Result<Self> {
         let store = Store::open(root)?;
-        let search = Arc::new(OnceLock::from(open_searcher(&store.search_dir(), false)));
+        let search = Arc::new(OnceLock::from(open_searcher(
+            &index::answering_dir(&store),
+            false,
+        )));
         Ok(Self::assemble(store, search))
     }
 
@@ -455,6 +463,7 @@ impl Mailbox {
             search,
             late: std::cell::OnceCell::new(),
             tried: std::cell::Cell::new(None),
+            upgrade_given_up: false,
         }
     }
 
@@ -487,7 +496,7 @@ impl Mailbox {
     pub fn open_reader(root: impl AsRef<Utf8Path>) -> Result<Self> {
         let store = Store::open_reader(root)?;
         // Relevé **avant** l'essai du fil : ce qui change pendant qu'il échoue sera vu.
-        let before = Footprint::of(&store.search_dir());
+        let before = Footprint::of(&index::answering_dir(&store));
         let search = open_searcher_in_background(&store);
         let mailbox = Self::assemble(store, search);
         mailbox.tried.set(Some(before));
@@ -547,7 +556,7 @@ impl Mailbox {
         if let Some(searcher) = self.late.get() {
             return Some(searcher);
         }
-        let dir = self.store.search_dir();
+        let dir = index::answering_dir(&self.store);
         let now = Footprint::of(&dir);
         if now.meta.is_none() || self.tried.get() == Some(now) {
             return None;
@@ -617,7 +626,7 @@ impl Mailbox {
     /// disponible après l'opération.
     pub fn reload_search(&mut self) -> bool {
         // Une boîte ouverte en lecture le reste : son index se rouvre sans jamais être créé.
-        let dir = self.store.search_dir();
+        let dir = index::answering_dir(&self.store);
         let before = Footprint::of(&dir);
         let reopened = open_searcher(&dir, self.store.is_reader());
         let available = reopened.is_some();
@@ -689,7 +698,7 @@ impl Mailbox {
         // L'absence de l'index n'est pas une erreur : un store importé mais pas encore
         // indexé doit répondre à tout le reste (critère 1). Elle se code par un zéro, qui se
         // distingue de toute date réelle.
-        let search = std::fs::metadata(self.store.search_dir().join("meta.json"))
+        let search = std::fs::metadata(index::answering_dir(&self.store).join("meta.json"))
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
@@ -708,6 +717,9 @@ impl Mailbox {
         // d'autre ne bouge à ce moment-là.
         let opening = match self.search_state() {
             SearchState::Opening => 0,
+            // Puis celui qu'on remplace : la date de `meta.json` change **avant** que la boîte ne
+            // remonte l'index, et un client réveillé entre les deux garderait l'ancienne réponse.
+            SearchState::Ready if self.search_upgrading() => 3,
             SearchState::Ready => 1,
             SearchState::Absent => 2,
         };
@@ -812,7 +824,30 @@ impl Mailbox {
     ///
     /// [`crate::Error::Query`] si la requête est mal formée.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        self.search_within(query, limit.min(MAX_RESULTS))
+        self.search_within(query, limit.min(MAX_RESULTS), index::Order::Relevance)
+    }
+
+    /// [`Self::search`], du plus récent au plus ancien : les messages qui portent **tous** les
+    /// mots, sous n'importe quelle forme. Leur score est nul — la date les range, pas lui.
+    ///
+    /// # Errors
+    ///
+    /// Comme [`Self::search`].
+    pub fn search_newest(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_within(query, limit.min(MAX_RESULTS), index::Order::Date)
+    }
+
+    /// Vrai tant que l'index est de la forme d'avant : la recherche répond, mais ni les accents
+    /// oubliés ni les pluriels n'y trouvent rien. Voir [`crate::index::upgrade`]. Ne bloque jamais.
+    #[must_use]
+    pub fn search_upgrading(&self) -> bool {
+        !self.upgrade_given_up
+            && matches!(self.search.get(), Some(Some(searcher)) if searcher.fields().tolerant.is_none())
+    }
+
+    /// L'index d'aujourd'hui ne se fera pas cette fois-ci : ne plus l'annoncer. L'ancien répond.
+    pub const fn give_up_upgrade(&mut self) {
+        self.upgrade_given_up = true;
     }
 
     /// Combien de messages indexés contiennent ce mot, replié en minuscules par l'appelant.
@@ -911,16 +946,21 @@ impl Mailbox {
     ///
     /// Les mêmes que [`Self::search`].
     pub fn search_deep(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        self.search_within(query, limit)
+        self.search_within(query, limit, index::Order::Relevance)
     }
 
-    /// Le corps commun des deux, qui ne décide d'aucun plafond.
-    fn search_within(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+    /// Le corps commun, qui ne décide d'aucun plafond.
+    fn search_within(
+        &self,
+        query: &str,
+        limit: usize,
+        order: index::Order,
+    ) -> Result<Vec<SearchResult>> {
         let Some(searcher) = self.searcher() else {
             return Ok(Vec::new());
         };
 
-        let hits = searcher.search_in(&self.store, query, limit)?;
+        let hits = searcher.search_by(Some(&self.store), query, limit, order)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
             // Un résultat dont le message a disparu de SQLite est ignoré plutôt que rendu
@@ -1279,7 +1319,8 @@ impl Mailbox {
         let candidates = match self.searcher().filter(|_| !hopeless) {
             Some(searcher) => {
                 let query = format!("from:\"{words}\" OR to:\"{words}\"");
-                searcher.recent(&query, MAX_CANDIDATES)?
+                let newest = index::Order::Date;
+                searcher.search_by(None, &query, MAX_CANDIDATES, newest)?
             }
             None => Vec::new(),
         };
@@ -1292,8 +1333,12 @@ impl Mailbox {
         Ok(ContactSearch {
             address,
             limit,
-            blobs: self.store.blob_store(),
-            candidates: candidates.into_iter(),
+            blobs: self.store.blobs_apart(),
+            candidates: candidates
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>()
+                .into_iter(),
             batch: Vec::new(),
             found: Vec::new(),
         })
@@ -1583,17 +1628,24 @@ fn original_text(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Option<Vec<
 ///
 /// La même règle que [`invitation_of`], sans le second parse : voir [`parts_of`].
 fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitation> {
-    parts_of(parsed)
-        .into_iter()
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| mailcal::read(&text))
-        .find(|invitation| invitation.is_readable() || !invitation.gaps.is_empty())
+    let mut first = None;
+    for text in parts_of(parsed) {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let read = mailcal::read(&text);
+        if read.is_readable() {
+            return Some(read);
+        }
+        first.get_or_insert(read);
+    }
+    first
 }
 
 /// L'invitation d'un message, s'il en porte une.
 ///
-/// La **première** pièce qui dit quelque chose — lisible, ou dont les manques sont nommés : Google envoie la même invitation deux fois — en ligne et en
-/// pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
+/// La **première** pièce lisible, à défaut la première tout court, qui nomme ses manques : Google
+/// envoie la même invitation deux fois — en ligne et en pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
 /// visible que l'absence.
 ///
 /// La lecture elle-même est `mailcal::read`, qui ne peut pas échouer : une invitation de
@@ -1771,6 +1823,38 @@ mod tests {
         // La pièce est bien vue **hors** des pièces jointes : c'est le cas qui décide du
         // parcours.
         assert_eq!(crate::calendar_parts(raw).len(), 1);
+    }
+
+    #[test]
+    fn a_calendar_part_without_an_appointment_does_not_hide_the_good_one() {
+        let message = |parts: &[&str]| {
+            let parts: String = parts
+                .iter()
+                .map(|it| {
+                    format!(
+                        "--f\r\nContent-Type: text/calendar\r\n\r\n\
+                         BEGIN:VCALENDAR\r\n{it}END:VCALENDAR\r\n"
+                    )
+                })
+                .collect();
+            format!(
+                "Subject: point\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n{parts}--f--\r\n"
+            )
+        };
+        let read = |parts: &[&str]| {
+            crate::invitation_of(message(parts).as_bytes()).unwrap_or_else(|| panic!("absente"))
+        };
+        let empty = "METHOD:PUBLISH\r\n";
+        let event = |title: &str| {
+            format!("BEGIN:VEVENT\r\nSUMMARY:{title}\r\nDTSTART:20260910T120000Z\r\nEND:VEVENT\r\n")
+        };
+        let found = read(&[empty, &event("bon"), &event("second")]);
+        assert_eq!(found.summary.as_deref(), Some("bon"));
+        // Sans aucune lisible, la première dit ce qui lui manque.
+        let found = read(&[empty, "METHOD:REQUEST\r\n"]);
+        assert_eq!(found.gaps, [mailcal::Gap::NoEvent]);
+        assert_eq!(found.method, mailcal::Method::Publish);
     }
 
     #[test]
@@ -2006,7 +2090,7 @@ mod tests {
         crate::index::update(mailbox.store(), &crate::Progress::new()).unwrap();
         let root = mailbox.store().root().to_owned();
         drop(mailbox);
-        std::fs::write(root.join("search").join("meta.json"), b"{ pas du json").unwrap();
+        std::fs::write(root.join("search-2").join("meta.json"), b"{ pas du json").unwrap();
         let deferred = Mailbox::open_in_background(&root).unwrap();
         assert!(deferred.search("facture", 10).unwrap().is_empty());
         assert!(!deferred.search_available());
@@ -2151,7 +2235,7 @@ mod tests {
     #[test]
     fn a_reader_without_an_index_has_no_search_and_creates_none() {
         let (_dir, root) = closed_indexed_store();
-        std::fs::remove_dir_all(root.join("search")).unwrap();
+        std::fs::remove_dir_all(root.join("search-2")).unwrap();
         let (files, _) = crate::store::snapshot(&root);
 
         let mut reader = reader(&root);
@@ -2167,7 +2251,7 @@ mod tests {
 
         let (after, _) = crate::store::snapshot(&root);
         assert_eq!(after, files);
-        assert!(!root.join("search").exists(), "un index a été créé");
+        assert!(!root.join("search-2").exists(), "un index a été créé");
     }
 
     /// Un lecteur ouvert avant l'index le trouve quand l'application le crée. Il n'en crée pas, et
@@ -2176,12 +2260,12 @@ mod tests {
     #[test]
     fn a_reader_finds_an_index_created_after_it_opened() {
         let (_dir, root) = closed_indexed_store();
-        std::fs::remove_dir_all(root.join("search")).unwrap();
+        std::fs::remove_dir_all(root.join("search-2")).unwrap();
 
         let reader = reader(&root);
         assert_eq!(reader.search_state(), SearchState::Absent, "précondition");
         assert!(reader.search("facture", 10).unwrap().is_empty());
-        assert!(!root.join("search").exists(), "le lecteur a créé l'index");
+        assert!(!root.join("search-2").exists(), "le lecteur a créé l'index");
 
         // L'application crée et remplit l'index, à côté, pendant que le lecteur reste ouvert.
         {
@@ -2203,7 +2287,7 @@ mod tests {
     #[test]
     fn a_reader_finds_an_index_repaired_after_it_opened() {
         let (_dir, root) = closed_indexed_store();
-        let meta = root.join("search").join("meta.json");
+        let meta = root.join("search-2").join("meta.json");
         let good = std::fs::read(&meta).unwrap();
         std::fs::write(&meta, b"{ pas du json").unwrap();
 
@@ -2219,7 +2303,7 @@ mod tests {
     #[test]
     fn a_reader_on_an_unreadable_index_has_no_search_and_touches_nothing() {
         let (_dir, root) = closed_indexed_store();
-        std::fs::write(root.join("search").join("meta.json"), b"{ pas du json").unwrap();
+        std::fs::write(root.join("search-2").join("meta.json"), b"{ pas du json").unwrap();
         let (files, _) = crate::store::snapshot(&root);
 
         let reader = reader(&root);
@@ -2236,7 +2320,7 @@ mod tests {
     #[test]
     fn a_reader_creates_no_lock_file_and_takes_no_writer() {
         let (_dir, root) = closed_indexed_store();
-        let search = root.join("search");
+        let search = root.join("search-2");
         assert!(search.join(".tantivy-meta.lock").is_file(), "précondition");
 
         // Un écrivain sur l'index d'un lecteur : refusé dès sa construction, sans rien écrire.
@@ -2268,7 +2352,7 @@ mod tests {
     #[test]
     fn a_reader_searches_an_index_it_cannot_write() {
         let (_dir, root) = closed_indexed_store();
-        let search = root.join("search");
+        let search = root.join("search-2");
         let files: Vec<camino::Utf8PathBuf> = search
             .read_dir_utf8()
             .unwrap()

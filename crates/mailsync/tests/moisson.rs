@@ -1006,6 +1006,32 @@ fn a_cancelled_sync_stops_and_says_so() {
     assert_eq!(report.folders, 4);
 }
 
+/// Un flux qui annule la moisson dès que son premier lot est écrit. Un fil qui surveille l'avancement
+/// se réveillait après le dernier lot, et n'annulait rien.
+struct CancelsAfterABatch<'a> {
+    stream: TcpStream,
+    progress: &'a mailcore::Progress,
+}
+
+impl std::io::Read for CancelsAfterABatch<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buffer)
+    }
+}
+
+impl std::io::Write for CancelsAfterABatch<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.progress.done() > 0 {
+            self.progress.cancel();
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 #[test]
 fn a_cancelled_harvest_leaves_a_folder_resumable() {
     // **Le point de l'annulation coopérative.** Ce qui est validé reste validé, et l'état de
@@ -1018,30 +1044,22 @@ fn a_cancelled_harvest_leaves_a_folder_resumable() {
 
     let progress = mailcore::Progress::new();
     {
-        let mut client = connect(&server);
-        // Annulée après le premier lot : `harvest_watched` vérifie entre deux lots de cent.
-        let store_for_thread = &store;
-        let watcher = &progress;
+        let stream = TcpStream::connect(server.address()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+            .unwrap();
+        let mut client = Client::greet(CancelsAfterABatch {
+            stream,
+            progress: &progress,
+        })
+        .unwrap();
+        client.login("marie@exemple.fr", "secret").unwrap();
         // Négocié avant, comme le fait `sync_account_over` : `ENABLE` n'est valide qu'en état
         // authentifié, donc avant le premier `EXAMINE`.
         let enabled = mailsync::enable(&mut client).unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while watcher.done() == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                watcher.cancel();
-            });
-            mailsync::harvest_watched(
-                &mut client,
-                store_for_thread,
-                folder,
-                b"INBOX",
-                enabled,
-                watcher,
-            )
+        // L'annulation est demandée avec le deuxième lot, et vue avant le troisième.
+        mailsync::harvest_watched(&mut client, &store, folder, b"INBOX", enabled, &progress)
             .unwrap();
-        });
     }
 
     let written = count(&store, "messages");

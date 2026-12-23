@@ -172,6 +172,7 @@ impl Engine {
         separate_borders(&mut doc);
         let titles = legacy::captions(&mut doc);
         legacy::inline_backgrounds(&mut doc, &captions);
+        columns::bound_spans(&mut doc)?;
         settle_boxes(&mut doc);
         legacy::inline_buttons(&mut doc, &captions);
         relax_cell_heights(&mut doc, self.cells);
@@ -942,7 +943,7 @@ pub(crate) fn same_borders(doc: &BaseDocument, table: NodeId) -> bool {
 /// La place d'un élément dans un tableau, telle que son style ou sa balise la donne. L'assainisseur
 /// ayant retiré les feuilles de style, les deux suffisent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Table,
     Group,
     Row,
@@ -954,7 +955,7 @@ enum Role {
     Flow,
 }
 
-fn role(element: &ElementData) -> Role {
+pub(crate) fn role(element: &ElementData) -> Role {
     let style = element.attr(local_name!("style")).unwrap_or_default();
     match declaration(style, "display").as_deref() {
         Some("none") => Role::Hidden,
@@ -1934,6 +1935,118 @@ mod tests {
         assert!(page(&nested).width >= 400);
     }
 
+    /// Les nombres que le moteur additionne sur seize bits : le message se dessine quand même.
+    ///
+    /// Les tableaux démesurés déjà testés n'ont qu'une cellule par ligne, et c'est la suivante qui
+    /// arrêtait l'enfant.
+    #[test]
+    fn huge_spans_and_numbers_do_not_overflow() {
+        let many = |cell: &str, count: usize| format!("<table><tr>{}</table>", cell.repeat(count));
+        let stacked = "<tr><td colspan=1000 rowspan=65534>a</td></tr>".repeat(70);
+        for html in [
+            "<table><td colspan=\"65535\">a<td>b</table>".to_owned(),
+            "<table><td>a<td colspan=65535 rowspan=65535>b<td>c<tr><td>d</table>".to_owned(),
+            "<table><td colspan=0>a<td rowspan=0>b<td colspan=-1 rowspan=-1>c</table>".to_owned(),
+            "<table><td colspan=65536>a<td colspan=99999999999999999999999>b</table>".to_owned(),
+            many("<td colspan=1000>a", 70),
+            many("<td colspan=65535>a", 70),
+            format!("<table>{stacked}<tr><td>b</table>"),
+            format!(
+                "<table><thead>{stacked}</thead><tfoot>{stacked}</tfoot><tbody>{stacked}</tbody></table>"
+            ),
+            format!(
+                "<table>{}<tr><td>a<td>b</table>",
+                "<col span=65535>".repeat(70)
+            ),
+            "<ol start=0><li>a<li>b</ol><ol start=-7><li>a</ol><ol start=x><li>a</ol>".to_owned(),
+            "<ol start=18446744073709551615><li>a<li>b<li>c</ol>".to_owned(),
+            "<ol start=4294967296 type=a><li>a</ol><ol start=2147483647><li>a<li>b</ol>".to_owned(),
+        ] {
+            let page = page(&html);
+            assert!(page.width < 20_000, "{html:.80} : {}", page.width);
+        }
+    }
+
+    /// Un tableau de plus de colonnes que le moteur n'en numérote est refusé, donc montré en texte.
+    #[test]
+    fn a_table_beyond_the_engine_is_refused() {
+        let refused = |html: &str| {
+            Engine::default()
+                .lay_out(html, Vec::new(), 400, 1.0)
+                .is_err()
+        };
+        assert!(refused(&format!(
+            "<table><tr>{}</table>",
+            "<td>".repeat(70_000)
+        )));
+        assert!(refused(&format!(
+            "<table>{}</table>",
+            "<tr>".repeat(70_000)
+        )));
+        // Le contrôle : une ligne bien fournie, elle, se dessine.
+        assert!(!refused(&format!(
+            "<table><tr>{}</table>",
+            "<td>".repeat(300)
+        )));
+    }
+
+    /// Le style fait un tableau de n'importe quel élément, et efface ceux qui séparent deux tableaux.
+    #[test]
+    fn tables_made_by_style_are_bounded_too() {
+        let refused = |html: &str| {
+            Engine::default()
+                .lay_out(html, Vec::new(), 400, 1.0)
+                .is_err()
+        };
+        let row = |count: usize| {
+            let cells = "<div style='display:table-cell'>".to_owned() + "</div>";
+            format!(
+                "<div style='display:table'><div style='display:table-row'>{}</div></div>",
+                cells.repeat(count)
+            )
+        };
+        assert!(refused(&row(70_000)));
+        assert!(!refused(&row(300)));
+        // Des légendes changées en cellules sont sorties du tableau avant : il suffit que rien n'arrête.
+        let captions = "<caption style='display:table-cell'></caption>".repeat(70_000);
+        let _ = refused(&format!("<table>{captions}</table>"));
+
+        // Quarante tableaux effacés dans la même ligne : chacun est raisonnable, leur somme non.
+        let gone = "style='display:contents'";
+        let inner = format!(
+            "<td {gone}><table {gone}><tbody {gone}><tr {gone}><td colspan=1000>a<td colspan=1000>b</table>"
+        );
+        let html = format!("<table><tr>{}</table>", inner.repeat(40));
+        assert!(page(&html).width < 20_000);
+    }
+
+    /// La borne ne déplace rien dans un tableau qui n'annonce que ce qu'il contient.
+    #[test]
+    fn a_huge_span_is_drawn_like_the_span_it_covers() {
+        let drawn = |wide: &str| {
+            let html = format!(
+                "<table cellspacing=0 cellpadding=0 width=300><tr><td {wide}>{BAR}</td></tr>\
+                 <tr><td width=100>x</td><td>y</td></tr></table>"
+            );
+            painted(&mut page(&html), 2048)
+        };
+        assert!(drawn("colspan=65535") == drawn("colspan=2"));
+        // Le contrôle : la comparaison voit une différence.
+        assert!(drawn("colspan=2") != drawn("colspan=2 style='padding:9px'"));
+    }
+
+    /// Une liste qui part de zéro, ou d'en dessous, porte ses vrais numéros.
+    #[test]
+    fn a_list_may_start_at_zero_or_below() {
+        let drawn = |list: &str| painted(&mut page(&format!("{list}</ol>")), 2048);
+        let one = "<ol start=0><li style='color:#fff'>x</li><li>a</li>";
+        assert!(drawn("<ol start=0><li>a") != drawn("<ol><li>a"));
+        assert!(drawn("<ol start=-3><li>a") != drawn("<ol start=0><li>a"));
+        // Le numéro 1 est le même, qu'il soit écrit par le moteur ou par nous.
+        assert!(drawn(one) == drawn(&one.replace("start=0", "start=0 type=1")));
+        assert!(drawn("<ol start=99999999999999><li>a") == drawn("<ol><li>a"));
+    }
+
     #[test]
     fn a_table_is_centred_by_its_align() {
         for align in ["center", "CENTER", " middle "] {
@@ -2028,8 +2141,10 @@ mod tests {
             rows(&mut padded, RED).unwrap(),
             rows(&mut plain, RED).unwrap(),
         );
+        // Le fond d'un texte est lissé, celui d'une boîte calé sur les pixels : selon la hauteur de
+        // la police, l'un perd sa première et sa dernière ligne, que l'autre a pleines.
         assert!(
-            high(tall).abs_diff(high(short) + 20) <= 1,
+            high(tall).abs_diff(high(short) + 20) <= 2,
             "{tall:?} {short:?}"
         );
     }

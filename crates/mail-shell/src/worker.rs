@@ -64,10 +64,12 @@
 //! événement : sans `request_repaint`, elle attendrait le prochain mouvement de souris. Les
 //! fils gardent donc une poignée sur le contexte, posée une fois l'interface créée.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 
 use mailapi::dto;
+use mailcore::store::blobs::BlobStore as _;
 use serde_json::{Value, json};
 
 use crate::fetching::{Fetched, Fetcher, Order, Origin, downloads_dir};
@@ -408,12 +410,6 @@ impl Compose {
             .collect()
     }
 
-    /// Vrai s'il y a de quoi tenter un envoi.
-    ///
-    /// **Le sujet et le corps peuvent être vides** : un message sans sujet est un message
-    /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
-    /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
-    /// connaît déjà l'issue.
     /// Rien n'a été écrit ici, et rien n'en est rangé : la fermer ne perd rien.
     #[must_use]
     pub fn is_untouched(&self) -> bool {
@@ -435,6 +431,12 @@ impl Compose {
         of(self) == of(other)
     }
 
+    /// Vrai s'il y a de quoi tenter un envoi.
+    ///
+    /// **Le sujet et le corps peuvent être vides** : un message sans sujet est un message
+    /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
+    /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
+    /// connaît déjà l'issue.
     #[must_use]
     pub fn is_sendable(&self) -> bool {
         !Self::recipients(&self.to).is_empty()
@@ -581,6 +583,16 @@ pub enum Reply {
     /// souvent déjà fermée, et ce serait le seul exemplaire de ce que l'utilisateur a écrit.
     SaveFailed {
         draft: Box<Compose>,
+        message: String,
+        transport: bool,
+    },
+    /// Un brouillon est supprimé, ou n'existait déjà plus.
+    DraftDeleted {
+        id: i64,
+    },
+    /// Un brouillon n'a pas pu être supprimé.
+    DraftKept {
+        id: i64,
         message: String,
         transport: bool,
     },
@@ -845,13 +857,16 @@ fn origin(backend: &Backend) -> Origin {
 ///
 /// Sans ces fils l'application ne lit rien, mais elle s'ouvre quand même sur un état vide et un
 /// message — ce qui vaut mieux qu'une fenêtre qui n'apparaît jamais.
-fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) {
-    if let Err(source) = std::thread::Builder::new()
+///
+/// Rend faux dans ce cas.
+fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) -> bool {
+    let started = std::thread::Builder::new()
         .name(name.to_owned())
-        .spawn(body)
-    {
+        .spawn(body);
+    if let Err(source) = &started {
         tracing::error!(%source, fil = name, "fil non démarré");
     }
+    started.is_ok()
 }
 
 /// Le résultat d'un appel, en trois cas et pas deux.
@@ -930,6 +945,28 @@ enum Link {
 }
 
 impl Link {
+    /// Un second lien vers le même service, pour un travail qui a son propre fil.
+    fn another(&self) -> Self {
+        match self {
+            Self::Embedded {
+                api,
+                mailbox,
+                profiles,
+                ..
+            } => Self::Embedded {
+                api: api.clone(),
+                mailbox: Arc::clone(mailbox),
+                profiles: profiles.clone(),
+                runtime: None,
+            },
+            Self::Remote { host, token, .. } => Self::Remote {
+                host: host.clone(),
+                token: token.clone(),
+                client: None,
+            },
+        }
+    }
+
     /// Les deux liens dont les deux fils ont besoin.
     fn pair(backend: Backend) -> (Self, Self) {
         match backend {
@@ -1001,17 +1038,18 @@ impl Link {
             }
         };
 
-        let guard = mailbox
+        // La boîte ne dit qu'où ranger : l'écriture se fait sans elle, sinon toutes les lectures
+        // attendraient le disque.
+        let blobs = mailbox
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .store()
+            .blobs_apart();
         // `put_reader` hache et compresse au passage : une pièce de 25 Mo se range sans être
         // chargée. C'est le critère 3, et la règle 4 du `CLAUDE.md`.
-        let put = guard
-            .store()
-            .blobs()
+        let put = blobs
             .put_reader(&mut file)
             .map_err(|source| format!("mise au magasin de {path} : {source}"))?;
-        drop(guard);
 
         Ok(dto::Attached {
             filename,
@@ -1416,6 +1454,50 @@ async fn embedded_call(api: &maild::api::jsonrpc::Api, method: &str, params: Val
     extract(&response)
 }
 
+/// Vrai pour une réponse qui dit une panne de transport.
+fn is_broken(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::Failed {
+            transport: true,
+            ..
+        } | Reply::AttachFailed {
+            transport: true,
+            ..
+        } | Reply::SaveFailed {
+            transport: true,
+            ..
+        } | Reply::DraftKept {
+            transport: true,
+            ..
+        } | Reply::OpenFailed {
+            transport: true,
+            ..
+        } | Reply::Moves(crate::filing::Answer::Failed {
+            transport: true,
+            ..
+        })
+    )
+}
+
+/// La réponse d'une écriture dont le fil ne démarre pas. Sans elle, l'interface l'attendrait pour
+/// toujours, et refuserait de se fermer.
+fn refused_thread(request: &Request) -> Reply {
+    let message = "le système refuse de démarrer un fil : réessayez".to_owned();
+    match request {
+        Request::Attach { window, .. } => Reply::AttachFailed {
+            window: *window,
+            message,
+            transport: false,
+        },
+        other => Reply::Failed {
+            what: describe(other).0,
+            message,
+            transport: false,
+        },
+    }
+}
+
 /// La boucle du fil interactif : une demande, une réponse, un réveil.
 fn interactive(
     mut link: Link,
@@ -1425,8 +1507,9 @@ fn interactive(
     context: &Arc<OnceLock<egui::Context>>,
 ) {
     // L'état du transport, tel que ce fil le connaît. Il ne sert qu'à n'annoncer un retour
-    // qu'une fois : l'interface n'a pas besoin d'un `Online` à chaque appel réussi.
-    let mut down = false;
+    // qu'une fois : l'interface n'a pas besoin d'un `Online` à chaque appel réussi. Partagé avec les
+    // écritures, qui ont leur fil : une panne qu'elles découvrent se referme ici.
+    let down = Arc::new(AtomicBool::new(false));
 
     // Le canal se ferme quand l'interface disparaît : c'est la condition d'arrêt du fil.
     while let Ok(request) = inbox.recv() {
@@ -1459,19 +1542,26 @@ fn interactive(
             other => other,
         };
 
-        // **Un dépôt chez un démon distant non plus**, et pour la même raison : 25 Mo sur une liaison
-        // lente dureraient une minute, pendant laquelle aucun message ne s'ouvrirait.
-        if let (Request::Attach { .. }, Link::Remote { host, token, .. }) = (&request, &link) {
-            let mut own = Link::Remote {
-                host: host.clone(),
-                token: token.clone(),
-                client: None,
-            };
-            let (outbox, context) = (outbox.clone(), Arc::clone(context));
-            spawn_named("mailcore-shell-depot", move || {
-                let _ = outbox.send(serve(&mut own, request));
-                wake(&context);
+        // **Ce qui écrit un contenu non plus** — une pièce, un envoi —, et pour la même raison : 25 Mo
+        // sur une liaison lente, ou un disque saturé, dureraient une minute ou deux pendant
+        // lesquelles aucun message ne s'ouvrirait. Un seul envoi à la fois : c'est l'interface qui
+        // le tient (`drafting::InFlight`), et elle attend sa réponse avant de se fermer.
+        if matches!(request, Request::Attach { .. } | Request::Send(_)) {
+            let mut own = link.another();
+            let (told, waker, cut) = (outbox.clone(), Arc::clone(context), Arc::clone(&down));
+            let unstarted = refused_thread(&request);
+            let started = spawn_named("mailcore-shell-ecriture", move || {
+                let reply = serve(&mut own, request);
+                if is_broken(&reply) {
+                    cut.store(true, Ordering::SeqCst);
+                }
+                let _ = told.send(reply);
+                wake(&waker);
             });
+            if !started {
+                let _ = outbox.send(unstarted);
+                wake(context);
+            }
             continue;
         }
 
@@ -1482,33 +1572,10 @@ fn interactive(
         {
             opened.served_ms = at.elapsed().as_secs_f64() * 1000.0;
         }
-        let broken = matches!(
-            reply,
-            Reply::Failed {
-                transport: true,
-                ..
-            } | Reply::AttachFailed {
-                transport: true,
-                ..
-            } | Reply::SaveFailed {
-                transport: true,
-                ..
-            } | Reply::OpenFailed {
-                transport: true,
-                ..
-            } | Reply::Moves(crate::filing::Answer::Failed {
-                transport: true,
-                ..
-            })
-        );
-
-        if broken {
-            down = true;
-        } else if down {
-            down = false;
-            if outbox.send(Reply::Online).is_err() {
-                return;
-            }
+        if is_broken(&reply) {
+            down.store(true, Ordering::SeqCst);
+        } else if down.swap(false, Ordering::SeqCst) && outbox.send(Reply::Online).is_err() {
+            return;
         }
 
         if outbox.send(reply).is_err() {
@@ -1869,6 +1936,10 @@ fn serve(link: &mut Link, request: Request) -> Reply {
             Request::Open { ask, .. } => (None, None, Some(*ask)),
             _ => (None, None, None),
         };
+        let deleting = match &request {
+            Request::DeleteDraft { id } => Some(*id),
+            _ => None,
+        };
         move |message: String, transport: bool| match (window, draft, open) {
             (_, _, Some(ask)) => Reply::OpenFailed {
                 ask,
@@ -1885,10 +1956,17 @@ fn serve(link: &mut Link, request: Request) -> Reply {
                 message,
                 transport,
             },
-            (None, None, None) => Reply::Failed {
-                what,
-                message,
-                transport,
+            (None, None, None) => match deleting {
+                Some(id) => Reply::DraftKept {
+                    id,
+                    message,
+                    transport,
+                },
+                None => Reply::Failed {
+                    what,
+                    message,
+                    transport,
+                },
             },
         }
     };
@@ -2354,7 +2432,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,
         // et le `Changed` de l'abonnement le dira.
-        Request::DeleteDraft { .. } => Reply::Acknowledged,
+        Request::DeleteDraft { id } => Reply::DraftDeleted { id },
         Request::Send(_) => Reply::Queued(Box::new(from(result)?)),
         // Les deux rendent la signature **telle que le store la rend**, et pas celle qui a été
         // envoyée : c'est ce qui fait qu'un document vide revient à `None` sans que l'interface
@@ -2393,10 +2471,11 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::{Compose, Link, Reply, Request, Worker, serve};
     use crate::fetching::{Fetched, Fetcher, Order, Origin, Outcome, Reason};
     use crate::settings::{AccountForm, SubmissionForm};
+    use mailcore::store::blobs::slow::Stall;
 
     /// Un lien vers un démon qui n'existe pas : aucune de ces demandes n'est censée
     /// l'atteindre, et c'est justement ce qu'on vérifie.
@@ -2476,6 +2555,19 @@ mod tests {
                 ("paul@exemple.invalid", true)
             ]
         );
+    }
+
+    /// Une coupure pendant l'ouverture d'un message met hors ligne comme les autres ; un refus, non.
+    #[test]
+    fn a_cut_while_opening_a_message_counts_as_a_cut() {
+        for transport in [true, false] {
+            let reply = Reply::OpenFailed {
+                ask: 1,
+                message: "coupé".to_owned(),
+                transport,
+            };
+            assert_eq!(super::is_broken(&reply), transport);
+        }
     }
 
     /// Un compte repris des fichiers de Thunderbird n'a pas de serveur : la page le montre, avec les
@@ -2559,28 +2651,31 @@ mod tests {
 
     const TOKEN: &str = "jeton-de-test-suffisamment-long-pour-etre-realiste";
 
+    /// Un store neuf dont le compte sait envoyer.
+    pub(crate) fn sending_account(root: &camino::Utf8Path) -> i64 {
+        let store = mailcore::Store::open(root).unwrap();
+        let server = |host: &str, port| mailcore::Server {
+            host: host.to_owned(),
+            port,
+            username: "marie@exemple.invalid".to_owned(),
+            auth: mailcore::AuthKind::Password,
+            security: mailcore::Security::StartTls,
+        };
+        let writer = store.writer().unwrap();
+        let id = writer
+            .upsert_imap_account("marie", &server("imap.exemple.invalid", 143))
+            .unwrap();
+        writer
+            .set_submission(id, Some(&server("smtp.exemple.invalid", 587)))
+            .unwrap();
+        writer.commit().unwrap();
+        id.0
+    }
+
     /// Un vrai démon HTTP sur un store jetable, avec un compte qui peut mettre en file, et le lien
     /// qu'une coquille distante aurait vers lui. Le serveur d'envoi n'existe pas : rien ne part.
     fn daemon(root: &camino::Utf8Path) -> (Link, i64, maild::api::http::Handle) {
-        let account = {
-            let store = mailcore::Store::open(root).unwrap();
-            let server = |host: &str, port| mailcore::Server {
-                host: host.to_owned(),
-                port,
-                username: "marie@exemple.invalid".to_owned(),
-                auth: mailcore::AuthKind::Password,
-                security: mailcore::Security::StartTls,
-            };
-            let writer = store.writer().unwrap();
-            let id = writer
-                .upsert_imap_account("marie", &server("imap.exemple.invalid", 143))
-                .unwrap();
-            writer
-                .set_submission(id, Some(&server("smtp.exemple.invalid", 587)))
-                .unwrap();
-            writer.commit().unwrap();
-            id.0
-        };
+        let account = sending_account(root);
         let address = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -3069,7 +3164,7 @@ mod tests {
     /// Ne borne qu'un blocage. Vingt secondes ne suffisaient pas : sous une forte charge de fichiers,
     /// Windows retient l'écriture de la marque du Web (`pieces::save`) — vingt et une secondes
     /// relevées, contre deux au pire pour la lecture par le démon.
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+    pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// Le même scénario sur une origine : lire, enregistrer deux fois, demander l'absent.
     fn a_part_comes_back(origin: Origin, id: i64) {
@@ -3265,6 +3360,71 @@ mod tests {
         serving.join().unwrap();
     }
 
+    /// Le disque retient une pièce, puis un envoi : la coquille continue de lire. Relevé le
+    /// 2026-12-22 — la liste et les messages attendaient deux minutes derrière « Envoyer ».
+    #[test]
+    fn a_slow_disk_holds_neither_the_lists_nor_the_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let root = dir.join("store");
+        let account = sending_account(&root);
+        let message = message_with_parts(&root);
+        let path = dir.join("relevé.bin");
+        std::fs::write(path.as_std_path(), b"un contenu neuf").unwrap();
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let worker = Worker::start(
+            super::Backend::Embedded(service.into()),
+            std::sync::Arc::default(),
+        );
+        // L'abonnement parle aussi : seules les réponses attendues comptent.
+        let next = |wanted: fn(&Reply) -> bool| loop {
+            let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+            assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
+            if wanted(&reply) {
+                break reply;
+            }
+        };
+        let written = |it: &Reply| matches!(it, Reply::Attached { .. } | Reply::Queued(_));
+
+        let send = Request::Send(Box::new(Compose {
+            account,
+            to: "paul@exemple.invalid".to_owned(),
+            text: "voici".to_owned(),
+            ..Compose::default()
+        }));
+        for request in [Request::Attach { path, window: 1 }, send] {
+            let disk = Stall::new(&root);
+            worker.ask(request);
+            for _ in 0..12_000 {
+                if disk.reached() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(disk.reached(), "rien n'est arrivé au disque");
+
+            worker.ask(Request::Folders);
+            worker.ask(Request::Open {
+                id: message,
+                remote_images: false,
+                ask: 1,
+            });
+            next(|it| {
+                assert!(!matches!(it, Reply::Attached { .. } | Reply::Queued(_)));
+                matches!(it, Reply::Folders(_))
+            });
+            next(|it| {
+                assert!(!matches!(it, Reply::Attached { .. } | Reply::Queued(_)));
+                matches!(it, Reply::Open { .. })
+            });
+            drop(disk);
+            next(written);
+        }
+        let store = mailcore::Store::open(&root).unwrap();
+        assert_eq!(store.outbox().unwrap().len(), 1);
+    }
+
     /// `main` garde le service pour l'arrêter fenêtre fermée : les fils le tiennent encore, et une
     /// lecture en route aboutit.
     #[test]
@@ -3284,7 +3444,11 @@ mod tests {
         });
         done.recv_timeout(PATIENCE).unwrap();
         worker.ask(Request::Folders);
-        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        // L'index finit de s'ouvrir quand il veut, et ça s'annonce.
+        let mut reply = Reply::Changed;
+        while matches!(reply, Reply::Changed) {
+            reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        }
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
     }
 

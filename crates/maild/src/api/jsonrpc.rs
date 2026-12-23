@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use mailapi::dispatch::WaitParams;
 use mailapi::jsonrpc::{self, Error, Request, Response};
 use mailcore::Mailbox;
+use mailcore::store::blobs::BlobStore as _;
 use mailsmtp::queue::HOLD;
 use serde_json::{Value, json};
 
@@ -129,6 +130,8 @@ pub struct Api {
     watchers: Option<Arc<crate::watch::Watchers>>,
     /// Le berger des déplacements, à réveiller après un geste, et tenu ici pour la même raison.
     shepherd: Option<Arc<crate::moves::Shepherd>>,
+    /// Tenu, jamais appelé : le lâcher arrêterait la construction de l'index.
+    improver: Option<Arc<crate::improve::Improver>>,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -170,6 +173,7 @@ impl Api {
             vectoriser: None,
             watchers: None,
             shepherd: None,
+            improver: None,
             semantic: None,
         }
     }
@@ -208,6 +212,21 @@ impl Api {
             shepherd: Some(shepherd),
             ..self
         }
+    }
+
+    /// Attache le fil qui construit l'index, pour qu'il vive autant que l'API.
+    #[must_use]
+    pub fn with_improver(self, improver: Arc<crate::improve::Improver>) -> Self {
+        Self {
+            improver: Some(improver),
+            ..self
+        }
+    }
+
+    /// Vrai si le fil qui construit l'index est attaché et tourne.
+    #[must_use]
+    pub fn improver_running(&self) -> bool {
+        self.improver.as_ref().is_some_and(|it| it.is_running())
     }
 
     /// Vrai si le berger des déplacements est attaché et tourne.
@@ -280,6 +299,8 @@ impl Api {
             self.transport_method(&request.method, request.params.clone())
                 .await
         } else if request.method == mailapi::method::SEARCH_QUERY
+            // Par date, le sens n'a rien à dire : il n'a que des voisins, jamais un oui ou un non.
+            && request.params.get("sort").and_then(Value::as_str) != Some("date")
             && let Some(engine) = self.semantic.clone()
         {
             self.index_ready().await;
@@ -665,19 +686,22 @@ impl Api {
         F: FnOnce(&Mailbox) -> Result<T, Error> + Send + 'static,
         T: Send + 'static,
     {
-        let mailbox = Arc::clone(&self.mailbox);
-        let outcome = tokio::task::spawn_blocking(move || {
-            // Un verrou empoisonné vient d'une panique dans une autre lecture. La boîte
-            // n'est jamais mutée, donc son état reste valide : reprendre est plus utile que
-            // de refuser tout le reste de la session.
-            let guard = mailbox
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            action(&guard)
-        })
-        .await;
+        self.apart(move |mailbox| action(&held(mailbox))).await
+    }
 
-        match outcome {
+    /// Exécute un travail qui prend la boîte **lui-même**, le temps qu'il lui faut : ce qui écrit un
+    /// blob le fait sans elle. Un disque saturé retient un `fsync` des minutes, et toutes les
+    /// lectures attendaient avec lui — relevé le 2026-12-22.
+    ///
+    /// Un seul travail, et non plusieurs appels à [`Api::read`] : un client qui s'en va lâche la
+    /// requête, et un envoi s'arrêterait entre son contenu et sa ligne.
+    async fn apart<T, F>(&self, action: F) -> Result<T, Error>
+    where
+        F: FnOnce(&Mutex<Mailbox>) -> Result<T, Error> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mailbox = Arc::clone(&self.mailbox);
+        match tokio::task::spawn_blocking(move || action(&mailbox)).await {
             Ok(result) => result,
             Err(source) => {
                 tracing::error!(%source, "tâche de l'API interrompue");
@@ -836,17 +860,21 @@ impl Api {
     async fn stage_part(&self, params: Value) -> Result<Value, Error> {
         let params: mailapi::dispatch::StagePartParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
-        self.read(move |mailbox| {
+        self.apart(move |mailbox| {
             let id = mailcore::MessageId(params.id);
-            let item = mailbox
-                .store()
-                .message(id)
+            // La boîte ne sert qu'à trouver le message : le relire, le décoder et ranger la pièce se
+            // font sans elle.
+            let (item, blobs) = {
+                let guard = held(mailbox);
+                (guard.store().message(id), guard.store().blobs_apart())
+            };
+            let item = item
                 .map_err(|source| {
                     tracing::warn!(%source, "message illisible");
                     Error::new(jsonrpc::INTERNAL_ERROR, "le store n'est pas lisible")
                 })?
                 .ok_or_else(|| Error::invalid_params(format!("aucun message #{}", params.id)))?;
-            let raw = mailbox.store().blobs().read(item.blob).map_err(|source| {
+            let raw = blobs.read(item.blob).map_err(|source| {
                 tracing::warn!(%source, "blob absent");
                 Error::new(
                     jsonrpc::INTERNAL_ERROR,
@@ -862,7 +890,7 @@ impl Api {
                     ))
                 })?;
             let size = bytes.len() as u64;
-            let put = mailbox.store().blobs().put(&bytes).map_err(|source| {
+            let put = blobs.put(&bytes).map_err(|source| {
                 tracing::warn!(%source, "pièce non rangée");
                 Error::new(
                     jsonrpc::INTERNAL_ERROR,
@@ -964,8 +992,8 @@ impl Api {
     /// qu'une fois tous ses octets reçus, donc un dépôt coupé ne laisse rien à joindre — voir
     /// `mailcore::store::BlobSink`.
     ///
-    /// **La boîte n'est verrouillée que le temps d'ouvrir le fichier temporaire**, jamais pendant
-    /// l'arrivée des octets : une liaison lente arrêterait sinon toutes les lectures.
+    /// **La boîte n'est verrouillée que le temps de demander où ranger**, jamais pendant une
+    /// écriture ni l'arrivée des octets : une liaison lente arrêterait sinon toutes les lectures.
     ///
     /// # Errors
     ///
@@ -980,13 +1008,8 @@ impl Api {
         let (chunks, mut arriving) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
         let mailbox = Arc::clone(&self.mailbox);
         let writing = tokio::task::spawn_blocking(move || {
-            let mut sink = mailbox
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .store()
-                .blobs()
-                .put_writer()
-                .map_err(DepositError::store)?;
+            let blobs = held(&mailbox).store().blobs_apart();
+            let mut sink = blobs.put_writer().map_err(DepositError::store)?;
             let mut received = 0_u64;
             while let Some(chunk) = arriving.blocking_recv() {
                 received = received.saturating_add(chunk.len() as u64);
@@ -1204,55 +1227,27 @@ impl Api {
         let postman = self.postman.clone();
 
         let queued = self
-            .read(move |mailbox| {
-                let accounts = mailbox.store().usable_accounts().map_err(|source| {
-                    tracing::warn!(%source, "comptes illisibles");
-                    Error::new(jsonrpc::INTERNAL_ERROR, "les comptes ne sont pas lisibles")
-                })?;
-                let account = accounts
-                    .iter()
-                    .find(|it| it.id.0 == params.account)
-                    .ok_or_else(|| {
-                        Error::invalid_params(format!("aucun compte #{}", params.account))
-                    })?;
-                let reading = account.server.as_ref().ok_or_else(|| {
-                    Error::invalid_params(format!(
-                        "le compte #{} n'a pas de serveur",
-                        params.account
-                    ))
-                })?;
-                // Refusé **avant** de composer : un message mis en file pour un compte qui ne
-                // peut pas l'envoyer resterait en file pour toujours.
-                //
-                // Un compte en pause d'abord — « Oublier… » l'y met, secret retiré. Il gardait
-                // son serveur d'envoi, donc passait `can_send` : le message attendait sans
-                // pouvoir partir, et partait seul le jour où un consentement rendait un jeton,
-                // d'un compte que l'utilisateur croyait oublié. Relevé le 2026-10-19.
-                if !account.enabled {
-                    return Err(Error::invalid_params(format!(
-                        "le compte #{} est en pause : reconnectez-le dans Paramètres pour envoyer \
-                         avec lui",
-                        params.account
-                    )));
-                }
-                if !account.can_send() {
-                    return Err(Error::invalid_params(format!(
-                        "le compte #{} n'a pas de serveur d'envoi",
-                        params.account
-                    )));
-                }
-
-                let mut draft = draft(account, reading, &params)?;
-                // La signature est ajoutée **ici**, par la fonction que `mail send` appelle
-                // aussi : un seul endroit sait comment elle rejoint un corps. Le client demande,
-                // il ne compose pas — sinon un client qui l'a déjà mise la verrait doublée.
-                if params.signature
-                    && let Some(signature) =
-                        mailbox.store().signature(account.id).map_err(|source| {
+            .apart(move |mailbox| {
+                // 1. Sous le verrou, ce que la base sait : le compte et sa signature.
+                let (mut draft, signature, blobs) = {
+                    let guard = held(mailbox);
+                    let store = guard.store();
+                    let (account, reading) = sender(store, params.account)?;
+                    let draft = draft(&account, &reading, &params)?;
+                    let signature = if params.signature {
+                        store.signature(account.id).map_err(|source| {
                             tracing::warn!(%source, "signature illisible");
                             Error::new(jsonrpc::INTERNAL_ERROR, "le store n'est pas lisible")
                         })?
-                {
+                    } else {
+                        None
+                    };
+                    (draft, signature, store.blobs_apart())
+                };
+                // La signature est ajoutée **ici**, par la fonction que `mail send` appelle
+                // aussi : un seul endroit sait comment elle rejoint un corps. Le client demande,
+                // il ne compose pas — sinon un client qui l'a déjà mise la verrait doublée.
+                if let Some(signature) = signature {
                     draft.sign_with(&signature);
                 }
                 let recipients: Vec<String> = draft
@@ -1260,23 +1255,40 @@ impl Api {
                     .iter()
                     .map(|it| it.addr().to_owned())
                     .collect();
-                let now = unix_now();
-                // **Une seule fonction assemble et met en file**, partagée avec `mail send`.
-                // Elle écrit en flux : un message avec 25 Mo de pièces jointes ne passe jamais
-                // en entier par la mémoire du démon — critère 3 de `docs/PHASE-3.md`.
+
+                // `Unsendable` couvre deux cas très différents : un brouillon invalide, qui est une
+                // erreur du client, et un magasin illisible, qui est une panne du démon. Le premier
+                // doit dire quoi corriger, le second ne doit rien dire de l'intérieur.
+                let refused = |source: mailsmtp::Error| {
+                    tracing::warn!(%source, "mise en file impossible");
+                    Error::invalid_params(source.to_string())
+                };
+                // 2. **Sans le verrou, le contenu**, jusqu'à ce qu'il soit durable. **Les deux
+                // fonctions sont celles de `mail send`**, qui les enchaîne par `queue::stage`, et
+                // l'ordre est le sien : le contenu, puis la ligne. En flux : un message avec 25 Mo
+                // de pièces jointes ne passe jamais en entier par la mémoire du démon — critère 3 de
+                // `docs/PHASE-3.md`.
+                let content =
+                    mailsmtp::queue::write_content(&blobs, &draft, unix_now()).map_err(refused)?;
+
+                // 3. Sous le verrou de nouveau, la ligne, et elle seule. **Le compte se revérifie** :
+                // l'écriture a pu durer, et l'utilisateur l'oublier pendant ce temps. Refusé ici, le
+                // contenu est un orphelin que `mail doctor` compte.
+                let guard = held(mailbox);
+                let (account, _) = sender(guard.store(), params.account)?;
                 // **Avec maintien, parce que c'est le facteur qui remettra** : rien n'ouvre de
-                // connexion ici. La ligne attend `HOLD` secondes dans la file, pendant
-                // lesquelles `outbox.cancel` peut encore la retirer — et le client l'annonce.
-                let (id, size) =
-                    mailsmtp::queue::stage(mailbox.store(), account.id, &draft, now, HOLD)
-                        .map_err(|source| {
-                            // `Unsendable` couvre deux cas très différents : un brouillon
-                            // invalide, qui est une erreur du client, et un magasin illisible,
-                            // qui est une panne du démon. Le premier doit dire quoi corriger,
-                            // le second ne doit rien dire de l'intérieur.
-                            tracing::warn!(%source, "mise en file impossible");
-                            Error::invalid_params(source.to_string())
-                        })?;
+                // connexion ici. La ligne attend `HOLD` secondes dans la file, pendant lesquelles
+                // `outbox.cancel` peut encore la retirer — et le client l'annonce. **Comptées
+                // d'ici** : parties du clic, un contenu lent à écrire les aurait mangées.
+                let (id, size) = mailsmtp::queue::record(
+                    guard.store(),
+                    account.id,
+                    &draft,
+                    content,
+                    unix_now(),
+                    HOLD,
+                )
+                .map_err(refused)?;
 
                 Ok(mailapi::dto::Queued {
                     id: id.0,
@@ -1439,19 +1451,28 @@ impl Api {
         let params: mailapi::dispatch::CancelParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
 
+        let id = mailcore::OutboxId(params.id);
+        let refused = |source: mailcore::Error| {
+            tracing::warn!(%source, "annulation non écrite");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "l'annulation n'a pas pu être écrite",
+            )
+        };
+
         let (cancelled, draft) = self
-            .read(move |mailbox| {
-                let store = mailbox.store();
-                let recalled = store
-                    .recall_outgoing(mailcore::OutboxId(params.id), unix_now())
-                    .map_err(|source| {
-                        tracing::warn!(%source, "annulation non écrite");
-                        Error::new(
-                            jsonrpc::INTERNAL_ERROR,
-                            "l'annulation n'a pas pu être écrite",
-                        )
-                    })?;
-                let draft = match recalled {
+            .apart(move |mailbox| {
+                let started = held(mailbox).store().start_recall(id).map_err(refused)?;
+                let Some(started) = started else {
+                    return Ok((false, None));
+                };
+                // **Sans la boîte** : avec de grosses pièces, tous les autres clients attendaient. Rien
+                // n'est décidé avant le second verrou — voir `mailcore::store::recall`.
+                let reread = started.reread();
+
+                let guard = held(mailbox);
+                let store = guard.store();
+                let draft = match store.finish_recall(reread, unix_now()).map_err(refused)? {
                     mailcore::Recalled::TooLate => return Ok((false, None)),
                     mailcore::Recalled::Unreadable => None,
                     // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
@@ -1910,6 +1931,53 @@ fn draft_from(
     })
 }
 
+/// Prend la boîte.
+///
+/// Un verrou empoisonné vient d'une panique dans une autre lecture. La boîte n'est jamais mutée, donc
+/// son état reste valide : reprendre est plus utile que de refuser tout le reste de la session.
+fn held(mailbox: &Mutex<Mailbox>) -> std::sync::MutexGuard<'_, Mailbox> {
+    mailbox
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Le compte qui envoie et son serveur de lecture, ou pourquoi il ne peut pas envoyer.
+///
+/// Refusé **avant** de composer : un message mis en file pour un compte qui ne peut pas l'envoyer
+/// resterait en file pour toujours.
+fn sender(
+    store: &mailcore::Store,
+    wanted: i64,
+) -> Result<(mailcore::Account, mailcore::Server), Error> {
+    let accounts = store.usable_accounts().map_err(|source| {
+        tracing::warn!(%source, "comptes illisibles");
+        Error::new(jsonrpc::INTERNAL_ERROR, "les comptes ne sont pas lisibles")
+    })?;
+    let account = accounts
+        .into_iter()
+        .find(|it| it.id.0 == wanted)
+        .ok_or_else(|| Error::invalid_params(format!("aucun compte #{wanted}")))?;
+    let reading = account
+        .server
+        .clone()
+        .ok_or_else(|| Error::invalid_params(format!("le compte #{wanted} n'a pas de serveur")))?;
+    // Un compte en pause d'abord — « Oublier… » l'y met, secret retiré. Il gardait son serveur
+    // d'envoi, donc passait `can_send` : le message attendait sans pouvoir partir, et partait seul le
+    // jour où un consentement rendait un jeton, d'un compte que l'utilisateur croyait oublié. Relevé
+    // le 2026-10-19.
+    if !account.enabled {
+        return Err(Error::invalid_params(format!(
+            "le compte #{wanted} est en pause : reconnectez-le dans Paramètres pour envoyer avec lui"
+        )));
+    }
+    if !account.can_send() {
+        return Err(Error::invalid_params(format!(
+            "le compte #{wanted} n'a pas de serveur d'envoi"
+        )));
+    }
+    Ok((account, reading))
+}
+
 /// Construit le brouillon RFC 5322 à partir de ce qu'un client a demandé.
 ///
 /// ## L'expéditeur vient du compte, pas des paramètres
@@ -2016,6 +2084,7 @@ fn job(snapshot: &crate::jobs::Snapshot) -> mailapi::dto::Job {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use mailcore::store::blobs::slow::Stall;
     use mailcore::{BlobHash, FolderKind, MessageFlags, NewMessage, Store};
 
     fn api() -> (tempfile::TempDir, Api) {
@@ -3392,6 +3461,164 @@ mod tests {
         assert_eq!(invitation["caveats"].as_array().map(Vec::len), Some(0));
     }
 
+    /// Attend qu'une écriture de blob soit retenue par `disk`.
+    async fn stuck(disk: &Stall) {
+        for _ in 0..12_000 {
+            if disk.reached() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("aucun contenu n'est arrivé au disque");
+    }
+
+    /// Ce que l'interface lit, pendant que le disque retient un contenu. **La plus rapide de vingt
+    /// fois** doit tenir sous la seconde : une machine chargée ralentit une lecture, un verrou tenu
+    /// n'en laisse passer aucune.
+    async fn reads_go_on(api: &Api, disk: &Stall, message: i64) {
+        for (method, params) in [
+            ("folders.list", Value::Null),
+            ("messages.page", json!({"folder": 1, "limit": 10})),
+            ("messages.get", json!({"id": message})),
+            ("outbox.list", Value::Null),
+            ("store.revision", Value::Null),
+        ] {
+            let mut best = Duration::MAX;
+            for _ in 0..20 {
+                let asked = Instant::now();
+                tokio::time::timeout(Duration::from_secs(20), call(api, method, params.clone()))
+                    .await
+                    .unwrap_or_else(|_| panic!("{method} attend le disque"));
+                best = best.min(asked.elapsed());
+            }
+            assert!(best < Duration::from_secs(1), "{method} : {best:?}");
+        }
+        assert!(disk.reached());
+    }
+
+    /// Un message, une pièce jointe, et un compte qui envoie.
+    fn api_with_a_part_that_can_send() -> (tempfile::TempDir, Api, camino::Utf8PathBuf, i64) {
+        let (dir, api, root) = api_that_can_send();
+        let raw = b"Message-ID: <a@exemple.fr>\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n\
+            --f\r\nContent-Type: text/plain\r\n\r\nLe corps.\r\n\
+            --f\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"un.pdf\"\r\n\r\nun\r\n--f--\r\n";
+        let store = Store::open(&root).unwrap();
+        let blob = store.blobs().put(raw).unwrap().hash;
+        let writer = store.writer().unwrap();
+        let folder = writer
+            .upsert_folder(mailcore::AccountId(1), "INBOX", FolderKind::Inbox)
+            .unwrap();
+        let (id, _) = writer
+            .insert_message(&NewMessage {
+                blob,
+                rfc822_id: Some("<a@exemple.fr>"),
+                date: 1_757_000_000,
+                from_addr: "eloise@exemple.fr",
+                from_name: None,
+                subject: "avec une pièce",
+                size: raw.len() as u64,
+                has_attachments: true,
+            })
+            .unwrap();
+        writer
+            .insert_ref(id, folder, 1_757_000_000, MessageFlags::empty())
+            .unwrap();
+        writer.commit().unwrap();
+        (dir, api, root, id.0)
+    }
+
+    /// Relevé le 2026-12-22 : le disque saturé, le message se rangeait sous le verrou de la boîte, et
+    /// toute lecture attendait — deux minutes. Le contenu s'écrit sans elle ; la ligne vient ensuite.
+    #[tokio::test]
+    async fn a_slow_disk_holds_the_send_and_never_the_reads() {
+        let (_dir, api, root, message) = api_with_a_part_that_can_send();
+        let disk = Stall::new(&root);
+        let sending = tokio::spawn({
+            let api = api.clone();
+            async move {
+                let params = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "bonjour"});
+                call(&api, "outbox.send", params).await
+            }
+        });
+        stuck(&disk).await;
+        reads_go_on(&api, &disk, message).await;
+
+        // Rien n'est à moitié en file, et rien n'est annoncé.
+        assert!(!sending.is_finished());
+        let store = Store::open(&root).unwrap();
+        assert!(store.outbox().unwrap().is_empty());
+
+        // Le maintien part de la mise en file : compté depuis le clic, ce disque l'aurait entamé.
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        let freed = unix_now();
+        drop(disk);
+        let queued = sending.await.unwrap();
+        let queue = store.outbox().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id.0, queued["id"].as_i64().unwrap());
+        assert!(queue[0].retry_after.unwrap() >= freed + HOLD);
+        assert!(store.blobs().contains(queue[0].blob).unwrap());
+    }
+
+    /// Le compte mis en pause pendant que le contenu s'écrit : le message n'entre pas en file, et ce
+    /// qui a été écrit est un orphelin que le ménage connaît.
+    #[tokio::test]
+    async fn an_account_forgotten_during_the_write_queues_nothing() {
+        let (_dir, api, root) = api_that_can_send();
+        let disk = Stall::new(&root);
+        let sending = tokio::spawn({
+            let api = api.clone();
+            async move {
+                let params = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "bonjour"});
+                refusal(&api, "outbox.send", params).await
+            }
+        });
+        stuck(&disk).await;
+        let store = Store::open(&root).unwrap();
+        let writer = store.writer().unwrap();
+        writer
+            .set_account_enabled(mailcore::AccountId(1), false)
+            .unwrap();
+        writer.commit().unwrap();
+        drop(disk);
+
+        assert!(sending.await.unwrap().contains("en pause"));
+        assert!(store.outbox().unwrap().is_empty());
+        assert_eq!(store.orphan_blobs().unwrap(), 1);
+    }
+
+    /// La pièce d'un message qu'on transfère, et le fichier qu'un client dépose : même règle.
+    #[tokio::test]
+    async fn a_slow_disk_holds_an_attachment_and_never_the_reads() {
+        let (_dir, api, root, message) = api_with_a_part_that_can_send();
+        let disk = Stall::new(&root);
+        let staging = tokio::spawn({
+            let api = api.clone();
+            async move {
+                let params = json!({"id": message, "part": 0});
+                call(&api, "messages.stage_part", params).await
+            }
+        });
+        stuck(&disk).await;
+        reads_go_on(&api, &disk, message).await;
+        assert!(!staging.is_finished());
+        drop(disk);
+        assert_eq!(staging.await.unwrap()["filename"], "un.pdf");
+
+        let disk = Stall::new(&root);
+        let depositing = tokio::spawn({
+            let api = api.clone();
+            async move { api.deposit(5, axum::body::Body::from("autre")).await }
+        });
+        stuck(&disk).await;
+        reads_go_on(&api, &disk, message).await;
+        assert!(!depositing.is_finished());
+        drop(disk);
+        assert_eq!(depositing.await.unwrap().unwrap().size, 5);
+    }
+
     /// Une panique dans une lecture empoisonne le verrou de la boîte. Elle ne coûte que sa propre
     /// réponse : les lectures et les écritures suivantes marchent, y compris quand une transaction
     /// était ouverte — la lâcher l'annule.
@@ -3830,6 +4057,94 @@ mod tests {
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
         assert_eq!(back, json!({"cancelled": true, "draft": null}));
         assert!(store.outbox().unwrap().is_empty());
+    }
+
+    /// Le disque retient l'**annulation** : elle doit ranger de nouveau une pièce que le magasin n'a
+    /// plus. La boîte est aux autres pendant ce temps, et le facteur garde le dernier mot : une ligne
+    /// qu'il prend alors n'est ni annulée ni copiée dans les brouillons.
+    #[tokio::test]
+    async fn a_slow_disk_holds_the_cancellation_and_the_postman_has_the_last_word() {
+        for taken in [false, true] {
+            let (_dir, api, root, message) = api_with_a_part_that_can_send();
+            // Le facteur a son store à lui, comme en vrai.
+            let store = Store::open(&root).unwrap();
+            let piece = store.blobs().put(b"une piece").unwrap().hash;
+            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour.",
+                "attachments": [{"filename": "a.bin", "blob": piece.to_hex(), "size": 9}]});
+            let id = call(&api, "outbox.send", send).await["id"].clone();
+            let id = mailcore::OutboxId(id.as_i64().unwrap());
+            assert!(store.blobs().delete(piece).unwrap());
+
+            let disk = Stall::new(&root);
+            let cancelling = tokio::spawn({
+                let api = api.clone();
+                async move { call(&api, "outbox.cancel", json!({"id": id.0})).await }
+            });
+            stuck(&disk).await;
+            reads_go_on(&api, &disk, message).await;
+            // Rien n'est tranché : ni annulé, ni rendu.
+            assert_eq!(store.outbox().unwrap().len(), 1);
+            assert!(store.drafts().unwrap().is_empty());
+            if taken {
+                let queued = mailcore::SendState::Queued;
+                assert!(store.claim_outgoing(id, queued).unwrap());
+            }
+            drop(disk);
+
+            let back = cancelling.await.unwrap();
+            assert_eq!(back["cancelled"], !taken);
+            assert_eq!(back["draft"].is_null(), taken);
+            assert_eq!(store.drafts().unwrap().len(), usize::from(!taken));
+            assert_eq!(store.outbox().unwrap().len(), usize::from(taken));
+        }
+    }
+
+    /// Annuler pendant que le contenu s'écrit encore : il n'y a rien à annuler, et l'envoi n'en est ni
+    /// perdu ni doublé. Une fois en file, il s'annule, et rend **un** brouillon.
+    #[tokio::test]
+    async fn a_send_still_being_written_is_not_cancelled_and_then_comes_back_once() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let send = |text: &str| json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": text});
+        let first = call(&api, "outbox.send", send("premier")).await["id"].clone();
+
+        let disk = Stall::new(&root);
+        let sending = tokio::spawn({
+            let (api, params) = (api.clone(), send("second"));
+            async move { call(&api, "outbox.send", params).await }
+        });
+        stuck(&disk).await;
+        // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
+        let next = first.as_i64().unwrap() + 1;
+        let early = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(early, json!({"cancelled": false, "draft": null}));
+        let other = call(&api, "outbox.cancel", json!({"id": first})).await;
+        assert_eq!(other["draft"]["body"], "premier");
+        assert!(!sending.is_finished());
+        drop(disk);
+
+        let queued = sending.await.unwrap();
+        assert_eq!(queued["id"], next);
+        assert_eq!(store.outbox().unwrap().len(), 1);
+        let back = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(back["draft"]["body"], "second");
+        assert!(store.outbox().unwrap().is_empty());
+        let drafts = store.drafts().unwrap();
+        assert_eq!(drafts.iter().filter(|it| it.body == "second").count(), 1);
+        assert_eq!(drafts.len(), 2);
+    }
+
+    /// La phrase d'un envoi refusé va au client, qui peut être une autre machine.
+    #[tokio::test]
+    async fn a_send_the_store_refuses_does_not_say_where_the_store_is() {
+        let (_dir, api, root) = api_that_can_send();
+        std::fs::remove_dir_all(root.join("tmp")).unwrap();
+        std::fs::write(root.join("tmp"), b"").unwrap();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
+        let refused = refusal(&api, "outbox.send", send).await;
+        assert!(refused.contains("magasin"), "{refused}");
+        let place = root.file_name().unwrap();
+        assert!(!refused.contains(place), "{refused}");
     }
 
     /// Le nom vient d'un tiers : il ne fait jamais un destinataire de plus.

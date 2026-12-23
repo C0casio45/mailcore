@@ -315,31 +315,11 @@ pub fn fuse_lists(
     fused
 }
 
-/// Vrai si la requête emploie la grammaire du plein texte : un champ (`from:`), une phrase entre
-/// guillemets, un opérateur (`AND`, `OR`, `NOT`, `-mot`, `+mot`).
-///
-/// ## Pourquoi elle ne passe pas par le sémantique
-///
-/// Qui écrit `from:banque "relevé de compte"` demande un filtre précis, pas un voisinage de sens.
-/// Le modèle encoderait la requête mot pour mot — `from:banque` compris — et la fusion diluerait
-/// le filtre exact dans des messages « proches » : c'est le défaut de fusion relevé le 2026-09-21,
-/// appliqué à la requête qui s'y prête le moins.
-#[must_use]
-pub fn uses_operators(query: &str) -> bool {
-    query.contains('"')
-        || query.split_whitespace().any(|word| {
-            matches!(word, "AND" | "OR" | "NOT")
-                || word.starts_with('-')
-                || word.starts_with('+')
-                || word
-                    .split_once(':')
-                    // Un nom de champ commence par une lettre : `14:30` est une heure.
-                    .is_some_and(|(field, _)| {
-                        field.chars().next().is_some_and(char::is_alphabetic)
-                            && field.chars().all(char::is_alphanumeric)
-                    })
-        })
-}
+/// La règle qui dit qu'une requête emploie la grammaire du plein texte. Elle vit dans `mailcore`,
+/// qui s'en sert aussi pour décider si la recherche par mots est tolérante : les deux moteurs ne
+/// peuvent pas se contredire sur ce qui est exact.
+pub use mailcore::index::uses_operators;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

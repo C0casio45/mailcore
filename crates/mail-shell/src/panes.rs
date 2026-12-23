@@ -457,6 +457,7 @@ impl Shell {
         let hint = match &self.hello {
             Some(hello) if hello.search_opening => "La recherche se prépare…",
             Some(hello) if !hello.search_available => "Recherche indisponible",
+            Some(hello) if hello.search_upgrading => "Rechercher (amélioration en cours)",
             _ => "Rechercher",
         };
         let clearing = self.results.is_some() || !self.query.is_empty();
@@ -483,6 +484,15 @@ impl Shell {
         let field = field.on_hover_text(
             "Des mots, \"une phrase exacte\", ou from:nom pour un expéditeur. Touche / ou Ctrl+F.",
         );
+        let upgrading = (self.hello.as_ref()).is_some_and(|it| it.search_upgrading);
+        let field = if upgrading {
+            field.on_hover_text(
+                "La recherche répond déjà. Les accents oubliés et les pluriels seront reconnus à la \
+                 fin de l'indexation, en tâche de fond.",
+            )
+        } else {
+            field
+        };
         if std::mem::take(&mut self.focus_search) {
             field.request_focus();
         }
@@ -1180,9 +1190,26 @@ mod tests {
             protocol: mailapi::PROTOCOL,
             search_available: true,
             search_opening: false,
+            search_upgrading: false,
             revision: String::new(),
             messages: 0,
             semantic: None,
+        }
+    }
+
+    /// L'index se refait : la recherche répond, et le champ dit qu'elle ira mieux.
+    #[test]
+    fn the_search_field_says_when_the_search_is_getting_better() {
+        for upgrading in [true, false] {
+            let mut it = Played::new();
+            it.say(Reply::Hello(dto::Hello {
+                search_upgrading: upgrading,
+                ..hello()
+            }));
+            let texts = window(&mut it.shell, &egui::Context::default(), WIDE, Vec::new());
+            let said = says(&texts, "Rechercher (amélioration en cours)");
+            assert_eq!(said, upgrading, "{texts:?}");
+            assert_eq!(says(&texts, "Rechercher"), !upgrading, "{texts:?}");
         }
     }
 

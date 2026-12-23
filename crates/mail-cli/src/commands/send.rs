@@ -313,21 +313,16 @@ pub fn list(root: Option<&Utf8PathBuf>) -> Result<()> {
         println!("File d'envoi vide.");
         return Ok(());
     }
+    let moving = store.in_flight_or_none();
     for job in &outbox {
-        let state = match job.state {
-            SendState::Queued => "en attente",
-            SendState::Sending => "interrompu avant le corps — sera repris",
-            SendState::Committing => "DOUTEUX — peut-être parti, aucune reprise automatique",
-            SendState::Sent => "envoyé",
-            SendState::Failed => "échoué",
-        };
+        let state = state_label(job, moving);
         println!(
             "#{} {} → {} [{state}]",
             job.id.0,
             job.sender,
             job.recipients.join(", "),
         );
-        if let Some(error) = &job.last_error {
+        if let Some(error) = explained(job) {
             println!("    {error}");
         }
         // **Le geste, à côté de la phrase qui le demande.** Le critère 8 veut que l'utilisateur
@@ -344,10 +339,29 @@ pub fn list(root: Option<&Utf8PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Ce qui empêche une ligne de partir, prêt pour le terminal : le serveur y est cité, et il écrit ce
+/// qu'il veut.
+fn explained(line: &mailcore::Outgoing) -> Option<String> {
+    line.last_error.as_deref().map(human::line)
+}
+
+/// L'état d'une ligne, tel que `mail outbox` le dit. `moving` est la ligne qu'un remettant vivant est
+/// en train de remettre : son état en base est celui qu'il laisserait en mourant, pas ce qu'elle vit.
+fn state_label(job: &mailcore::Outgoing, moving: Option<mailcore::OutboxId>) -> &'static str {
+    match job.state {
+        SendState::Sending | SendState::Committing if moving == Some(job.id) => "en cours d'envoi",
+        SendState::Queued => "en attente",
+        SendState::Sending => "interrompu avant le corps — sera repris",
+        SendState::Committing => "DOUTEUX — peut-être parti, aucune reprise automatique",
+        SendState::Sent => "envoyé",
+        SendState::Failed => "échoué",
+    }
+}
+
 /// Dit ce qu'une remise a donné, et échoue quand il le faut.
 fn report(store: &Store, id: mailcore::OutboxId, outcome: Outcome) -> Result<()> {
     let line = store.outgoing(id)?;
-    let error = line.as_ref().and_then(|it| it.last_error.clone());
+    let error = line.as_ref().and_then(explained);
     // **Pris en charge ailleurs n'est pas « tout va bien ».** Un autre remettant — le facteur
     // d'une coquille ouverte sur le même store — a pris la ligne ; ce qui compte est comment sa
     // tentative a fini. Un doute ou un refus doivent se dire, et faire échouer la commande,
@@ -778,7 +792,7 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
         "{}",
         match recalled {
             mailcore::Recalled::Draft(_) => "Il est revenu dans les brouillons.",
-            _ => "Son contenu n'a pas pu être relu : il n'est pas dans les brouillons.",
+            _ => "Son texte n'a pas pu être rendu : il n'est pas dans les brouillons.",
         }
     );
     Ok(())
@@ -842,6 +856,54 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    /// Un serveur d'envoi hostile efface l'écran, ou renverse le sens d'écriture, dans son refus.
+    #[test]
+    fn what_a_server_said_cannot_drive_the_terminal() {
+        let (_dir, store, id) = line_in(Some(SendState::Queued));
+        let hostile = "refus\u{e9} (550) : non\u{1b}[2J\r\n#8 envoyé\u{202e}\u{9b}2J";
+        store
+            .record_attempt(id, SendState::Failed, 1, Some(hostile), None, false)
+            .unwrap();
+        let shown = report(&store, id, Outcome::Failed).unwrap_err().to_string();
+        assert!(
+            !shown.contains(|it: char| it.is_control() || it == '\u{202e}'),
+            "{shown:?}"
+        );
+        // Le contrôle : ce qui se lit reste, accents et code compris.
+        assert!(shown.contains("refusé (550) : non"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_line_being_sent_is_neither_shown_doubtful_nor_decided() {
+        let (dir, store, id) = line_in(Some(SendState::Queued));
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let label = || {
+            let job = store.outgoing(id).unwrap().unwrap();
+            state_label(&job, store.in_flight_or_none())
+        };
+        assert_eq!(label(), "en attente");
+
+        let lock = store.lock_delivery().unwrap();
+        assert!(store.claim_outgoing(id, SendState::Queued).unwrap());
+        lock.announce(id);
+        assert_eq!(label(), "en cours d'envoi");
+        assert!(store.cross_frontier(id).unwrap());
+        assert_eq!(label(), "en cours d'envoi");
+        for decision in ["resend", "accept"] {
+            let refused = decide(Some(&root), id.0, decision).unwrap_err().to_string();
+            assert!(refused.contains("en train de partir"), "{refused}");
+        }
+        let job = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(job.state, SendState::Committing);
+
+        // Le remettant mort : son nom reste, son verrou non. Le doute revient, et se tranche.
+        drop(lock);
+        std::fs::write(root.join("outbox.sending"), id.0.to_string()).unwrap();
+        assert!(label().starts_with("DOUTEUX"));
+        decide(Some(&root), id.0, "accept").unwrap();
+        assert_eq!(label(), "envoyé");
     }
 
     /// Un store à un compte complet, et le message à envoyer.

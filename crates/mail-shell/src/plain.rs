@@ -81,6 +81,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::OpenFailed { message, .. }
         | Reply::AttachFailed { message, .. }
         | Reply::SaveFailed { message, .. }
+        | Reply::DraftKept { message, .. }
         | Reply::Moves(Answer::Failed { message, .. })
         | Reply::AccountWritten { said: message, .. } => soften(message),
         Reply::Jobs(jobs) => jobs.iter_mut().for_each(job),
@@ -120,6 +121,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::Moves(_)
         | Reply::Drafts { .. }
         | Reply::Saved { .. }
+        | Reply::DraftDeleted { .. }
         | Reply::Filters { .. }
         | Reply::FilterSaved(_)
         | Reply::FilterDeleted { .. }
@@ -171,6 +173,20 @@ mod tests {
         for said in ["Le serveur mail a refusé : boîte pleine.", "Voir `INBOX`."] {
             assert_eq!(words(said), said);
         }
+    }
+
+    /// Un brouillon qui reste se dit sans commande, comme le reste.
+    #[test]
+    fn a_draft_that_stays_is_said_without_a_terminal() {
+        let kept = Reply::DraftKept {
+            id: 1,
+            message: "store illisible — `mail doctor`".to_owned(),
+            transport: false,
+        };
+        let Reply::DraftKept { message, .. } = reply(kept) else {
+            unreachable!()
+        };
+        assert_eq!(message, "store illisible.");
     }
 
     #[test]

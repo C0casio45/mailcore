@@ -301,7 +301,7 @@ impl Shell {
         if thrown.is_some_and(|it| it.window == window) {
             // Jeté pendant qu'il se rangeait.
             if let Some(id) = id {
-                self.worker.ask(Request::DeleteDraft { id });
+                self.delete_draft(id, false);
             }
             return;
         }
@@ -366,7 +366,7 @@ impl Shell {
         let empty = self.is_as_opened(&current) || current.is_untouched();
         self.writing.fresh = None;
         if let Some(id) = current.draft {
-            self.worker.ask(Request::DeleteDraft { id });
+            self.delete_draft(id, false);
             self.worker.ask(Request::Drafts { opening: None });
         }
         if !self.is_reading() {

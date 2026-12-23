@@ -173,6 +173,13 @@ impl<R: BufRead> MboxReader<R> {
         self.stats
     }
 
+    /// Vrai si le message qui vient d'être rendu va jusqu'à la fin du flux : rien ne dit alors
+    /// qu'il est entier, quand le fichier est en train d'être écrit.
+    #[must_use]
+    pub fn at_end(&self) -> bool {
+        self.exhausted
+    }
+
     /// Lit le prochain message dans `out`.
     ///
     /// `out` est vidé puis rempli. Le réutiliser d'un appel au suivant est le mode d'emploi

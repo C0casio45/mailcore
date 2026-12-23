@@ -19,7 +19,7 @@
 //! travail**, et l'API Win32 n'existe qu'en `unsafe`. Aucun crate ne l'enveloppe pour la mémoire
 //! *engagée*. Ces quatre appels sont donc ici, isolés dans un module, chacun avec son contrat, et
 //! le reste du projet garde `#![forbid(unsafe_code)]`. Un cinquième s'y est joint le 2026-12-23, pour
-//! les tests : le temps processeur d'un fil, [`ThreadClock`].
+//! les tests et la borne de lecture de `mailhtml` : le temps processeur d'un fil, [`ThreadClock`].
 //!
 //! Un effet de plus, voulu : l'objet de travail porte `KILL_ON_JOB_CLOSE`. Si le parent meurt, le
 //! système ferme sa poignée et tue l'enfant — un extracteur orphelin ne survit pas à la coquille.
@@ -114,8 +114,8 @@ pub fn die_with_parent() -> std::io::Result<()> {
 
 /// Le temps **processeur** consommé par le fil courant depuis [`ThreadClock::start`].
 ///
-/// Pour les tests dont le coût est le sujet : une borne en temps mural accuse le code quand c'est la
-/// machine qui est chargée. Il ne compte ni l'attente ni le travail d'un autre fil. Il vit ici parce
+/// Pour ce qui borne un coût, et les tests dont c'est le sujet : une borne en temps mural accuse
+/// le code quand c'est la machine qui est chargée. Il ne compte ni l'attente ni le travail d'un autre fil. Il vit ici parce
 /// que Windows ne le donne que par un appel Win32, et que ce crate est le seul à avoir le droit d'en
 /// faire. Ailleurs que sous Windows et Linux, c'est l'horloge murale.
 #[derive(Debug, Clone, Copy)]

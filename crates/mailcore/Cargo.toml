@@ -15,6 +15,7 @@ blake3.workspace      = true
 zstd.workspace        = true
 rusqlite.workspace    = true
 tantivy.workspace     = true
+fs4.workspace         = true
 mail-parser.workspace = true
 # La recherche de frontières de `mime`, à la vitesse de l'analyseur qu'elle borne.
 memchr.workspace      = true
@@ -36,7 +37,8 @@ mailbound.workspace = true
 
 [features]
 # Expose `store::migrations::apply_up_to` aux tests d'un autre crate : un vrai store d'un schéma
-# plus ancien, que le démon fait lire à son serveur MCP pour vérifier qu'il ne le migre pas.
+# plus ancien, que le démon fait lire à son serveur MCP pour vérifier qu'il ne le migre pas. Et
+# `store::blobs::slow`, un disque qui retient ses écritures.
 test-support = []
 
 [lints]

@@ -401,6 +401,22 @@ pub struct SearchParams {
     /// Nombre maximum de résultats, plafonné à 500 par le serveur — `truncated` le dit.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// L'ordre des résultats. Absent, le plus pertinent d'abord ; un démon plus ancien ne connaît
+    /// que celui-là, et ignore le champ.
+    #[serde(default)]
+    pub sort: Sort,
+}
+
+/// L'ordre des résultats de `search.query`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    /// Du plus pertinent au moins pertinent.
+    #[default]
+    Relevance,
+    /// Du plus récent au plus ancien, parmi les messages qui portent tous les mots. Le sens n'y est
+    /// pas interrogé, et les lignes n'ont pas de score.
+    Date,
 }
 
 /// Paramètres de `store.wait`, servis par le transport.
@@ -813,6 +829,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
                 protocol: crate::PROTOCOL,
                 search_available: mailbox.search_available(),
                 search_opening: mailbox.search_state() == mailcore::SearchState::Opening,
+                search_upgrading: mailbox.search_upgrading(),
                 revision: mailbox.revision().map_err(opaque)?,
                 messages: stats.messages,
                 semantic: None,
@@ -913,7 +930,13 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let limit = params.limit.unwrap_or(DEFAULT_RESULTS);
             // Une requête mal formée est une erreur de l'utilisateur, pas une panne : elle
             // sort en `-32602` avec de quoi corriger, et pas en `-32603`.
-            let found = match mailbox.search(&params.query, limit) {
+            let by_date = params.sort == Sort::Date;
+            let searched = if by_date {
+                mailbox.search_newest(&params.query, limit)
+            } else {
+                mailbox.search(&params.query, limit)
+            };
+            let found = match searched {
                 Ok(found) => found,
                 Err(mailcore::Error::Query(source)) => {
                     return Err(Error::invalid_params(source));
@@ -922,7 +945,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             };
             let rows: Vec<dto::Row> = found
                 .iter()
-                .map(|result| dto::Row::new(&result.item, Some(result.score)))
+                .map(|result| dto::Row::new(&result.item, (!by_date).then_some(result.score)))
                 .collect();
             value(&dto::Results {
                 truncated: mailcore::query::truncated(rows.len(), limit),
@@ -1003,62 +1026,11 @@ fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Error> {
 /// Ni l'un ni l'autre n'a à traverser le réseau ni à finir dans le journal d'un client
 /// (`docs/PRIVACY.md`, section 8). La cause réelle est journalisée ici, côté démon, où elle
 /// sert au débogage sans être exposée.
+///
+/// Les phrases sont dans [`mailcore::Error::for_client`], que le serveur MCP dit aussi.
 pub fn opaque(source: mailcore::Error) -> Error {
     tracing::warn!(%source, "méthode de l'API en échec");
-    let message = match source {
-        mailcore::Error::Query(_) => "requête de recherche invalide",
-        mailcore::Error::Sqlite(_)
-        | mailcore::Error::Io { .. }
-        | mailcore::Error::NoStore { .. }
-        | mailcore::Error::WalUnavailable { .. } => "le store est illisible",
-        mailcore::Error::Tantivy(_) => "l'index plein texte est illisible",
-        mailcore::Error::BlobNotFound(_) => "le contenu du message est introuvable",
-        mailcore::Error::InvalidHash(_)
-        | mailcore::Error::UnsupportedSchema { .. }
-        | mailcore::Error::SchemaBehind { .. } => {
-            "le store n'est pas exploitable par cette version"
-        }
-        // L'API est servie par un démon qui écrit : un store ouvert en lecture n'y arrive pas.
-        // Le cas existe quand même, et le chemin reste ici, comme les autres.
-        mailcore::Error::ReadOnly { .. } => "le store est ouvert en lecture seule",
-        mailcore::Error::StoreInUse { .. } => "le store est utilisé par une autre application",
-        // La configuration d'un compte est cassée, ou un serveur répond hors spécification.
-        // Le message reste vague pour la même raison que les autres : il porterait un nom
-        // d'hôte et un identifiant, et ni l'un ni l'autre n'a à traverser le réseau.
-        mailcore::Error::UnknownAuth { .. }
-        | mailcore::Error::UnknownSecurity { .. }
-        | mailcore::Error::InconsistentAccount { .. } => {
-            "la configuration d'un compte est invalide"
-        }
-        mailcore::Error::ModseqOutOfRange { .. } => "un serveur a répondu hors spécification",
-        mailcore::Error::VectorsBusy { .. } => "une passe de vectorisation est déjà en cours",
-        // Une ligne du store porte une valeur d'une forme impossible. Le message reste vague
-        // pour la même raison, et la cause est déjà journalisée juste au-dessus — c'est là
-        // qu'on la lira, pas chez le client.
-        mailcore::Error::CorruptRow { .. } | mailcore::Error::UnknownSendState { .. } => {
-            "une ligne du store n'est pas exploitable"
-        }
-        // Les deux magasins dérivés ne s'accordent plus : format, version ou dimension. Le
-        // chemin du fichier et la dimension du modèle restent ici pour la raison qui vaut
-        // pour tout le reste de cette fonction — ils décrivent l'installation de quelqu'un.
-        //
-        // Le message ne dit pas quoi faire, et c'est voulu : la seule réponse juste est une
-        // passe complète, qui appartient à qui tient le démon et non au client qui a cherché.
-        // Nommer un geste qu'aucune méthode de l'API ne réalise serait le critère 8 de la
-        // phase 3 pris à l'envers.
-        mailcore::Error::VectorFormat { .. } | mailcore::Error::VectorDim { .. } => {
-            "le magasin de vecteurs n'est pas exploitable"
-        }
-        // Une valeur refusée par la mise en forme rangée, à l'écriture. Le sens inverse est
-        // toléré par le store, donc ce chemin ne se rencontre pas en lecture.
-        mailcore::Error::Unserialisable { .. } => "une valeur n'a pas pu être enregistrée",
-        // `messages.move` rend la phrase elle-même, qui ne nomme ni dossier ni message : elle
-        // n'arrive ici que par un chemin qui ne l'a pas fait, et reste alors générique.
-        mailcore::Error::MoveRefused { .. } => "le déplacement a été refusé",
-        // Même raisonnement : `filters.*` rendent la phrase eux-mêmes.
-        mailcore::Error::FilterRefused { .. } => "le filtre a été refusé",
-    };
-    Error::new(jsonrpc::INTERNAL_ERROR, message)
+    Error::new(jsonrpc::INTERNAL_ERROR, source.for_client())
 }
 
 /// Encode un curseur de pagination.
@@ -1131,13 +1103,18 @@ fn invitation(read: mailcal::Invitation) -> dto::Invitation {
     });
     let all_day = read.start.as_ref().is_some_and(mailcal::Moment::is_all_day);
     let refused = read.gaps.iter().any(mailcal::Gap::is_refusal);
+    let end_wall = if all_day {
+        read.last_day().as_ref().map(date)
+    } else {
+        read.end.as_ref().map(|it| wall(it, false))
+    };
 
     dto::Invitation {
         kind: read.method.label().to_owned(),
         summary: read.summary,
         start_wall: read.start.as_ref().map(|it| wall(it, all_day)),
         start_unix: read.start.as_ref().and_then(|it| it.unix),
-        end_wall: read.end.as_ref().map(|it| wall(it, all_day)),
+        end_wall,
         end_unix: read.end.as_ref().and_then(|it| it.unix),
         zone,
         all_day,
@@ -1162,13 +1139,18 @@ fn invitation(read: mailcal::Invitation) -> dto::Invitation {
 fn wall(moment: &mailcal::Moment, all_day: bool) -> String {
     let it = &moment.wall;
     if all_day || moment.is_all_day() {
-        format!("{:04}-{:02}-{:02}", it.year, it.month, it.day)
+        date(it)
     } else {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}",
             it.year, it.month, it.day, it.hour, it.minute
         )
     }
+}
+
+/// Une date sans heure.
+fn date(it: &mailcal::Civil) -> String {
+    format!("{:04}-{:02}-{:02}", it.year, it.month, it.day)
 }
 
 /// Projette un organisateur ou un participant.
@@ -1221,6 +1203,31 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
 mod tests {
     use super::*;
     use mailcore::{FolderKind, MessageFlags, NewMessage, Store};
+
+    #[test]
+    fn a_single_whole_day_is_shown_as_one_date() {
+        let shown = |dates: &str| {
+            let it = invitation(mailcal::read(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{dates}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            )));
+            (it.start_wall.unwrap_or_default(), it.end_wall)
+        };
+        assert_eq!(
+            shown("DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260911"),
+            ("2026-09-10".to_owned(), None)
+        );
+        assert_eq!(
+            shown("DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260913"),
+            ("2026-09-10".to_owned(), Some("2026-09-12".to_owned()))
+        );
+        assert_eq!(
+            shown("DTSTART:20260910T120000Z\r\nDTEND:20260910T130000Z"),
+            (
+                "2026-09-10 12:00".to_owned(),
+                Some("2026-09-10 13:00".to_owned())
+            )
+        );
+    }
 
     /// Un store avec un dossier et `count` messages, un par seconde décroissante.
     fn mailbox(count: usize) -> (tempfile::TempDir, Mailbox, i64) {

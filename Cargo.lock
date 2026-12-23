@@ -5008,6 +5008,7 @@ dependencies = [
  "blake3",
  "camino",
  "directories",
+ "fs4",
  "mail-parser",
  "mailbound",
  "mailcal",

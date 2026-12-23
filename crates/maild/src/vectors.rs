@@ -71,6 +71,15 @@ const STARTUP_DELAY: Duration = Duration::from_secs(60);
 /// jamais pour l'utilisateur. Le même précédent que `MAILCORE_UI_POSITION`.
 pub const DELAY_ENV: &str = "MAILCORE_VECTORS_DELAY_MS";
 
+/// Le délai avant tout travail de fond : [`STARTUP_DELAY`], ou ce que dit [`DELAY_ENV`]. Lu aussi par
+/// le passage de l'index à sa nouvelle forme, pour qu'un banc qui repousse l'un repousse l'autre.
+pub(crate) fn startup_delay() -> Duration {
+    std::env::var(DELAY_ENV)
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .map_or(STARTUP_DELAY, Duration::from_millis)
+}
+
 /// Le filet : le courrier rangé par un autre processus — `mail sync`, `mail import` — n'envoie
 /// aucun réveil.
 const TICK: Duration = Duration::from_secs(10 * 60);
@@ -490,10 +499,7 @@ impl Vectoriser {
     /// après le délai de démarrage, comme le facteur et la veille.
     #[must_use]
     pub fn start(store: &Utf8Path, activity: Activity, launch: Launch) -> Self {
-        let delay = std::env::var(DELAY_ENV)
-            .ok()
-            .and_then(|ms| ms.parse::<u64>().ok())
-            .map_or(STARTUP_DELAY, Duration::from_millis);
+        let delay = startup_delay();
         Self::start_after(store, activity, launch, delay)
     }
 

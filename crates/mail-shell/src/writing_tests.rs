@@ -69,7 +69,7 @@ impl Desk {
     }
 
     /// Une image avec ces évènements, puis deux pour que tout se pose.
-    fn play(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+    pub(in super::super) fn play(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
         let mut texts = Vec::new();
         let mut events = Some(events);
         for _ in 0..3 {

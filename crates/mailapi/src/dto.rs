@@ -135,6 +135,11 @@ pub struct Hello {
     /// suivant — la fin de l'ouverture en est un. Absent d'un démon plus ancien.
     #[serde(default)]
     pub search_opening: bool,
+    /// Vrai tant que l'index plein texte est de la forme d'avant : la recherche répond, sans
+    /// tolérer les accents oubliés ni les pluriels. Le démon le refait en tâche de fond, et la fin
+    /// change la révision. Absent d'un démon plus ancien.
+    #[serde(default)]
+    pub search_upgrading: bool,
     /// La révision du store. Voir [`Revision`].
     pub revision: String,
     /// Nombre de messages, pour afficher quelque chose immédiatement.
@@ -894,10 +899,11 @@ pub struct Invitation {
     /// L'instant du début, en secondes Unix, quand il est déterminé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_unix: Option<i64>,
-    /// La fin, en heure murale.
+    /// La fin, en heure murale. Pour une journée entière, le **dernier jour compris**, absent quand
+    /// il n'y en a qu'un : le fichier, lui, écrit le lendemain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_wall: Option<String>,
-    /// L'instant de la fin.
+    /// L'instant de la fin, exclu : le lendemain à minuit pour une journée entière.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_unix: Option<i64>,
     /// D'où l'heure murale tient son sens : un nom de fuseau, `UTC`, `journée entière`, ou

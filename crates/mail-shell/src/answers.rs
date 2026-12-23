@@ -717,6 +717,246 @@ fn a_piece_that_failed_is_said_in_the_message_and_holds_the_send() {
     assert!(!draw(click(send.1)).1, "parti sans sa pièce");
 }
 
+/// Combien d'envois ont été demandés depuis la dernière fois.
+fn sends(it: &Played) -> usize {
+    let asked = it.take();
+    asked
+        .iter()
+        .filter(|it| matches!(it, Request::Send(_)))
+        .count()
+}
+
+#[test]
+fn a_draft_kept_while_its_message_leaves_goes_with_it() {
+    // L'envoi a son propre fil : la fenêtre fermée pendant qu'il voyage est rangée **avant** qu'il
+    // ne réponde. Restée dans les brouillons, elle ferait envoyer le message deux fois.
+    let deleted = |it: &Played| {
+        let asked = it.take().into_iter().filter_map(|it| match it {
+            Request::DeleteDraft { id } => Some(id),
+            _ => None,
+        });
+        asked.collect::<Vec<_>>()
+    };
+    let kept = |it: &mut Played| {
+        it.shell.flight.send(1, None);
+        it.shell.sending = Some(written("parti", None, 1));
+        it.shell.flight.save(1);
+        it.say(Reply::Saved {
+            window: 1,
+            id: Some(9),
+        });
+        assert!(deleted(it).is_empty());
+    };
+    let queued = || {
+        Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        }))
+    };
+    let mut it = Played::new();
+    kept(&mut it);
+    it.say(queued());
+    assert_eq!(deleted(&it), [9]);
+
+    // Refusé, c'est ce brouillon qui sauve la frappe — y compris de l'envoi suivant.
+    let mut it = Played::new();
+    kept(&mut it);
+    it.say(Reply::Failed {
+        what: "envoi",
+        message: "refusé".to_owned(),
+        transport: false,
+    });
+    it.shell.flight.send(2, None);
+    it.say(queued());
+    assert!(deleted(&it).is_empty());
+}
+
+fn in_queue() -> Reply {
+    Reply::Queued(Box::new(dto::Queued {
+        id: 3,
+        size: 1,
+        recipients: Vec::new(),
+        hold: 10,
+    }))
+}
+
+/// Le message de la fenêtre 1 part, et sa fenêtre est fermée.
+fn leaving(draft: Option<i64>) -> Played {
+    let mut it = Played::new();
+    it.shell.flight.send(1, draft);
+    it.shell.sending = Some(written("parti", draft, 1));
+    it.shell.flight.save(1);
+    it
+}
+
+fn deletions(it: &Played) -> Vec<i64> {
+    let asked = it.take().into_iter().filter_map(|it| match it {
+        Request::DeleteDraft { id } => Some(id),
+        _ => None,
+    });
+    asked.collect()
+}
+
+#[test]
+fn a_message_on_its_way_is_not_reopened_from_the_drafts() {
+    // Rouvert, il n'attendrait qu'un clic pour partir une seconde fois.
+    for draft in [None, Some(9)] {
+        let mut it = leaving(draft);
+        let id = Some(9);
+        it.say(Reply::Saved { window: 1, id });
+        it.take();
+        it.shell.drafts = vec![listed(9, "parti")];
+        click_draft(&mut it.shell, "Brouillon 9");
+        it.answer_drafts(&[listed(9, "parti")]);
+        assert!(it.shell.compose.is_none(), "rouvert pendant qu'il part");
+
+        // En file, et sa suppression pas encore faite.
+        it.say(in_queue());
+        assert_eq!(deletions(&it), [9]);
+        click_draft(&mut it.shell, "Brouillon 9");
+        it.answer_drafts(&[listed(9, "parti")]);
+        assert!(it.shell.compose.is_none(), "rouvert alors qu'il est parti");
+    }
+
+    // Le contrôle : refusé, il se rouvre.
+    let mut it = leaving(None);
+    let id = Some(9);
+    it.say(Reply::Saved { window: 1, id });
+    it.say(Reply::Failed {
+        what: "envoi",
+        message: "refusé".to_owned(),
+        transport: false,
+    });
+    it.take();
+    it.shell.drafts = vec![listed(9, "parti")];
+    click_draft(&mut it.shell, "Brouillon 9");
+    it.answer_drafts(&[listed(9, "parti")]);
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "parti");
+}
+
+#[test]
+fn a_message_in_the_queue_leaves_no_copy_to_send_again() {
+    // Le brouillon n'a pas pu se ranger ; l'envoi, lui, est passé. Avant ou après lui.
+    for (transport, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut it = leaving(None);
+        let refused = Reply::SaveFailed {
+            draft: Box::new(written("parti", None, 1)),
+            message: "coupé".to_owned(),
+            transport,
+        };
+        if before {
+            it.say(refused);
+            it.say(in_queue());
+        } else {
+            it.say(in_queue());
+            it.say(refused);
+        }
+        assert!(it.shell.compose.is_none(), "{transport} {before}");
+        assert!(it.shell.unsaved.is_empty(), "{transport} {before}");
+    }
+    // Le contrôle : sans mise en file, c'est le seul exemplaire.
+    let mut it = leaving(None);
+    it.say(Reply::SaveFailed {
+        draft: Box::new(written("parti", None, 1)),
+        message: "coupé".to_owned(),
+        transport: true,
+    });
+    assert_eq!(it.shell.unsaved.len(), 1);
+    it.shell.reopen_unsaved(0);
+    assert!(it.shell.compose.is_none(), "rouvert pendant qu'il part");
+    assert_eq!(it.shell.unsaved.len(), 1);
+}
+
+#[test]
+fn a_draft_thrown_away_during_the_send_is_not_deleted_twice() {
+    // Le store redonne le numéro d'un brouillon supprimé : la seconde suppression, à la mise en
+    // file, emporterait celui qu'on a écrit entre-temps.
+    let mut it = leaving(Some(9));
+    let id = Some(9);
+    it.say(Reply::Saved { window: 1, id });
+    it.shell.delete_draft(9, false);
+    it.say(Reply::DraftDeleted { id: 9 });
+    it.take();
+    it.say(in_queue());
+    assert!(deletions(&it).is_empty());
+}
+
+#[test]
+fn a_sent_draft_that_could_not_be_deleted_is_said() {
+    let mut it = leaving(Some(9));
+    it.say(in_queue());
+    it.say(Reply::DraftKept {
+        id: 9,
+        message: "coupé".to_owned(),
+        transport: true,
+    });
+    assert!(
+        it.shell
+            .status
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("ne le renvoyez pas")
+    );
+    assert_eq!(it.shell.cancellable, Some(3), "l'envoi s'annule encore");
+    // Une seule demande : la première a pu aboutir sans le dire.
+    assert_eq!(deletions(&it), [9]);
+    it.say(Reply::Online);
+    assert!(deletions(&it).is_empty());
+}
+
+#[test]
+fn however_long_the_service_takes_a_message_is_sent_once() {
+    // Un disque saturé a fait attendre la mise en file quarante-quatre secondes. Pendant ce temps,
+    // la fenêtre le dit, et rien de ce qu'on y refait ne redemande l'envoi.
+    let shortcut = || {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]
+    };
+    let mut it = Played::new();
+    it.shell.compose = Some(written("une fois", None, 1));
+    let mut desk = super::writing::tests::Desk::of(it, 1_280.0);
+    desk.play_still();
+    let at = place(&desk.play_still(), "Envoyer");
+    assert_eq!(sends(&desk.it), 0, "rien n'est cliqué");
+
+    // Le double clic d'abord : les deux dans la même image.
+    desk.play([click(at), click(at)].concat());
+    assert_eq!(sends(&desk.it), 1);
+    for _ in 0..5 {
+        let texts = desk.play(click(at));
+        assert!(
+            texts
+                .iter()
+                .any(|it| it.0.contains("Préparation de l'envoi")),
+            "{texts:?}"
+        );
+        desk.play(shortcut());
+    }
+    assert_eq!(sends(&desk.it), 0, "l'envoi est redemandé");
+
+    // Fermer, rouvrir ce qui a été rangé et recommencer : l'envoi en vol retient encore.
+    desk.it.shell.compose = Some(written("une fois", Some(7), 2));
+    for _ in 0..3 {
+        desk.play(click(at));
+        desk.play(shortcut());
+    }
+    assert_eq!(sends(&desk.it), 0, "le brouillon rouvert est parti aussi");
+
+    // Le contrôle : une fois le premier refusé, le même geste envoie.
+    desk.it.say(failed("envoi", false));
+    desk.play_still();
+    desk.play(shortcut());
+    assert_eq!(sends(&desk.it), 1);
+}
+
 #[test]
 fn a_signature_that_could_not_be_read_is_not_said_absent() {
     let mut it = Played::new();
@@ -908,6 +1148,144 @@ fn a_cancelled_send_comes_back_to_the_screen() {
     sent(&mut it);
     it.say(cancelled(false, None));
     assert!(it.shell.compose.is_none());
+}
+
+/// La réponse d'une annulation peut précéder celle de l'envoi, qui a son propre fil : la ligne se voit
+/// dans la file dès qu'elle est écrite. Un seul message revient, et rien n'est annoncé en file.
+#[test]
+fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
+    for known in [true, false] {
+        let mut it = Played::new();
+        it.shell.flight.send(1, Some(7));
+        it.shell.sending = Some(written("à relire", Some(7), 1));
+        it.shell.flight.save(1);
+        it.say(Reply::Saved {
+            window: 1,
+            id: Some(7),
+        });
+        it.say(Reply::Cancelled {
+            id: 3,
+            cancelled: true,
+            draft: known.then(|| Box::new(listed(8, "à relire"))),
+        });
+        it.take();
+        it.say(Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        })));
+        let deleted: Vec<_> = it
+            .take()
+            .into_iter()
+            .filter_map(|it| match it {
+                Request::DeleteDraft { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, [7]);
+        let back = it.shell.compose.clone().unwrap();
+        assert_eq!(back.text, "à relire");
+        assert_eq!(back.draft, known.then_some(8));
+        assert_eq!(it.shell.cancellable, None);
+        let (_, said) = it.shell.status.clone().unwrap();
+        assert!(said.contains("annulé"), "{said}");
+        // Et si le vieux brouillon reste, on ne le dit pas en file.
+        it.say(Reply::DraftKept {
+            id: 7,
+            message: "refusé".to_owned(),
+            transport: false,
+        });
+        it.take();
+        let (_, said) = it.shell.status.clone().unwrap();
+        assert!(
+            said.contains("non supprimé") && !said.contains("en file"),
+            "{said}"
+        );
+    }
+}
+
+/// Le vrai service, le vrai store, et un disque qui retient l'envoi pendant que la fenêtre se range :
+/// annulé, il reste **un** brouillon ; pris par le facteur avant l'annulation, il n'en reste aucun.
+#[test]
+fn a_draft_held_by_its_send_ends_as_one_draft_or_as_one_message() {
+    use crate::worker::tests::{PATIENCE, sending_account};
+    use mailcore::store::blobs::slow::Stall;
+
+    fn until(shell: &mut Shell, wanted: impl Fn(&Shell) -> bool) {
+        let started = std::time::Instant::now();
+        while !wanted(shell) {
+            assert!(started.elapsed() < PATIENCE, "rien n'arrive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            shell.absorb();
+        }
+    }
+
+    for (taken, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("store");
+        let account = sending_account(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        // C'est le test qui joue le facteur.
+        service.postman.stop();
+        let store = mailcore::Store::open(&root).unwrap();
+        let mut shell = reading();
+        shell.worker = Worker::start(
+            crate::worker::Backend::Embedded(service.into()),
+            std::sync::Arc::default(),
+        );
+
+        let window = shell.flight.open();
+        let mut compose = written("à relire", None, window);
+        compose.account = account;
+        if stored {
+            // Déjà dans les brouillons avant « Envoyer ».
+            shell.compose = Some(compose.clone());
+            shell.save_draft(compose.clone());
+            until(&mut shell, |it| it.flight.saving() == 0);
+            compose = shell.compose.take().unwrap();
+            assert!(compose.draft.is_some());
+        }
+        let disk = Stall::new(&root);
+        shell.flight.send(window, compose.draft);
+        shell.sending = Some(compose.clone());
+        shell.worker.ask(Request::Send(Box::new(compose.clone())));
+        until(&mut shell, |_| disk.reached());
+        // La fenêtre se ferme : elle se range, et son brouillon attend l'envoi.
+        shell.save_draft(compose);
+        until(&mut shell, |it| it.flight.saving() == 0);
+        assert!(shell.flight.is_sending());
+        assert_eq!(store.drafts().unwrap().len(), 1);
+        assert!(store.outbox().unwrap().is_empty());
+
+        drop(disk);
+        until(&mut shell, |it| it.cancellable.is_some());
+        let id = shell.cancellable.take().unwrap();
+        if taken {
+            let queued = mailcore::SendState::Queued;
+            assert!(
+                store
+                    .claim_outgoing(mailcore::OutboxId(id), queued)
+                    .unwrap()
+            );
+        }
+        shell.flight.cancel();
+        shell.worker.ask(Request::Cancel { id });
+        // Le service sert dans l'ordre : l'effacement demandé à la mise en file est passé.
+        until(&mut shell, |it| !it.flight.is_cancelling());
+
+        let drafts = store.drafts().unwrap();
+        assert_eq!(drafts.len(), usize::from(!taken), "{taken} {stored}");
+        assert_eq!(store.outbox().unwrap().len(), usize::from(taken));
+        assert_eq!(shell.compose.is_some(), !taken);
+        if let Some(back) = &shell.compose {
+            assert_eq!(back.text, "à relire");
+            assert_eq!(back.draft, drafts[0].id.map(|it| it.0));
+        }
+    }
 }
 
 fn thread_of(ids: &[i64]) -> Box<dto::Thread> {

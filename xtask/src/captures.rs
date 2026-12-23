@@ -17,7 +17,7 @@ use crate::demobox;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Posé dans la boîte d'essai : ce qui autorise à l'effacer.
-const MARKER: &str = ".boite-d-essai";
+pub(crate) const MARKER: &str = ".boite-d-essai";
 
 struct Shot {
     name: String,
@@ -248,7 +248,7 @@ fn private_box(source: &Utf8Path, profile: &Utf8Path, limit: usize) -> Result<Ve
 }
 
 /// Une commande sans rien de ce que l'environnement pourrait désigner d'autre que la boîte.
-fn isolated(binary: &Utf8Path) -> Command {
+pub(crate) fn isolated(binary: &Utf8Path) -> Command {
     let mut command = Command::new(binary);
     command
         .env_remove("MAILCORE_STORE")

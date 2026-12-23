@@ -11,14 +11,18 @@
 //! le corps dans le blob. L'index ne stocke pas le contenu, donc il ne peut pas le rendre —
 //! et c'est voulu : une seule source de vérité par donnée.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
+
 use tantivy::collector::TopDocs;
 use tantivy::query::{Query, QueryParser, QueryParserError};
 use tantivy::query_grammar::{self, UserInputAst, UserInputLeaf};
-use tantivy::{Index, IndexReader, Order, TantivyError};
+use tantivy::{Index, IndexReader, TantivyError};
 
 use crate::error::Result;
 use crate::index::directory::Readonly;
-use crate::index::schema::{self, Fields};
+use crate::index::plan::{self, Analyzers, Plan, uses_operators};
+use crate::index::schema::{self, Fields, Tolerant};
 use crate::model::{FolderId, MessageId};
 use crate::store::Store;
 
@@ -39,6 +43,7 @@ use crate::store::Store;
 pub fn open_existing_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
     let directory = Readonly::open(dir.as_std_path()).map_err(TantivyError::from)?;
     let index = Index::open(directory)?;
+    super::tolerant::register(&index);
     let fields = schema::resolve(&index.schema())?;
     Ok((index, fields))
 }
@@ -48,8 +53,20 @@ pub fn open_existing_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
 pub struct Hit {
     /// Le message trouvé.
     pub id: MessageId,
-    /// Le score BM25. Comparable entre résultats d'une même requête, pas entre requêtes.
+    /// Le score BM25. Comparable entre résultats d'une même requête, pas entre requêtes. Zéro
+    /// quand les résultats sont rangés par date.
     pub score: f32,
+}
+
+/// Dans quel ordre rendre les résultats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Order {
+    /// Du plus pertinent au moins pertinent.
+    #[default]
+    Relevance,
+    /// Du plus récent au plus ancien, parmi les messages qui portent **tous** les mots, sous
+    /// n'importe quelle forme.
+    Date,
 }
 
 /// Un index ouvert en lecture.
@@ -61,6 +78,9 @@ pub struct Searcher {
     reader: IndexReader,
     fields: Fields,
     parser: QueryParser,
+    /// De quoi composer une saisie ordinaire, ou `None` sur un index d'avant les champs tolérants :
+    /// la recherche y répond alors comme avant eux.
+    tolerance: Option<(Tolerant, Mutex<Analyzers>)>,
 }
 
 impl Searcher {
@@ -74,18 +94,28 @@ impl Searcher {
         let fields = schema::resolve(&index.schema())?;
         let reader = index.reader()?;
 
-        // Champs interrogés par défaut, quand la requête ne nomme pas de champ. Le sujet et
-        // l'expéditeur pèsent plus que le corps : chercher « facture plombier » doit
-        // remonter le mail intitulé « facture » avant celui qui contient le mot au détour
-        // d'une signature.
+        // Champs interrogés par défaut, quand la requête ne nomme pas de champ.
         let mut parser = QueryParser::for_index(index, fields.searched().to_vec());
-        parser.set_field_boost(fields.subject, 3.0);
-        parser.set_field_boost(fields.from, 2.0);
+        parser.set_field_boost(fields.subject, plan::SUBJECT);
+        parser.set_field_boost(fields.from, plan::FROM);
+
+        let tolerance = match fields.tolerant {
+            Some(tolerant) => {
+                let analyzers = Analyzers {
+                    exact: index.tokenizer_for_field(fields.subject)?,
+                    stemmed: index.tokenizer_for_field(tolerant.subject)?,
+                    folded: index.tokenizer_for_field(tolerant.from)?,
+                };
+                Some((tolerant, Mutex::new(analyzers)))
+            }
+            None => None,
+        };
 
         Ok(Self {
             reader,
             fields,
             parser,
+            tolerance,
         })
     }
 
@@ -93,6 +123,13 @@ impl Searcher {
     ///
     /// La syntaxe est celle de tantivy : `facture`, `"phrase exacte"`, `from:plombier`,
     /// `subject:facture AND body:devis`.
+    ///
+    /// ## Une saisie ordinaire est tolérante, une requête à opérateurs est exacte
+    ///
+    /// « facture eloise » trouve aussi « factures » et « Éloïse », **derrière** les messages qui
+    /// portent les deux mots tels quels — voir [`super::plan`]. Dès qu'il y a un guillemet, un champ
+    /// ou un opérateur ([`uses_operators`]), la grammaire de tantivy répond, sur les seuls champs
+    /// exacts.
     ///
     /// ## Une phrase française n'est pas une requête mal formée
     ///
@@ -121,10 +158,11 @@ impl Searcher {
     /// [`crate::Error::Tantivy`] si l'index est illisible, ou si la saisie est refusée pour autre
     /// chose qu'une apostrophe.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        self.run(None, query, limit)
+        self.search_by(None, query, limit, Order::Relevance)
     }
 
-    /// [`Self::search`], où `folder:` répond avec les dossiers **d'aujourd'hui**.
+    /// [`Self::search`] dans l'ordre demandé, où `folder:` répond avec les dossiers
+    /// **d'aujourd'hui** si le store est donné.
     ///
     /// L'index retient les dossiers du jour où le message a été indexé, et un déplacement ne le
     /// réindexe pas : `folder:INBOX` rendait un message rangé ailleurs depuis longtemps. La
@@ -134,37 +172,13 @@ impl Searcher {
     /// # Errors
     ///
     /// Celles de [`Self::search`], et [`crate::Error::Sqlite`].
-    pub fn search_in(&self, store: &Store, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        self.run(Some(store), query, limit)
-    }
-
-    /// Les messages qui répondent à une requête, du plus récent au plus ancien.
-    pub(crate) fn recent(&self, query: &str, limit: usize) -> Result<Vec<MessageId>> {
-        let parsed = self.parser.parse_query(query)?;
-        let searcher = self.reader.searcher();
-        let collector = TopDocs::with_limit(limit).order_by_fast_field::<i64>("date", Order::Desc);
-        let mut ids = Vec::new();
-        for (_, address) in searcher.search(&parsed, &collector)? {
-            let segment = searcher.segment_reader(address.segment_ord);
-            if let Some(id) = segment.fast_fields().i64("id")?.first(address.doc_id) {
-                ids.push(MessageId(id));
-            }
-        }
-        Ok(ids)
-    }
-
-    /// Analyse une requête déjà bornée et débarrassée de ses élisions.
-    fn parse(&self, store: Option<&Store>, query: &str) -> Result<Box<dyn Query>> {
-        let Some(store) = store.filter(|_| query.contains("folder")) else {
-            return Ok(self.parser.parse_query(query)?);
-        };
-        let mut ast = query_grammar::parse_query(query)
-            .map_err(|_| QueryParserError::SyntaxError(query.to_owned()))?;
-        resolve_folders(store, &mut ast)?;
-        Ok(self.parser.build_query_from_user_input_ast(ast)?)
-    }
-
-    fn run(&self, store: Option<&Store>, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    pub fn search_by(
+        &self,
+        store: Option<&Store>,
+        query: &str,
+        limit: usize,
+        order: Order,
+    ) -> Result<Vec<Hit>> {
         // Une requête vide ne remonte rien plutôt que tout : renvoyer 73 000 résultats
         // parce que l'utilisateur a effacé sa saisie serait le pire des comportements.
         if query.trim().is_empty() {
@@ -172,6 +186,22 @@ impl Searcher {
         }
         refuse_costly(query)?;
         let query = &without_elisions(query);
+        // Une chaîne citée d'apostrophes survit aux élisions, et se veut exacte comme une autre.
+        let quoted = query.matches('\'').count() >= 2;
+        if let Some((tolerant, analyzers)) = &self.tolerance
+            && !quoted
+            && !uses_operators(query)
+        {
+            // Un verrou empoisonné vient d'une panique au milieu d'un découpage, qui recommence de
+            // zéro à chaque texte.
+            let mut analyzers = analyzers.lock().unwrap_or_else(PoisonError::into_inner);
+            let plan = plan::plan(query, &self.fields, tolerant, &mut analyzers);
+            drop(analyzers);
+            return match (plan, limit) {
+                (None, _) | (_, 0) => Ok(Vec::new()),
+                (Some(plan), _) => self.search_plan(&plan, limit, order),
+            };
+        }
         let parsed = match self.parse(store, query) {
             Ok(parsed) => parsed,
             Err(refused @ crate::Error::Query(_)) => {
@@ -205,12 +235,64 @@ impl Searcher {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.collect(parsed.as_ref(), limit, order)
+    }
+
+    /// Analyse une requête déjà bornée et débarrassée de ses élisions.
+    fn parse(&self, store: Option<&Store>, query: &str) -> Result<Box<dyn Query>> {
+        refuse_lone_star(query)?;
+        let Some(store) = store.filter(|_| query.contains("folder")) else {
+            return Ok(self.parser.parse_query(query)?);
+        };
+        let mut ast = query_grammar::parse_query(query)
+            .map_err(|_| QueryParserError::SyntaxError(query.to_owned()))?;
+        resolve_folders(store, &mut ast)?;
+        Ok(self.parser.build_query_from_user_input_ast(ast)?)
+    }
+
+    /// Les étages d'une saisie ordinaire, l'un derrière l'autre : voir [`super::plan`].
+    fn search_plan(&self, plan: &Plan, limit: usize, order: Order) -> Result<Vec<Hit>> {
+        if order == Order::Date {
+            return self.collect(plan.all.as_ref(), limit, order);
+        }
+        let mut hits = self.collect(plan.exact.as_ref(), limit, order)?;
+        let mut seen: HashSet<MessageId> = hits.iter().map(|hit| hit.id).collect();
+        for stage in [Some(&plan.all), plan.broad.as_ref()].into_iter().flatten() {
+            if hits.len() >= limit {
+                break;
+            }
+            // `limit` suffit : au plus `hits.len()` d'entre eux sont déjà là.
+            let mut rest = self.collect(stage.as_ref(), limit, order)?;
+            rest.retain(|hit| !seen.contains(&hit.id));
+            rest.truncate(limit - hits.len());
+            seen.extend(rest.iter().map(|hit| hit.id));
+            if let Some(floor) = hits.last() {
+                put_under(floor.score, &mut rest);
+            }
+            hits.append(&mut rest);
+        }
+        Ok(hits)
+    }
+
+    /// Pose une requête, et rend au plus `limit` messages. `limit` vaut au moins un.
+    fn collect(
+        &self,
+        query: &dyn tantivy::query::Query,
+        limit: usize,
+        order: Order,
+    ) -> Result<Vec<Hit>> {
         let searcher = self.reader.searcher();
-        // `.order_by_score()` : depuis tantivy 0.26, `TopDocs` est un constructeur, pas un
-        // collecteur. Sans lui, ça ne compile pas — et avec un autre `order_by_*`, le tri
-        // ne serait plus par pertinence.
-        let collector = TopDocs::with_limit(limit).order_by_score();
-        let found = searcher.search(&parsed, &collector)?;
+        let top = TopDocs::with_limit(limit);
+        let found: Vec<(f32, tantivy::DocAddress)> = match order {
+            // Depuis tantivy 0.26, `TopDocs` est un constructeur, pas un collecteur : c'est
+            // `order_by_*` qui en fait un.
+            Order::Relevance => searcher.search(query, &top.order_by_score())?,
+            Order::Date => {
+                let newest = top.order_by_fast_field::<i64>("date", tantivy::Order::Desc);
+                let found = searcher.search(query, &newest)?;
+                found.into_iter().map(|(_, doc)| (0.0, doc)).collect()
+            }
+        };
 
         let mut hits = Vec::with_capacity(found.len());
         for (score, address) in found {
@@ -361,6 +443,24 @@ impl Searcher {
     }
 }
 
+/// Ramène un étage, rangé du mieux noté au moins bien, **strictement** sous le dernier score du
+/// précédent : le score doit dire le même ordre que la liste.
+///
+/// La borne se pose après la multiplication : `top * (floor / top)` s'arrondit parfois au-dessus de
+/// `floor`, et un client qui trie par score faisait repasser un message incomplet devant.
+fn put_under(floor: f32, stage: &mut [Hit]) {
+    let Some(top) = stage.first().map(|hit| hit.score) else {
+        return;
+    };
+    let under = floor.next_down();
+    if top > under {
+        let scale = under / top;
+        for hit in stage {
+            hit.score = (hit.score * scale).min(under);
+        }
+    }
+}
+
 /// `IndexReader` et `QueryParser` de tantivy n'implémentent pas `Debug`. Le workspace exige
 /// `missing_debug_implementations` : on donne une empreinte utile plutôt que de lever la
 /// règle.
@@ -409,6 +509,68 @@ fn refuse_costly(query: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse, avant l'analyse, l'étoile qui la ferait **paniquer**.
+///
+/// Dans la grammaire de tantivy, `champ:*` demande les messages qui ont ce champ. Une étoile seule y
+/// est lue de même quand un guillemet, un crochet ou un deux-points la suit, et l'analyseur s'arrête
+/// alors faute de champ : `*"`, deux caractères tapés, arrêtait le fil qui sert la recherche.
+///
+/// Ne passent que l'étoile qui a son champ, celle qui finit un mot ou une phrase, et celle qui borne
+/// un intervalle. Dans le doute, la requête est refusée : un refus se corrige.
+fn refuse_lone_star(query: &str) -> Result<()> {
+    /// Ce qui, collé derrière l'étoile, en fait une étoile seule.
+    const AFTER: [char; 11] = ['^', '`', ':', '{', '}', '"', '\'', '[', ']', '(', '\\'];
+    // Une étoile entre guillemets n'est qu'un caractère. Savoir si elle y est demande de refaire la
+    // grammaire dès qu'autre chose peut citer.
+    let plain_quotes = !query.contains(['\'', '\\', '/']);
+    let mut quoted = false;
+    let mut open = false;
+    for (at, c) in query.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '[' | '{' => open = true,
+            ']' | '}' => open = false,
+            _ => {}
+        }
+        if c != '*' || (quoted && plain_quotes) {
+            continue;
+        }
+        let (before, after) = (&query[..at], &query[at + 1..]);
+        let next = after.chars().next();
+        let previous = before.chars().next_back();
+        let alone = match next {
+            // `*` seule vaut « tout », sauf derrière un signe et une espace.
+            None | Some(')') => signed(before),
+            Some(it) if it.is_whitespace() => signed(before),
+            Some(it) => AFTER.contains(&it),
+        };
+        // Elle finit un mot, ou suit la phrase qu'elle prolonge.
+        let suffix = previous.is_some_and(|it| it.is_alphanumeric() || it == '"');
+        let bounds = open && !query.contains(['"', '\'', '\\', '/']);
+        if alone && !suffix && !bounds && !names_a_field(before) {
+            return Err(QueryParserError::SyntaxError(
+                "une étoile suit un mot ou un champ".to_owned(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si ce qui précède finit par un signe détaché : `+ `, `- `.
+fn signed(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    trimmed.len() < before.len() && trimmed.ends_with(['+', '-'])
+}
+
+/// Vrai si ce qui précède finit par `champ:`.
+fn names_a_field(before: &str) -> bool {
+    before.trim_end().strip_suffix(':').is_some_and(|it| {
+        it.trim_end()
+            .ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    })
 }
 
 /// Remplace par une espace l'apostrophe droite d'une élision — celle qui suit une lettre ou un
@@ -541,8 +703,125 @@ fn without_apostrophes(query: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::without_apostrophes;
+    use super::{Hit, Order, Searcher, put_under, refuse_lone_star, without_apostrophes};
+    use crate::model::MessageId;
+
+    #[test]
+    fn a_stage_never_scores_as_high_as_the_one_above() {
+        // Beaucoup de couples : l'arrondi qui dépasse n'arrive que pour certains.
+        for step in 1..2_000_u16 {
+            let floor = f32::from(step) * 0.0137;
+            let mut stage: Vec<Hit> = [31.7_f32, 17.3, 17.3, 0.2]
+                .iter()
+                .map(|score| Hit {
+                    id: MessageId(1),
+                    score: score + f32::from(step) * 0.0311,
+                })
+                .collect();
+            put_under(floor, &mut stage);
+            assert!(stage[0].score < floor, "{floor} / {stage:?}");
+            assert!(stage.is_sorted_by(|a, b| a.score >= b.score), "{stage:?}");
+        }
+        // Un étage déjà plus bas garde ses scores.
+        let mut low = [Hit {
+            id: MessageId(1),
+            score: 1.0,
+        }];
+        put_under(2.0, &mut low);
+        assert!((low[0].score - 1.0).abs() < f32::EPSILON);
+        put_under(2.0, &mut []);
+    }
+
+    /// Toutes les suites de `length` morceaux de cet alphabet.
+    fn typed(pieces: &[&str], length: usize, check: &mut dyn FnMut(&str)) {
+        let mut at = vec![0; length];
+        loop {
+            check(&at.iter().map(|&it| pieces[it]).collect::<String>());
+            let Some(next) = at.iter().rposition(|&it| it + 1 < pieces.len()) else {
+                return;
+            };
+            at[next] += 1;
+            at[next + 1..].fill(0);
+        }
+    }
+
+    /// Une requête à moitié tapée, dans tous les ordres : un refus, ou une recherche.
+    ///
+    /// Le balayage appelle la recherche entière, replis compris, et rend la main à chaque fois : une
+    /// panique ferait tomber le test avec elle. Sur les deux index : celui d'avant répond encore, par la
+    /// seule grammaire, pendant que l'autre se construit.
+    #[test]
+    fn no_half_typed_query_stops_the_search() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = camino::Utf8Path::from_path(folder.path()).unwrap();
+        let (current, _) = crate::index::open_or_create_in(&path.join("neuf")).unwrap();
+        let before = path.join("avant");
+        crate::index::upgrade::create_former_in(&before).unwrap();
+        let (former, _) = crate::index::open_or_create_in(&before).unwrap();
+        let both = [&current, &former].map(|it| Searcher::open(it).unwrap());
+        assert!(both[0].tolerance.is_some() && both[1].tolerance.is_none());
+
+        // Le contrôle : ce que la garde écarte arrête vraiment l'analyseur.
+        let stopped = std::panic::catch_unwind(|| tantivy::query_grammar::parse_query("*\""));
+        assert!(stopped.is_err(), "la garde ne sert plus");
+
+        let pieces = [
+            "a", " ", "*", "\"", "'", "/", "[", "]", "{", "(", ")", ":", "+", "-", "\\", "^",
+        ];
+        let mut count = 0_usize;
+        for length in 1..=4 {
+            typed(&pieces, length, &mut |query| {
+                count += 1;
+                for searcher in &both {
+                    let _ = searcher.search(query, 1);
+                }
+            });
+        }
+        assert!(count > 69_000);
+        for query in [
+            "from:*\"",
+            "from: *\"",
+            "a\\: *\"",
+            "NOT *\"",
+            "a AND *\"b\"",
+            "[a TO b] *]",
+            "\"[\" *]",
+            "subject:(*\"a\")",
+            "a^2 *\"",
+            "+ * a",
+            "l'eau *'",
+        ] {
+            for searcher in &both {
+                let _ = searcher.search(query, 1);
+                let _ = searcher.search_by(None, query, 1, Order::Date);
+            }
+        }
+    }
+
+    /// La garde ne prend pas les étoiles que la grammaire comprend.
+    #[test]
+    fn a_star_with_a_meaning_is_not_refused() {
+        for query in [
+            "*",
+            "(*)",
+            "* AND a",
+            "fact*",
+            "from:*",
+            "from:* a",
+            "\"bon de comm\"*",
+            "\"a * b\" c",
+            "\"a *\"",
+            "date:[2026-01-01T00:00:00Z TO *]",
+            "date:{* TO 2026-01-01T00:00:00Z}",
+        ] {
+            assert!(refuse_lone_star(query).is_ok(), "{query}");
+        }
+        for query in ["*\"", "a *\"b\"", "*:", "*[", "*]", "+ *", "l'eau *'"] {
+            assert!(refuse_lone_star(query).is_err(), "{query}");
+        }
+    }
 
     #[test]
     fn an_apostrophe_becomes_a_space_and_not_nothing() {

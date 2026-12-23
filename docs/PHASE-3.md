@@ -77,7 +77,7 @@ le démon, et fermer la fenêtre ne déclenche rien. Une **fenêtre de rétracta
 avant que le facteur ne prenne la ligne ne contredit donc pas ce principe : le clic reste le
 consentement, il n'est pas redemandé, et rien n'attend un événement. Elle le complète, parce
 qu'annoncer « il partira » sans offrir aucun geste était la seule irréversibilité du projet qu'on
-n'avait pas choisie. Voir `Store::cancel_outgoing` et `mailsmtp::queue::HOLD`.
+n'avait pas choisie. Voir `Store::recall_outgoing` et `mailsmtp::queue::HOLD`.
 
 **Rien de ce qu'on ajoute au message n'est invisible à l'utilisateur.** Pas d'en-tête
 `X-Mailer` bavard, pas d'identifiant de suivi, pas de pixel. Ce que le message porte doit être
@@ -3003,6 +3003,16 @@ Deux conséquences visibles :
 Le bouton est **dans la bannière**, et pas seulement dans le panneau de la file : c'est le seul
 endroit où l'utilisateur regarde à cet instant, et une fenêtre de rétractation qui demande de
 chercher n'en est pas une. Le panneau reste le chemin de celui qui a fermé trop vite.
+
+*Précisé le 2026-12-23.* L'annulation passe maintenant par `Store::recall_outgoing`, qui rend le
+message : la ligne de file redevient un **brouillon**, dans la même transaction et avec le même refus
+dans le `WHERE`. Un message qui ne se relit pas s'annule quand même, sans brouillon, et l'écran le dit.
+`cancel_outgoing` reste pour ce cas-là.
+
+**Un reste connu, laissé tel quel.** Si le service se coupe pendant « Envoyer », la fenêtre garde le
+message : elle ne sait pas s'il est en file. S'il y était et qu'on l'annule ensuite depuis « File
+d'envoi », le service en refait un brouillon à côté de celui de la fenêtre. Il peut donc y avoir deux
+brouillons du même message. Rien n'est perdu et rien n'est parti ; il faut en supprimer un.
 
 #### Ce qui reste ouvert
 

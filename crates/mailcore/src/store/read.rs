@@ -337,6 +337,33 @@ impl Store {
         collect(rows)
     }
 
+    /// Un message à indexer, par son identifiant — la même ligne que [`Self::unindexed`].
+    pub(crate) fn index_row(&self, id: MessageId) -> Result<Option<IndexRow>> {
+        let mut statement = self.connection().prepare_cached(
+            "SELECT m.id, m.blob_hash, m.subject, m.from_addr, m.from_name, m.date,
+                    COALESCE(GROUP_CONCAT(f.path, ' '), ''), m.attach_rev
+             FROM messages m
+             LEFT JOIN refs r ON r.message_id = m.id
+             LEFT JOIN folders f ON f.id = r.folder_id
+             WHERE m.id = ?1
+             GROUP BY m.id",
+        )?;
+        Ok(statement.query_row([id.0], index_row).optional()?)
+    }
+
+    /// L'empreinte de chaque message telle que l'index la range, et s'il se dit indexé.
+    pub(crate) fn index_stamps(&self) -> Result<Vec<(MessageId, i64, bool)>> {
+        let mut statement = self
+            .connection()
+            .prepare("SELECT id, blob_hash, attach_rev, indexed FROM messages ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            let hash: Vec<u8> = row.get(1)?;
+            let stamp = crate::index::schema::stamp(blob_hash(&hash), row.get(2)?);
+            Ok((MessageId(row.get(0)?), stamp, row.get::<_, i64>(3)? != 0))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// Combien de messages restent à indexer.
     ///
     /// # Errors

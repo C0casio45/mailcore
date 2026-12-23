@@ -126,6 +126,19 @@ const RESYNC_LINE_LIMIT: usize = 16 * 1024 * 1024;
 /// qui collecte ses réponses remplirait la mémoire.
 const TEXT_LIMIT: usize = 256 * 1024 * 1024;
 
+/// Ajoute une réponse à ce que le serveur a déjà dit d'une commande, et refuse au-delà de
+/// [`TEXT_LIMIT`].
+fn weigh(spoken: &mut usize, reply: &Raw) -> Result<()> {
+    // Le poids de la réponse, structure comprise : des lignes vides pèsent aussi.
+    *spoken = spoken.saturating_add(reply.text.len() + 64);
+    if *spoken > TEXT_LIMIT {
+        return Err(Error::Malformed {
+            reason: format!("plus de {TEXT_LIMIT} octets de réponses à une commande"),
+        });
+    }
+    Ok(())
+}
+
 /// Plafond du nombre de littéraux dans une réponse. La moisson n'en attend qu'un.
 const LITERALS_LIMIT: usize = 64;
 
@@ -1566,11 +1579,14 @@ impl<S: Read + Write> Client<S> {
     ///
     /// [`Error::Network`], ou [`Error::Refused`] si le serveur conclut par autre chose qu'un
     /// `OK`.
+    /// [`Error::Malformed`] s'il parle sans conclure.
     pub fn idle_done(&mut self, tag: &str) -> Result<Vec<Raw>> {
         self.raw_line("DONE")?;
         let mut out = Vec::new();
+        let mut spoken = 0_usize;
         loop {
             let reply = self.read_response()?;
+            weigh(&mut spoken, &reply)?;
             if let Some((status, text)) = tagged(&reply.text, tag) {
                 self.absorb_capabilities(&reply.text);
                 return match status {
@@ -1668,13 +1684,7 @@ impl<S: Read + Write> Client<S> {
         let mut spoken = 0_usize;
         loop {
             let reply = self.read_response()?;
-            // Le poids de la réponse, structure comprise : des lignes vides pèsent aussi.
-            spoken = spoken.saturating_add(reply.text.len() + 64);
-            if spoken > TEXT_LIMIT {
-                return Err(Error::Malformed {
-                    reason: format!("plus de {TEXT_LIMIT} octets de réponses à une commande"),
-                });
-            }
+            weigh(&mut spoken, &reply)?;
 
             // Une demande de continuation n'a pas lieu d'arriver : aucune commande de cette
             // moisson n'envoie de littéral. En recevoir une veut dire que le serveur attend
@@ -2432,6 +2442,69 @@ mod tests {
         assert_eq!(literal_length("* 1 FETCH (UID 2)"), None);
         // Une accolade sans nombre n'est pas un littéral.
         assert_eq!(literal_length("* OK {pas un nombre}"), None);
+    }
+
+    /// Un serveur qui salue, puis répète la même ligne bien au-delà de la borne.
+    struct Chatter {
+        said: usize,
+    }
+
+    impl std::io::Read for Chatter {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            const HELLO: &[u8] = b"* OK bonjour\r\n";
+            const LINE: &[u8] = b"* 1 EXISTS\r\n";
+            // Sans la borne, le test tombe au lieu de prendre toute la mémoire.
+            if self.said > 64 * 1024 * 1024 {
+                return Ok(0);
+            }
+            for byte in out.iter_mut() {
+                *byte = match self.said.checked_sub(HELLO.len()) {
+                    Some(after) => LINE[after % LINE.len()],
+                    None => HELLO[self.said],
+                };
+                self.said += 1;
+            }
+            Ok(out.len())
+        }
+    }
+
+    impl std::io::Write for Chatter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_ends_an_idle_is_left() {
+        // Les réponses qui précèdent le `OK` sont gardées en mémoire, et le serveur choisit combien.
+        let mut client = Client::greet(Chatter { said: 0 }).unwrap();
+        let refused = client.idle_done("m1");
+        assert!(
+            matches!(&refused, Err(Error::Malformed { reason }) if reason.contains("octets de réponses")),
+            "{:?}",
+            refused.map(|it| it.len())
+        );
+    }
+
+    #[test]
+    fn the_weight_of_a_dialogue_is_bounded() {
+        let reply = Raw {
+            text: "* 1 EXISTS".to_owned(),
+            ..Raw::default()
+        };
+        let mut spoken = 0;
+        weigh(&mut spoken, &reply).unwrap();
+        assert_eq!(spoken, 74);
+        // Le contrôle : juste sous la borne, une réponse de plus passe encore.
+        spoken = TEXT_LIMIT - 74;
+        weigh(&mut spoken, &reply).unwrap();
+        assert!(weigh(&mut spoken, &reply).is_err());
+        spoken = usize::MAX;
+        assert!(weigh(&mut spoken, &reply).is_err());
     }
 
     #[test]
