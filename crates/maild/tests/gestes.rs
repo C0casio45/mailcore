@@ -179,7 +179,9 @@ async fn without_the_hold_one_sync_is_asked_and_the_gesture_is_already_due() {
     assert_eq!(filed["hold"], json!(0));
     assert_eq!(filed["receipt"].as_array().unwrap().len(), 3);
     assert_eq!(filed["jobs"].as_array().unwrap().len(), 1);
-    assert_eq!(w.syncs(), 1);
+    // Une, ou deux : le berger, s'il finit de démarrer après le geste, le prend pour un reste d'avant
+    // et demande la sienne. En oublier un serait pire.
+    assert!((1..=2).contains(&w.syncs()));
     w.service.stop();
 }
 
@@ -228,6 +230,7 @@ async fn a_missing_folder_is_undecided_and_a_whole_refusal_writes_nothing() {
         json!([{
             "account": w.account, "role": "archive", "candidates": [],
             "messages": [w.messages[0]],
+            "reason": "Ce compte n'a pas de dossier d'archive : choisissez où ranger. Rien n'a été déplacé.",
         }])
     );
     assert_eq!(filed["receipt"], json!([]));

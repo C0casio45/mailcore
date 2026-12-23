@@ -248,6 +248,8 @@ fn a_batch_across_accounts_moves_what_it_can_and_asks_for_the_account_without_ar
             role: Role::Archive,
             candidates: Vec::new(),
             messages: vec![two],
+            reason: "Ce compte n'a pas de dossier d'archive : choisissez où ranger. Rien n'a été déplacé."
+                .to_owned(),
         }]
     );
     assert_eq!(filed.accounts, [w.a]);
@@ -258,6 +260,11 @@ fn a_batch_across_accounts_moves_what_it_can_and_asks_for_the_account_without_ar
     let second = w.add_folder(w.b, "Archive 2", FolderKind::Archive);
     let filed = w.file(&[(two, Origin::Folder(ib))], &Target::Role(Role::Archive));
     assert_eq!(filed.undecided[0].candidates, [first, second]);
+    assert!(
+        filed.undecided[0]
+            .reason
+            .contains("plusieurs dossiers d'archive")
+    );
     assert!(filed.receipt.is_empty());
     assert_eq!(w.listed(ib), [two]);
 }
@@ -465,6 +472,31 @@ fn more_than_a_thousand_messages_are_refused_whole_and_a_repeated_item_counts_on
     assert!(filed.receipt.iter().all(|it| it.copies == 1));
 }
 
+/// Le coût par message ne dépend pas de la taille de la boîte : aucune lecture du dossier entier. Un
+/// rapport entre deux lots dans la même boîte ne le verrait pas.
+#[test]
+fn planning_a_message_does_not_read_its_whole_folder() {
+    let w = World::new();
+    let mut statement = w
+        .store
+        .connection()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::moves::COPIES_IN_FOLDER
+        ))
+        .unwrap();
+    let steps: Vec<String> = statement
+        .query_map(params![1, 1], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let reads = steps.iter().find(|it| it.contains(" u ")).unwrap();
+    assert!(
+        reads.contains("message_id=?") && reads.contains("folder_id=?"),
+        "{steps:?}"
+    );
+}
+
 /// La borne en temps, dite comme un **rapport** : cette machine compile pendant les tests, un nombre
 /// de millisecondes y mentirait. Le chiffre vient de `cargo xtask measure-gestures`.
 #[test]
@@ -472,21 +504,17 @@ fn a_batch_costs_in_proportion_to_its_size() {
     let w = World::new();
     let items = batch(&w, 1_000);
     let cost = |count: usize| {
-        (0..4)
-            .map(|_| {
-                let at = std::time::Instant::now();
-                let filed = w.file(&items[..count], &Target::Role(Role::Archive));
-                assert_eq!(filed.receipt.len(), count);
-                let undone = w.store.undo_moves(&filed.receipt, NOW).unwrap();
-                assert_eq!(undone.restored.len(), count);
-                at.elapsed()
-            })
-            .skip(1)
-            .min()
-            .unwrap()
+        let at = std::time::Instant::now();
+        let filed = w.file(&items[..count], &Target::Role(Role::Archive));
+        assert_eq!(filed.receipt.len(), count);
+        let undone = w.store.undo_moves(&filed.receipt, NOW).unwrap();
+        assert_eq!(undone.restored.len(), count);
+        at.elapsed()
     };
-    let hundred = cost(100);
-    let thousand = cost(1_000);
+    // Alternés, et le meilleur de huit : une pointe de charge ne tombe pas sur un seul des deux.
+    let runs: Vec<_> = (0..8).map(|_| (cost(100), cost(1_000))).collect();
+    let hundred = runs.iter().map(|it| it.0).min().unwrap();
+    let thousand = runs.iter().map(|it| it.1).min().unwrap();
     assert!(
         thousand < hundred * 40,
         "mille messages coûtent {thousand:?}, cent {hundred:?} : le lot n'est plus linéaire"
@@ -729,6 +757,27 @@ fn a_gesture_wins_over_a_filter_and_a_held_message_is_not_an_arrival() {
         "le geste n'a pas remplacé la cible du filtre"
     );
 
+    // Retenu, le message est encore dans la boîte chez le serveur : une passe de filtres ne le prend
+    // pas pour une arrivée. Un autre, arrivé en même temps, est le témoin que la passe travaille.
+    let other = w.message("arrivé", &[(ia, 6)]);
+    w.store
+        .connection()
+        .execute("UPDATE messages SET filtered = 0", [])
+        .unwrap();
+    let candidates: Vec<MessageId> = w
+        .store
+        .filter_candidates(ia, 0, 100, 10, true)
+        .unwrap()
+        .iter()
+        .map(|it| it.message)
+        .collect();
+    assert_eq!(
+        candidates,
+        [other],
+        "une ligne retenue passe pour une arrivée"
+    );
+    assert_eq!(w.store.all_moves().unwrap(), rows);
+
     // Annulé avant de partir : le filtre ne le reprend pas.
     let place = Place {
         message: m,
@@ -747,6 +796,46 @@ fn a_gesture_wins_over_a_filter_and_a_held_message_is_not_an_arrival() {
         .unwrap();
     assert_eq!(undone.restored, [place]);
     assert!(w.filtered(m));
+}
+
+/// Pendant qu'une autre connexion tient le verrou d'écriture, `gesture` attend son tour.
+fn while_busy<T>(w: &World, gesture: impl FnOnce() -> Result<T>) -> T {
+    let root = w.store.root().to_owned();
+    let (held, wait) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let other = Store::open(&root).unwrap();
+        other.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Une vraie écriture : sans elle, une transaction différée passerait sans rien perdre.
+        other
+            .connection()
+            .execute("UPDATE messages SET size = size + 1", [])
+            .unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.connection().execute_batch("COMMIT").unwrap();
+    });
+    wait.recv().unwrap();
+    let outcome = gesture();
+    other.join().unwrap();
+    outcome.unwrap()
+}
+
+#[test]
+fn filing_and_undoing_wait_for_a_busy_writer() {
+    let w = World::new();
+    let ia = w.folder(w.a, "INBOX");
+    let m = w.message("un", &[(ia, 1)]);
+    let filed = while_busy(&w, || {
+        w.store.file_messages(
+            &[(m, Origin::Folder(ia))],
+            &Target::Role(Role::Archive),
+            NOW,
+            HOLD,
+        )
+    });
+    assert_eq!(filed.receipt.len(), 1);
+    let undone = while_busy(&w, || w.store.undo_moves(&filed.receipt, NOW));
+    assert_eq!(undone.restored.len(), 1);
 }
 
 // --- deux clients, et le reste ----------------------------------------------------------------
@@ -798,7 +887,13 @@ fn two_clients_at_once_lose_and_duplicate_nothing() {
                 }
                 // `Store::writer` ouvre encore une transaction différée : prise de vitesse par
                 // l'autre client, elle échoue sans rien écrire, et la poussée recommence.
-                while w.store.finish_moves(source, &taken, &copied).is_err() {}
+                let done = (0..1_000).any(|_| {
+                    w.store.finish_moves(source, &taken, &copied).is_ok() || {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        false
+                    }
+                });
+                assert!(done, "la poussée n'a jamais pu finir");
             }
         }
         gestures.join().unwrap();

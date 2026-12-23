@@ -177,6 +177,8 @@ pub struct Undecided {
     pub candidates: Vec<i64>,
     /// Les messages qui attendent.
     pub messages: Vec<i64>,
+    /// La phrase à montrer.
+    pub reason: String,
 }
 
 /// Ce que `messages.file` rend.
@@ -338,6 +340,7 @@ impl From<store::Undecided> for Undecided {
             role: it.role.into(),
             candidates: it.candidates.into_iter().map(|it| it.0).collect(),
             messages: it.messages.into_iter().map(|it| it.0).collect(),
+            reason: it.reason,
         }
     }
 }

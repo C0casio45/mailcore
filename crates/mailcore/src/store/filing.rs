@@ -86,6 +86,39 @@ impl Role {
             .find(|it| it.as_str() == name)
     }
 
+    /// Pourquoi il faut choisir, et que rien n'a bougé. Écrite pour être affichée telle quelle.
+    const fn undecided(self, several: bool) -> &'static str {
+        match (self, several) {
+            (Self::Archive, false) => {
+                "Ce compte n'a pas de dossier d'archive : choisissez où ranger. Rien n'a été déplacé."
+            }
+            (Self::Archive, true) => {
+                "Ce compte a plusieurs dossiers d'archive : choisissez lequel. Rien n'a été déplacé."
+            }
+            (Self::Trash, false) => {
+                "Ce compte n'a pas de corbeille : choisissez où ranger. Rien n'a été déplacé."
+            }
+            (Self::Trash, true) => {
+                "Ce compte a plusieurs corbeilles : choisissez laquelle. Rien n'a été déplacé."
+            }
+            (Self::Junk, false) => {
+                "Ce compte n'a pas de dossier d'indésirables : choisissez où ranger. Rien n'a été \
+                 déplacé."
+            }
+            (Self::Junk, true) => {
+                "Ce compte a plusieurs dossiers d'indésirables : choisissez lequel. Rien n'a été \
+                 déplacé."
+            }
+            (Self::Inbox, false) => {
+                "Ce compte n'a pas de boîte de réception : choisissez où ranger. Rien n'a été déplacé."
+            }
+            (Self::Inbox, true) => {
+                "Ce compte a plusieurs boîtes de réception : choisissez laquelle. Rien n'a été \
+                 déplacé."
+            }
+        }
+    }
+
     const fn kind(self) -> FolderKind {
         match self {
             Self::Archive => FolderKind::Archive,
@@ -267,6 +300,8 @@ pub struct Undecided {
     pub candidates: Vec<FolderId>,
     /// Les messages qui attendent la réponse.
     pub messages: Vec<MessageId>,
+    /// La phrase à montrer.
+    pub reason: String,
 }
 
 /// Ce qu'un geste a donné.
@@ -644,6 +679,7 @@ impl Store {
                             None => filed.undecided.push(Undecided {
                                 account,
                                 role,
+                                reason: role.undecided(!candidates.is_empty()).to_owned(),
                                 candidates,
                                 messages: vec![message],
                             }),

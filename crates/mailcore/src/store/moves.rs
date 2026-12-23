@@ -315,6 +315,17 @@ const HOLD_BOUND: i64 = 60;
 /// `outbox.retry_after`.
 const DUE: &str = "NOT (state = 'pending' AND asked_at > ?2 AND asked_at <= ?2 + 60)";
 
+/// Les copies d'un message dans un dossier, avec l'état de leur ligne.
+///
+/// **L'index est nommé.** Laissé libre, SQLite prend la clé primaire pour servir l'`ORDER BY`, et lit
+/// le dossier entier à **chaque** message : une milliseconde par message sur une boîte de trente
+/// mille, une seconde sous le verrou pour un lot de mille (`cargo xtask measure-gestures`).
+pub(super) const COPIES_IN_FOLDER: &str = "
+    SELECT u.uid, m.state, u.flags FROM remote_uids u INDEXED BY remote_uids_message
+      LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
+     WHERE u.folder_id = ?1 AND u.message_id = ?2
+     ORDER BY u.uid";
+
 /// Le fichier du verrou de poussée, à la racine du store.
 const MOVES_LOCK: &str = "moves.lock";
 
@@ -1365,12 +1376,7 @@ pub(super) fn plan_moves(
           WHERE u.message_id = ?1 AND f.account_id = ?2
           ORDER BY u.folder_id",
     )?;
-    let mut uids = conn.prepare_cached(
-        "SELECT u.uid, m.state, u.flags FROM remote_uids u
-           LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
-          WHERE u.folder_id = ?1 AND u.message_id = ?2
-          ORDER BY u.uid",
-    )?;
+    let mut uids = conn.prepare_cached(COPIES_IN_FOLDER)?;
     let mut path_of = conn.prepare_cached("SELECT path FROM folders WHERE id = ?1")?;
 
     for &message in request.messages {
