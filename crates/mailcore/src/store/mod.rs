@@ -30,6 +30,7 @@ pub mod moves;
 pub mod outbox;
 pub mod pdfs;
 pub mod read;
+pub mod recall;
 pub mod threads;
 pub mod write;
 

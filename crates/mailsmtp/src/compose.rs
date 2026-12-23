@@ -135,6 +135,25 @@ impl Address {
         })
     }
 
+    /// Relit **une** boîte telle qu'un champ l'écrit : `marie@x.fr`, `Marie <marie@x.fr>` ou
+    /// `"Dupont, Marie" <marie@x.fr>`.
+    ///
+    /// Tout ce qui rendrait autre chose qu'exactement une boîte est refusé, jamais découpé : le nom
+    /// affiché vient souvent d'un tiers — voir [`mailcore::addresses`].
+    ///
+    /// # Errors
+    ///
+    /// Les refus de [`Self::parse`], et une liste là où une seule adresse est attendue.
+    pub fn mailbox(written: &str) -> Result<Self> {
+        if mailcore::addresses::split(written).len() > 1 {
+            return Err(Error::Unsendable {
+                reason: "plusieurs adresses là où une seule est attendue".to_owned(),
+            });
+        }
+        let (name, address) = mailcore::addresses::one(written);
+        Self::parse(&address, name.as_deref())
+    }
+
     /// La partie adresse, telle qu'elle va dans l'enveloppe SMTP.
     #[must_use]
     pub fn addr(&self) -> &str {

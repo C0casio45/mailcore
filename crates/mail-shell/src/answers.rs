@@ -1,0 +1,735 @@
+//! Ce que la coquille demande au service, et ce qu'elle fait de ses réponses — en retard, en
+//! échec, ou dans le désordre. Le service est joué par le test : ni fil, ni fenêtre, ni store.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::mpsc::{Receiver, Sender};
+
+use super::tests::reading;
+use super::*;
+use crate::settle::tests::{Screen, click, place};
+
+/// La coquille de `reading`, et les deux bouts de son service.
+pub(super) struct Played {
+    pub shell: Shell,
+    pub asked: Receiver<Request>,
+    pub says: Sender<Reply>,
+}
+
+impl Played {
+    pub fn new() -> Self {
+        let mut shell = reading();
+        let (worker, asked, says) = Worker::listened();
+        shell.worker = worker;
+        Self { shell, asked, says }
+    }
+
+    /// Le service répond, et la coquille lit.
+    pub fn say(&mut self, reply: Reply) {
+        self.says.send(reply).unwrap();
+        self.shell.absorb();
+    }
+
+    /// Ce qui a été demandé depuis la dernière fois.
+    pub fn take(&self) -> Vec<Request> {
+        self.asked.try_iter().collect()
+    }
+
+    /// Répond à chaque lecture des brouillons demandée.
+    pub fn answer_drafts(&mut self, drafts: &[dto::Draft]) {
+        for request in self.take() {
+            if let Request::Drafts { opening } = request {
+                let found = drafts.to_vec();
+                self.say(Reply::Drafts { opening, found });
+            }
+        }
+    }
+
+    /// Les textes des brouillons rangés depuis la dernière fois.
+    pub fn saved(&self) -> Vec<String> {
+        self.take()
+            .into_iter()
+            .filter_map(|it| match it {
+                Request::SaveDraft(draft) => Some(draft.text),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+pub(super) fn written(text: &str, draft: Option<i64>, window: u64) -> Compose {
+    Compose {
+        account: 1,
+        to: "b@exemple.fr".to_owned(),
+        text: text.to_owned(),
+        draft,
+        window,
+        ..Compose::default()
+    }
+}
+
+fn listed(id: i64, body: &str) -> dto::Draft {
+    dto::Draft {
+        id: Some(id),
+        account: 1,
+        to: "b@exemple.fr".to_owned(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: format!("Brouillon {id}"),
+        body: body.to_owned(),
+        in_reply_to: None,
+        references: Vec::new(),
+        sign: true,
+        attachments: Vec::new(),
+        updated_at: 1,
+        label: format!("Brouillon {id}"),
+    }
+}
+
+/// Clique ce texte dans la vue des brouillons.
+fn click_draft(shell: &mut Shell, label: &str) {
+    let mut screen = Screen::new();
+    screen.frame(0.1, Vec::new(), |ui| shell.drafts_view(ui));
+    let texts = screen.frame(0.1, Vec::new(), |ui| shell.drafts_view(ui));
+    let at = place(&texts, label);
+    screen.frame(0.1, click(at), |ui| shell.drafts_view(ui));
+}
+
+#[test]
+fn a_click_on_the_draft_already_open_keeps_what_was_typed() {
+    let mut it = Played::new();
+    it.shell.drafts = vec![listed(7, "vieux")];
+    it.shell.compose = Some(written("neuf", Some(7), 1));
+    click_draft(&mut it.shell, "Brouillon 7");
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "neuf");
+}
+
+fn row(id: i64) -> dto::Row {
+    let mut row = super::tests::opened("a@exemple.fr", None, &[], "corps").row;
+    row.id = id;
+    row.date = 1_000 + id;
+    row
+}
+
+fn page(ids: &[i64], next: Option<&str>) -> Box<dto::Page> {
+    Box::new(dto::Page {
+        rows: ids.iter().copied().map(row).collect(),
+        next: next.map(ToOwned::to_owned),
+        revision: String::new(),
+    })
+}
+
+fn folder(id: i64, account: i64, path: &str, total: u64) -> dto::Folder {
+    dto::Folder {
+        id,
+        account: format!("compte-{account}"),
+        account_id: Some(account),
+        path: path.to_owned(),
+        kind: if path == "INBOX" { "inbox" } else { "other" }.to_owned(),
+        total,
+        unread: 0,
+    }
+}
+
+fn account(id: i64, address: &str) -> dto::Account {
+    dto::Account {
+        id,
+        name: format!("compte-{id}"),
+        address: Some(address.to_owned()),
+        can_send: true,
+        enabled: true,
+    }
+}
+
+fn failed(what: &'static str, transport: bool) -> Reply {
+    Reply::Failed {
+        what,
+        message: "le service n'a pas répondu".to_owned(),
+        transport,
+    }
+}
+
+fn ids(shell: &Shell) -> Vec<i64> {
+    shell.rows.iter().map(|it| it.id).collect()
+}
+
+/// Dessine la liste, une image.
+fn draw_list(shell: &mut Shell) {
+    Screen::new().frame(0.1, Vec::new(), |ui| shell.list_pane(ui));
+}
+
+#[test]
+fn a_draft_reopened_right_after_closing_shows_what_was_just_saved() {
+    let mut it = Played::new();
+    it.shell.drafts = vec![listed(7, "vieux")];
+    // La fenêtre vient de se fermer : son enregistrement voyage, la liste date d'avant.
+    it.shell.compose = Some(written("neuf", Some(7), 1));
+    it.shell.park_compose();
+    click_draft(&mut it.shell, "Brouillon 7");
+    let id = Some(7);
+    it.say(Reply::Saved { window: 1, id });
+    it.answer_drafts(&[listed(7, "neuf")]);
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "neuf");
+}
+
+#[test]
+fn a_reply_to_everyone_keeps_everyone_and_nobody_else() {
+    let mut it = Played::new();
+    it.shell.accounts = vec![account(1, "anne@x.fr")];
+    let message = it.shell.message.as_mut().unwrap();
+    message.row.from = "a@exemple.fr".to_owned();
+    message.to = [
+        "Paul <paul@y.fr>",
+        "marianne@x.fr",
+        "Moi <Anne@X.fr>",
+        "pirate@z.fr, Marie <marie@y.fr>",
+        "\"Durand; Luc\" <luc@y.fr>",
+        "A <a@exemple.fr>",
+    ]
+    .map(ToOwned::to_owned)
+    .to_vec();
+    it.shell.start_reply(true);
+    let cc = &it.shell.compose.as_ref().unwrap().cc;
+    assert_eq!(
+        Compose::recipients(cc),
+        ["paul@y.fr", "marianne@x.fr", "marie@y.fr", "luc@y.fr"],
+        "{cc}"
+    );
+    // Un expéditeur sans adresse ne retire personne.
+    it.shell.message.as_mut().unwrap().row.from.clear();
+    it.shell.start_reply(true);
+    let cc = &it.shell.compose.as_ref().unwrap().cc;
+    assert_eq!(Compose::recipients(cc).len(), 5, "{cc}");
+}
+
+/// Le nom est choisi par l'expéditeur : quoi qu'il contienne, un destinataire et un seul.
+#[test]
+fn a_hostile_name_never_adds_a_recipient() {
+    for name in [
+        "Paul, pirate@exemple.invalid",
+        "pirate@exemple.invalid, Paul",
+        "Paul; pirate@exemple.invalid",
+        "Paul <pirate@exemple.invalid>",
+        "<pirate@exemple.invalid>, Paul",
+        "Paul \"le grand\", pirate@exemple.invalid",
+        "Paul\", pirate@exemple.invalid, \"",
+        "Paul\\\", pirate@exemple.invalid, \\",
+        "Paul\r\nBcc: pirate@exemple.invalid",
+        "pirate@exemple.invalid",
+    ] {
+        // Par le carnet, tel qu'un service ancien le rend : non cité.
+        let suggestion = dto::Suggestion {
+            address: "paul@y.fr".to_owned(),
+            name: Some(name.to_owned()),
+            label: format!("{name} <paul@y.fr>"),
+            seen_to: 1,
+            seen_from: 1,
+            score: 1,
+        };
+        let field = replace_last("jean@x.fr, pau", &insertable(&suggestion));
+        assert_eq!(
+            Compose::recipients(&field),
+            ["jean@x.fr", "paul@y.fr"],
+            "{field}"
+        );
+        // Une seconde complétion ne coupe pas la première.
+        let field = replace_last(&format!("{field}mar"), "marie@y.fr");
+        assert_eq!(
+            Compose::recipients(&field),
+            ["jean@x.fr", "paul@y.fr", "marie@y.fr"],
+            "{field}"
+        );
+        // Par « Répondre à tous ».
+        let mut it = Played::new();
+        it.shell.message.as_mut().unwrap().to = vec![format!("{name} <paul@y.fr>")];
+        it.shell.start_reply(true);
+        let cc = &it.shell.compose.as_ref().unwrap().cc;
+        assert_eq!(Compose::recipients(cc), ["paul@y.fr"], "{cc}");
+        assert!(!cc.contains(['\r', '\n']), "{cc:?}");
+    }
+}
+
+#[test]
+fn a_reply_leaves_from_the_account_that_received_the_message() {
+    let mut it = Played::new();
+    it.shell.accounts = vec![account(1, "un@x.fr"), account(2, "deux@x.fr")];
+    it.shell.folders = vec![folder(4, 1, "INBOX", 1), folder(6, 2, "INBOX", 1)];
+    let sender = |shell: &mut Shell| {
+        shell.start_reply(false);
+        shell.compose.as_ref().unwrap().account
+    };
+    // Le dossier ouvert.
+    it.shell.current = Some(6);
+    assert_eq!(sender(&mut it.shell), 2);
+    // Depuis l'accueil, la ligne dit sa boîte.
+    it.shell.current = Some(HOME);
+    it.shell.rows = vec![dto::Row {
+        folder: Some(6),
+        ..row(1)
+    }];
+    assert_eq!(sender(&mut it.shell), 2);
+    // Depuis une recherche, l'adresse destinataire.
+    it.shell.results = Some(vec![row(1)]);
+    it.shell.message.as_mut().unwrap().to = vec!["Deux <DEUX@x.fr>".to_owned()];
+    assert_eq!(sender(&mut it.shell), 2);
+    // Un transfert suit la même règle.
+    it.shell.start_forward();
+    assert_eq!(it.shell.compose.as_ref().unwrap().account, 2);
+    // Rien ne le dit : le compte par défaut.
+    it.shell.message.as_mut().unwrap().to = vec!["liste@y.fr".to_owned()];
+    assert_eq!(sender(&mut it.shell), 1);
+    // Il a reçu, et ne sait pas envoyer : le compte par défaut.
+    it.shell.results = None;
+    it.shell.current = Some(6);
+    it.shell.accounts[1].can_send = false;
+    assert_eq!(sender(&mut it.shell), 1);
+}
+
+#[test]
+fn what_the_start_missed_is_asked_again_when_the_service_comes_back() {
+    let mut it = Played::new();
+    it.shell.accounts.clear();
+    for what in ["premier écran", "hello", "comptes", "brouillons"] {
+        it.say(failed(what, true));
+    }
+    it.take();
+    it.say(Reply::Online);
+    let asked = it.take();
+    for (name, there) in [
+        ("comptes", asked.iter().any(|it| matches!(it, Request::Accounts))),
+        ("hello", asked.iter().any(|it| matches!(it, Request::Hello))),
+        (
+            "premier écran",
+            asked.iter().any(|it| matches!(it, Request::Bootstrap { .. })),
+        ),
+        ("brouillons", asked.iter().any(is_drafts)),
+    ] {
+        assert!(there, "{name} : {asked:?}");
+    }
+}
+
+fn is_drafts(request: &Request) -> bool {
+    matches!(request, Request::Drafts { .. })
+}
+
+#[test]
+fn several_changes_reload_the_head_without_doubling_the_list() {
+    let mut it = Played::new();
+    it.shell.folders = vec![folder(4, 1, "INBOX", 3)];
+    it.shell.current = Some(4);
+    it.shell.rows = [3, 2, 1].map(row).to_vec();
+    it.shell.exhausted = true;
+    for _ in 0..3 {
+        it.says.send(Reply::Changed).unwrap();
+    }
+    it.shell.absorb();
+    for _ in 0..3 {
+        it.say(Reply::Page {
+            folder: 4,
+            after: None,
+            page: page(&[4, 3, 2, 1], None),
+        });
+    }
+    assert_eq!(ids(&it.shell), [4, 3, 2, 1]);
+}
+
+#[test]
+fn a_message_gone_from_the_folder_leaves_the_list() {
+    let mut it = Played::new();
+    it.shell.current = Some(4);
+    it.shell.rows = [3, 2, 1].map(row).to_vec();
+    it.shell.exhausted = true;
+    it.shell.merge_head(page(&[3, 1], None).rows, None);
+    assert_eq!(ids(&it.shell), [3, 1]);
+    it.shell.merge_head(Vec::new(), None);
+    assert!(it.shell.rows.is_empty());
+    // Une liste plus longue que la page : ce qui manque dans la page est parti, le reste demeure.
+    it.shell.rows = (1..=6).rev().map(row).collect();
+    it.shell.cursor = Some("sous 1".to_owned());
+    it.shell.exhausted = false;
+    it.shell
+        .merge_head(page(&[6, 4, 3], Some("sous 3")).rows, Some("sous 3".to_owned()));
+    assert_eq!(ids(&it.shell), [6, 4, 3, 2, 1]);
+    assert_eq!(it.shell.cursor.as_deref(), Some("sous 1"));
+    // Rien de commun : il est venu plus que la page n'en montre. On repart d'elle.
+    it.shell
+        .merge_head(page(&[20, 19], Some("sous 19")).rows, Some("sous 19".to_owned()));
+    assert_eq!(ids(&it.shell), [20, 19]);
+    assert_eq!(it.shell.cursor.as_deref(), Some("sous 19"));
+}
+
+#[test]
+fn a_message_read_far_down_the_list_can_be_marked_unread() {
+    let mut it = Played::new();
+    it.shell.folders = vec![folder(4, 1, "INBOX", 150)];
+    it.shell.current = Some(4);
+    it.shell.rows = (1..=150)
+        .rev()
+        .map(|id| dto::Row {
+            unread: true,
+            ..row(id)
+        })
+        .collect();
+    it.shell.open_message(1, false);
+    it.take();
+    it.shell.toggle_read(1);
+    let asked = it.take();
+    assert!(
+        matches!(asked.as_slice(), [Request::MarkUnread { id: 1, .. }]),
+        "{asked:?}"
+    );
+    assert!(it.shell.rows[149].unread);
+}
+
+fn opened_reply(id: i64) -> Reply {
+    let mut message = super::tests::opened("a@exemple.fr", None, &[], "corps");
+    message.row.id = id;
+    Reply::Open(Box::new(Some(crate::worker::Opened {
+        message,
+        body: Vec::new(),
+        inline: Vec::new(),
+        served_ms: 0.0,
+    })))
+}
+
+#[test]
+fn an_error_never_hides_the_message_that_did_arrive() {
+    let mut it = Played::new();
+    it.shell.open_message(1, false);
+    it.shell.open_message(2, false);
+    it.say(failed("message", false));
+    it.say(opened_reply(2));
+    assert_eq!(it.shell.open_error, None);
+    assert!(it.shell.acts_on_shown());
+}
+
+#[test]
+fn enter_in_the_search_field_searches_and_opens_nothing() {
+    let mut it = Played::new();
+    it.shell.rows = vec![row(1)];
+    it.shell.query = "facture".to_owned();
+    it.shell.focus_search = true;
+    let mut screen = Screen::new();
+    let enter = vec![crate::settle::tests::key(egui::Key::Enter, true)];
+    for events in [Vec::new(), Vec::new(), enter] {
+        screen.frame(0.1, events, |ui| {
+            it.shell.top_bar(ui);
+            it.shell.keyboard(ui.ctx());
+        });
+    }
+    let asked = it.take();
+    assert!(
+        asked.iter().any(|it| matches!(it, Request::Search { .. })),
+        "le contrôle : rien n'est cherché"
+    );
+    assert!(
+        !asked.iter().any(|it| matches!(it, Request::Open { .. })),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn page_down_scrolls_what_is_read_and_opens_nothing() {
+    let mut it = Played::new();
+    it.shell.rows = (1..=50).map(row).collect();
+    super::tests::press(&mut it.shell, egui::Key::PageDown);
+    assert_eq!(it.shell.selected, Some(1));
+    assert!(it.take().is_empty());
+}
+
+#[test]
+fn a_folder_chosen_before_the_first_screen_stays_chosen() {
+    let mut it = Played::new();
+    it.shell.current = None;
+    it.shell.folders = vec![folder(4, 1, "INBOX", 1), folder(7, 1, "Factures", 1)];
+    it.shell.open_folder(7);
+    it.say(Reply::Bootstrap {
+        folders: it.shell.folders.clone(),
+        folder: 4,
+        page: page(&[1], None),
+    });
+    assert_eq!(it.shell.current, Some(7));
+    it.say(Reply::Page {
+        folder: 7,
+        after: None,
+        page: page(&[9], None),
+    });
+    assert_eq!(ids(&it.shell), [9]);
+}
+
+#[test]
+fn a_page_that_fails_by_the_network_is_not_asked_at_every_frame() {
+    let mut it = Played::new();
+    it.shell.folders = vec![folder(4, 1, "INBOX", 100)];
+    it.shell.open_folder(4);
+    assert_eq!(it.take().len(), 1);
+    it.say(failed("page", true));
+    for _ in 0..10 {
+        draw_list(&mut it.shell);
+    }
+    assert!(it.take().is_empty(), "une demande par image");
+    // Et elle repart avec le service.
+    it.say(Reply::Online);
+    draw_list(&mut it.shell);
+    let asked = it.take();
+    assert!(asked.iter().any(|it| matches!(it, Request::Page { .. })));
+}
+
+#[test]
+fn a_search_by_meaning_that_fails_is_not_repeated_without_end() {
+    let mut it = Played::new();
+    it.shell.query = "facture".to_owned();
+    it.shell.results = Some(Vec::new());
+    it.shell.semantic_retry = Some((Instant::now(), "facture".to_owned(), 30));
+    let ctx = egui::Context::default();
+    // En fenêtre étroite, quelqu'un lit un résultat : la reprise ne l'en chasse pas.
+    it.shell.reader_front = true;
+    it.shell.retry_semantic(&ctx);
+    assert_eq!(it.take().len(), 1, "le contrôle : la reprise part");
+    assert!(it.shell.reader_front, "chassé du message qu'il lisait");
+    it.say(failed("recherche", false));
+    for _ in 0..10 {
+        it.shell.retry_semantic(&ctx);
+    }
+    assert!(it.take().is_empty());
+}
+
+#[test]
+fn a_draft_refused_behind_another_can_be_seen_and_reopened() {
+    let mut it = Played::new();
+    it.shell.compose = Some(written("la réponse", None, 2));
+    it.say(Reply::SaveFailed {
+        draft: Box::new(written("trois paragraphes", None, 1)),
+        message: "ce compte n'existe plus".to_owned(),
+        transport: false,
+    });
+    click_draft(&mut it.shell, "Rouvrir");
+    let compose = it.shell.compose.as_ref().unwrap();
+    assert_eq!(compose.text, "trois paragraphes");
+    // Celui qui était ouvert est rangé, pas perdu.
+    assert_eq!(it.saved(), ["la réponse"]);
+}
+
+#[test]
+fn a_piece_that_failed_is_said_in_the_message_and_holds_the_send() {
+    let mut it = Played::new();
+    it.shell.compose = Some(written("voir la pièce jointe", None, 1));
+    it.shell.flight.attach(1);
+    it.say(Reply::AttachFailed {
+        window: 1,
+        message: "releve.pdf : lecture refusée".to_owned(),
+        transport: false,
+    });
+    let mut screen = Screen::new();
+    let mut draw = |events| {
+        let mut pending = Pending::default();
+        let mut draft = it.shell.compose.clone().unwrap();
+        let texts = screen.frame(0.6, events, |ui| {
+            it.shell.compose_form(ui, &mut draft, &mut pending);
+        });
+        (texts, pending.send)
+    };
+    draw(Vec::new());
+    let (texts, _) = draw(Vec::new());
+    assert!(
+        texts.iter().any(|it| it.0.contains("releve.pdf")),
+        "{texts:?}"
+    );
+    let send = texts.iter().find(|it| it.0.starts_with("Envoyer")).unwrap();
+    assert!(!draw(click(send.1)).1, "parti sans sa pièce");
+}
+
+#[test]
+fn a_signature_that_could_not_be_read_is_not_said_absent() {
+    let mut it = Played::new();
+    it.shell.compose = Some(written("bonjour", None, 1));
+    let ctx = egui::Context::default();
+    let mut screen = Screen::new();
+    let mut says = |it: &mut Played| {
+        let mut draft = it.shell.compose.clone().unwrap();
+        it.shell.know_signature(draft.account);
+        let shell = &it.shell;
+        let texts = screen.frame(0.1, Vec::new(), |ui| {
+            shell.compose_form(ui, &mut draft, &mut Pending::default());
+        });
+        texts.into_iter().map(|it| it.0 + "\n").collect::<String>()
+    };
+    let _ = ctx;
+    says(&mut it);
+    assert_eq!(it.take().len(), 1, "le contrôle : elle est demandée");
+    let text = says(&mut it);
+    assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
+    it.say(failed("signature", false));
+    let text = says(&mut it);
+    assert!(!text.contains("aucune") && !text.contains("Ajouter"), "{text}");
+    it.take();
+    // Elle est redemandée au retour du service, et l'absence se dit quand on la sait.
+    it.say(Reply::Online);
+    says(&mut it);
+    let asked = it.take();
+    assert!(asked.iter().any(|it| matches!(it, Request::Signature { .. })), "{asked:?}");
+    it.say(Reply::Signature {
+        account: 1,
+        found: None,
+    });
+    assert!(says(&mut it).contains("aucune"));
+}
+
+#[test]
+fn a_signature_that_could_not_be_written_can_be_tried_again() {
+    let mut it = Played::new();
+    let mut editor = crate::signature::Editor::new(1, None);
+    editor.saving = true;
+    it.shell.editor = Some(editor);
+    it.say(failed("enregistrement de la signature", false));
+    assert!(!it.shell.editor.as_ref().unwrap().saving);
+}
+
+/// Une réponse suit `Reply-To`, et le dit quand il n'est pas l'expéditeur.
+#[test]
+fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {
+    let mut it = Played::new();
+    let drawn = |shell: &Shell| {
+        let message = shell.message.as_ref().unwrap();
+        let texts = Screen::new().frame(0.1, Vec::new(), |ui| header(ui, &message.row, Some(message)));
+        texts.into_iter().any(|it| it.0.contains("Les réponses iront à"))
+    };
+    let answered = |shell: &mut Shell, to: &[&str]| {
+        let message = shell.message.as_mut().unwrap();
+        message.reply_to = to.iter().map(|it| (*it).to_owned()).collect();
+        let said = drawn(shell);
+        shell.start_reply(true);
+        let compose = shell.compose.take().unwrap();
+        (Compose::recipients(&compose.to), said, compose.notice)
+    };
+    // Rien à dire : pas de `Reply-To`, ou l'expéditeur lui-même.
+    for same in [&[][..], &["A <A@exemple.fr>"][..]] {
+        let (to, said, notice) = answered(&mut it.shell, same);
+        assert_eq!((to, said, notice), (vec!["a@exemple.fr".to_owned()], false, None));
+    }
+    let (to, said, notice) = answered(&mut it.shell, &["a@exemple.fr <pirate@z.invalid>"]);
+    assert_eq!(to, ["pirate@z.invalid"]);
+    assert!(said && notice.unwrap().contains("a@exemple.fr"));
+}
+
+/// Le défaut : « le message ne partira pas », et son texte n'était plus nulle part.
+#[test]
+fn a_cancelled_send_comes_back_to_the_screen() {
+    let queued = || {
+        Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        }))
+    };
+    let cancelled = |cancelled, draft: Option<dto::Draft>| Reply::Cancelled {
+        id: 3,
+        cancelled,
+        draft: draft.map(Box::new),
+    };
+    let sent = |it: &mut Played| {
+        let compose = written("à relire", Some(7), 1);
+        it.shell.flight.send(1, Some(7));
+        it.shell.sending = Some(compose.clone());
+        it.shell.compose = Some(compose);
+        it.say(queued());
+        assert!(it.shell.compose.is_none());
+    };
+    // Le service rend le brouillon, sous le numéro qu'il lui a donné.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(true, Some(listed(8, "à relire"))));
+    let compose = it.shell.compose.clone().unwrap();
+    assert_eq!((compose.text.as_str(), compose.draft), ("à relire", Some(8)));
+    // Rangé de nouveau, il ne passe pas pour un message parti.
+    it.take();
+    it.say(Reply::Saved {
+        window: compose.window,
+        id: Some(8),
+    });
+    assert!(!it.take().iter().any(|it| matches!(it, Request::DeleteDraft { .. })));
+
+    // Une autre rédaction est ouverte : elle reste, et rien n'est rangé deux fois.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.shell.compose = Some(written("autre", None, 5));
+    it.say(cancelled(true, Some(listed(8, "à relire"))));
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "autre");
+    assert!(it.saved().is_empty());
+
+    // Un démon d'avant n'a rien rendu : la mémoire de la coquille, en brouillon neuf.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(true, None));
+    let compose = it.shell.compose.clone().unwrap();
+    assert_eq!((compose.text.as_str(), compose.draft), ("à relire", None));
+    let mut it = Played::new();
+    sent(&mut it);
+    it.shell.compose = Some(written("autre", None, 5));
+    it.take();
+    it.say(cancelled(true, None));
+    assert_eq!(it.saved(), ["à relire"]);
+
+    // Trop tard : il part, donc rien ne revient.
+    let mut it = Played::new();
+    sent(&mut it);
+    it.say(cancelled(false, None));
+    assert!(it.shell.compose.is_none());
+}
+
+fn thread_of(ids: &[i64]) -> Box<dto::Thread> {
+    Box::new(dto::Thread {
+        count: ids.len(),
+        rows: ids.iter().copied().map(row).collect(),
+    })
+}
+
+fn found(ids: &[i64]) -> Box<dto::Results> {
+    Box::new(dto::Results {
+        count: ids.len(),
+        truncated: false,
+        rows: ids.iter().copied().map(row).collect(),
+        search_available: true,
+        semantic: None,
+    })
+}
+
+#[test]
+fn the_thread_of_another_message_is_never_shown() {
+    let mut it = Played::new();
+    it.shell.open_message(2, false);
+    it.say(opened_reply(2));
+    let thread = || thread_of(&[1, 7]);
+    it.say(Reply::Thread {
+        of: 1,
+        thread: thread(),
+    });
+    assert!(it.shell.thread.is_empty());
+    it.say(Reply::Thread {
+        of: 2,
+        thread: thread(),
+    });
+    assert_eq!(it.shell.thread.len(), 2);
+}
+
+#[test]
+fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
+    let mut it = Played::new();
+    let answer = |query: &str| Reply::Search {
+        query: query.to_owned(),
+        results: found(&[]),
+    };
+    it.shell.query = "facture".to_owned();
+    it.shell.run_search();
+    it.shell.open_folder(4);
+    it.say(answer("facture"));
+    assert!(it.shell.results.is_none());
+    // Le contrôle : attendue, elle s'affiche — et dit ce qui a été cherché, pas la saisie.
+    it.shell.run_search();
+    it.shell.query = "facture mars".to_owned();
+    it.say(answer("facture"));
+    let texts = Screen::new().frame(0.1, Vec::new(), |ui| it.shell.list_pane(ui));
+    let says = |text: &str| texts.iter().any(|it| it.0.contains(text));
+    assert!(says("« facture »") && !says("mars"), "{texts:?}");
+}

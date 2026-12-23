@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod attachtext;
 mod blobread;
 pub mod contacts;
@@ -44,4 +45,5 @@ pub use store::Store;
 pub use store::blobs::{BlobStore, PutOutcome};
 pub use store::drafts::{Draft, DraftAttachment, DraftId};
 pub use store::read::{Cursor, ListItem, StoreStats};
+pub use store::recall::Recalled;
 pub use store::write::{NewMessage, Writer};

@@ -1,7 +1,11 @@
-//! Fermer pendant qu'une pièce s'enregistre : rien ne se perd sans un mot.
+//! Fermer pendant que quelque chose s'écrit : rien ne se perd sans un mot.
 //!
 //! La fenêtre reste ouverte, dit ce qui se finit, et se ferme seule quand tout est écrit. Elle ne
-//! bloque rien : les écritures ont leur fil (`crate::fetching`), et ceci ne fait que compter.
+//! bloque rien : les écritures ont leur fil (`crate::fetching`, `crate::worker`), et ceci ne fait que
+//! compter — les pièces qu'on enregistre, le message en cours d'écriture, un envoi pas encore en file.
+//!
+//! **Le message ouvert se range comme si on avait fermé sa fenêtre.** Ce qui est encore dans le canal
+//! du service à la fin du processus n'a jamais eu lieu : c'est pourquoi on attend les réponses.
 //!
 //! Appelé depuis `App::logic` **et** depuis la fin de `App::ui`. `logic` seul tourne quand la
 //! fenêtre est réduite ; `ui` seul voit le clic « Enregistrer » de l'image où l'on ferme.
@@ -9,6 +13,7 @@
 use std::time::Duration;
 
 use super::{Bench, Shell};
+use crate::worker::Compose;
 
 /// Une fermeture demandée, qui attend.
 #[derive(Default)]
@@ -16,8 +21,56 @@ pub(super) struct Closing {
     waiting: bool,
     /// Ce qui n'a pas pu être enregistré depuis la demande.
     lost: Vec<String>,
+    /// Ce qui est arrivé au message : pas rangé, ou pas parti.
+    failures: Vec<String>,
+    /// Le message a été refusé une fois : le redemander à chaque image serait une boucle.
+    refused: bool,
+    /// Le message tel qu'il a été confié au service, puis tel que le service l'a rangé.
+    asked: Option<Compose>,
+    kept: Option<Compose>,
     /// Tout est fini, ou l'utilisateur a choisi de partir quand même.
     decided: bool,
+}
+
+impl Closing {
+    /// Le message de cette fenêtre est rangé.
+    pub(super) fn stored(&mut self, window: u64) {
+        if let Some(asked) = self.asked.take_if(|it| it.window == window) {
+            self.kept = Some(asked);
+        }
+    }
+
+    /// Il ne l'est pas.
+    pub(super) fn not_stored(&mut self, draft: &Compose, why: &str) {
+        self.asked.take_if(|it| it.window == draft.window);
+        self.refused = self.waiting;
+        let name = named(draft);
+        self.failed(format!("Le message {name} n'a pas pu être rangé — {why}"));
+    }
+
+    /// L'envoi en vol n'a pas abouti. Il croyait l'avoir envoyé : on ne part pas sans le dire.
+    pub(super) fn not_sent(&mut self, why: &str, lost_contact: bool) {
+        self.failed(if lost_contact {
+            "Le service s'est coupé pendant l'envoi : le message est peut-être en file.".to_owned()
+        } else {
+            format!("Le message n'est pas parti — {why}")
+        });
+    }
+
+    /// Un échec survenu depuis la demande : on ne part plus tout seul.
+    pub(super) fn failed(&mut self, what: String) {
+        if self.waiting {
+            self.failures.push(what);
+        }
+    }
+}
+
+/// De quoi reconnaître un message.
+fn named(draft: &Compose) -> String {
+    match draft.subject.trim() {
+        "" => "sans objet".to_owned(),
+        subject => format!("« {} »", super::elide(subject, 60)),
+    }
 }
 
 /// Combien de noms se lisent dans la question ; les suivants se comptent.
@@ -35,12 +88,15 @@ impl Shell {
             return;
         }
         // Une réponse déjà arrivée compte : fenêtre réduite, `ui` ne la lirait jamais.
+        self.absorb();
         self.absorb_reading(ctx);
         if !self.closing.waiting {
-            if self.parts.saving() == 0 {
+            if self.parts.saving() == 0 && self.unsaved.is_empty() && self.unfinished().is_empty() {
                 return;
             }
             self.closing.waiting = true;
+            // Une dernière chance pour ce que le service n'avait pas pu prendre.
+            self.save_the_unsaved();
             // Ce qui a échoué avant s'est déjà dit.
             self.parts.take_lost();
             // On ferme aussi depuis la barre des tâches : la question doit se voir.
@@ -48,8 +104,10 @@ impl Shell {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             }
         }
+        self.save_the_open_message();
         self.closing.lost.extend(self.parts.take_lost());
-        if self.parts.saving() == 0 && self.closing.lost.is_empty() {
+        let silent = self.closing.lost.is_empty() && self.closing.failures.is_empty();
+        if self.parts.saving() == 0 && silent && self.unfinished().is_empty() {
             self.leave(ctx);
             return;
         }
@@ -58,6 +116,49 @@ impl Shell {
         }
         // Le fil des pièces réveille déjà la fenêtre ; ceci couvre un réveil perdu.
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    /// Le message ouvert, s'il porte quelque chose que le service n'a pas.
+    fn unwritten(&self) -> Option<&Compose> {
+        let known = |it: &Compose| {
+            let kept = self.closing.kept.as_ref();
+            kept.is_some_and(|kept| kept.says_the_same(it))
+        };
+        self.compose
+            .as_ref()
+            .filter(|it| !self.closing.refused && !it.is_untouched() && !known(it))
+    }
+
+    /// Range le message ouvert, une demande à la fois. Un envoi ou une pièce en route passent
+    /// d'abord : ils changent ce qu'il y a à ranger.
+    fn save_the_open_message(&mut self) {
+        if self.flight.is_sending() || self.closing.asked.is_some() {
+            return;
+        }
+        let Some(open) = self.unwritten().cloned() else {
+            return;
+        };
+        if self.flight.awaited(open.window) == 0 {
+            self.closing.asked = Some(open.clone());
+            self.save_draft(open);
+        }
+    }
+
+    /// Ce que le service n'a pas encore confirmé, hors des pièces qu'on enregistre.
+    fn unfinished(&self) -> Vec<&'static str> {
+        let messages = self.flight.saving() > 0 || self.unwritten().is_some();
+        [
+            (self.flight.is_sending(), "l'envoi d'un message"),
+            (self.flight.is_cancelling(), "l'annulation d'un envoi"),
+            (messages, "le message en cours d'écriture"),
+            (
+                self.editor.as_ref().is_some_and(|it| it.saving),
+                "la signature",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(waits, name)| waits.then_some(name))
+        .collect()
     }
 
     fn leave(&mut self, ctx: &egui::Context) {
@@ -76,13 +177,16 @@ impl Shell {
             return;
         }
         let pending = self.parts.saving_names();
+        let unfinished = self.unfinished();
         let frame = egui::Frame::popup(&ctx.global_style())
             .corner_radius(0)
             .inner_margin(16);
         let shown = egui::Modal::new(egui::Id::new("fermeture"))
             .backdrop_color(egui::Color32::from_black_alpha(60))
             .frame(frame)
-            .show(ctx, |ui| closing_body(ui, &pending, &self.closing.lost));
+            .show(ctx, |ui| {
+                closing_body(ui, &pending, &unfinished, &self.closing)
+            });
         let (stay, leave) = shown.inner;
         if leave {
             self.leave(ctx);
@@ -93,16 +197,37 @@ impl Shell {
 }
 
 /// Rend « Annuler » et « Fermer ».
-fn closing_body(ui: &mut egui::Ui, pending: &[String], lost: &[String]) -> (bool, bool) {
+fn closing_body(
+    ui: &mut egui::Ui,
+    pending: &[String],
+    unfinished: &[&str],
+    closing: &Closing,
+) -> (bool, bool) {
+    let lost = &closing.lost;
+    let waits = !pending.is_empty() || !unfinished.is_empty();
     ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(240.0, 440.0));
-    if !pending.is_empty() {
-        let title = egui::RichText::new(waiting_title(pending.len()));
-        ui.label(title.strong().size(17.0));
+    if waits {
+        let title = if pending.is_empty() {
+            "Enregistrement…".to_owned()
+        } else {
+            waiting_title(pending.len())
+        };
+        ui.label(egui::RichText::new(title).strong().size(17.0));
         ui.add_space(4.0);
-        ui.label("La fenêtre se fermera dès que ce sera fini.");
-        ui.add_space(8.0);
+        if closing.failures.is_empty() && lost.is_empty() {
+            ui.label("La fenêtre se fermera dès que ce sera fini.");
+            ui.add_space(8.0);
+        }
         ui.weak("Fermer quand même abandonne :");
+        for name in unfinished {
+            ui.label(format!("• {name}"));
+        }
         names(ui, pending);
+        ui.add_space(8.0);
+    }
+    for failure in &closing.failures {
+        let text = egui::RichText::new(failure).color(crate::theme::warn(ui.ctx()));
+        ui.add(egui::Label::new(text).wrap());
         ui.add_space(8.0);
     }
     if !lost.is_empty() {
@@ -114,10 +239,10 @@ fn closing_body(ui: &mut egui::Ui, pending: &[String], lost: &[String]) -> (bool
     ui.horizontal(|ui| {
         let stay = ui.button("Annuler").clicked();
         // La question peut changer sous le pointeur : elle se relit.
-        let label = if pending.is_empty() {
-            "Fermer"
-        } else {
+        let label = if waits || !closing.failures.is_empty() {
             "Fermer quand même"
+        } else {
+            "Fermer"
         };
         (stay, crate::settle::button(ui, ("fermer", label), label))
     })
@@ -150,8 +275,11 @@ fn names(ui: &mut egui::Ui, names: &[String]) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::answers::{Played, written};
     use super::*;
     use crate::fetching::{Outcome, Reason};
+    use crate::worker::{Reply, Request};
+    use mailapi::dto;
     use crate::parts::Ask;
     use crate::settle::tests::{click, place, texts_of};
 
@@ -208,6 +336,7 @@ mod tests {
             let shell = &mut self.shell;
             let output = self.ctx.run_ui(input, |ui| {
                 shell.guard_closing(ui.ctx());
+                shell.absorb();
                 shell.closing_window(ui.ctx());
                 shell.guard_closing(ui.ctx());
             });
@@ -309,6 +438,155 @@ mod tests {
     fn closing_with_nothing_to_save_is_immediate() {
         let drawn = Window::new(super::super::tests::reading()).close();
         assert!(!drawn.cancelled && !drawn.says("Enregistrement"));
+    }
+
+    /// Une fenêtre dont le test joue le service, avec un message en cours d'écriture.
+    fn writing(text: &str) -> (Window, Played) {
+        let mut it = Played::new();
+        it.shell.compose = Some(written(text, None, 1));
+        let shell = std::mem::replace(&mut it.shell, super::super::tests::reading());
+        (Window::new(shell), it)
+    }
+
+    /// Le défaut : fermer l'application perdait le message en cours d'écriture, sans un mot.
+    #[test]
+    fn the_message_being_written_is_saved_before_the_window_goes() {
+        let (mut window, service) = writing("trois paragraphes");
+        assert!(window.close().cancelled, "fermée, et le message avec");
+        assert_eq!(service.saved(), ["trois paragraphes"]);
+        assert!(!window.wait().closed, "partie avant la réponse");
+        assert!(service.saved().is_empty(), "demandé deux fois");
+        let saved = |id| Reply::Saved {
+            window: 1,
+            id: Some(id),
+        };
+        // Une ligne de plus, tapée pendant que l'enregistrement voyageait : elle compte aussi.
+        window.shell.compose.as_mut().unwrap().text.push_str(", quatre");
+        service.says.send(saved(9)).unwrap();
+        assert!(!window.wait().closed);
+        window.wait();
+        assert_eq!(service.saved(), ["trois paragraphes, quatre"]);
+        service.says.send(saved(9)).unwrap();
+        window.wait();
+        assert!(window.wait().closed || !window.close().cancelled);
+    }
+
+    /// Réduite, `ui` ne tourne pas : la réponse du service doit se lire quand même.
+    #[test]
+    fn a_minimised_window_saves_the_message_and_leaves() {
+        let (mut window, service) = writing("trois paragraphes");
+        window.wait();
+        let logic = |window: &mut Window, close: bool| {
+            let mut input = egui::RawInput::default();
+            let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.minimized = Some(true);
+            if close {
+                root.events.push(egui::ViewportEvent::Close);
+            }
+            let shell = &mut window.shell;
+            window
+                .ctx
+                .run_logic(&input, |ctx| shell.guard_closing(ctx))
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let commands = logic(&mut window, true);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(service.saved(), ["trois paragraphes"]);
+        let id = Some(9);
+        service.says.send(Reply::Saved { window: 1, id }).unwrap();
+        let commands = logic(&mut window, false);
+        assert!(commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_saved_keeps_the_window_and_says_so() {
+        let (mut window, service) = writing("trois paragraphes");
+        window.close();
+        let mut asked = service.take();
+        let Some(Request::SaveDraft(draft)) = asked.pop() else {
+            panic!("{asked:?}");
+        };
+        let failed = Reply::SaveFailed {
+            draft,
+            message: "le service n'a pas répondu".to_owned(),
+            transport: true,
+        };
+        service.says.send(failed).unwrap();
+        window.wait();
+        window.wait();
+        let drawn = window.wait();
+        assert!(!drawn.closed);
+        assert!(drawn.says("n'a pas pu être rangé"), "{:?}", drawn.texts);
+        assert!(service.saved().is_empty(), "redemandé en boucle");
+        // On reste : le message est toujours là, une seule fois.
+        assert!(!window.press("Annuler").closed);
+        assert!(!window.shell.is_closing());
+        assert_eq!(window.shell.compose.as_ref().unwrap().text, "trois paragraphes");
+        assert!(window.shell.unsaved.is_empty(), "le même message, deux fois");
+        // On part quand même.
+        window.close();
+        assert!(window.press("Fermer quand même").closed);
+    }
+
+    /// « Brouillon gardé ici : ne fermez pas mailcore », et rien ne retenait la fermeture.
+    #[test]
+    fn a_draft_kept_here_holds_the_window() {
+        let (mut window, service) = writing("");
+        window.shell.compose = None;
+        window.shell.unsaved.push(written("gardé ici", None, 4));
+        assert!(window.close().cancelled);
+        assert_eq!(service.saved(), ["gardé ici"]);
+        let id = Some(9);
+        service.says.send(Reply::Saved { window: 4, id }).unwrap();
+        window.wait();
+        assert!(window.wait().closed || !window.close().cancelled);
+    }
+
+    /// Un envoi encore dans le canal mourait avec le processus.
+    #[test]
+    fn a_send_still_on_its_way_holds_the_window_and_a_refusal_keeps_it() {
+        for accepted in [true, false] {
+            let (mut window, service) = writing("à envoyer");
+            window.shell.flight.send(1, None);
+            assert!(window.close().cancelled, "l'envoi meurt avec la fenêtre");
+            assert!(service.saved().is_empty(), "rangé pendant son envoi");
+            let reply = if accepted {
+                Reply::Queued(Box::new(dto::Queued {
+                    id: 3,
+                    size: 1,
+                    recipients: Vec::new(),
+                    hold: 0,
+                }))
+            } else {
+                Reply::Failed {
+                    what: "envoi",
+                    message: "adresse invalide".to_owned(),
+                    transport: false,
+                }
+            };
+            service.says.send(reply).unwrap();
+            window.wait();
+            if accepted {
+                assert!(window.wait().closed || !window.close().cancelled);
+            } else {
+                // Il croyait l'avoir envoyé : partir sans un mot serait lui mentir.
+                window.wait();
+                let drawn = window.wait();
+                assert!(!drawn.closed && drawn.says("n'est pas parti"), "{:?}", drawn.texts);
+            }
+        }
+    }
+
+    /// Le contrôle : une fenêtre d'écriture vide ne retient personne.
+    #[test]
+    fn an_empty_message_does_not_hold_the_window() {
+        let (mut window, service) = writing("");
+        window.shell.compose.as_mut().unwrap().to.clear();
+        assert!(!window.close().cancelled);
+        assert!(service.take().is_empty());
     }
 
     #[test]

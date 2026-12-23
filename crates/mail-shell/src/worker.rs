@@ -209,7 +209,10 @@ pub enum Request {
     #[allow(dead_code, reason = "construite par l'écran, pas encore écrit")]
     Moves(crate::filing::Ask),
     /// Les brouillons connus.
-    Drafts,
+    ///
+    /// `opening` : celui qu'on veut rouvrir. Il revient avec la réponse, qui est la première à savoir
+    /// ce que les enregistrements demandés avant elle ont écrit.
+    Drafts { opening: Option<i64> },
     /// Enregistrer un brouillon, ou mettre à jour celui qu'il porte.
     ///
     /// **Rien n'est validé** : c'est ce qui était à l'écran, adresse à moitié tapée comprise.
@@ -334,6 +337,11 @@ pub struct Compose {
     /// Le numéro de la fenêtre, pour que les réponses du service la retrouvent — elle et pas une
     /// autre. Ne quitte pas la coquille. Voir `crate::drafting`.
     pub window: u64,
+    /// Ce que l'utilisateur doit savoir avant d'envoyer, dit dans la fenêtre. Ne part pas.
+    pub notice: Option<String>,
+    /// Les pièces demandées et jamais arrivées, avec leur raison. **Tant qu'il y en a, il ne part
+    /// pas** : c'est à l'utilisateur de dire qu'il s'en passe.
+    pub missing: Vec<String>,
 }
 
 impl Default for Compose {
@@ -357,6 +365,8 @@ impl Default for Compose {
             sign: true,
             draft: None,
             window: 0,
+            notice: None,
+            missing: Vec::new(),
         }
     }
 }
@@ -370,11 +380,10 @@ impl Compose {
     /// signaler.
     #[must_use]
     pub fn recipients(field: &str) -> Vec<String> {
-        field
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|it| !it.is_empty())
-            .map(ToOwned::to_owned)
+        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom.
+        mailcore::addresses::split(field)
+            .into_iter()
+            .map(|it| mailcore::addresses::one(it).1)
             .collect()
     }
 
@@ -384,6 +393,27 @@ impl Compose {
     /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
     /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
     /// connaît déjà l'issue.
+    /// Rien n'a été écrit ici, et rien n'en est rangé : la fermer ne perd rien.
+    #[must_use]
+    pub fn is_untouched(&self) -> bool {
+        self.draft.is_none()
+            && self.attachments.is_empty()
+            && [&self.to, &self.cc, &self.bcc, &self.subject, &self.text]
+                .iter()
+                .all(|it| it.trim().is_empty())
+    }
+
+    /// Le même message, à ce que la coquille en retient près.
+    #[must_use]
+    pub fn says_the_same(&self, other: &Self) -> bool {
+        let of = |it: &Self| {
+            let files: Vec<String> = it.attachments.iter().map(|it| it.blob.clone()).collect();
+            let fields = [&it.to, &it.cc, &it.bcc, &it.subject, &it.text].map(Clone::clone);
+            (it.account, it.window, it.sign, fields, files)
+        };
+        of(self) == of(other)
+    }
+
     #[must_use]
     pub fn is_sendable(&self) -> bool {
         !Self::recipients(&self.to).is_empty()
@@ -424,8 +454,15 @@ pub enum Reply {
         page: Box<dto::Page>,
     },
     Open(Box<Option<Opened>>),
-    Thread(Box<dto::Thread>),
-    Search(Box<dto::Results>),
+    ///
+    /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
+    Thread { of: i64, thread: Box<dto::Thread> },
+    ///
+    /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
+    Search {
+        query: String,
+        results: Box<dto::Results>,
+    },
     Sources(Vec<dto::Source>),
     Jobs(Vec<dto::Job>),
     /// `None` : le service ne propose pas la recherche par le sens.
@@ -483,7 +520,11 @@ pub enum Reply {
     /// La réponse à [`Request::Moves`], échec compris.
     Moves(crate::filing::Answer),
     /// Les brouillons, du plus récemment touché au plus ancien.
-    Drafts(Vec<dto::Draft>),
+    Drafts {
+        /// Rendu tel que demandé : voir [`Request::Drafts`].
+        opening: Option<i64>,
+        found: Vec<dto::Draft>,
+    },
     /// Un brouillon a été enregistré — ou effacé parce qu'il était vide.
     ///
     /// L'identifiant rendu est celui à renvoyer au prochain enregistrement : sans lui, chaque
@@ -527,12 +568,15 @@ pub enum Reply {
     },
     /// Un message est en file. L'interface le verra dans le prochain `outbox.list`.
     Queued(Box<dto::Queued>),
-    /// Une annulation a été tranchée par le store : `true` si la ligne a été retirée.
+    /// Une annulation a été tranchée par le store : `cancelled` si la ligne a été retirée.
     ///
-    /// **`false` n.est pas une erreur**, c.est une course perdue — le facteur avait déjà pris
-    /// la ligne. L.interface doit le dire à l.utilisateur, donc elle a besoin de la valeur et
-    /// pas d.un simple accusé.
-    Cancelled(bool),
+    /// **Faux n'est pas une erreur**, c'est une course perdue : le facteur avait déjà pris la
+    /// ligne. `draft` est le message remis dans les brouillons ; absent d'un démon d'avant.
+    Cancelled {
+        id: i64,
+        cancelled: bool,
+        draft: Option<Box<dto::Draft>>,
+    },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
     /// Une tâche de fond a été mise en file. L'interface la verra dans le prochain `jobs.list`.
@@ -615,16 +659,23 @@ impl Worker {
     /// Un fil qui n'existe pas : de quoi monter une coquille dans un test.
     #[cfg(test)]
     pub(crate) fn idle() -> Self {
-        let (requests, _) = channel();
-        let (_, replies) = channel();
+        Self::listened().0
+    }
+
+    /// Un fil joué par un test : ce qu'on lui demande se lit, ce qu'il répond s'écrit.
+    #[cfg(test)]
+    pub(crate) fn listened() -> (Self, Receiver<Request>, Sender<Reply>) {
+        let (requests, asked) = channel();
+        let (says, replies) = channel();
         let (_, fetched) = channel();
-        Self {
+        let worker = Self {
             requests,
             replies,
             fetched,
             context: Arc::default(),
             remote: false,
-        }
+        };
+        (worker, asked, says)
     }
 
     /// Démarre les fils autour d'un dos, embarqué ou distant.
@@ -1899,7 +1950,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             m::MESSAGES_STAGE_PART,
             json!({"id": id, "part": part}),
         ),
-        Request::Drafts => ("brouillons", m::DRAFTS_LIST, Value::Null),
+        Request::Drafts { .. } => ("brouillons", m::DRAFTS_LIST, Value::Null),
         Request::SaveDraft(it) => (
             "enregistrement du brouillon",
             m::DRAFTS_SAVE,
@@ -2056,12 +2107,18 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 }
             })))
         }
-        Request::Thread { .. } => Reply::Thread(Box::new(from(result)?)),
+        Request::Thread { id } => Reply::Thread {
+            of: id,
+            thread: Box::new(from(result)?),
+        },
         Request::Source { of } => Reply::Source {
             of,
             found: Box::new(from(result)?),
         },
-        Request::Search { .. } => Reply::Search(Box::new(from(result)?)),
+        Request::Search { query, .. } => Reply::Search {
+            query,
+            results: Box::new(from(result)?),
+        },
         Request::Sources => Reply::Sources(from(result)?),
         // **Un accusé de réception, et non une liste vide.** Rendre `Reply::Jobs(vec![])`
         // faisait écraser la liste des tâches par un vide au moment précis où on venait d'en
@@ -2099,7 +2156,10 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             window,
             attached: Box::new(from(result)?),
         },
-        Request::Drafts => Reply::Drafts(from(result)?),
+        Request::Drafts { opening } => Reply::Drafts {
+            opening,
+            found: from(result)?,
+        },
         Request::SaveDraft(it) => {
             // `null` veut dire « il n'y avait rien à garder » : le service a effacé, ou n'a
             // rien créé. Le distinguer d'un identifiant est ce qui évite d'enregistrer en
@@ -2113,13 +2173,20 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         // **La valeur compte ici, contrairement aux accusés voisins.** Une annulation refusée
         // n.est pas une panne : c.est une course perdue contre le facteur, et l.utilisateur doit
         // lire « trop tard » plutôt que « annulé » ou un message d.erreur.
-        Request::Cancel { .. } => {
+        Request::Cancel { id } => {
             #[derive(serde::Deserialize)]
             struct Cancelled {
                 cancelled: bool,
+                // Un démon d'avant ne rend pas le message : voir `Shell::cancelled`.
+                #[serde(default)]
+                draft: Option<Box<dto::Draft>>,
             }
-            let it: Cancelled = from(result)?;
-            Reply::Cancelled(it.cancelled)
+            let Cancelled { cancelled, draft } = from(result)?;
+            Reply::Cancelled {
+                id,
+                cancelled,
+                draft,
+            }
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,
         // et le `Changed` de l'abonnement le dira.
