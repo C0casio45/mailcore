@@ -308,19 +308,21 @@ pub(crate) fn spawn(store_root: &Utf8PathBuf) -> Result<Daemon> {
     // `cargo xtask` compile en debug par défaut ; mesurer un binaire debug donnerait des
     // chiffres qui ne veulent rien dire. Le binaire release est donc construit d'abord, et
     // c'est lui qu'on lance.
-    println!("Compilation de maild en release…");
-    let built = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--release", "-p", "maild"])
-        .status()
-        .context("compilation de maild")?;
-    anyhow::ensure!(built.success(), "la compilation de maild a échoué");
-
-    let binary = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("racine du workspace")?
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) { "maild.exe" } else { "maild" });
+    crate::guard::silent(store_root)?;
+    let binary = crate::ui::release_path("maild")?;
+    if crate::ui::skip_build() {
+        anyhow::ensure!(
+            binary.exists(),
+            "`--no-build` demandé mais {binary} n'existe pas : compiler maild d'abord"
+        );
+    } else {
+        println!("Compilation de maild en release…");
+        let built = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--release", "-p", "maild"])
+            .status()
+            .context("compilation de maild")?;
+        anyhow::ensure!(built.success(), "la compilation de maild a échoué");
+    }
 
     let child = std::process::Command::new(binary.as_std_path())
         .args([

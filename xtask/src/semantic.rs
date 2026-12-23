@@ -437,31 +437,16 @@ pub fn measure_startup(sources: &Sources, runs: usize) -> Result<()> {
                 .context("ouverture de la base de la réplique")?;
             db.execute("UPDATE accounts SET enabled = 0 WHERE kind <> 'mbox'", [])
                 .context("désactivation des comptes de la réplique")?;
-            // Relu, et non supposé : un `UPDATE` qui n'aurait rien touché laisserait la coquille
-            // se connecter.
-            let live: i64 = db
-                .query_row(
-                    "SELECT COUNT(*) FROM accounts WHERE kind <> 'mbox' AND enabled <> 0",
-                    [],
-                    |row| row.get(0),
-                )
-                .context("relecture des comptes de la réplique")?;
-            anyhow::ensure!(
-                live == 0,
-                "{live} compte(s) à serveur encore actifs dans la réplique : la coquille s'y \
-                 connecterait"
-            );
         }
-        let store = Store::open(&replica.root).context("ouverture de la réplique")?;
-        anyhow::ensure!(
-            store.outbox()?.is_empty(),
-            "la réplique a des messages en file : la coquille les enverrait"
-        );
+        // Relu, et non supposé : un `UPDATE` qui n'aurait rien touché laisserait la coquille se
+        // connecter.
+        crate::guard::silent(&replica.root)?;
     }
     crate::ui::set_skip_build(true);
 
     println!("=== Avec le modèle et les vecteurs ===\n");
-    crate::ui::measure(&replica.root, crate::ui::Shell::Egui, "startup", runs, None)?;
+    // Jugé à la fin : un premier relevé hors budget ne doit pas priver du second.
+    let with = crate::ui::measure(&replica.root, crate::ui::Shell::Egui, "startup", runs, None);
 
     // **Le fichier de modèle supprimé**, comme le dit le critère — et les vecteurs avec, pour
     // que rien de la recherche par le sens ne reste à lire.
@@ -470,7 +455,8 @@ pub fn measure_startup(sources: &Sources, runs: usize) -> Result<()> {
     std::fs::remove_file(Store::vectors_path_in(&replica.root).as_std_path())
         .context("retrait des vecteurs de la réplique")?;
     println!("\n=== Sans modèle ni vecteurs ===\n");
-    crate::ui::measure(&replica.root, crate::ui::Shell::Egui, "startup", runs, None)
+    crate::ui::measure(&replica.root, crate::ui::Shell::Egui, "startup", runs, None)?;
+    with
 }
 
 // ---------------------------------------------------------------------------------------------

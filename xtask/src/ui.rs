@@ -150,6 +150,11 @@ pub fn measure(
     runs: usize,
     account: Option<i64>,
 ) -> Result<()> {
+    // Tout banc qui lance un service sur `store_root` passe d'abord par le garde. Les trois qui
+    // n'y sont pas fabriquent leur store jetable : un banc nouveau est donc gardé par défaut.
+    if !matches!(bench, "sync" | "sync-real" | "signature") {
+        crate::guard::silent(store_root)?;
+    }
     if bench == "offline" {
         anyhow::ensure!(
             shell == Shell::Egui,
@@ -946,7 +951,7 @@ fn build_rust(shell: Shell) -> Result<Utf8PathBuf> {
 }
 
 /// Le chemin d'un exécutable du profil release.
-fn release_path(binary: &str) -> Result<Utf8PathBuf> {
+pub(crate) fn release_path(binary: &str) -> Result<Utf8PathBuf> {
     let root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .context("racine du workspace")?
@@ -978,7 +983,7 @@ fn release_path(binary: &str) -> Result<Utf8PathBuf> {
 /// Un drapeau global plutôt qu'un paramètre : la demande traverse cinq fonctions dont aucune
 /// n'a de décision à prendre là-dessus, et un booléen de plus dans chacune serait cinq
 /// occasions de l'oublier.
-fn skip_build() -> bool {
+pub(crate) fn skip_build() -> bool {
     SKIP_BUILD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
