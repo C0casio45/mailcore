@@ -1560,7 +1560,10 @@ impl Shell {
                     if self.was_dropped(window) {
                         continue;
                     }
-                    self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
+                    let said = format!("Pièce non jointe — {message}");
+                    // Le message se range sans elle : l'application ne se ferme pas toute seule.
+                    self.closing.failed(said.clone());
+                    self.say(theme::Tone::Failed, said);
                 }
                 // Une écriture est passée. Le `Changed` de l'abonnement suivra et rechargera
                 // ce qu'il faut ; il n'y a rien à faire ici.

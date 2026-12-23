@@ -759,6 +759,49 @@ mod tests {
         assert!(window.press("Fermer").closed);
     }
 
+    /// La fenêtre se ferme pendant qu'une pièce se dépose, et le dépôt échoue : le message est rangé sans
+    /// elle, et il faut le savoir avant de partir.
+    #[test]
+    fn a_piece_that_could_not_be_joined_keeps_the_window() {
+        for fails in [true, false] {
+            let (mut window, service) = writing("avec le devis");
+            window.shell.flight.attach(1);
+            assert!(window.close().cancelled);
+            let reply = if fails {
+                Reply::AttachFailed {
+                    window: 1,
+                    message: "devis.pdf : illisible".to_owned(),
+                    transport: false,
+                }
+            } else {
+                Reply::Attached {
+                    window: 1,
+                    attached: Box::new(dto::Attached {
+                        filename: "devis.pdf".to_owned(),
+                        blob: "00".repeat(32),
+                        size: 3,
+                    }),
+                }
+            };
+            service.says.send(reply).unwrap();
+            window.wait();
+            assert_eq!(service.saved(), ["avec le devis"]);
+            let id = Some(3);
+            service.says.send(Reply::Saved { window: 1, id }).unwrap();
+            let drawn = window.wait();
+            assert_eq!(drawn.closed, !fails);
+            if fails {
+                window.wait();
+                let drawn = window.wait();
+                assert!(
+                    !drawn.closed && drawn.says("devis.pdf"),
+                    "{:?}",
+                    drawn.texts
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_two_answers_are_obeyed() {
         let mut window = Window::saving();
