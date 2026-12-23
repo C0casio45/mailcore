@@ -103,14 +103,24 @@ impl InFlight {
         }
     }
 
-    /// La suppression de ce brouillon est demandée. **Il n'est plus celui du message qui part** : le
-    /// store redonne le numéro d'un brouillon supprimé, et l'envoi confirmé effacerait le suivant.
-    pub fn delete(&mut self, draft: i64, sent: bool) {
+    /// La suppression de ce brouillon est à demander. **Il n'est plus celui du message qui part** : un
+    /// service d'avant redonne le numéro d'un brouillon supprimé, et l'envoi confirmé effacerait le
+    /// suivant.
+    ///
+    /// Rend faux quand elle est déjà demandée et sans réponse : une seconde passerait après elle, et
+    /// emporterait le brouillon rangé entre les deux.
+    #[must_use]
+    pub fn delete(&mut self, draft: i64, sent: bool) -> bool {
         self.kept.retain(|it| *it != draft);
         if let Some((_, held)) = &mut self.sending {
             held.take_if(|it| *it == draft);
         }
+        if let Some(asked) = self.deleting.iter_mut().find(|it| it.0 == draft) {
+            asked.1 |= sent;
+            return false;
+        }
         self.deleting.push((draft, sent));
+        true
     }
 
     /// La suppression est faite, ou refusée. Vrai si le message de ce brouillon est en file.
@@ -154,11 +164,16 @@ impl InFlight {
         self.saving.push(window);
     }
 
-    /// Il est rangé, ou refusé.
-    pub fn saved(&mut self, window: u64) {
+    /// Il est rangé, ou refusé. Rend le brouillon qui en reste.
+    ///
+    /// Le service répond dans l'ordre : si la suppression de ce brouillon attend encore sa réponse,
+    /// elle passe **après** cet enregistrement. Il n'en restera rien, et personne ne doit retenir son
+    /// numéro. Un enregistrement servi après elle, lui, revient sous un autre.
+    pub fn saved(&mut self, window: u64, draft: Option<i64>) -> Option<i64> {
         if let Some(index) = self.saving.iter().position(|it| *it == window) {
             self.saving.swap_remove(index);
         }
+        draft.filter(|it| !self.is_being_deleted(Some(*it)))
     }
 
     /// Combien de messages se rangent encore. **Tant qu'il y en a, l'application ne se ferme pas.**

@@ -3,11 +3,13 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 
 use super::tests::reading;
 use super::*;
 use crate::settle::tests::{Screen, click, place};
+use crate::worker::tests::{link, sending_account};
 
 /// La coquille de `reading`, et les deux bouts de son service.
 pub(super) struct Played {
@@ -1209,7 +1211,7 @@ fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
 /// annulé, il reste **un** brouillon ; pris par le facteur avant l'annulation, il n'en reste aucun.
 #[test]
 fn a_draft_held_by_its_send_ends_as_one_draft_or_as_one_message() {
-    use crate::worker::tests::{PATIENCE, sending_account};
+    use crate::worker::tests::PATIENCE;
     use mailcore::store::blobs::slow::Stall;
 
     fn until(shell: &mut Shell, wanted: impl Fn(&Shell) -> bool) {
@@ -1375,4 +1377,214 @@ fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
     let texts = Screen::new().frame(0.1, Vec::new(), |ui| it.shell.list_pane(ui));
     let says = |text: &str| texts.iter().any(|it| it.0.contains(text));
     assert!(says("« facture »") && !says("mars"), "{texts:?}");
+}
+
+/// Le vrai service et le vrai store, servis une demande à la fois : c'est le test qui choisit
+/// quand le fil sériel avance, et quand l'envoi — qui a le sien — répond.
+struct Real {
+    it: Played,
+    link: crate::worker::Link,
+    store: mailcore::Store,
+    waiting: VecDeque<Request>,
+    /// Les suppressions que le service a reçues.
+    deleted: Vec<i64>,
+    account: i64,
+    _dir: tempfile::TempDir,
+}
+
+impl Real {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("store");
+        let account = sending_account(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        service.postman.stop();
+        Self {
+            it: Played::new(),
+            link: link(&service),
+            store: mailcore::Store::open(&root).unwrap(),
+            waiting: VecDeque::new(),
+            deleted: Vec::new(),
+            account,
+            _dir: dir,
+        }
+    }
+
+    fn collect(&mut self) {
+        self.waiting.extend(self.it.take());
+    }
+
+    /// L'envoi, sur son fil : il double tout ce qui attend.
+    fn serve_the_send(&mut self) {
+        self.collect();
+        let at = self
+            .waiting
+            .iter()
+            .position(|it| matches!(it, Request::Send(_)))
+            .unwrap();
+        let request = self.waiting.remove(at).unwrap();
+        let reply = crate::worker::serve(&mut self.link, request);
+        self.it.say(reply);
+        self.collect();
+    }
+
+    /// Le fil sériel : tout ce qui attend, dans l'ordre, chaque réponse lue aussitôt.
+    fn serve_the_rest(&mut self) {
+        self.collect();
+        while let Some(request) = self.waiting.pop_front() {
+            assert!(!matches!(request, Request::Send(_)));
+            if let Request::DeleteDraft { id } = &request {
+                self.deleted.push(*id);
+            }
+            let reply = crate::worker::serve(&mut self.link, request);
+            self.it.say(reply);
+            self.collect();
+        }
+    }
+
+    fn bodies(&self) -> Vec<(i64, String)> {
+        let drafts = self.store.drafts().unwrap();
+        drafts
+            .into_iter()
+            .map(|it| (it.id.unwrap().0, it.body))
+            .collect()
+    }
+
+    /// Un message rangé puis envoyé ; rend sa fenêtre telle qu'elle est pendant l'envoi.
+    fn send_a_stored_draft(&mut self, text: &str) -> Compose {
+        let window = self.it.shell.flight.open();
+        let mut compose = written(text, None, window);
+        compose.account = self.account;
+        self.it.shell.compose = Some(compose.clone());
+        self.it.shell.save_draft(compose);
+        self.serve_the_rest();
+        let compose = self.it.shell.compose.clone().unwrap();
+        assert!(compose.draft.is_some());
+        self.it.shell.flight.send(window, compose.draft);
+        self.it.shell.sending = Some(compose.clone());
+        self.it
+            .shell
+            .worker
+            .ask(Request::Send(Box::new(compose.clone())));
+        compose
+    }
+
+    fn write(&mut self, text: &str) -> Compose {
+        let window = self.it.shell.flight.open();
+        let mut compose = written(text, None, window);
+        compose.account = self.account;
+        compose
+    }
+
+    fn cancel(&mut self) {
+        let id = self.it.shell.cancellable.take().unwrap();
+        self.it.shell.flight.cancel();
+        self.it.shell.worker.ask(Request::Cancel { id });
+    }
+
+    fn said(&self) -> String {
+        self.it.shell.status.clone().unwrap().1
+    }
+}
+
+/// Le brouillon d'un message parti s'efface une fois : une seconde suppression, servie plus tard,
+/// passerait après l'annulation. `late` : l'enregistrement de la fermeture attend derrière un service
+/// occupé, et l'envoi, qui a son fil, répond le premier.
+#[test]
+fn a_message_brought_back_is_deleted_by_nobody() {
+    for late in [false, true] {
+        let mut it = Real::new();
+        let sent = it.send_a_stored_draft("à relire");
+        let stored = sent.draft.unwrap();
+        // La fenêtre se ferme pendant l'envoi : elle se range.
+        it.it.shell.compose = None;
+        it.it.shell.save_draft(sent);
+        if !late {
+            it.collect();
+            let send = it.waiting.pop_front().unwrap();
+            assert!(matches!(send, Request::Send(_)));
+            it.serve_the_rest();
+            it.waiting.push_back(send);
+        }
+        it.serve_the_send();
+        // Une autre rédaction est ouverte, et il annule.
+        it.it.shell.compose = Some(it.write("tout autre chose"));
+        it.cancel();
+        it.serve_the_rest();
+        assert_eq!(it.deleted, [stored], "{late}");
+        assert!(it.said().contains("le message est dans les brouillons"));
+        assert!(it.store.outbox().unwrap().is_empty());
+        let left = it.bodies();
+        assert!(
+            left.iter().any(|it| it.1 == "à relire"),
+            "{late} : {left:?}"
+        );
+    }
+}
+
+#[test]
+fn a_draft_stored_after_the_send_is_not_deleted_with_it() {
+    let mut it = Real::new();
+    let sent = it.send_a_stored_draft("parti");
+    let stored = sent.draft.unwrap();
+    it.it.shell.compose = None;
+    it.it.shell.save_draft(sent);
+    it.serve_the_send();
+    let next = it.write("un message neuf");
+    it.it.shell.save_draft(next);
+    it.serve_the_rest();
+    assert_eq!(it.deleted, [stored]);
+    let left: Vec<String> = it.bodies().into_iter().map(|it| it.1).collect();
+    assert_eq!(left, ["un message neuf"]);
+    assert_eq!(it.store.outbox().unwrap().len(), 1);
+}
+
+/// « Supprimer » pendant que le même brouillon se range et que son message part.
+#[test]
+fn a_draft_thrown_away_before_it_is_stored_is_deleted_once() {
+    for sent_first in [false, true] {
+        let mut it = Real::new();
+        let sent = it.send_a_stored_draft("parti");
+        let id = sent.draft.unwrap();
+        it.it.shell.compose = None;
+        it.it.shell.save_draft(sent);
+        it.it.shell.delete_draft(id, false);
+        let next = it.write("un message neuf");
+        it.it.shell.save_draft(next);
+        it.collect();
+        let send = it.waiting.pop_front().unwrap();
+        assert!(matches!(send, Request::Send(_)));
+        if sent_first {
+            it.waiting.push_front(send);
+            it.serve_the_send();
+        } else {
+            it.serve_the_rest();
+            it.waiting.push_back(send);
+            it.serve_the_send();
+        }
+        it.serve_the_rest();
+        assert_eq!(it.deleted, [id], "{sent_first}");
+        let left: Vec<String> = it.bodies().into_iter().map(|it| it.1).collect();
+        assert_eq!(left, ["un message neuf"], "{sent_first}");
+    }
+}
+
+/// Le contrôle : un enregistrement servi **après** la suppression recrée le brouillon, sous un autre
+/// numéro. Celui-là s'efface aussi, sinon un message parti réapparaît parmi les brouillons.
+#[test]
+fn a_draft_recreated_by_a_late_save_goes_with_its_message() {
+    let mut it = Real::new();
+    let sent = it.send_a_stored_draft("parti");
+    let id = sent.draft.unwrap();
+    it.it.shell.compose = None;
+    it.it.shell.delete_draft(id, false);
+    it.it.shell.save_draft(sent);
+    it.serve_the_send();
+    it.serve_the_rest();
+    assert_eq!(it.deleted.len(), 2);
+    assert_ne!(it.deleted[1], id);
+    assert!(it.bodies().is_empty());
 }

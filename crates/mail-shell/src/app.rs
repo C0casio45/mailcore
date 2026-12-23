@@ -1611,7 +1611,7 @@ impl Shell {
                     self.status = Some((theme::Tone::Failed, said));
                 }
                 Reply::Saved { window, id } => {
-                    self.flight.saved(window);
+                    let id = self.flight.saved(window, id);
                     self.flight.keep(window, id);
                     self.closing.stored(window);
                     if self.flight.was_sent(window) {
@@ -1630,7 +1630,7 @@ impl Shell {
                     message,
                     transport,
                 } => {
-                    self.flight.saved(draft.window);
+                    self.flight.saved(draft.window, None);
                     if transport {
                         self.offline = Some(message.clone());
                     }
@@ -2565,8 +2565,9 @@ impl Shell {
     /// Demande la suppression d'un brouillon ; `sent` quand son message est en file. **Le seul
     /// endroit qui la demande** : la fermeture de l'application l'attend aussi.
     fn delete_draft(&mut self, id: i64, sent: bool) {
-        self.flight.delete(id, sent);
-        self.worker.ask(Request::DeleteDraft { id });
+        if self.flight.delete(id, sent) {
+            self.worker.ask(Request::DeleteDraft { id });
+        }
     }
 
     fn say_leaving(&mut self) {

@@ -913,7 +913,7 @@ fn known_accounts(
 }
 
 /// Le lien d'un fil vers le service. **Le seul endroit qui sait par où passe un appel.**
-enum Link {
+pub(crate) enum Link {
     /// Le service dans le processus.
     Embedded {
         api: maild::api::jsonrpc::Api,
@@ -1891,7 +1891,7 @@ fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
 /// 110 ms entre la première image et la première ligne étaient dans `folders.list`, et non dans
 /// l'interface. Le **nom** de la méthode se journalise, ses paramètres non — un identifiant de
 /// message ou une requête de recherche décrit ce que l'utilisateur lit (`docs/PRIVACY.md`, §8).
-fn serve(link: &mut Link, request: Request) -> Reply {
+pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     if let Request::Bootstrap { limit } = request {
         return bootstrap(link, limit);
     }
@@ -2650,6 +2650,16 @@ pub(crate) mod tests {
     }
 
     const TOKEN: &str = "jeton-de-test-suffisamment-long-pour-etre-realiste";
+
+    /// Un lien vers ce service, pour servir une demande à la fois, dans l'ordre que le test veut.
+    pub(crate) fn link(service: &maild::Service) -> Link {
+        Link::Embedded {
+            api: service.api.clone(),
+            mailbox: std::sync::Arc::clone(&service.mailbox),
+            profiles: Vec::new(),
+            runtime: None,
+        }
+    }
 
     /// Un store neuf dont le compte sait envoyer.
     pub(crate) fn sending_account(root: &camino::Utf8Path) -> i64 {
