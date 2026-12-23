@@ -65,22 +65,19 @@ pub fn split(field: &str) -> Vec<&str> {
 #[must_use]
 pub fn one(mailbox: &str) -> (Option<String>, String) {
     let mailbox = mailbox.trim();
-    let Some((name, address)) = mailbox
-        .strip_suffix('>')
-        .and_then(|it| it.rsplit_once('<'))
-    else {
+    let Some((name, address)) = mailbox.strip_suffix('>').and_then(|it| it.rsplit_once('<')) else {
         return (None, mailbox.to_owned());
     };
     let name = unquoted(name.trim());
-    ((!name.is_empty()).then_some(name), address.trim().to_owned())
+    (
+        (!name.is_empty()).then_some(name),
+        address.trim().to_owned(),
+    )
 }
 
 /// Retire les guillemets d'un nom entièrement cité, et rien d'un autre.
 fn unquoted(name: &str) -> String {
-    let Some(inner) = name
-        .strip_prefix('"')
-        .and_then(|it| it.strip_suffix('"'))
-    else {
+    let Some(inner) = name.strip_prefix('"').and_then(|it| it.strip_suffix('"')) else {
         return name.to_owned();
     };
     let mut out = String::with_capacity(inner.len());
@@ -174,7 +171,10 @@ mod tests {
             .iter()
             .filter(|name| addresses(&format!("{name} <paul@y.fr>")) != ["paul@y.fr"])
             .count();
-        assert!(caught >= 4, "{caught} noms seulement : le jeu ne prouve rien");
+        assert!(
+            caught >= 4,
+            "{caught} noms seulement : le jeu ne prouve rien"
+        );
         // Et la citation ne suffit pas à un découpage naïf.
         let written = write(Some(HOSTILE[0]), "paul@y.fr");
         assert_eq!(written.split([',', ';']).count(), 2);
@@ -184,7 +184,11 @@ mod tests {
     fn ordinary_names_stay_readable() {
         for (name, address, written) in [
             (Some("Éloïse Durand"), "e@x.fr", "Éloïse Durand <e@x.fr>"),
-            (Some("Durand, Éloïse"), "e@x.fr", "\"Durand, Éloïse\" <e@x.fr>"),
+            (
+                Some("Durand, Éloïse"),
+                "e@x.fr",
+                "\"Durand, Éloïse\" <e@x.fr>",
+            ),
             (Some("E@x.fr"), "e@x.fr", "e@x.fr"),
             (Some("  "), "e@x.fr", "e@x.fr"),
             (None, "e@x.fr", "e@x.fr"),
@@ -200,7 +204,11 @@ mod tests {
     #[test]
     fn a_broken_address_is_never_cut_into_good_ones() {
         // L'adresse vient d'un en-tête, donc d'un tiers elle aussi.
-        for address in ["a@x.fr, pirate@z.fr", "a@x.fr>, pirate@z.fr", "a@x.fr;b@z.fr"] {
+        for address in [
+            "a@x.fr, pirate@z.fr",
+            "a@x.fr>, pirate@z.fr",
+            "a@x.fr;b@z.fr",
+        ] {
             for name in [None, Some("Paul")] {
                 let written = write(name, address);
                 assert_eq!(split(&written).len(), 1, "{written}");
@@ -211,7 +219,10 @@ mod tests {
 
     #[test]
     fn a_field_being_typed_is_cut_where_the_eye_cuts_it() {
-        assert_eq!(split("jean@x.fr; marie@y.fr ,, "), ["jean@x.fr", "marie@y.fr"]);
+        assert_eq!(
+            split("jean@x.fr; marie@y.fr ,, "),
+            ["jean@x.fr", "marie@y.fr"]
+        );
         assert!(split(" ; , ").is_empty());
         assert_eq!(last_separator("\"Durand, Luc\" <l@x.fr>, mar"), Some(24));
         assert_eq!(last_separator("\"Durand, Luc\" <l@x.fr>"), None);

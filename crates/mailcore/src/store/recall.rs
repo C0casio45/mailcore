@@ -40,7 +40,10 @@ impl Store {
     ///
     /// [`crate::Error`] si le store n'est pas lisible ou inscriptible. Rien n'est alors annulé.
     pub fn recall_outgoing(&self, id: OutboxId, now: i64) -> Result<Recalled> {
-        let Some(line) = self.outgoing(id)?.filter(|it| it.state == SendState::Queued) else {
+        let Some(line) = self
+            .outgoing(id)?
+            .filter(|it| it.state == SendState::Queued)
+        else {
             return Ok(Recalled::TooLate);
         };
         // Relire — décompresser, ranger les pièces — se fait avant la transaction : le facteur peut
@@ -48,7 +51,10 @@ impl Store {
         let draft = match self.draft_of(&line) {
             Ok(Some(draft)) => draft,
             Ok(None) | Err(crate::Error::BlobNotFound(_)) => {
-                tracing::warn!(job = id.0, "envoi annulé sans brouillon : contenu illisible");
+                tracing::warn!(
+                    job = id.0,
+                    "envoi annulé sans brouillon : contenu illisible"
+                );
                 return Ok(if self.cancel_outgoing(id)? {
                     Recalled::Unreadable
                 } else {
@@ -69,7 +75,10 @@ impl Store {
         })?;
         Ok(match kept {
             Some(draft) => {
-                tracing::info!(job = id.0, "envoi annulé avant tout départ, rendu aux brouillons");
+                tracing::info!(
+                    job = id.0,
+                    "envoi annulé avant tout départ, rendu aux brouillons"
+                );
                 Recalled::Draft(draft)
             }
             None => Recalled::TooLate,

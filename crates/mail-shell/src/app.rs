@@ -841,7 +841,8 @@ impl Shell {
         self.home_unknown = true;
         self.home = None;
         if self.current == Some(HOME)
-            && let Some(id) = self.first_folder() {
+            && let Some(id) = self.first_folder()
+        {
             self.open_folder(id);
         }
     }

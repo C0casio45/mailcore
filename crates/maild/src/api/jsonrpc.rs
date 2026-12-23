@@ -3401,7 +3401,10 @@ mod tests {
         let params = json!({"account": 1, "signature": signature});
         call(&api, "accounts.set_signature", params).await;
         let store = Store::open(&root).unwrap();
-        let piece = store.blobs().put(b"nom;ville\r\nEve;Ch\xe2teau\r\n").unwrap();
+        let piece = store
+            .blobs()
+            .put(b"nom;ville\r\nEve;Ch\xe2teau\r\n")
+            .unwrap();
         for signed in [true, false] {
             let sent = json!({
                 "account": 1,
@@ -3421,7 +3424,10 @@ mod tests {
             let back = call(&api, "outbox.cancel", json!({"id": queued["id"]})).await;
             assert_eq!(back["cancelled"], true);
             let draft = &back["draft"];
-            assert_eq!(draft["to"], "\"Dupont, Jean\" <jean@ailleurs.fr>, paul@ailleurs.fr");
+            assert_eq!(
+                draft["to"],
+                "\"Dupont, Jean\" <jean@ailleurs.fr>, paul@ailleurs.fr"
+            );
             assert_eq!(draft["cc"], "marie@ailleurs.fr");
             assert_eq!(draft["bcc"], "cache@ailleurs.fr");
             assert_eq!(draft["subject"], sent["subject"]);
@@ -3429,7 +3435,12 @@ mod tests {
             assert_eq!(draft["sign"], signed);
             let bare = |it: &Value| it.as_str().unwrap().trim_matches(['<', '>']).to_owned();
             assert_eq!(bare(&draft["in_reply_to"]), "parent@exemple.fr");
-            let chain: Vec<String> = draft["references"].as_array().unwrap().iter().map(bare).collect();
+            let chain: Vec<String> = draft["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(bare)
+                .collect();
             assert_eq!(chain, ["aieul@exemple.fr", "parent@exemple.fr"]);
             // La même pièce, au bit près : pas une copie transcodée.
             assert_eq!(draft["attachments"][0]["blob"], piece.hash.to_hex());
@@ -3456,10 +3467,17 @@ mod tests {
         let queued = call(&api, "outbox.send", send).await;
         let store = Store::open(&root).unwrap();
         let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
-        assert!(store.claim_outgoing(id, mailcore::SendState::Queued).unwrap());
+        assert!(
+            store
+                .claim_outgoing(id, mailcore::SendState::Queued)
+                .unwrap()
+        );
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
         assert_eq!(back, json!({"cancelled": false, "draft": null}));
-        assert!(store.drafts().unwrap().is_empty(), "il partirait, et resterait à écrire");
+        assert!(
+            store.drafts().unwrap().is_empty(),
+            "il partirait, et resterait à écrire"
+        );
         assert_eq!(store.outbox().unwrap().len(), 1);
     }
 
@@ -3471,7 +3489,15 @@ mod tests {
         let to = ["jean@ailleurs.fr".to_owned()];
         let gone = mailcore::BlobHash::from_bytes([7; 32]);
         let id = store
-            .enqueue(mailcore::AccountId(1), gone, "marie@exemple.fr", &to, 1, 1, None)
+            .enqueue(
+                mailcore::AccountId(1),
+                gone,
+                "marie@exemple.fr",
+                &to,
+                1,
+                1,
+                None,
+            )
             .unwrap();
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
         assert_eq!(back, json!({"cancelled": true, "draft": null}));
@@ -3491,7 +3517,12 @@ mod tests {
             "pirate@exemple.invalid",
         ] {
             let to = mailcore::addresses::write(Some(name), "jean@ailleurs.fr");
-            let queued = call(&api, "outbox.send", json!({"account": 1, "to": [to], "text": "x"})).await;
+            let queued = call(
+                &api,
+                "outbox.send",
+                json!({"account": 1, "to": [to], "text": "x"}),
+            )
+            .await;
             assert_eq!(queued["recipients"], json!(["jean@ailleurs.fr"]), "{to}");
         }
         // Non cité, un nom à séparateur est ambigu : refusé, jamais deviné.
@@ -3501,7 +3532,12 @@ mod tests {
             "\"Jean\r\nBcc: x\" <jean@ailleurs.fr>",
             "<jean@ailleurs.fr, pirate@exemple.invalid>",
         ] {
-            refusal(&api, "outbox.send", json!({"account": 1, "to": [to], "text": "x"})).await;
+            refusal(
+                &api,
+                "outbox.send",
+                json!({"account": 1, "to": [to], "text": "x"}),
+            )
+            .await;
         }
     }
 
@@ -3509,12 +3545,16 @@ mod tests {
     async fn a_message_says_where_its_answers_must_go() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).unwrap();
-        let raw = b"From: formulaire@site.fr\r\nReply-To: \"Client, Jean\" <jean@ailleurs.fr>, rien\r\n\
+        let raw =
+            b"From: formulaire@site.fr\r\nReply-To: \"Client, Jean\" <jean@ailleurs.fr>, rien\r\n\
             To: moi@exemple.fr\r\nSubject: Contact\r\n\r\nBonjour\r\n";
         let (api, id) = api_with_message(root, raw);
         let message = call(&api, "messages.get", json!({"id": id})).await;
         assert_eq!(message["row"]["from"], "formulaire@site.fr");
-        assert_eq!(message["reply_to"], json!(["\"Client, Jean\" <jean@ailleurs.fr>"]));
+        assert_eq!(
+            message["reply_to"],
+            json!(["\"Client, Jean\" <jean@ailleurs.fr>"])
+        );
     }
 
     #[tokio::test]

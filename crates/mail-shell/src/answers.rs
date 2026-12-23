@@ -499,7 +499,11 @@ fn home_refused() -> Played {
 #[test]
 fn a_page_refused_once_keeps_the_joined_inbox_and_can_be_asked_again() {
     let mut it = home_refused();
-    assert_eq!(it.shell.current, Some(HOME), "une autre boîte s'est ouverte");
+    assert_eq!(
+        it.shell.current,
+        Some(HOME),
+        "une autre boîte s'est ouverte"
+    );
     assert!(it.shell.home.is_some(), "retirée jusqu'au redémarrage");
     for _ in 0..10 {
         draw_list(&mut it.shell);
@@ -518,14 +522,19 @@ fn a_page_refused_once_keeps_the_joined_inbox_and_can_be_asked_again() {
 fn a_refused_page_says_it_in_the_list_with_the_gesture_to_retry() {
     let mut it = home_refused();
     let mut screen = Screen::new();
-    let mut frame = |it: &mut Played, events| {
-        screen.frame(0.3, events, |ui| it.shell.list_pane(ui))
-    };
+    let mut frame =
+        |it: &mut Played, events| screen.frame(0.3, events, |ui| it.shell.list_pane(ui));
     frame(&mut it, Vec::new());
     let texts = frame(&mut it, Vec::new());
-    let refused = texts.iter().filter(|it| it.0.contains("n'a pas répondu")).count();
+    let refused = texts
+        .iter()
+        .filter(|it| it.0.contains("n'a pas répondu"))
+        .count();
     assert_eq!(refused, 1, "{texts:?}");
-    assert!(!texts.iter().any(|it| it.0.contains("Aucun message")), "{texts:?}");
+    assert!(
+        !texts.iter().any(|it| it.0.contains("Aucun message")),
+        "{texts:?}"
+    );
     frame(&mut it, click(place(&texts, "Réessayer")));
     let asked = it.take();
     assert!(

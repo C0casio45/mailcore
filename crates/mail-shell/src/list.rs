@@ -145,7 +145,11 @@ impl Shell {
 
     /// La page que le service a refusée, et de quoi la redemander : elle ne se redemande pas seule.
     fn refused_page(&mut self, ui: &mut egui::Ui) {
-        let Some(why) = self.page_refused.as_ref().filter(|_| self.results.is_none()) else {
+        let Some(why) = self
+            .page_refused
+            .as_ref()
+            .filter(|_| self.results.is_none())
+        else {
             return;
         };
         let text = format!("La liste n'a pas pu être lue : {why}");
