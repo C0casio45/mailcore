@@ -740,6 +740,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn the_journal_of_a_broken_watch_does_not_quote_the_server() {
+        let refused = anyhow::Error::from(mailsync::Error::Refused {
+            command: "SELECT".to_owned(),
+            reason: "[NONEXISTENT] Mailbox doesn't exist: Dossier-Secret".to_owned(),
+        });
+        let said = super::for_log(&refused);
+        assert!(!said.contains("Secret"), "{said}");
+        assert!(
+            said.contains("SELECT") && said.contains("NONEXISTENT"),
+            "{said}"
+        );
+        // Ce qui ne vient pas du serveur se lit en entier.
+        assert_eq!(super::for_log(&anyhow::anyhow!("panique")), "panique");
+    }
     fn job(kind: Kind, state: State) -> Snapshot {
         Snapshot {
             id: 1,

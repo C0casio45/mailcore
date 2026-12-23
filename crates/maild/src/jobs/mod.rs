@@ -1683,7 +1683,7 @@ fn sync_each(
                         "dossiers en échec"
                     );
                 }
-                // Les dossiers, pas les phrases : une connexion perdue en laisse vingt-neuf pour une phrase.
+                // Les dossiers, pas les phrases : une connexion perdue en laisse plusieurs pour une.
                 total.unread += report.unread;
                 total.missing.extend(report.missing);
                 tracing::info!(
