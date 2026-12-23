@@ -155,10 +155,7 @@ pub fn run(root: Option<&Utf8PathBuf>, it: &Message) -> Result<()> {
     let job = store
         .outgoing(id)?
         .context("la ligne de file vient de disparaître")?;
-    let mut transport = Submitter {
-        server: submission,
-        credential: Credential::for_auth(submission.auth, &secret),
-    };
+    let mut transport = Submitter::new(submission, Credential::for_auth(submission.auth, &secret));
 
     let outcome = deliver_one(&store, &mut transport, &job, now).context("remise")?;
     report(&store, id, outcome)
@@ -222,10 +219,8 @@ pub fn flush(root: Option<&Utf8PathBuf>) -> Result<()> {
                 continue;
             }
         };
-        let mut transport = Submitter {
-            server: submission,
-            credential: Credential::for_auth(submission.auth, &secret),
-        };
+        let mut transport =
+            Submitter::new(submission, Credential::for_auth(submission.auth, &secret));
         match deliver_one(&store, &mut transport, &job, now) {
             Ok(outcome) => {
                 if report(&store, job.id, outcome).is_err() {

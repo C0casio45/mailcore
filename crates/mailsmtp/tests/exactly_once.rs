@@ -167,6 +167,8 @@ fn serve(stream: TcpStream, sink: &Arc<Mutex<Vec<Vec<u8>>>>) {
 enum Cut {
     /// Après le `354`, **avant** la frontière. Le serveur n'a rien.
     BeforeFrontier,
+    /// Après la frontière, avant la fin du corps. Le serveur n'a rien d'entier.
+    DuringBody,
     /// Après le `250` du serveur, **avant** que la file n'écrive `sent`. Le serveur a tout.
     AfterAccept,
     /// Nulle part : la remise se termine normalement.
@@ -177,6 +179,7 @@ impl Cut {
     fn parse(label: &str) -> Self {
         match label {
             "before-frontier" => Self::BeforeFrontier,
+            "during-body" => Self::DuringBody,
             "after-accept" => Self::AfterAccept,
             _ => Self::None,
         }
@@ -206,22 +209,20 @@ impl Transport for Wired {
             .ok();
         let mut client = Client::greet(stream)?;
         client.ehlo("exemple.fr")?;
-        // La taille vient de la ligne de file, comme dans le vrai transport : un flux ne la
-        // donne pas avant de l'avoir lu.
-        client.mail_from(&job.sender, Some(job.size).filter(|it| *it > 0))?;
-        for recipient in &job.recipients {
-            client.rcpt_to(recipient)?;
-        }
-        client.open_data()?;
 
-        if self.cut == Cut::BeforeFrontier {
-            // Le serveur a une transaction **vide**. Il l'abandonnera à son propre délai, et le
-            // store dit encore `sending` : la remise peut repartir sans risque de doublon.
-            cut_now();
-        }
-
-        frontier()?;
-        client.finish_data_from(body)?;
+        // **Le dialogue de production**, et les coupures glissées dans ce qu'il appelle. Ce test en
+        // avait sa propre copie, qui restait juste quand l'original ne l'était plus.
+        let cut = self.cut;
+        let mut frontier = || {
+            if cut == Cut::BeforeFrontier {
+                // Le serveur a une transaction **vide**. Il l'abandonnera à son propre délai, et
+                // le store dit encore `sending` : la remise peut repartir sans risque de doublon.
+                cut_now();
+            }
+            frontier()
+        };
+        let mut body = Severed { inner: body, cut };
+        mailsmtp::submit::converse(&mut client, job, &mut body, &mut frontier)?;
 
         if self.cut == Cut::AfterAccept {
             // **La fenêtre du critère.** Le serveur a répondu `250` : il a le message. La file
@@ -229,9 +230,22 @@ impl Transport for Wired {
             // ne permet plus de savoir.
             cut_now();
         }
-
-        client.quit();
         Ok(())
+    }
+}
+
+/// Le corps, dont la lecture tue le processus si la coupure est là.
+struct Severed<'a> {
+    inner: &'a mut dyn std::io::Read,
+    cut: Cut,
+}
+
+impl std::io::Read for Severed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.cut == Cut::DuringBody {
+            cut_now();
+        }
+        self.inner.read(buffer)
     }
 }
 
@@ -392,6 +406,27 @@ fn a_cut_before_the_frontier_loses_nothing_and_duplicates_nothing() {
         server.accepted().len()
     );
     assert_eq!(store.outgoing(id).unwrap().unwrap().state, SendState::Sent);
+}
+
+#[test]
+fn a_cut_during_the_body_is_already_past_the_frontier() {
+    // **L'ordre lui-même.** La frontière s'écrit avant le premier octet du corps : écrite après,
+    // une coupure pendant le transfert laisserait `sending`, donc une reprise automatique d'un
+    // message que le serveur a peut-être en entier. Ici il ne l'a pas — un faux doute, qui coûte une
+    // décision et jamais un doublon.
+    let dir = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = Counting::start();
+    let (store, id) = queued(&root);
+    drop(store);
+
+    assert_eq!(run_child("during-body", &root, server.port), Some(CUT_EXIT));
+
+    let store = Store::open(&root).unwrap();
+    let after = store.outgoing(id).unwrap().unwrap();
+    assert_eq!(after.state, SendState::Committing);
+    assert!(drain(&store, server.port).is_empty(), "reparti tout seul");
+    assert!(server.accepted().is_empty());
 }
 
 #[test]

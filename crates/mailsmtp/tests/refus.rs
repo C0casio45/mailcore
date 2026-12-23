@@ -200,15 +200,7 @@ impl Transport for Wired {
         let mut client = Client::greet(stream)?;
         client.ehlo("exemple.fr")?;
         client.auth("compte", Credential::Password("mot-de-passe"))?;
-        client.mail_from(&job.sender, Some(job.size).filter(|it| *it > 0))?;
-        for recipient in &job.recipients {
-            client.rcpt_to(recipient)?;
-        }
-        client.open_data()?;
-        frontier()?;
-        client.finish_data_from(body)?;
-        client.quit();
-        Ok(())
+        mailsmtp::submit::converse(&mut client, job, body, frontier)
     }
 }
 
