@@ -329,7 +329,8 @@ fn outdated(store: &Store) -> bool {
         .is_err_and(|it| it.is_newer_schema())
 }
 
-/// Remet un message sans laisser une panique emporter le facteur. Vrai s'il est parti.
+/// Remet un message sans laisser une panique emporter le facteur. Vrai s'il est parti — y compris
+/// si la panique vient après : la copie dans « Envoyés » attend cette annonce.
 ///
 /// Une panique dans une remise tuait le fil : plus aucun message ne partait, d'aucun compte, et la
 /// file continuait de dire « EN ATTENTE ». La reprise, elle, a un piège : la ligne est encore
@@ -345,12 +346,12 @@ fn guarded(store: &Store, id: OutboxId, now: i64, remit: impl FnOnce() -> bool) 
                 job = id.0,
                 "panique pendant une remise : aucune reprise automatique"
             );
-            if let Err(source) = set_aside(store, id, now) {
+            set_aside(store, id, now).unwrap_or_else(|source| {
                 // La ligne reste `sending`. Rien ne part pour autant tant que le store refuse
                 // d'écrire : une remise commence par une écriture, avant tout octet réseau.
                 tracing::error!(job = id.0, %source, "ligne interrompue non consignée");
-            }
-            false
+                false
+            })
         }
     }
 }
@@ -365,19 +366,20 @@ const BROKE_AFTER: &str = "Une erreur interne a interrompu cet envoi pendant la 
                            a peut-être le message. Il ne repartira pas de lui-même — vérifiez vos \
                            messages envoyés avant de décider.";
 
-/// Consigne une remise interrompue par une panique, **sur ce que la ligne dit après**.
+/// Consigne une remise interrompue par une panique, **sur ce que la ligne dit après**. Vrai si elle
+/// dit que le message est parti.
 ///
 /// Sous le verrou de remise, comme toute remise : la ligne relue n'est alors celle de personne, et
 /// un autre remettant qui l'aurait prise puis envoyée entre-temps l'a déjà écrite `sent`.
 /// `committing` ne bouge pas — le critère 2 —, elle reçoit seulement sa phrase.
-fn set_aside(store: &Store, id: OutboxId, now: i64) -> mailcore::Result<()> {
+fn set_aside(store: &Store, id: OutboxId, now: i64) -> mailcore::Result<bool> {
     let _lock = store.lock_delivery()?;
     let Some(line) = store.outgoing(id)? else {
-        return Ok(());
+        return Ok(false);
     };
     match line.state {
         SendState::Queued | SendState::Sending => {
-            store.record_attempt(id, SendState::Failed, now, Some(BROKE_BEFORE), None, true)
+            store.record_attempt(id, SendState::Failed, now, Some(BROKE_BEFORE), None, true)?;
         }
         SendState::Committing => store.record_attempt(
             id,
@@ -386,9 +388,11 @@ fn set_aside(store: &Store, id: OutboxId, now: i64) -> mailcore::Result<()> {
             Some(BROKE_AFTER),
             None,
             false,
-        ),
-        SendState::Sent | SendState::Failed => Ok(()),
+        )?,
+        SendState::Sent => return Ok(true),
+        SendState::Failed => {}
     }
+    Ok(false)
 }
 
 /// Remet un message. Vrai s'il est parti.
@@ -898,7 +902,7 @@ mod tests {
                 .unwrap();
             panic!("panique voulue par le test")
         });
-        assert!(!sent);
+        assert!(sent, "la copie dans « Envoyés » attendrait");
         let line = store.outgoing(id).unwrap().unwrap();
         assert_eq!(line.state, mailcore::SendState::Sent);
         assert!(line.last_error.is_none());
