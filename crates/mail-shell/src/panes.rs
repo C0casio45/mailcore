@@ -97,8 +97,7 @@ fn strip(ui: &mut egui::Ui, rect: egui::Rect, contents: impl FnOnce(&mut egui::U
 
 /// Un geste sans fond : il se lit comme un lien.
 pub(super) fn bare(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let accent = theme::accent(ui.ctx());
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(accent)).frame(false)
+    theme::link(ui, text)
 }
 
 /// Un champ à remplir, qui n'est encore qu'un bouton.

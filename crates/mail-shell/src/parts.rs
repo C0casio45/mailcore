@@ -30,19 +30,21 @@ use crate::studio::{Decoded, Laid, PageJob, Sheet};
 use crate::theme::{self, Tone};
 
 /// La vignette, en points.
-const THUMB: egui::Vec2 = egui::vec2(96.0, 72.0);
+const THUMB: egui::Vec2 = egui::vec2(150.0, 95.0);
 /// Le côté décodé d'une vignette : le double, pour un écran dense.
-const THUMB_PIXELS: u32 = 192;
+const THUMB_PIXELS: u32 = 300;
 /// Au-delà, une image n'est pas lue sans qu'on la demande.
 const THUMB_BYTES: u64 = 8 * 1024 * 1024;
 /// Combien de vignettes par message.
 const THUMBS: usize = 12;
 /// Ce qu'on attend avant de lire des vignettes : parcourir la liste ne télécharge rien.
 const THUMB_DELAY: Duration = Duration::from_millis(250);
-/// Une ligne de pièce.
-const ROW: f32 = 24.0;
+/// Une ligne de pièce : la hauteur d'un bouton.
+const ROW: f32 = 30.0;
+/// Une pièce dans son cadre, et le blanc d'après.
+const BOX: f32 = 50.0;
 /// Au-delà de ce nombre, la liste défile sur elle-même.
-const ROWS_SHOWN: usize = 6;
+const ROWS_SHOWN: usize = 5;
 
 pub const PREVIEW_KEY: egui::Key = egui::Key::V;
 pub const SAVE_KEY: egui::Key = egui::Key::S;
@@ -1030,18 +1032,18 @@ impl Parts {
             return;
         }
         let mut gesture = None;
-        egui::Frame::new()
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.title(ui, &mut gesture);
-                if self.outdated {
-                    ui.colored_label(theme::warn(ui.ctx()), OUTDATED);
-                }
-                self.strip(ui, &mut gesture);
-                self.rows(ui, &mut gesture);
-            });
+        ui.scope(|ui| {
+            // La colonne du texte : le cadre ne la dépasse pas.
+            ui.set_max_width(ui.available_width().min(crate::app::READ_MEASURE));
+            ui.spacing_mut().interact_size.y = ROW;
+            ui.spacing_mut().button_padding.x = 14.0;
+            if self.outdated {
+                ui.colored_label(theme::warn(ui.ctx()), OUTDATED);
+            }
+            self.strip(ui, &mut gesture);
+            self.rows(ui, &mut gesture);
+            self.together(ui, &mut gesture);
+        });
         match gesture {
             Some(Gesture::Open(part)) => self.open(part),
             Some(Gesture::Save(part)) => self.save(part),
@@ -1069,49 +1071,71 @@ impl Parts {
         }
     }
 
-    fn title(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
-        let listed: Vec<&Item> = self.items.iter().filter(|it| !it.embedded).collect();
-        if listed.is_empty() {
+    /// Ce qui vaut pour toutes : les regarder l'une après l'autre, les enregistrer ensemble.
+    fn together(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
+        let tiles = self.items.iter().filter(|it| self.is_tile(it)).count();
+        let first = self.items.iter().position(|it| self.is_tile(it));
+        let listed = self.items.iter().filter(|it| !it.embedded);
+        let (count, size) = listed.fold((0, 0), |(n, size), it| (n + 1, size + it.size));
+        if tiles == 0 && count < 2 {
             return;
         }
         ui.horizontal(|ui| {
-            let total = listed.iter().map(|it| it.size).sum();
-            let title = format!(
-                "Pièces jointes ({}) · {}",
-                listed.len(),
-                human::bytes(total)
-            );
-            ui.label(egui::RichText::new(title).weak().strong().size(11.0));
-            if listed.len() > 1 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.outdated,
-                            egui::Button::new("Tout enregistrer").small(),
-                        )
-                        .on_hover_text("Dans le dossier Téléchargements")
-                        .on_disabled_hover_text(OUTDATED)
-                        .clicked()
-                    {
-                        *gesture = Some(Gesture::SaveAll);
-                    }
-                });
+            let see = match tiles {
+                1 => "Voir l'image".to_owned(),
+                many => format!("Voir les {many} images"),
+            };
+            if let Some(first) = first
+                && ui.button(see).clicked()
+            {
+                *gesture = Some(Gesture::Open(first));
+            }
+            // Seule, une image s'enregistre aussi d'ici : elle n'a pas de ligne.
+            let label = if count > 1 {
+                "Tout enregistrer"
+            } else {
+                "Enregistrer"
+            };
+            let busy = count == 1 && first.is_some_and(|it| self.is_saving(it));
+            if ui
+                .add_enabled(!self.outdated && !busy, egui::Button::new(label))
+                .on_hover_text(format!(
+                    "Dans le dossier Téléchargements ({})",
+                    human::bytes(size)
+                ))
+                .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
+                .clicked()
+            {
+                *gesture = match first {
+                    Some(only) if count == 1 => Some(Gesture::Save(only)),
+                    _ => Some(Gesture::SaveAll),
+                };
             }
         });
+        ui.add_space(6.0);
+    }
+
+    /// Une image qui se montre par sa vignette, et n'a donc pas de ligne. Ce qui porte un
+    /// avertissement en garde une : il se lit avant tout geste.
+    fn is_tile(&self, item: &Item) -> bool {
+        !self.outdated
+            && !matches!(item.thumb, Thumb::None | Thumb::Broken)
+            && item.danger().is_none()
+            && !item.disguised
     }
 
     /// Les vignettes, sur une ligne qui défile de côté.
     fn strip(&self, ui: &mut egui::Ui, gesture: &mut Option<Gesture>) {
-        let shown = |it: &&(usize, &Item)| !matches!(it.1.thumb, Thumb::None);
+        let shown = |it: &&(usize, &Item)| self.is_tile(it.1);
         let tiles: Vec<(usize, &Item)> = self.items.iter().enumerate().collect();
         if !tiles.iter().any(|it| shown(&it)) {
             return;
         }
-        ui.add_space(4.0);
         egui::ScrollArea::horizontal()
             .id_salt("vignettes")
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.horizontal(|ui| {
                     for (part, item) in tiles.iter().filter(shown) {
                         if thumbnail(ui, item).clicked() {
@@ -1127,16 +1151,18 @@ impl Parts {
         let embedded = self.items.iter().filter(|it| it.embedded).count();
         let mut list = |ui: &mut egui::Ui, embedded: bool| {
             for (part, item) in self.items.iter().enumerate() {
-                if item.embedded == embedded {
+                if item.embedded == embedded && !self.is_tile(item) {
                     self.row(ui, part, item, gesture);
                 }
             }
         };
-        if self.items.len() - embedded > ROWS_SHOWN {
+        let rows = self.items.iter();
+        let rows = rows.filter(|it| !it.embedded && !self.is_tile(it)).count();
+        if rows > ROWS_SHOWN {
             #[allow(clippy::cast_precision_loss)]
             egui::ScrollArea::vertical()
                 .id_salt("pieces")
-                .max_height(ROW * ROWS_SHOWN as f32 + ROW / 2.0)
+                .max_height(BOX * ROWS_SHOWN as f32 + BOX / 2.0)
                 .show(ui, |ui| list(ui, false));
         } else {
             list(ui, false);
@@ -1153,7 +1179,7 @@ impl Parts {
             if self.show_embedded {
                 egui::ScrollArea::vertical()
                     .id_salt("incorporees")
-                    .max_height(ROW * 4.0)
+                    .max_height(BOX * 3.0)
                     .show(ui, |ui| list(ui, true));
             }
             if toggled {
@@ -1162,40 +1188,46 @@ impl Parts {
         }
     }
 
+    /// Une pièce, dans son cadre.
     fn row(&self, ui: &mut egui::Ui, part: usize, item: &Item, gesture: &mut Option<Gesture>) {
-        ui.horizontal(|ui| {
-            ui.set_height(ROW);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.save_button(ui, part, "Enregistrer").clicked() {
-                    *gesture = Some(Gesture::Save(part));
-                }
-                let closed = if self.outdated {
-                    Some(OUTDATED.to_owned())
-                } else {
-                    item.closed()
-                };
-                if ui
-                    .add_enabled(closed.is_none(), egui::Button::new("Aperçu"))
-                    .on_disabled_hover_text(closed.unwrap_or_default())
-                    .clicked()
-                {
-                    *gesture = Some(Gesture::Open(part));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    named(ui, item, false);
+        let danger = item.danger();
+        egui::Frame::new()
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.set_height(ROW);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // La question a ses propres boutons, plus bas.
+                        if !item.asking && self.save_button(ui, part, "Enregistrer").clicked() {
+                            *gesture = Some(Gesture::Save(part));
+                        }
+                        let closed = item.closed();
+                        if closed.is_none()
+                            && ui
+                                .add_enabled(!self.outdated, egui::Button::new("Aperçu"))
+                                .on_disabled_hover_text(OUTDATED)
+                                .clicked()
+                        {
+                            *gesture = Some(Gesture::Open(part));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            named(ui, item, danger.is_some());
+                        });
+                    });
                 });
+                if item.disguised {
+                    caution(ui, DISGUISED);
+                }
+                if let Some(danger) = danger {
+                    caution(ui, danger.reason());
+                    if item.asking {
+                        confirmation(ui, (self.id, part, "liste"), gesture);
+                    }
+                }
             });
-        });
-        if item.disguised {
-            caution(ui, DISGUISED);
-        }
-        if let Some(danger) = item.danger() {
-            if item.asking {
-                confirmation(ui, (self.id, part, "liste"), danger, gesture);
-            } else {
-                caution(ui, danger.reason());
-            }
-        }
+        ui.add_space(BOX - ROW - 12.0 - 2.0);
     }
 
     fn save_button(&self, ui: &mut egui::Ui, part: usize, label: &str) -> egui::Response {
@@ -1207,12 +1239,15 @@ impl Parts {
             (false, Some(_)) => format!("{label}…"),
             (false, None) => label.to_owned(),
         };
-        ui.add_enabled(
-            !self.outdated && !busy && !item.asking,
-            egui::Button::new(label),
-        )
-        .on_hover_text("Dans le dossier Téléchargements, sans rien remplacer")
-        .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
+        // Ce qu'on déconseille ne se présente pas comme un bouton.
+        let button = if item.danger().is_some() {
+            theme::link(ui, &label)
+        } else {
+            egui::Button::new(label)
+        };
+        ui.add_enabled(!self.outdated && !busy && !item.asking, button)
+            .on_hover_text("Dans le dossier Téléchargements, sans rien remplacer")
+            .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
     }
 
     /// L'aperçu, à la place du message. Rend le lien choisi dans une page, qui ne s'ouvre pas ici.
@@ -1235,7 +1270,8 @@ impl Parts {
             && let Some(danger) = item.danger()
         {
             if item.asking {
-                confirmation(ui, (self.id, part, "aperçu"), danger, &mut gesture);
+                caution(ui, danger.reason());
+                confirmation(ui, (self.id, part, "aperçu"), &mut gesture);
             } else {
                 caution(ui, danger.reason());
             }
@@ -1407,27 +1443,26 @@ const DISGUISED: &str = "Le nom reçu contenait des caractères invisibles, qui 
 fn caution(ui: &mut egui::Ui, reason: &str) {
     let text = egui::RichText::new(format!("⚠ {reason}"))
         .color(theme::warn(ui.ctx()))
-        .size(12.0);
+        .size(theme::BODY_SIZE);
     ui.add(egui::Label::new(text).wrap());
 }
 
-/// La question, à la place de l'avertissement. Rien n'y répond qu'un clic.
-fn confirmation(
-    ui: &mut egui::Ui,
-    key: (i64, usize, &str),
-    danger: Danger,
-    gesture: &mut Option<Gesture>,
-) {
+/// La question, sous l'avertissement. Rien n'y répond qu'un clic, et le bouton est le refus.
+fn confirmation(ui: &mut egui::Ui, key: (i64, usize, &str), gesture: &mut Option<Gesture>) {
     let part = key.1;
-    let text = format!("⚠ {}. L'enregistrer ?", danger.reason());
-    ui.colored_label(theme::warn(ui.ctx()), text);
     ui.horizontal(|ui| {
-        if ui.button("Annuler").clicked() {
-            *gesture = Some(Gesture::Refuse(part));
-        }
-        if crate::settle::button(ui, key, "Enregistrer quand même") {
-            *gesture = Some(Gesture::Confirm(part));
-        }
+        ui.set_height(ROW + 6.0);
+        let ink = ui.visuals().strong_text_color();
+        ui.label(egui::RichText::new("L'enregistrer ?").color(ink));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let anyway = theme::link(ui, "Enregistrer quand même");
+            if crate::settle::press(ui, key, anyway) {
+                *gesture = Some(Gesture::Confirm(part));
+            }
+            if ui.button("Ne pas enregistrer").clicked() {
+                *gesture = Some(Gesture::Refuse(part));
+            }
+        });
     });
 }
 
@@ -1974,6 +2009,52 @@ pub(crate) mod tests {
         parts.arrived(1, 0, read("notes.txt", b"bonjour"));
         assert_eq!(saves(&parts.take_asks()), 1);
         assert!(!parts.items[0].asking);
+    }
+
+    /// Une photo se montre par sa vignette, le reste dans un cadre ; ce qui porte un avertissement y
+    /// reste, même si c'est une image.
+    #[test]
+    fn a_photo_is_a_tile_and_a_program_keeps_its_warning_in_view() {
+        use crate::settle::tests::{Screen, click_through, settled};
+        let mut parts = opened(&[
+            ("sommet.png", "image/png", 100),
+            ("col.png", "image/png", 100),
+            ("maj.exe", "application/octet-stream", 100),
+        ]);
+        let mut screen = Screen::new();
+        let texts = settled(&mut screen, |ui| parts.panel(ui));
+        let count = |label: &str| texts.iter().filter(|it| it.0 == label).count();
+        assert_eq!(
+            (count("Voir les 2 images"), count("Tout enregistrer")),
+            (1, 1)
+        );
+        assert_eq!(
+            (count("Aperçu"), count("Enregistrer…")),
+            (0, 1),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|it| it.0.contains("C'est un programme")));
+        click_through(&mut screen, &["Voir les 2 images"], |ui| parts.panel(ui));
+        assert_eq!(parts.preview.as_ref().unwrap().part, 0);
+        // Seule, elle s'enregistre sans passer par l'aperçu.
+        let mut parts = opened(&[("sommet.png", "image/png", 100)]);
+        click_through(&mut Screen::new(), &["Enregistrer"], |ui| parts.panel(ui));
+        assert!(parts.items[0].to_save);
+        // Abîmée, elle garde sa ligne : la vignette n'aurait rien à montrer.
+        parts.items[0].to_save = false;
+        parts.items[0].thumb = Thumb::Broken;
+        let texts = settled(&mut Screen::new(), |ui| parts.panel(ui));
+        assert!(texts.iter().any(|it| it.0 == "sommet.png"), "{texts:?}");
+        assert!(!texts.iter().any(|it| it.0 == "Voir l'image"), "{texts:?}");
+        parts.items[0].to_save = true;
+        // Et l'image qui est un programme redevient une ligne.
+        parts.arrived(1, 0, read("sommet.png", EXE));
+        let texts = settled(&mut Screen::new(), |ui| parts.panel(ui));
+        let says = |label: &str| texts.iter().any(|it| it.0.contains(label));
+        assert!(
+            says("Ne pas enregistrer") && !says("Voir l'image"),
+            "{texts:?}"
+        );
     }
 
     /// Un double-clic sur « Enregistrer… » ne répond pas à la question qu'il fait poser.

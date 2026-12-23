@@ -924,6 +924,38 @@ fn the_thread_of_another_message_is_never_shown() {
 }
 
 #[test]
+fn the_exchange_lists_the_others_and_opens_them() {
+    use super::writing::tests::{Desk, says};
+    let row = |id| dto::Row {
+        subject: format!("Sujet {id}"),
+        ..row(id)
+    };
+    let mut desk = Desk::new();
+    desk.it.shell.thread = [1, 7, 8].into_iter().map(row).collect();
+    let texts = desk.play_still();
+    let lines =
+        |texts: &[(String, egui::Pos2)]| texts.iter().filter(|it| it.0 == "Sujet 7").count();
+    assert!(says(&texts, "Dans le même échange"));
+    assert_eq!(lines(&texts), 1, "{texts:?}");
+    // Les siens se lisent « Vous », et seulement les siens.
+    assert!(!says(&texts, "Vous"));
+    desk.it.shell.accounts = vec![account(1, "a@exemple.fr")];
+    desk.it.shell.names = crate::names::Names::of(&[], &desk.it.shell.accounts);
+    let texts = desk.play_still();
+    assert_eq!(
+        texts.iter().filter(|it| it.0 == "Vous").count(),
+        2,
+        "{texts:?}"
+    );
+    desk.click("Sujet 7");
+    assert_eq!(desk.it.shell.selected, Some(7));
+    // Seul, un message n'a pas d'échange.
+    let mut desk = Desk::new();
+    desk.it.shell.thread = vec![row(1)];
+    assert!(!says(&desk.play_still(), "Dans le même échange"));
+}
+
+#[test]
 fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
     let mut it = Played::new();
     let answer = |query: &str| Reply::Search {

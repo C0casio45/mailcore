@@ -3319,7 +3319,10 @@ impl Shell {
                             }
                         });
                     }
-                    to_open = self.thread_pane(ui, message.row.id);
+                    ui.scope(|ui| {
+                        ui.set_max_width(ui.available_width().min(READ_MEASURE));
+                        to_open = self.thread_pane(ui, message.row.id);
+                    });
                 });
         }
 
@@ -3337,38 +3340,78 @@ impl Shell {
         }
     }
 
-    /// Le fil de discussion du message ouvert, quand il en a un.
+    /// Les autres messages du même échange, quand il y en a : une ligne chacun, qui l'ouvre.
     ///
     /// Rendu **après** le corps et non avant : ce qu'on vient d'ouvrir est ce qu'on veut lire,
-    /// et le fil est un moyen de naviguer, pas l'objet de la page.
+    /// et l'échange est un moyen de naviguer, pas l'objet de la page.
     fn thread_pane(&self, ui: &mut egui::Ui, current: i64) -> Option<i64> {
-        // Un fil d'un seul message est le message : l'afficher n'apprendrait rien.
-        if self.thread.len() < 2 {
-            return None;
-        }
+        let others = || self.thread.iter().filter(|it| it.id != current);
+        others().next()?;
         let mut to_open = None;
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label(
-            egui::RichText::new(format!("Fil — {} messages", self.thread.len()))
-                .strong()
-                .size(12.0),
-        );
-        for row in &self.thread {
-            ui.horizontal(|ui| {
-                ui.set_height(ROW_HEIGHT);
-                let label = format!("{}  {}", list_date(row.date), elide(&row.subject, 44));
-                let label = if row.id == current {
-                    egui::RichText::new(label).strong()
-                } else {
-                    egui::RichText::new(label)
-                };
-                if ui.selectable_label(row.id == current, label).clicked() {
-                    to_open = Some(row.id);
-                }
-            });
+        ui.add_space(20.0);
+        let title = egui::RichText::new("Dans le même échange").weak();
+        ui.label(title.size(SECONDARY_TEXT));
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for row in others() {
+            if self.exchange_line(ui, row).clicked() {
+                to_open = Some(row.id);
+            }
         }
         to_open
+    }
+
+    /// Une ligne de l'échange : la flèche, qui, quoi, et quand. Peinte, comme celles de la liste.
+    fn exchange_line(&self, ui: &mut egui::Ui, row: &dto::Row) -> egui::Response {
+        const LINE: f32 = 30.0;
+        const ARROW: f32 = 19.0;
+        let size = egui::vec2(ui.available_width(), LINE);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let who = if self.names.own(&row.from).is_some() {
+            "Vous"
+        } else {
+            rows::sender(row)
+        };
+        let date = list_date(row.date);
+        response.widget_info(|| {
+            let said = format!("Ouvrir {who}, {}, {date}", row.subject);
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), said)
+        });
+        // Un échange de plusieurs centaines de messages ne met en page que ce qui se voit.
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let none = egui::CornerRadius::ZERO;
+        if response.hovered() || response.has_focus() {
+            ui.painter()
+                .rect_filled(rect, none, theme::row_hover(ui.ctx()));
+        }
+        let (strong, weak) = (
+            ui.visuals().strong_text_color(),
+            ui.visuals().weak_text_color(),
+        );
+        let small = egui::FontId::proportional(theme::SMALL_SIZE);
+        let date = ui.painter().layout_no_wrap(date, small, weak);
+        let right = rect.right() - date.size().x;
+        rows::put(ui, rect, right, date, weak);
+        let left = rect.left() + ARROW;
+        let bold = theme::strong_font(ui.ctx(), theme::BODY_SIZE);
+        let name = rows::cut(ui, who, bold, strong, (right - left) / 2.0);
+        let subject = left + name.size().x + 10.0;
+        rows::put(ui, rect, left, name, strong);
+        let body = egui::FontId::proportional(theme::BODY_SIZE);
+        let said = rows::cut(ui, &row.subject, body, weak, right - subject - 12.0);
+        rows::put(ui, rect, subject, said, weak);
+        column::triangle(
+            ui.painter(),
+            egui::pos2(rect.left() + 5.0, rect.center().y),
+            false,
+            weak,
+        );
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom() - 0.5, line);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     /// Pendant qu'un message s'ouvre : le sien, dès que ça dure (DESIGN §3.8). Rend vrai si le
@@ -5941,7 +5984,7 @@ const HANDOVER: std::time::Duration = std::time::Duration::from_millis(150);
 /// La date d'un brouillon.
 const DATE_COLUMN: f32 = 60.0;
 /// La largeur de lecture, environ quatre-vingts caractères, et la taille du corps.
-const READ_MEASURE: f32 = 640.0;
+pub const READ_MEASURE: f32 = 640.0;
 const BODY_TEXT: f32 = 15.0;
 /// L'objet d'un message, le titre d'une vue, la phrase d'un état vide.
 const SUBJECT_TEXT: f32 = 20.0;

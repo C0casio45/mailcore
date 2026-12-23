@@ -405,6 +405,12 @@ pub fn accent(ctx: &egui::Context) -> egui::Color32 {
     pick(ctx, ACCENT_LIGHT, ACCENT_DARK)
 }
 
+/// Un geste sans fond : il se lit comme un lien.
+pub fn link(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let accent = accent(ui.ctx());
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(accent)).frame(false)
+}
+
 /// La ligne sous la souris.
 pub fn row_hover(ctx: &egui::Context) -> egui::Color32 {
     pick(ctx, ROW_HOVER_LIGHT, ROW_HOVER_DARK)

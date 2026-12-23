@@ -24,6 +24,11 @@ struct Seen {
 ///
 /// `key` distingue une question d'une autre : la même place peut en poser deux à la suite.
 pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
+    press(ui, key, egui::Button::new(label))
+}
+
+/// [`button`], sous la forme qu'on veut.
+pub fn press(ui: &mut egui::Ui, key: impl Hash + Debug, button: egui::Button<'_>) -> bool {
     let id = egui::Id::new(("a-lire", key));
     let ctx = ui.ctx().clone();
     let (now, frame) = (ctx.input(|input| input.time), ctx.cumulative_frame_nr());
@@ -35,7 +40,7 @@ pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
         .map_or(DELAY, |since| DELAY - (now - since));
     // egui juge un clic sur ce que montrait l'image **précédente** : celui qui attendait derrière une
     // image lente trouve encore le bouton inactif.
-    let response = ui.add_enabled(left <= 0.0, egui::Button::new(label));
+    let response = ui.add_enabled(left <= 0.0, button);
 
     // Hors de la partie visible, ou dans une passe de mesure, personne ne l'a vu.
     if ui.is_rect_visible(response.rect) {

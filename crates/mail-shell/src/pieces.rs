@@ -471,7 +471,9 @@ impl Danger {
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
-            Self::Program => "Programme : il s'exécute à l'ouverture",
+            Self::Program => {
+                "C'est un programme, pas un document : il peut prendre le contrôle de l'ordinateur."
+            }
             Self::Script => "Script : il s'exécute à l'ouverture",
             Self::Shortcut => "Raccourci : il lance ce qu'il désigne",
             Self::DiskImage => "Image disque : son contenu échappe aux protections du système",

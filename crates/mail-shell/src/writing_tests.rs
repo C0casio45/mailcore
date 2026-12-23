@@ -47,6 +47,10 @@ impl Desk {
         texts
     }
 
+    pub(in super::super) fn play_still(&mut self) -> Vec<(String, egui::Pos2)> {
+        self.play(Vec::new())
+    }
+
     pub(in super::super) fn press(&mut self, it: egui::Key) -> Vec<(String, egui::Pos2)> {
         self.play(vec![key(it, true), key(it, false)])
     }

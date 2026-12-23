@@ -63,7 +63,7 @@ pub(super) enum RowAction {
 }
 
 /// L'expéditeur tel qu'on le lit : son nom, ou son adresse à défaut.
-fn sender(row: &dto::Row) -> &str {
+pub(super) fn sender(row: &dto::Row) -> &str {
     row.from_name
         .as_deref()
         .filter(|it| !it.trim().is_empty())
