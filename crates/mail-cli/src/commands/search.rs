@@ -4,8 +4,9 @@
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::Store;
-use mailcore::index::{Searcher, open_or_create};
+use mailcore::index::{Searcher, open_existing_in};
+
+use mailapi::human;
 
 /// Point d'entrée de la sous-commande.
 ///
@@ -14,8 +15,10 @@ use mailcore::index::{Searcher, open_or_create};
 /// Si le store ou l'index est introuvable, ou si la requête est mal formée.
 pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Result<()> {
     let root = crate::store_root(store_root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
-    let (index, _) = open_or_create(&store).context("ouverture de l'index")?;
+    let store = super::open_reader(Some(&root))?;
+    // Sans index, « aucun résultat » serait faux : rien n'a été cherché.
+    let (index, _) = open_existing_in(&store.search_dir())
+        .context("aucun index plein texte utilisable dans ce store — `mail index` le construit")?;
     let searcher = Searcher::open(&index).context("ouverture du chercheur")?;
 
     let started = std::time::Instant::now();
@@ -49,9 +52,9 @@ pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Resul
             "  #{:<6} {:>6.2}  {}  {:<32.32}  {}",
             hit.id.0,
             hit.score,
-            crate::human::date(item.date),
-            item.from_name.as_deref().unwrap_or(&item.from_addr),
-            item.subject
+            human::date(item.date),
+            human::line(item.from_name.as_deref().unwrap_or(&item.from_addr)),
+            human::line(&item.subject)
         );
     }
     Ok(())

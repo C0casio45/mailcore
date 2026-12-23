@@ -10,6 +10,32 @@
 //! `mailapi` porte déjà les types que ces deux surfaces affichent, donc c'est là que la mise en
 //! forme de ces types appartient.
 
+/// Un caractère qui change le sens d'écriture : il fait lire autre chose que ce qui est écrit.
+pub const fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Un texte **reçu**, prêt à être écrit sur une ligne de terminal.
+///
+/// Un objet décodé peut porter un vrai caractère d'échappement : écrit tel quel, il efface l'écran,
+/// imite d'autres lignes ou change le presse-papiers. Les contrôles — `U+0080` à `U+009F` compris,
+/// que certains terminaux lisent comme des commandes — et les fins de ligne deviennent des espaces ;
+/// ce qui renverse le sens d'écriture est retiré.
+#[must_use]
+pub fn line(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_bidi(*c))
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// Une taille en octets, en unités binaires.
 #[must_use]
 pub fn bytes(value: u64) -> String {
@@ -30,6 +56,15 @@ pub fn bytes(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_received_text_cannot_command_a_terminal() {
+        let hostile = "a\u{1b}[2Jb\u{9b}31m\u{7}\r\n\u{2028}fac\u{202e}fdp.exe\u{2066}\u{200f}";
+        let shown = line(hostile);
+        assert_eq!(shown, "a [2Jb 31m    facfdp.exe");
+        // Un texte ordinaire traverse intact, accents et emoji compris.
+        assert_eq!(line("Été à l'œuvre 😀"), "Été à l'œuvre 😀");
+    }
 
     #[test]
     fn scales_to_binary_units() {

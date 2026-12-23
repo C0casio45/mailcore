@@ -216,7 +216,7 @@ impl Moment {
 }
 
 /// Une observance d'un fuseau : un décalage, et quand il commence à s'appliquer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observance {
     /// Le décalage **après** la transition, en secondes à l'est de l'UTC.
     pub offset_to: i32,
@@ -232,6 +232,13 @@ pub struct Observance {
     pub weekday: Option<(i32, u32)>,
     /// Vrai pour une observance d'heure d'été.
     pub is_dst: bool,
+    /// La fin de la répétition (`UNTIL`), en heure murale d'avant le changement. Un fuseau complet
+    /// porte aussi ses règles d'autrefois.
+    pub until: Option<Civil>,
+    /// Les autres dates où elle commence (`RDATE`).
+    pub dates: Vec<Civil>,
+    /// Vrai si sa répétition est écrite d'une façon qu'on ne sait pas lire.
+    pub unreadable: bool,
 }
 
 impl Observance {
@@ -251,6 +258,24 @@ impl Observance {
             day,
             ..self.starts
         }
+    }
+
+    /// La dernière fois que cette observance a commencé, à cette heure murale. `None` si elle n'a
+    /// jamais commencé.
+    fn last_start(&self, wall: &Civil) -> Option<Civil> {
+        // La répétition de l'année et la précédente : en janvier, c'est l'automne d'avant qui
+        // compte. Une règle éteinte s'arrête à sa dernière année.
+        let last = self.until.map_or(wall.year, |it| it.year.min(wall.year));
+        let repeated = [last, last - 1]
+            .into_iter()
+            .filter(|_| self.month.is_some() && self.weekday.is_some())
+            .map(|year| self.transition(year))
+            .filter(|at| *at >= self.starts && self.until.is_none_or(|until| *at <= until));
+        std::iter::once(self.starts)
+            .chain(self.dates.iter().copied())
+            .chain(repeated)
+            .filter(|at| at <= wall)
+            .max()
     }
 }
 
@@ -304,10 +329,13 @@ impl Timezone {
     ///
     /// ## Comment l'observance est choisie
     ///
-    /// Une `VTIMEZONE` d'invitation en porte une ou deux : l'heure d'hiver et l'heure d'été,
-    /// chacune avec une règle du genre « le dernier dimanche de mars ». Pour une heure murale
-    /// donnée, on calcule les deux transitions de **son** année et on prend celle qui s'applique
-    /// — la dernière atteinte.
+    /// La dernière commencée. Une `VTIMEZONE` d'invitation en porte le plus souvent deux — l'heure
+    /// d'hiver et l'heure d'été, chacune avec une règle du genre « le dernier dimanche de mars » —,
+    /// mais certaines portent l'historique du fuseau : une règle éteinte, ou pas encore commencée,
+    /// ne s'applique pas.
+    ///
+    /// Une règle qu'on ne sait pas lire et qui pourrait être la bonne : `None`. Une heure fausse
+    /// d'une heure ne se voit pas ; une réserve, si.
     ///
     /// Une seule observance : son décalage, sans calcul. C'est le cas des fuseaux sans heure
     /// d'été, et celui des producteurs qui n'écrivent que l'observance en cours.
@@ -320,23 +348,27 @@ impl Timezone {
             [] => None,
             [single] => Some(single.offset_to),
             many => {
-                // La dernière transition atteinte par cette heure murale. Les transitions sont
-                // écrites en heure locale d'avant le changement, ce qui est exactement ce qu'on
-                // compare à une heure murale.
-                let mut best: Option<(Civil, i32)> = None;
-                for observance in many {
-                    let at = observance.transition(wall.year);
-                    if at <= *wall && best.is_none_or(|(previous, _)| at >= previous) {
-                        best = Some((at, observance.offset_to));
-                    }
+                // Les transitions sont écrites en heure locale d'avant le changement, ce qui est
+                // exactement ce qu'on compare à une heure murale.
+                let best = many
+                    .iter()
+                    .filter_map(|it| Some((it.last_start(wall)?, it.offset_to)))
+                    .max_by_key(|(at, _)| *at);
+                let in_doubt = many.iter().any(|it| {
+                    it.unreadable
+                        && it.starts <= *wall
+                        && it
+                            .until
+                            .is_none_or(|until| best.is_none_or(|(at, _)| until > at))
+                });
+                if in_doubt {
+                    return None;
                 }
-                // Avant la première transition de l'année : c'est la dernière de l'année
-                // précédente qui s'applique, donc l'observance dont la transition est la plus
-                // tardive. En janvier sous l'hémisphère nord, c'est l'heure d'hiver.
+                // Avant la première observance : le décalage qu'elle remplace.
                 best.map(|(_, offset)| offset).or_else(|| {
                     many.iter()
-                        .max_by_key(|observance| observance.transition(wall.year))
-                        .map(|observance| observance.offset_to)
+                        .min_by_key(|it| it.starts)
+                        .map(|it| it.offset_from)
                 })
             }
         }
@@ -501,6 +533,7 @@ mod tests {
                     month: Some(3),
                     weekday: Some((-1, 0)),
                     is_dst: true,
+                    ..Observance::default()
                 },
                 Observance {
                     offset_to: 3_600,
@@ -515,6 +548,7 @@ mod tests {
                     month: Some(10),
                     weekday: Some((-1, 0)),
                     is_dst: false,
+                    ..Observance::default()
                 },
             ],
         }
@@ -566,6 +600,7 @@ mod tests {
                 month: None,
                 weekday: None,
                 is_dst: false,
+                ..Observance::default()
             }],
         };
         let any = Civil::parse("20260710T140000").unwrap().0;
