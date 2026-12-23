@@ -903,6 +903,25 @@ mod tests {
     }
 
     #[test]
+    fn an_error_after_the_frontier_never_puts_the_message_back_in_the_queue() {
+        // `sent` n'a pas pu s'écrire : le serveur a le message, et la remise rend une erreur. La mise
+        // de côté des lignes sans corps passe par le même chemin, et ne doit pas toucher celle-ci.
+        let (_dir, _root, store, account, blob) = without_submission();
+        let id = queue(&store, account, blob);
+        let job = store.outgoing(id).unwrap().unwrap();
+        store
+            .commit_outgoing(id, mailcore::SendState::Committing)
+            .unwrap();
+        let unwritten = mailsmtp::Error::Unsendable {
+            reason: "envoi réussi, écriture impossible".to_owned(),
+        };
+        assert!(!super::settled(&store, &job, 2_000, Err(unwritten)));
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Committing);
+        assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+    }
+
+    #[test]
     fn the_clock_is_read_again_for_each_message_of_a_batch() {
         // Un lot dure le temps de ses transferts. À l'heure du début du lot, un jeton d'une heure
         // paraissait encore bon une heure plus tard.
