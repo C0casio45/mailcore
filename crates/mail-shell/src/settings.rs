@@ -509,7 +509,8 @@ impl Page {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Identifiant client");
-                ui.add(
+                crate::theme::field(
+                    ui,
                     egui::TextEdit::singleline(&mut form.client_id).desired_width(f32::INFINITY),
                 )
                 .on_hover_text(
@@ -520,7 +521,8 @@ impl Page {
                 ui.end_row();
 
                 ui.label("Secret client");
-                ui.add(
+                crate::theme::field(
+                    ui,
                     egui::TextEdit::singleline(&mut form.client_secret)
                         .password(true)
                         .hint_text("vide si le fournisseur n'en donne pas (Microsoft)")
@@ -551,7 +553,8 @@ impl Page {
             |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Port de redirection");
-                    ui.add(
+                    crate::theme::field(
+                        ui,
                         egui::TextEdit::singleline(&mut form.redirect_port)
                             .hint_text("vide dans le cas normal"),
                     );
@@ -815,13 +818,14 @@ impl Page {
                 "" => "Mot de passe".to_owned(),
                 name => format!("Mot de passe de {name}"),
             });
-            ui.add(
+            crate::theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut form.secret)
                     .password(!entry.visible)
                     .desired_width(FIELD)
                     .hint_text("vide s'il est déjà enregistré"),
             );
-            ui.checkbox(&mut entry.visible, "Montrer le mot de passe");
+            crate::theme::check(ui, &mut entry.visible, "Montrer le mot de passe");
             ui.weak("Il va dans le coffre du système, jamais dans un fichier.");
             ui.add_space(6.0);
             ui.label(
@@ -931,7 +935,7 @@ impl Page {
         let field = egui::TextEdit::singleline(&mut form.username)
             .desired_width(FIELD)
             .hint_text("marie@exemple.fr");
-        let field = ui.add(field);
+        let field = crate::theme::field(ui, field);
         ui.add_space(8.0);
         let ready = !form.username.trim().is_empty();
         let entered = field.lost_focus() && ui.input(|it| it.key_pressed(egui::Key::Enter));
@@ -999,7 +1003,10 @@ impl Page {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Serveur");
-                ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("smtp.exemple.fr"));
+                crate::theme::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut form.host).hint_text("smtp.exemple.fr"),
+                );
                 ui.end_row();
 
                 // **Jamais replié** : le mode de chiffrement n'est pas déduit, il se choisit. Le
@@ -1009,7 +1016,8 @@ impl Page {
                 ui.end_row();
 
                 ui.label("Port");
-                ui.add(
+                crate::theme::field(
+                    ui,
                     egui::TextEdit::singleline(&mut form.port)
                         .hint_text(sending_port(&form.security)),
                 )
@@ -1082,12 +1090,18 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
             ui.label("Serveur de réception");
-            ui.add(egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"));
+            crate::theme::field(
+                ui,
+                egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"),
+            );
             ui.end_row();
 
             ui.label("Identifiant");
-            ui.add(egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"))
-                .on_hover_text("L'adresse, ou ce que votre fournisseur vous a donné.");
+            crate::theme::field(
+                ui,
+                egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"),
+            )
+            .on_hover_text("L'adresse, ou ce que votre fournisseur vous a donné.");
             ui.end_row();
         });
     let mut without = false;
@@ -1139,7 +1153,8 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
                     ui.end_row();
 
                     ui.label("Port");
-                    ui.add(
+                    crate::theme::field(
+                        ui,
                         egui::TextEdit::singleline(&mut form.port)
                             .hint_text(reading_port(&form.security)),
                     );

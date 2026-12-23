@@ -916,7 +916,7 @@ fn simple(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) -> bool {
         let field = egui::TextEdit::singleline(&mut value)
             .desired_width(210.0)
             .hint_text("adresse, domaine ou nom");
-        ui.add(field);
+        crate::theme::field(ui, field);
         ui.label("va dans");
         target_choice(ui, &mut form.target, targets);
     });
@@ -961,7 +961,10 @@ fn target_choice(ui: &mut egui::Ui, target: &mut Option<i64>, targets: &[Target]
 fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
     ui.horizontal(|ui| {
         ui.label("Nom");
-        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"));
+        crate::theme::field(
+            ui,
+            egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"),
+        );
     });
     ui.add_space(8.0);
 
@@ -970,6 +973,7 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
         ui.label("Quand un message arrive et que");
         // Avec une seule condition, « toutes » et « l'une » disent la même chose.
         if !single {
+            crate::theme::boxed(ui);
             ui.radio_value(&mut form.match_all, true, "toutes ces conditions");
             ui.radio_value(&mut form.match_all, false, "l'une de ces conditions");
         }
@@ -991,7 +995,8 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
                         ui.selectable_value(&mut condition.operator, operator, label);
                     }
                 });
-            ui.add(
+            crate::theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut condition.value)
                     .desired_width(260.0)
                     .hint_text(match condition.field {
@@ -1037,7 +1042,7 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
         ui.label("le ranger dans");
         target_choice(ui, &mut form.target, targets);
     });
-    ui.checkbox(&mut form.enabled, "Filtre actif");
+    crate::theme::check(ui, &mut form.enabled, "Filtre actif");
 }
 
 /// Un dossier qu'un filtre peut viser : ni la boîte de réception, ni ce que le fournisseur vide

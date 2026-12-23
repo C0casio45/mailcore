@@ -411,6 +411,39 @@ pub fn link(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text.to_owned()).color(accent)).frame(false)
 }
 
+/// Un champ de saisie : bordé, sinon blanc sur presque blanc il ne se voit pas.
+pub fn field(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let field = ui.add(edit.margin(egui::Margin::symmetric(11, 6)));
+    // Le champ qu'on tape a déjà le bord de l'accent, posé par egui.
+    if !field.has_focus() {
+        let stroke = egui::Stroke::new(1.0, border(ui.ctx()));
+        let inside = egui::StrokeKind::Inside;
+        ui.painter()
+            .rect_stroke(field.rect, egui::CornerRadius::ZERO, stroke, inside);
+    }
+    field
+}
+
+/// Les cases qui suivent dans ce `Ui` se voient : le fond d'un champ, et son bord.
+pub fn boxed(ui: &mut egui::Ui) {
+    let stroke = egui::Stroke::new(1.0, border(ui.ctx()));
+    let visuals = ui.visuals_mut();
+    let fill = visuals.extreme_bg_color;
+    for it in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered] {
+        it.bg_fill = fill;
+        it.bg_stroke = stroke;
+    }
+}
+
+/// Une case à cocher.
+pub fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        boxed(ui);
+        ui.checkbox(on, label)
+    })
+    .inner
+}
+
 /// La ligne sous la souris.
 pub fn row_hover(ctx: &egui::Context) -> egui::Color32 {
     pick(ctx, ROW_HOVER_LIGHT, ROW_HOVER_DARK)
@@ -468,6 +501,36 @@ impl Tone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un champ et une case se dessinent bordés, dans les deux thèmes.
+    #[test]
+    fn a_field_and_a_box_can_be_seen() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            dense(&ctx);
+            ctx.set_theme(theme);
+            let drawn = |mine: bool| {
+                let (mut text, mut on) = (String::new(), false);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let edit = egui::TextEdit::singleline(&mut text);
+                    if mine {
+                        field(ui, edit);
+                        check(ui, &mut on, "case");
+                    } else {
+                        ui.add(edit);
+                        ui.checkbox(&mut on, "case");
+                    }
+                });
+                output.textures_delta.clear();
+                let bordered = |it: &&egui::epaint::ClippedShape| match &it.shape {
+                    egui::Shape::Rect(it) => it.stroke.color == border(&ctx),
+                    _ => false,
+                };
+                output.shapes.iter().filter(bordered).count()
+            };
+            assert_eq!((drawn(true), drawn(false)), (2, 0), "{theme:?}");
+        }
+    }
 
     /// Une couleur, éventuellement translucide (prémultipliée), posée sur un fond opaque. egui
     /// mélange en espace gamma : sur les octets sRVB directement.

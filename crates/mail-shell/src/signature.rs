@@ -355,7 +355,8 @@ impl Editor {
         ui.weak("Tapez l'adresse, sélectionnez le texte dans la signature, puis cliquez.");
         ui.horizontal_wrapped(|ui| {
             let selected = self.selected();
-            ui.add(
+            crate::theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut self.target)
                     .desired_width(190.0)
                     .hint_text("https://exemple.fr"),
