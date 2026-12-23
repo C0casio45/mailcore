@@ -61,6 +61,12 @@ pub fn run(store_root: Option<&Utf8PathBuf>) -> Result<()> {
             stats.subject_groups_rejected
         );
     }
+    if stats.unreadable > 0 {
+        println!(
+            "Blobs illisibles   {} — rattachés par leur seul sujet",
+            stats.unreadable
+        );
+    }
     if stats.missing_blobs > 0 {
         println!(
             "Blobs absents      {} — voir `mail doctor`",

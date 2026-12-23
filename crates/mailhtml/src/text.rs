@@ -8,6 +8,8 @@
 //!
 //! - **Le contenu de `<script>` et `<style>`.** Du code, pas du texte. Sans ça, chercher
 //!   « function » remonterait la moitié des newsletters.
+//!   `<head>` n'a pas besoin d'y être : ce qu'il contient d'autre que `<title>` et ces deux-là n'a
+//!   pas de texte, et sa fermeture est facultative — la chercher avalait tout le message.
 //! - **Tous les attributs, donc toutes les URL.** Un lien de désabonnement est présent dans
 //!   presque chaque mail commercial ; indexer les URL ferait remonter n'importe quel mot
 //!   courant qui traîne dans un chemin.
@@ -52,7 +54,7 @@ pub fn html_to_text(html: &str, out: &mut String) {
                 index = match tag.name {
                     // Le contenu de ces éléments n'est pas du texte : on saute jusqu'à leur
                     // fermeture, ou jusqu'à la fin si elle manque.
-                    "script" | "style" | "head" | "title" if !tag.closing => {
+                    "script" | "style" | "title" if !tag.closing => {
                         skip_element(html, tag.end, tag.name)
                     }
                     _ => tag.end,
@@ -169,7 +171,7 @@ impl<'a> Tag<'a> {
 }
 
 /// Les seuls noms de balises dont le contenu nous intéresse.
-const NAMES: &[&str] = &["script", "style", "head", "title"];
+const NAMES: &[&str] = &["script", "style", "title"];
 
 /// Saute jusqu'après la balise fermante de `name`, ou jusqu'à la fin.
 ///
@@ -215,14 +217,16 @@ pub(crate) fn entity(html: &str, start: usize) -> (Option<char>, usize) {
     // isolée suivie de texte, et chercher plus loin ferait avaler des mots entiers.
     const MAX: usize = 12;
 
+    // Sur les octets : la fenêtre s'arrête où elle veut, au milieu d'un accent aussi, et un `;` est
+    // toujours une frontière.
     let limit = (start + MAX).min(html.len());
-    let Some(window) = html.get(start..limit) else {
+    let window = html.as_bytes().get(start..limit).unwrap_or_default();
+    let Some(semicolon) = window.iter().position(|byte| *byte == b';') else {
         return (None, 1);
     };
-    let Some(semicolon) = window.find(';') else {
+    let Some(body) = html.get(start + 1..start + semicolon) else {
         return (None, 1);
     };
-    let body = &window[1..semicolon];
     let consumed = semicolon + 1;
 
     if let Some(digits) = body.strip_prefix('#') {
@@ -242,15 +246,15 @@ pub(crate) fn entity(html: &str, start: usize) -> (Option<char>, usize) {
     }
 
     let decoded = match body {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
         // Espace insécable : traité comme une espace, pas comme un caractère. Sinon les mots
         // qu'il sépare seraient collés dans l'index.
         "nbsp" => Some(' '),
-        _ => None,
+        // La table de l'analyseur HTML. Celles qui font deux caractères restent telles quelles.
+        _ => html
+            .get(start + 1..start + consumed)
+            .and_then(|name| html5ever::data::NAMED_ENTITIES.get(name))
+            .filter(|(first, second)| *first != 0 && *second == 0)
+            .and_then(|(first, _)| char::from_u32(*first)),
     };
     (decoded, if decoded.is_some() { consumed } else { 1 })
 }
@@ -321,6 +325,38 @@ mod tests {
     fn drops_the_head_and_the_title() {
         let html = "<html><head><title>pas du corps</title></head><body>le corps</body></html>";
         assert_eq!(to_text(html), "le corps");
+        // La fermeture de `<head>` est facultative.
+        let html = "<head><meta charset=utf-8><title>t</title><body>r&eacute;union";
+        assert_eq!(to_text(html), "réunion");
+    }
+
+    /// La fenêtre de recherche du `;` s'arrêtait au milieu d'un caractère, et l'entité restait.
+    #[test]
+    fn an_entity_is_decoded_whatever_follows_it() {
+        for (name, value) in [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&nbsp;", " "),
+            ("&eacute;", "é"),
+            ("&hellip;", "…"),
+            ("&#233;", "é"),
+        ] {
+            for shift in 0..=12 {
+                for wide in ["é", "’", "😀"] {
+                    let after = format!("{}{wide}", "l".repeat(shift));
+                    let html = format!("a{name}{after}");
+                    let expected = format!("a{value}{after}");
+                    assert_eq!(to_text(&html), expected);
+                    let blocks = crate::blocks::blocks(&html);
+                    assert_eq!(blocks[0].text(), expected);
+                }
+            }
+        }
+        // Une adresse aussi : elle en ouvrait une autre.
+        let html = "<a href=\"https://a.fr/?a=1&amp;ville=Évry\">x</a>";
+        let blocks = crate::blocks::blocks(html);
+        let link = blocks[0].runs[0].style.link.as_deref();
+        assert_eq!(link, Some("https://a.fr/?a=1&ville=Évry"));
     }
 
     #[test]

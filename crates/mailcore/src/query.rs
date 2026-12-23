@@ -24,7 +24,7 @@
 use std::sync::{Arc, OnceLock};
 
 use camino::Utf8Path;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MimeHeaders;
 
 use crate::error::Result;
 use crate::index::{self, Searcher};
@@ -196,7 +196,7 @@ fn content_id(part: &mail_parser::MessagePart<'_>) -> Option<String> {
 /// Le corps HTML d'un message, assaini et accompagné de ce qui en a été retiré.
 ///
 /// Ce qui manque ici volontairement : le HTML brut. Il n'existe qu'entre la lecture du blob
-/// et l'assainissement, à l'intérieur de [`Mailbox::render`], et ne traverse aucune frontière
+/// et l'assainissement, à l'intérieur de [`BodySource::render`], et ne traverse aucune frontière
 /// de module. C'est ce qui fait qu'aucun appelant ne peut oublier de l'assainir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -216,6 +216,92 @@ pub struct Rendered {
     pub remote_resources: usize,
     /// Les traceurs relevés, sans doublon. Voir `mailhtml::trackers`.
     pub trackers: Vec<mailhtml::Tracker>,
+}
+
+/// Un message lu et pas encore rendu : ce que [`Mailbox::render`] fait en deux temps.
+///
+/// Le rendu ne demande rien à la boîte, et un message lourd y passe du temps : celui qui la partage
+/// derrière un verrou lit ceci dessous, et appelle [`BodySource::render`] une fois le verrou rendu.
+///
+/// Opaque : les octets n'en sortent qu'assainis.
+pub struct BodySource(Vec<u8>);
+
+impl std::fmt::Debug for BodySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BodySource").finish_non_exhaustive()
+    }
+}
+
+impl BodySource {
+    /// Assainit le corps. Voir [`Mailbox::render`].
+    #[must_use]
+    pub fn render(&self, policy: mailhtml::Policy) -> Rendered {
+        let Some(parsed) = crate::mime::parse(&self.0) else {
+            // Ce n'est pas une erreur, mais une page blanche passerait pour un message vide.
+            return Rendered {
+                html: format!("<p><strong>{}</strong></p>", crate::mime::UNREADABLE),
+                ..Rendered::default()
+            };
+        };
+
+        // Les parties HTML dans l'ordre du message. Plusieurs parties arrivent sur les
+        // messages composés — une signature dans une partie séparée, par exemple — et les
+        // concaténer est ce que fait un client mail.
+        //
+        // **`mail-parser` compte aussi les parties `text/plain` ici**, et c'est pourquoi la
+        // conversion est faite par [`mailhtml::plain`] au lieu d'être laissée à `body_html`.
+        // Celle de `mail-parser` remplace `\n` par `<br/>` et s'arrête là : une citation en
+        // texte brut — des lignes préfixées de `>` — en ressort en texte ordinaire, donc
+        // invisible à `mailhtml::blocks`, donc affichée comme le reste. Trouvé le 2026-09-21
+        // en écrivant la passe de vectorisation, qui avale ces citations pour la même raison.
+        // Un seul détecteur de citation dans le projet, et il est ici.
+        //
+        // Elle n'échappe pas non plus `&` : un `&amp;` écrit en toutes lettres ressortait en
+        // `&`. Le symétrique du piège que la version précédente de ce commentaire relevait
+        // pour `<script>` — là l'échappement sauvait le texte, ici son absence le mangeait.
+        let mut source = String::new();
+        for id in &parsed.html_body {
+            match parsed.part(*id).map(|part| &part.body) {
+                Some(mail_parser::PartType::Text(text)) => {
+                    source.push_str(&mailhtml::plain::to_html(text));
+                }
+                Some(mail_parser::PartType::Html(html)) => source.push_str(html),
+                _ => {}
+            }
+        }
+
+        if source.is_empty() {
+            // Un message sans corps du tout. Rare, mais il existe : un message qui n'a que
+            // des pièces jointes, ou dont le corps n'a pas survécu au transport.
+            return Rendered::default();
+        }
+
+        // Le relevé se fait sur la source **brute** : après assainissement, les URL
+        // distantes ont disparu et il ne resterait rien à compter.
+        let trackers = mailhtml::trackers::scan(&source);
+        let cleaned = mailhtml::sanitize::clean(&source, policy);
+
+        let truncated = cleaned.html.len() > MAX_BODY_HTML;
+        let mut html = cleaned.html;
+        if truncated {
+            // Tronquer du HTML produit du balisage non fermé — sans conséquence, un moteur
+            // ferme les éléments ouverts en fin de document. Couper sur une frontière de
+            // caractère reste obligatoire, sinon `truncate` panique.
+            let mut cut = MAX_BODY_HTML;
+            while cut > 0 && !html.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            html.truncate(cut);
+        }
+
+        Rendered {
+            html,
+            truncated,
+            blocked_images: cleaned.blocked_images,
+            remote_resources: trackers.remote_resources,
+            trackers: trackers.trackers,
+        }
+    }
 }
 
 /// Un message ouvert : métadonnées, corps en texte, pièces jointes, dossiers.
@@ -586,10 +672,8 @@ impl Mailbox {
     /// comparent, ils ne l'analysent pas. Elle ne s'ordonne pas non plus — « différent »
     /// veut dire « relire », pas « plus récent ».
     ///
-    /// Limite connue et assumée : le `Searcher` est monté à l'ouverture. Après un
-    /// `mail index`, la révision change donc — le client saura qu'il doit relire — mais le
-    /// démon continue de chercher dans l'ancien index jusqu'à son redémarrage. Recharger un
-    /// index à chaud est de la phase 2.
+    /// Après une reconstruction faite par le démon, l'index est remonté par
+    /// [`Self::reload_search`].
     ///
     /// # Errors
     ///
@@ -832,7 +916,7 @@ impl Mailbox {
             return Ok(Vec::new());
         };
 
-        let hits = searcher.search(query, limit)?;
+        let hits = searcher.search_in(&self.store, query, limit)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
             // Un résultat dont le message a disparu de SQLite est ignoré plutôt que rendu
@@ -892,8 +976,10 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
 
-        let parser = MessageParser::default();
-        let parsed = parser.parse(&raw);
+        let whole = crate::mime::parse(&raw);
+        let readable = whole.is_some();
+        // Un message illisible garde ses en-têtes : de quoi le reconnaître, et y répondre.
+        let parsed = whole.or_else(|| crate::mime::headers(&raw));
 
         let mut body = String::new();
         let mut attachments = Vec::new();
@@ -922,6 +1008,10 @@ impl Mailbox {
                     content_id: content_id(part),
                 });
             }
+        }
+
+        if !readable {
+            crate::mime::UNREADABLE.clone_into(&mut body);
         }
 
         let body_truncated = body.len() > MAX_BODY_TEXT;
@@ -974,6 +1064,15 @@ impl Mailbox {
     ///
     /// [`crate::Error::Sqlite`] ou [`crate::Error::Io`] si le store est illisible.
     pub fn render(&self, id: MessageId, policy: mailhtml::Policy) -> Result<Option<Rendered>> {
+        Ok(self.body_source(id)?.map(|source| source.render(policy)))
+    }
+
+    /// La moitié de [`Self::render`] qui a besoin de la boîte.
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes.
+    pub fn body_source(&self, id: MessageId) -> Result<Option<BodySource>> {
         let Some(item) = self.store.message(id)? else {
             return Ok(None);
         };
@@ -986,70 +1085,7 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
 
-        let parser = MessageParser::default();
-        let Some(parsed) = parser.parse(&raw) else {
-            // Un message que le parseur refuse n'a pas de corps HTML : ce n'est pas une
-            // erreur, c'est un message vide de ce point de vue.
-            return Ok(Some(Rendered::default()));
-        };
-
-        // Les parties HTML dans l'ordre du message. Plusieurs parties arrivent sur les
-        // messages composés — une signature dans une partie séparée, par exemple — et les
-        // concaténer est ce que fait un client mail.
-        //
-        // **`mail-parser` compte aussi les parties `text/plain` ici**, et c'est pourquoi la
-        // conversion est faite par [`mailhtml::plain`] au lieu d'être laissée à `body_html`.
-        // Celle de `mail-parser` remplace `\n` par `<br/>` et s'arrête là : une citation en
-        // texte brut — des lignes préfixées de `>` — en ressort en texte ordinaire, donc
-        // invisible à `mailhtml::blocks`, donc affichée comme le reste. Trouvé le 2026-09-21
-        // en écrivant la passe de vectorisation, qui avale ces citations pour la même raison.
-        // Un seul détecteur de citation dans le projet, et il est ici.
-        //
-        // Elle n'échappe pas non plus `&` : un `&amp;` écrit en toutes lettres ressortait en
-        // `&`. Le symétrique du piège que la version précédente de ce commentaire relevait
-        // pour `<script>` — là l'échappement sauvait le texte, ici son absence le mangeait.
-        let mut source = String::new();
-        for id in &parsed.html_body {
-            match parsed.part(*id).map(|part| &part.body) {
-                Some(mail_parser::PartType::Text(text)) => {
-                    source.push_str(&mailhtml::plain::to_html(text));
-                }
-                Some(mail_parser::PartType::Html(html)) => source.push_str(html),
-                _ => {}
-            }
-        }
-
-        if source.is_empty() {
-            // Un message sans corps du tout. Rare, mais il existe : un message qui n'a que
-            // des pièces jointes, ou dont le corps n'a pas survécu au transport.
-            return Ok(Some(Rendered::default()));
-        }
-
-        // Le relevé se fait sur la source **brute** : après assainissement, les URL
-        // distantes ont disparu et il ne resterait rien à compter.
-        let trackers = mailhtml::trackers::scan(&source);
-        let cleaned = mailhtml::sanitize::clean(&source, policy);
-
-        let truncated = cleaned.html.len() > MAX_BODY_HTML;
-        let mut html = cleaned.html;
-        if truncated {
-            // Tronquer du HTML produit du balisage non fermé — sans conséquence, un moteur
-            // ferme les éléments ouverts en fin de document. Couper sur une frontière de
-            // caractère reste obligatoire, sinon `truncate` panique.
-            let mut cut = MAX_BODY_HTML;
-            while cut > 0 && !html.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            html.truncate(cut);
-        }
-
-        Ok(Some(Rendered {
-            html,
-            truncated,
-            blocked_images: cleaned.blocked_images,
-            remote_resources: trackers.remote_resources,
-            trackers: trackers.trackers,
-        }))
+        Ok(Some(BodySource(raw)))
     }
 
     /// Les octets RFC 5322 d'un message reçu, rendus lisibles.
@@ -1144,8 +1180,7 @@ impl Mailbox {
         if !head.is_empty() && !head.ends_with(b"\n") {
             head.extend_from_slice(b"\r\n");
         }
-        Ok(MessageParser::default()
-            .parse_headers(&head)
+        Ok(crate::mime::headers(&head)
             .and_then(|parsed| parsed.subject().map(visible_subject))
             .filter(|it| !it.is_empty()))
     }
@@ -1183,27 +1218,138 @@ impl Mailbox {
         Ok(Some(crate::source::render(&raw, total)))
     }
 
-    /// Les échanges avec une adresse, du plus récent au plus ancien.
+    /// Les échanges avec une adresse — **elle, et aucune autre** —, du plus récent au plus ancien.
     ///
-    /// Interroge l'index plein texte plutôt que SQLite : les destinataires (`To`, `Cc`) sont
-    /// indexés mais pas stockés en colonnes, parce qu'ils sont multivalués et qu'une table
-    /// de jointure pour eux coûterait plus que ce qu'elle rapporte. La contrepartie est que
-    /// cette fonction a besoin de l'index.
+    /// L'index propose, l'adresse exacte dispose. Les destinataires (`To`, `Cc`) sont indexés mais
+    /// pas stockés en colonnes, donc cette fonction a besoin de l'index ; mais il découpe une
+    /// adresse en mots, et la suite « paul, exemple, fr » est aussi dans `jean-paul@exemple.fr`.
+    /// Chaque candidat est donc vérifié : l'expéditeur dans SQLite, les destinataires dans les
+    /// en-têtes du message.
+    ///
+    /// Les candidats sont lus par date, et la recherche s'arrête à `limit` messages trouvés ou à
+    /// [`MAX_CANDIDATES`] examinés : un homonyme très bavard ne fait pas lire toute la boîte. Ce qui
+    /// n'a pas d'arobase n'est pas une adresse, donc n'a pas d'historique.
+    ///
+    /// Le score rendu vaut toujours 1 : la correspondance est exacte, elle ne se classe pas.
+    ///
+    /// Celui qui partage la boîte derrière un verrou passe par [`Mailbox::contact_search`].
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Query`] si l'adresse produit une requête invalide.
+    /// [`crate::Error::Tantivy`] ou [`crate::Error::Sqlite`] si l'index ou le store est illisible.
     pub fn contact_history(&self, address: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        let cleaned: String = address
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '+'))
-            .collect();
-        if cleaned.is_empty() {
-            return Ok(Vec::new());
+        let mut search = self.contact_search(address, limit)?;
+        while search.load(self)? {
+            search.check();
         }
-        // Guillemets : une adresse contient des points et des arobases que l'analyseur de
-        // requêtes découperait en plusieurs termes.
-        self.search(&format!("from:\"{cleaned}\" OR to:\"{cleaned}\""), limit)
+        Ok(search.finish())
+    }
+
+    /// Commence l'historique d'un contact, à dérouler en laissant la boîte aux autres entre deux
+    /// paquets. Voir [`ContactSearch`].
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::contact_history`].
+    pub fn contact_search(&self, address: &str, limit: usize) -> Result<ContactSearch> {
+        /// La RFC 5321 en permet 254 ; au-delà, ce n'est pas une adresse.
+        const LONGEST_ADDRESS: usize = 320;
+
+        let address = address.trim().to_lowercase();
+        // Ce que l'index a découpé devient une espace, jamais rien : `o'brien` y est « o, brien ».
+        let words: String = address
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect();
+        let limit = limit.min(MAX_RESULTS);
+        let hopeless = !address.contains('@')
+            || words.trim().is_empty()
+            || address.len() > LONGEST_ADDRESS
+            || limit == 0;
+        // Tous les candidats d'un coup : du courrier qui arrive entre deux paquets décalerait les
+        // rangs, et rendrait un message deux fois.
+        let candidates = match self.searcher().filter(|_| !hopeless) {
+            Some(searcher) => {
+                let query = format!("from:\"{words}\" OR to:\"{words}\"");
+                searcher.recent(&query, MAX_CANDIDATES)?
+            }
+            None => Vec::new(),
+        };
+        if candidates.len() == MAX_CANDIDATES {
+            tracing::debug!(
+                examines = MAX_CANDIDATES,
+                "historique d'un contact arrêté au plafond"
+            );
+        }
+        Ok(ContactSearch {
+            address,
+            limit,
+            blobs: self.store.blob_store(),
+            candidates: candidates.into_iter(),
+            batch: Vec::new(),
+            found: Vec::new(),
+        })
+    }
+}
+
+/// Combien de messages [`Mailbox::contact_history`] examine au plus.
+const MAX_CANDIDATES: usize = 5_000;
+
+/// L'historique d'un contact, en cours de lecture.
+///
+/// Vérifier un candidat lit ses en-têtes sur le disque, et il peut y en avoir des milliers : cette
+/// moitié-là, [`Self::check`], ne demande pas la boîte. Celui qui la partage derrière un verrou ne le
+/// prend que pour [`Mailbox::contact_search`] et [`Self::load`].
+#[derive(Debug)]
+pub struct ContactSearch {
+    address: String,
+    limit: usize,
+    blobs: crate::store::blobs::FsBlobStore,
+    candidates: std::vec::IntoIter<MessageId>,
+    batch: Vec<ListItem>,
+    found: Vec<SearchResult>,
+}
+
+impl ContactSearch {
+    /// Prend un paquet de candidats dans la boîte. Faux quand la recherche est finie.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn load(&mut self, mailbox: &Mailbox) -> Result<bool> {
+        const STEP: usize = 200;
+
+        if self.found.len() >= self.limit {
+            return Ok(false);
+        }
+        self.batch.clear();
+        let mut asked = false;
+        for id in self.candidates.by_ref().take(STEP) {
+            asked = true;
+            self.batch.extend(mailbox.store.message(id)?);
+        }
+        Ok(asked)
+    }
+
+    /// Garde du paquet les messages échangés avec l'adresse. Lit le disque, jamais la boîte.
+    pub fn check(&mut self) {
+        for item in self.batch.drain(..) {
+            if self.found.len() == self.limit {
+                break;
+            }
+            let concerned = item.from_addr.trim().to_lowercase() == self.address
+                || crate::filters::recipients_of(&self.blobs, item.blob)
+                    .is_some_and(|list| list.iter().any(|(to, _)| *to == self.address));
+            if concerned {
+                self.found.push(SearchResult { item, score: 1.0 });
+            }
+        }
+    }
+
+    /// Les messages trouvés, du plus récent au plus ancien.
+    #[must_use]
+    pub fn finish(self) -> Vec<SearchResult> {
+        self.found
     }
 }
 
@@ -1285,7 +1431,7 @@ fn flatten_body(parsed: &mail_parser::Message<'_>, out: &mut String) {
 /// appelant qui mesure une couverture doit pouvoir compter ce qu'il n'a pas pu lire.
 #[must_use]
 pub fn calendar_parts(raw: &[u8]) -> Vec<String> {
-    let Some(parsed) = MessageParser::default().parse(raw) else {
+    let Some(parsed) = crate::mime::parse(raw) else {
         return Vec::new();
     };
     parts_of(&parsed)
@@ -1339,7 +1485,7 @@ fn parts_of(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 /// l'appelant de toute façon.
 #[must_use]
 pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
-    let parsed = MessageParser::default().parse(raw)?;
+    let parsed = crate::mime::parse(raw)?;
     let part = parsed.attachments().nth(rank)?;
     Some((attachment_name(part, rank), decoded(raw, part)))
 }
@@ -1351,7 +1497,7 @@ pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
 /// essayées.
 #[must_use]
 pub fn attachments_bytes(raw: &[u8], ranks: &[usize], budget: usize) -> Vec<Option<Vec<u8>>> {
-    let Some(parsed) = MessageParser::default().parse(raw) else {
+    let Some(parsed) = crate::mime::parse(raw) else {
         return vec![None; ranks.len()];
     };
     let mut left = budget;
@@ -1412,7 +1558,7 @@ fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitatio
 
 /// L'invitation d'un message, s'il en porte une.
 ///
-/// La **première** pièce lisible : Google envoie la même invitation deux fois — en ligne et en
+/// La **première** pièce qui dit quelque chose — lisible, ou dont les manques sont nommés : Google envoie la même invitation deux fois — en ligne et en
 /// pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
 /// visible que l'absence.
 ///
@@ -1420,7 +1566,7 @@ fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitatio
 /// travers rend ses manques nommés, et ne doit surtout pas empêcher d'afficher le message.
 #[must_use]
 pub fn invitation_of(raw: &[u8]) -> Option<mailcal::Invitation> {
-    let parsed = MessageParser::default().parse(raw)?;
+    let parsed = crate::mime::parse(raw)?;
     invitation_in(&parsed)
 }
 
@@ -2300,7 +2446,7 @@ mod tests {
 
     /// Le câblage du produit : l'index d'une passe passe bien par `directory::Patient`. Le
     /// `meta.json` est tenu comme le tient le veilleur de tantivy — une ouverture ordinaire — et
-    /// relâché au bout de 300 ms par un autre fil ; la passe doit attendre au lieu d'échouer.
+    /// relâché au troisième refus ; la passe doit attendre au lieu d'échouer.
     #[cfg(windows)]
     #[test]
     fn an_index_pass_waits_for_a_meta_json_held_elsewhere() {
@@ -2320,12 +2466,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(held);
-        });
+        crate::index::directory::release::after(3, search.as_std_path(), held);
         let stats = crate::index::update(mailbox.store(), &crate::Progress::new()).unwrap();
-        releaser.join().unwrap();
+        assert!(
+            crate::index::directory::release::done(search.as_std_path()),
+            "rien n'a été refusé"
+        );
         assert_eq!(stats.indexed, 1);
     }
 

@@ -248,12 +248,21 @@ impl Listed {
     ///
     /// L'attribut gagne parce que c'est une **déclaration du serveur** là où le nom est une
     /// devinette. Voir `mailcore::FolderKind::from_special_use`.
+    ///
+    /// En IMAP, une seule boîte de réception par compte, et son nom est `INBOX` (RFC 3501 §5.1) :
+    /// un `Ancien compte/Inbox` est un dossier comme un autre, sans quoi ses messages passaient
+    /// pour des arrivées.
     #[must_use]
     pub fn kind(&self, path: &str) -> mailcore::FolderKind {
         self.attributes
             .iter()
             .find_map(|it| mailcore::FolderKind::from_special_use(it))
-            .unwrap_or_else(|| mailcore::FolderKind::guess(path))
+            .unwrap_or_else(|| match mailcore::FolderKind::guess(path) {
+                mailcore::FolderKind::Inbox if !path.eq_ignore_ascii_case("INBOX") => {
+                    mailcore::FolderKind::Other
+                }
+                kind => kind,
+            })
     }
 }
 
@@ -1522,10 +1531,7 @@ impl<S: Read + Write> Client<S> {
         // **`* BYE` met fin à l'`IDLE`, il ne l'anime pas.** Le serveur ferme ; continuer à
         // attendre sur cette connexion attendrait pour toujours. C'est une erreur, donc une
         // reconnexion chez l'appelant.
-        if line
-            .strip_prefix("* ")
-            .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("BYE"))
-        {
+        if says_goodbye(&line) {
             return Err(Error::Malformed {
                 reason: format!("le serveur met fin à la connexion : {}", head(&line)),
             });
@@ -2747,6 +2753,16 @@ mod tests {
     }
 
     #[test]
+    fn only_inbox_itself_is_the_inbox() {
+        use mailcore::FolderKind;
+        let listed = parse_list("* LIST () \"/\" x").unwrap();
+        assert_eq!(listed.kind("INBOX"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Inbox"), FolderKind::Inbox);
+        assert_eq!(listed.kind("Ancien compte/Inbox"), FolderKind::Other);
+        assert_eq!(listed.kind("INBOX/Sent"), FolderKind::Sent);
+    }
+
+    #[test]
     fn a_password_with_a_space_is_quoted() {
         // Les mots de passe applicatifs de Google en contiennent quatre. Sans guillemets, le
         // serveur lirait cinq arguments et refuserait.
@@ -3054,6 +3070,14 @@ mod status_tests {
     }
 }
 
+/// Vrai si le serveur annonce qu'il ferme la connexion.
+fn says_goodbye(line: &str) -> bool {
+    // Une réponse n'est pas toujours de l'ASCII : `get` refuse de couper un caractère.
+    line.strip_prefix("* ")
+        .and_then(|rest| rest.get(..3))
+        .is_some_and(|word| word.eq_ignore_ascii_case("BYE"))
+}
+
 /// Vrai si cette réponse non étiquetée annonce un **changement de la boîte**.
 ///
 /// ## Une liste blanche, et c'est un choix
@@ -3108,7 +3132,16 @@ fn announces_change(text: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod change_tests {
-    use super::announces_change;
+    use super::{announces_change, says_goodbye};
+
+    #[test]
+    fn a_goodbye_is_recognised_and_anything_else_is_only_a_line() {
+        assert!(says_goodbye("* BYE au revoir"));
+        assert!(says_goodbye("* bye"));
+        for line in ["* OK Still here", "* BY", "* ", "", "* abé", "* é€", "* 😀"] {
+            assert!(!says_goodbye(line), "{line:?}");
+        }
+    }
 
     #[test]
     fn the_five_announcements_of_a_change_are_recognised() {

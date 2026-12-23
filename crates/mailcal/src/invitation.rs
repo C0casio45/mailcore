@@ -479,15 +479,17 @@ pub fn read(text: &str) -> Invitation {
 
     let end = match (&end_raw, &duration, &start) {
         (Some(property), _, _) => moment(property, &zones, &mut gaps),
-        (None, Some(text), Some(start)) => match parse_duration(text) {
-            Some(seconds) => Some(shift(start, seconds)),
-            None => {
-                gaps.push(Gap::UnreadableDuration {
-                    value: text.clone(),
-                });
-                None
+        (None, Some(text), Some(start)) => {
+            match parse_duration(text).and_then(|seconds| shift(start, seconds)) {
+                Some(end) => Some(end),
+                None => {
+                    gaps.push(Gap::UnreadableDuration {
+                        value: text.clone(),
+                    });
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
     if end.is_none() && events > 0 && start.is_some() {
@@ -497,12 +499,12 @@ pub fn read(text: &str) -> Invitation {
     // Les URL que la description porte sont relevées aussi : c'est là que les producteurs
     // mettent le lien de visioconférence, et c'est ce que l'utilisateur cherche.
     if let Some(text) = &description {
-        for found in urls_in(text) {
-            if !urls.contains(&found) {
-                urls.push(found);
-            }
-        }
+        urls.extend(urls_in(text));
     }
+    // Une seule passe, à la fin : comparer chaque URL à toutes les précédentes prend des
+    // minutes sur une description qui n'est faite que de liens.
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
 
     let recurrence_id = recurrence_raw
         .as_ref()
@@ -601,24 +603,35 @@ fn moment(property: &Property, zones: &[Timezone], gaps: &mut Vec<Gap>) -> Optio
 /// le dernier dimanche de mars — et le corriger demanderait de porter le fuseau entier dans
 /// chaque `Moment` au lieu d'un décalage. L'instant, lui, reste juste dans tous les cas : c'est
 /// lui qui compte pour placer le rendez-vous.
-fn shift(from: &Moment, seconds: i64) -> Moment {
+///
+/// `None` quand la date obtenue ne s'écrit pas dans ce format, qui a quatre chiffres pour l'année.
+fn shift(from: &Moment, seconds: i64) -> Option<Moment> {
+    /// De l'an 0 à la fin de 9999, en secondes Unix.
+    const WRITABLE: std::ops::Range<i64> = -62_167_219_200..253_402_300_800;
+
     let offset = match &from.zone {
         Zone::Named { offset, .. } => offset.map_or(0, i64::from),
         _ => 0,
     };
-    let unix = from.unix.map(|it| it + seconds);
+    let unix = match from.unix {
+        Some(unix) => Some(unix.checked_add(seconds)?),
+        None => None,
+    };
     // L'heure murale se recalcule depuis l'instant décalé : sans ça, une réunion d'une heure
     // commencée à 14:00 finirait « à 14:00 ». Sans instant — heure flottante — l'arithmétique
     // se fait sur l'heure murale elle-même, qui est tout ce qu'on a.
     let wall = match unix {
-        Some(unix) => civil_from_unix(unix + offset),
-        None => civil_from_unix(from.wall.as_unix_utc() + seconds),
+        Some(unix) => unix.checked_add(offset)?,
+        None => from.wall.as_unix_utc().checked_add(seconds)?,
     };
-    Moment {
-        wall,
+    if !WRITABLE.contains(&wall) {
+        return None;
+    }
+    Some(Moment {
+        wall: civil_from_unix(wall),
         zone: from.zone.clone(),
         unix,
-    }
+    })
 }
 
 /// La date civile d'un instant traité comme de l'UTC.
@@ -848,7 +861,9 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
     // producteur qui écrit autre chose qu'une règle de fuseau.
     let value = value.split(',').next()?.trim();
     let at = value.len().checked_sub(2)?;
-    let (rank, day) = value.split_at(at);
+    // Deux octets ne sont pas deux caractères : une valeur qui n'est pas un jour peut finir ici au
+    // milieu de l'un d'eux.
+    let (rank, day) = value.split_at_checked(at)?;
     let weekday = match day.to_ascii_uppercase().as_str() {
         "SU" => 0,
         "MO" => 1,
@@ -869,20 +884,14 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
 
 /// Relève l'URL d'une propriété — la valeur elle-même, ou son paramètre.
 fn collect_url(property: &Property, urls: &mut Vec<String>) {
-    let mut candidates = Vec::new();
     if is_web_url(property.value.trim()) {
-        candidates.push(property.value.trim().to_owned());
+        urls.push(property.value.trim().to_owned());
     }
     // Les producteurs mettent le lien de visioconférence dans un paramètre `X-` de
     // l'organisateur, ou dans `ALTREP`.
     for (_, value) in &property.params {
         if is_web_url(value.trim()) {
-            candidates.push(value.trim().to_owned());
-        }
-    }
-    for url in candidates {
-        if !urls.contains(&url) {
-            urls.push(url);
+            urls.push(value.trim().to_owned());
         }
     }
 }
@@ -1416,5 +1425,21 @@ mod tests {
         let it = read(&text);
         assert_eq!(it.attendees[0].address, None);
         assert_eq!(it.attendees[0].label(), "urn:x-resource:salle-12");
+    }
+
+    #[test]
+    fn a_description_made_of_links_is_read_in_one_pass() {
+        let links: String = (0..100_000)
+            .map(|it| format!("https://exemple.invalid/{it:06} "))
+            .collect();
+        let text = format!(
+            "BEGIN:VEVENT\r\nURL:https://exemple.invalid/000001\r\nDESCRIPTION:{links}\r\nEND:VEVENT\r\n"
+        );
+        let started = std::time::Instant::now();
+        let it = read(&text);
+        // L'ordre de rencontre est gardé, et un lien donné deux fois ne compte qu'une.
+        assert_eq!(it.urls.len(), 100_000);
+        assert!(it.urls[0].ends_with("000001") && it.urls[1].ends_with("000000"));
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }

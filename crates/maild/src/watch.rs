@@ -44,9 +44,23 @@
 //! Un veilleur qui se reconnecte en boucle serrée devant un serveur qui refuse est ce qui fait
 //! bloquer un compte chez un fournisseur. L'attente double à chaque échec jusqu'à un plafond,
 //! et c'est une protection de l'utilisateur, pas une politesse.
+//!
+//! Elle repart du début quand la session interrompue avait **duré** ([`wait_after`]) : une coupure
+//! après trois heures d'écoute n'est pas un refus. Une panique, elle, compte comme un refus
+//! immédiat.
+//!
+//! ## Les comptes se relisent
+//!
+//! Le fil de supervision relit les comptes quand le store a changé, et compare : un compte ajouté
+//! est surveillé, un compte oublié est déconnecté, un compte dont le serveur a changé est repris
+//! avec le nouveau. Jusqu'au 2026-12-22, la liste était celle du démarrage : vide à la première
+//! utilisation, elle le restait jusqu'au redémarrage.
 
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
@@ -77,6 +91,28 @@ const REARM: Duration = Duration::from_secs(24 * 60);
 /// bloquer le compte.
 const BACKOFF: Duration = Duration::from_secs(30);
 const BACKOFF_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// À partir de quelle durée une session interrompue avait marché.
+///
+/// Cinq minutes, comptées **après** l'authentification : un serveur qui accepte la connexion puis
+/// se tait fait échouer la session au bout de deux délais de lecture de deux minutes, et ce n'est
+/// pas une veille qui a tenu.
+const HELD: Duration = Duration::from_secs(5 * 60);
+
+/// À quelle fréquence le superviseur demande si le store a changé.
+///
+/// Cinq secondes, et la question est un `PRAGMA data_version` : les comptes ne sont relus que s'il
+/// a bougé.
+const REREAD: Duration = Duration::from_secs(5);
+
+/// Combien de temps l'arrêt attend les veilleurs.
+///
+/// Un veilleur en attente sort en une tranche. Un veilleur bloqué sur un serveur muet, lui, tient
+/// jusqu'à deux minutes ; il n'écrit rien nulle part, donc l'abandonner ne perd rien.
+const STOP_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Ce qui surveille un compte jusqu'à ce que son drapeau soit posé : [`watch`], ou un essai.
+type Hold = dyn Fn(&Account, &Jobs, &AtomicBool) + Send + Sync;
 
 /// Plancher entre deux mises en attente `IDLE`.
 ///
@@ -119,13 +155,21 @@ impl Watchers {
     /// fait avant la première image ne doit pas l'être.
     #[must_use]
     pub fn start(store: &Utf8Path, jobs: Jobs) -> Self {
+        Self::start_with(store, jobs, REREAD, Arc::new(watch))
+    }
+
+    /// [`Self::start`], avec la cadence de relecture et ce qui surveille un compte.
+    ///
+    /// [`session`] exige TLS et un secret du trousseau : sans cette couture, la règle « un compte
+    /// ajouté est surveillé » n'aurait aucun test.
+    fn start_with(store: &Utf8Path, jobs: Jobs, every: Duration, hold: Arc<Hold>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let supervisor_stop = Arc::clone(&stop);
         let root = store.to_owned();
 
         let started = std::thread::Builder::new()
             .name("mailcore-veille".to_owned())
-            .spawn(move || supervise(&root, &jobs, &supervisor_stop));
+            .spawn(move || supervise(&root, &jobs, &supervisor_stop, every, &hold));
         let supervisor = match started {
             Ok(handle) => Some(handle),
             // Ne pas pouvoir créer un fil est une panne du système. Les comptes se
@@ -151,12 +195,18 @@ impl Watchers {
     /// Demande l'arrêt sans attendre les fils.
     pub fn halt(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Le superviseur dort entre deux relectures ; réveillé, il prévient chaque veilleur.
+        if let Ok(supervisor) = self.supervisor.lock()
+            && let Some(handle) = supervisor.as_ref()
+        {
+            handle.thread().unpark();
+        }
     }
 
     /// Demande l'arrêt et attend que les fils sortent.
     ///
-    /// L'attente est bornée par [`TICK`] : un fil bloqué sur une lecture sort à la fin de sa
-    /// tranche.
+    /// Un veilleur en attente sort à la fin de sa tranche ([`TICK`]). Le reste — une connexion en
+    /// cours, un serveur muet — est attendu au plus [`STOP_PATIENCE`], puis abandonné.
     ///
     /// Par `&self` : les veilleurs sont partagés avec l'API, qui les garde en vie — voir
     /// `Service`. Appelé deux fois, le second appel n'attend rien.
@@ -168,53 +218,173 @@ impl Watchers {
             .ok()
             .and_then(|mut supervisor| supervisor.take());
         if let Some(handle) = handle {
-            // Un veilleur qui a paniqué ne doit pas empêcher le démon de s'arrêter.
+            let deadline = Instant::now() + STOP_PATIENCE;
+            while !handle.is_finished() {
+                if Instant::now() >= deadline {
+                    tracing::warn!("un veilleur attend encore un serveur : il est abandonné");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Un superviseur qui a paniqué ne doit pas empêcher le démon de s'arrêter.
             drop(handle.join());
         }
         tracing::info!("veille arrêtée");
     }
 }
 
-/// Lit les comptes, démarre un veilleur par compte, et les joint à l'arrêt.
+/// Un veilleur en cours : le serveur qu'il surveille, son drapeau d'arrêt, son fil.
+struct Held {
+    server: mailcore::Server,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+/// Tient un veilleur par compte à surveiller, et les joint à l'arrêt.
 ///
 /// Vit dans son propre fil pour que [`Watchers::start`] ne lise pas le store avant la première
 /// image de la coquille.
-fn supervise(store: &Utf8Path, jobs: &Jobs, stop: &Arc<AtomicBool>) {
-    let accounts = match watchable(store) {
-        Ok(accounts) => accounts,
-        Err(source) => {
-            tracing::warn!(%source, "comptes illisibles : aucune veille");
+fn supervise(store: &Utf8Path, jobs: &Jobs, stop: &AtomicBool, every: Duration, hold: &Arc<Hold>) {
+    // Ouvert **une fois** : `data_version` ne se compare qu'à elle-même, sur une même connexion.
+    // Et redemandé tant qu'il ne s'ouvre pas : une panne passagère au démarrage laissait tous les
+    // comptes sans veille jusqu'au redémarrage.
+    let mut unreadable = false;
+    let store = loop {
+        if stop.load(Ordering::Relaxed) {
             return;
         }
+        match Store::open(store) {
+            Ok(store) => break store,
+            Err(source) => say_unreadable(&source, &mut unreadable),
+        }
+        std::thread::park_timeout(every);
     };
-    if accounts.is_empty() {
-        tracing::info!("aucun compte IMAP actif : aucune veille");
-        return;
-    }
-    // L'arrêt peut être demandé pendant qu'on lisait les comptes — un démon qui démarre et
-    // s'arrête aussitôt, ou un test. Ouvrir cinq connexions IMAP à ce moment-là serait du
-    // travail pour rien, et cinq déconnexions sales chez le fournisseur.
-    if stop.load(Ordering::Relaxed) {
-        return;
+    let mut held: HashMap<i64, Held> = HashMap::new();
+    // Ceux qu'on a priés de sortir. Les attendre ici retarderait les autres comptes.
+    let mut leaving: Vec<JoinHandle<()>> = Vec::new();
+    let mut seen: Option<i64> = None;
+
+    // L'arrêt est relu avant chaque lecture : un démon qui démarre et s'arrête aussitôt n'ouvre
+    // pas cinq connexions IMAP pour les fermer salement.
+    while !stop.load(Ordering::Relaxed) {
+        leaving.retain(|it| !it.is_finished());
+        // La version **avant** les comptes : une écriture entre les deux fait relire une fois de
+        // trop, l'ordre inverse la perdrait.
+        match store.data_version() {
+            Ok(version) if seen == Some(version) => {}
+            // Un mailcore plus récent a migré le store : chaque synchronisation demandée d'ici serait
+            // refusée. Rien ne reprendra sans redémarrage, donc les connexions sont rendues.
+            Ok(_)
+                if store
+                    .require_current()
+                    .is_err_and(|it| it.is_newer_schema()) =>
+            {
+                tracing::error!("{}", crate::UPDATED);
+                break;
+            }
+            Ok(version) => match watchable(&store) {
+                Ok(accounts) => {
+                    unreadable = false;
+                    let all_started = reconcile(&accounts, &mut held, &mut leaving, jobs, hold);
+                    if seen.is_none() && held.is_empty() {
+                        tracing::info!("aucun compte IMAP actif : aucune veille pour l'instant");
+                    }
+                    // Un fil que le système a refusé se redemande à la relecture suivante.
+                    seen = all_started.then_some(version);
+                }
+                Err(source) => say_unreadable(&source, &mut unreadable),
+            },
+            Err(source) => say_unreadable(&source, &mut unreadable),
+        }
+        std::thread::park_timeout(every);
     }
 
-    let mut threads = Vec::with_capacity(accounts.len());
-    for account in accounts {
-        let stop = Arc::clone(stop);
-        let jobs = jobs.clone();
-        let started = std::thread::Builder::new()
-            .name(format!("mailcore-veille-{}", account.id.0))
-            .spawn(move || watch(&account, &jobs, &stop));
-        match started {
-            Ok(handle) => threads.push(handle),
-            Err(source) => tracing::error!(%source, "veilleur non démarré"),
+    for watcher in held.values() {
+        watcher.stop.store(true, Ordering::Relaxed);
+    }
+    for watcher in held.into_values() {
+        drop(watcher.thread.join());
+    }
+    for thread in leaving {
+        drop(thread.join());
+    }
+}
+
+/// Dit **une fois** que les comptes ne se lisent plus. Les veilleurs en place continuent, et la
+/// relecture suivante réessaie.
+fn say_unreadable(source: &mailcore::Error, already: &mut bool) {
+    if !std::mem::replace(already, true) {
+        tracing::warn!(%source, "comptes illisibles : la veille garde ceux qu'elle connaît");
+    }
+}
+
+/// Fait correspondre les veilleurs aux comptes voulus. Rend faux si un fil n'a pas pu naître.
+fn reconcile(
+    wanted: &[Account],
+    held: &mut HashMap<i64, Held>,
+    leaving: &mut Vec<JoinHandle<()>>,
+    jobs: &Jobs,
+    hold: &Arc<Hold>,
+) -> bool {
+    // **Le serveur entier, et rien d'autre** : un compte renommé garde sa connexion.
+    let gone: Vec<i64> = held
+        .iter()
+        .filter(|(id, watcher)| {
+            !wanted
+                .iter()
+                .any(|it| it.id.0 == **id && it.server.as_ref() == Some(&watcher.server))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in &gone {
+        if let Some(watcher) = held.remove(id) {
+            watcher.stop.store(true, Ordering::Relaxed);
+            leaving.push(watcher.thread);
         }
     }
-    tracing::info!(comptes = threads.len(), "veille démarrée");
 
-    for handle in threads {
-        drop(handle.join());
+    let mut started = 0_usize;
+    let mut all = true;
+    for account in wanted {
+        let Some(server) = account.server.clone() else {
+            continue;
+        };
+        if held.contains_key(&account.id.0) {
+            continue;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_stop, thread_jobs) = (Arc::clone(&stop), jobs.clone());
+        let (thread_hold, thread_account) = (Arc::clone(hold), account.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("mailcore-veille-{}", account.id.0))
+            .spawn(move || thread_hold(&thread_account, &thread_jobs, &thread_stop));
+        match spawned {
+            Ok(thread) => {
+                started += 1;
+                held.insert(
+                    account.id.0,
+                    Held {
+                        server,
+                        stop,
+                        thread,
+                    },
+                );
+            }
+            Err(source) => {
+                all = false;
+                tracing::error!(%source, "veilleur non démarré");
+            }
+        }
     }
+    if started > 0 || !gone.is_empty() {
+        tracing::info!(
+            comptes = held.len(),
+            nouveaux = started,
+            quittes = gone.len(),
+            "veille en cours"
+        );
+    }
+    all
 }
 
 impl Drop for Watchers {
@@ -223,13 +393,12 @@ impl Drop for Watchers {
     /// Sans ça, un `Daemon` détruit laisserait ses veilleurs tourner sur un store qui n'est
     /// plus servi — et, en test, un fil par cas de test jusqu'à la fin du binaire.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.halt();
     }
 }
 
 /// Les comptes qu'on peut surveiller.
-fn watchable(store: &Utf8Path) -> anyhow::Result<Vec<Account>> {
-    let store = Store::open(store)?;
+fn watchable(store: &Store) -> mailcore::Result<Vec<Account>> {
     Ok(store
         .usable_accounts()?
         .into_iter()
@@ -239,29 +408,62 @@ fn watchable(store: &Utf8Path) -> anyhow::Result<Vec<Account>> {
 
 /// La boucle d'un veilleur : connecter, attendre, déclencher, recommencer.
 fn watch(account: &Account, jobs: &Jobs, stop: &AtomicBool) {
+    keep_watching(
+        account.id.0,
+        stop,
+        || session(account, jobs, stop),
+        |wait| sleep_unless_stopped(wait, stop),
+    );
+}
+
+/// Comment une session s'est finie, et combien de temps elle avait écouté.
+struct Ended {
+    /// `Ok(())` **seulement** quand l'arrêt a été demandé.
+    outcome: anyhow::Result<()>,
+    /// Depuis l'authentification. Zéro si elle n'a pas eu lieu.
+    held: Duration,
+}
+
+/// La règle de reconnexion, sans réseau ni horloge : `session` en tient une, `pause` attend et
+/// rend faux si l'arrêt est demandé.
+///
+/// **Une panique ne tue pas le veilleur.** Elle emportait son fil sans que rien ne le montre, et le
+/// compte n'était plus surveillé jusqu'au redémarrage. Elle vaut un refus immédiat : l'attente
+/// croît jusqu'au plafond. Se reconnecter n'a pas d'effet chez le serveur — un veilleur n'écrit
+/// rien —, et le courrier arrive encore par les synchronisations.
+fn keep_watching(
+    account: i64,
+    stop: &AtomicBool,
+    mut session: impl FnMut() -> Ended,
+    mut pause: impl FnMut(Duration) -> bool,
+) {
     let mut backoff = BACKOFF;
     while !stop.load(Ordering::Relaxed) {
-        match session(account, jobs, stop) {
-            Ok(()) => {
-                // Sortie propre : le démon s'arrête. Rien à réessayer.
-                return;
+        let ended = catch_unwind(AssertUnwindSafe(&mut session)).unwrap_or_else(|_| {
+            // Ni le texte de la panique, ni sa charge : `maild::panics` a dit l'emplacement.
+            Ended {
+                outcome: Err(anyhow::anyhow!("panique pendant la veille")),
+                held: Duration::ZERO,
             }
-            Err(source) => {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                tracing::warn!(
-                    compte = account.id.0,
-                    source = %for_log(&source),
-                    attente = backoff.as_secs(),
-                    "veille interrompue : reconnexion différée"
-                );
-                if !sleep_unless_stopped(backoff, stop) {
-                    return;
-                }
-                backoff = (backoff * 2).min(BACKOFF_CAP);
-            }
+        });
+        let Err(source) = ended.outcome else {
+            // Sortie propre : l'arrêt est demandé. Rien à réessayer.
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
+        let wait = wait_after(backoff, ended.held);
+        tracing::warn!(
+            compte = account,
+            source = %for_log(&source),
+            attente = wait.as_secs(),
+            "veille interrompue : reconnexion différée"
+        );
+        if !pause(wait) {
+            return;
+        }
+        backoff = (wait * 2).min(BACKOFF_CAP);
     }
 }
 
@@ -273,11 +475,40 @@ fn for_log(source: &anyhow::Error) -> String {
         .map_or_else(|| source.to_string(), mailsync::Error::for_log)
 }
 
+/// Combien attendre après une session interrompue. **Fonction pure.**
+///
+/// `backoff` est l'attente que les échecs précédents ont fait croître. Une session qui avait tenu
+/// ([`HELD`]) la remet à zéro : sans ça, cinq coupures étalées sur des semaines suffisaient pour que
+/// **chaque** reconnexion attende un quart d'heure, jusqu'au redémarrage. La durée et non « la
+/// veille s'est mise en place » : un serveur qui accepte puis raccroche aussitôt recevrait une
+/// connexion et une synchronisation toutes les trente secondes.
+fn wait_after(backoff: Duration, held: Duration) -> Duration {
+    if held >= HELD { BACKOFF } else { backoff }
+}
+
 /// Une session de veille : une connexion, tenue jusqu'à l'arrêt ou jusqu'à une panne.
 ///
-/// Rend `Ok(())` **seulement** quand l'arrêt a été demandé. Tout le reste est une erreur, donc
-/// une reconnexion après attente.
-fn session(account: &Account, jobs: &Jobs, stop: &AtomicBool) -> anyhow::Result<()> {
+/// Tout ce qui n'est pas l'arrêt est une erreur, donc une reconnexion après attente.
+fn session(account: &Account, jobs: &Jobs, stop: &AtomicBool) -> Ended {
+    let mut client = match sign_in(account) {
+        Ok(client) => client,
+        Err(source) => {
+            return Ended {
+                outcome: Err(source),
+                held: Duration::ZERO,
+            };
+        }
+    };
+    let since = Instant::now();
+    let outcome = watch_over(&mut client, account.id.0, jobs, stop, TICK);
+    Ended {
+        outcome,
+        held: since.elapsed(),
+    }
+}
+
+/// Ouvre la connexion d'un compte et s'authentifie.
+fn sign_in(account: &Account) -> anyhow::Result<mailsync::Client<mailsync::tls::Encrypted>> {
     let server = account
         .server
         .as_ref()
@@ -293,8 +524,7 @@ fn session(account: &Account, jobs: &Jobs, stop: &AtomicBool) -> anyhow::Result<
         AuthKind::Password => client.login(&server.username, &secret)?,
         AuthKind::OAuth2 => client.authenticate_xoauth2(&server.username, &secret)?,
     }
-    drop(secret);
-    watch_over(&mut client, account.id.0, jobs, stop)
+    Ok(client)
 }
 
 /// La veille sur une connexion **déjà authentifiée**.
@@ -310,11 +540,15 @@ fn session(account: &Account, jobs: &Jobs, stop: &AtomicBool) -> anyhow::Result<
 /// Sans cette séparation, la boucle qui décide **quand synchroniser** n'aurait aucune
 /// couverture d'intégration — seules les fonctions pures autour en auraient, ce qui laisserait
 /// le mécanisme lui-même non testé.
+///
+/// `tick` est la tranche d'attente, [`TICK`] en service : à cinq secondes, un test ne verrait jamais
+/// ce qui se passe à la fin d'une tranche.
 fn watch_over<S>(
     client: &mut mailsync::Client<S>,
     account: i64,
     jobs: &Jobs,
     stop: &AtomicBool,
+    tick: Duration,
 ) -> anyhow::Result<()>
 where
     S: std::io::Read + std::io::Write + mailsync::Timed,
@@ -330,6 +564,11 @@ where
     // par personne. Sans cette ligne, il attendait l'échéance — vingt-quatre minutes — ou une
     // arrivée suivante ; le store du quotidien n'avait reçu que cinq messages en une semaine.
     // Une seule fois par connexion, jamais par tranche, et `trigger` ne double pas un job vivant.
+    //
+    // Sauf si l'arrêt est venu pendant la connexion : le compte vient peut-être d'être oublié.
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     trigger(account, jobs);
 
     if !idle {
@@ -354,7 +593,7 @@ where
     loop {
         let armed_at = Instant::now();
         let tag = client.idle_start()?;
-        let outcome = wait(client, stop)?;
+        let outcome = wait(client, stop, tick)?;
         // Les événements annoncés pendant la sortie comptent autant que celui qui nous a
         // réveillés : on sort d'abord, on décide ensuite.
         client.idle_done(&tag)?;
@@ -404,7 +643,11 @@ enum Outcome {
 /// La tranche est une **lecture bornée**, pas un sommeil : elle rend l'événement dès qu'il
 /// arrive, et n'attend la fin de la tranche que s'il n'arrive rien. Le courrier ne subit donc
 /// aucun retard dû au découpage — le découpage ne sert qu'à regarder le drapeau d'arrêt.
-fn wait<S>(client: &mut mailsync::Client<S>, stop: &AtomicBool) -> anyhow::Result<Outcome>
+fn wait<S>(
+    client: &mut mailsync::Client<S>,
+    stop: &AtomicBool,
+    tick: Duration,
+) -> anyhow::Result<Outcome>
 where
     S: std::io::Read + std::io::Write + mailsync::Timed,
 {
@@ -413,7 +656,7 @@ where
         if stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
         }
-        if let Some(event) = client.idle_wait(TICK)? {
+        if let Some(event) = client.idle_wait(tick)? {
             tracing::debug!(evenement = %event.text, "IDLE a parlé");
             return Ok(Outcome::Event);
         }
@@ -490,7 +733,9 @@ fn now() -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{covered, sleep_unless_stopped};
+    use super::{
+        BACKOFF, BACKOFF_CAP, Ended, HELD, covered, keep_watching, sleep_unless_stopped, wait_after,
+    };
     use crate::jobs::{Kind, Snapshot, State};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -566,6 +811,93 @@ mod tests {
         assert!(!covered(&pending, 4));
     }
 
+    /// Les attentes d'un veilleur dont chaque session finit en erreur, après avoir tenu `held`.
+    fn waits(mut held: impl FnMut(usize) -> Duration, sessions: usize) -> Vec<Duration> {
+        let mut said = Vec::new();
+        let mut turn = 0;
+        keep_watching(
+            1,
+            &AtomicBool::new(false),
+            || {
+                turn += 1;
+                Ended {
+                    outcome: Err(anyhow::anyhow!("coupure")),
+                    held: held(turn),
+                }
+            },
+            |wait| {
+                said.push(wait);
+                said.len() < sessions
+            },
+        );
+        said
+    }
+
+    #[test]
+    fn a_session_that_held_starts_the_wait_over() {
+        // Un portable mis en veille chaque soir : dix coupures après une heure d'écoute. L'attente
+        // ne redescendait jamais, et la sixième reconnexion attendait déjà un quart d'heure.
+        assert_eq!(waits(|_| Duration::from_secs(3_600), 10), vec![BACKOFF; 10]);
+        // Et une panne de fournisseur s'oublie une fois passée : cinq refus, puis une heure tenue.
+        let after_outage = waits(
+            |turn| {
+                if turn == 6 {
+                    Duration::from_secs(3_600)
+                } else {
+                    Duration::ZERO
+                }
+            },
+            7,
+        );
+        assert_eq!(after_outage[4], Duration::from_secs(480));
+        assert_eq!(after_outage[5], BACKOFF);
+        assert_eq!(after_outage[6], BACKOFF * 2);
+    }
+
+    #[test]
+    fn a_server_that_refuses_is_never_hammered() {
+        // Le contrôle inverse : remettre l'attente à zéro à chaque connexion ferait passer le test
+        // d'au-dessus, et bloquer le compte chez le fournisseur.
+        let refused = waits(|_| Duration::ZERO, 10);
+        assert_eq!(
+            refused[..5],
+            [30, 60, 120, 240, 480].map(Duration::from_secs)
+        );
+        assert!(refused[5..].iter().all(|it| *it == BACKOFF_CAP));
+        // Une session qui raccroche aussitôt mise en place n'a pas tenu non plus.
+        let just_short = HELD.saturating_sub(Duration::from_millis(1));
+        assert_eq!(waits(|_| just_short, 6)[5], BACKOFF_CAP);
+        assert_eq!(wait_after(BACKOFF_CAP, HELD), BACKOFF);
+    }
+
+    #[test]
+    fn a_panic_during_a_session_does_not_end_the_watch_and_does_not_loop() {
+        // Une dépendance qui panique emportait le fil : plus aucune annonce, et rien ne le disait.
+        let mut sessions = 0;
+        let mut said = Vec::new();
+        keep_watching(
+            1,
+            &AtomicBool::new(false),
+            || {
+                sessions += 1;
+                assert!(sessions > 7, "panique voulue par le test");
+                Ended {
+                    outcome: Ok(()),
+                    held: Duration::ZERO,
+                }
+            },
+            |wait| {
+                said.push(wait);
+                true
+            },
+        );
+        assert_eq!(sessions, 8, "le veilleur n'a pas repris après ses paniques");
+        // Chaque reprise attend plus que la précédente, jusqu'au plafond : pas de boucle serrée.
+        assert_eq!(said[0], BACKOFF);
+        assert!(said.windows(2).all(|it| it[0] <= it[1]), "{said:?}");
+        assert_eq!(said[6], BACKOFF_CAP);
+    }
+
     #[test]
     fn a_sleep_gives_up_as_soon_as_the_stop_flag_is_set() {
         // La borne d'arrêt d'un veilleur. Sans elle, arrêter le démon attendrait l'échéance.
@@ -614,14 +946,14 @@ mod loop_tests {
         (dir, Jobs::start(mailbox, root, Sources::default()))
     }
 
-    /// Un client connecté, authentifié, avec un délai de lecture court.
+    /// Un client connecté, authentifié, avec un délai de lecture large.
     ///
-    /// Le délai court est ce qui rend les tranches d'attente observables : sans lui, un tour de
-    /// boucle sur une boîte tranquille durerait le délai par défaut du serveur de test.
+    /// Il ne borne que les échanges ordinaires : `idle_wait` pose la tranche à sa place le temps de
+    /// l'attente. À 200 ms, le salut même du serveur le dépassait sur une machine chargée.
     fn connect(server: &Server) -> mailsync::Client<TcpStream> {
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -666,8 +998,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         let caught_up = wait_for_syncs(&jobs, 1, Duration::from_secs(10));
         stop.store(true, Ordering::Relaxed);
@@ -695,8 +1028,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         assert!(
             wait_for_syncs(&jobs, 2, Duration::from_secs(10)),
@@ -728,8 +1062,15 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(
+                &mut client,
+                7,
+                &watcher_jobs,
+                &watcher_stop,
+                Duration::from_millis(50),
+            )
+        });
 
         assert!(
             !wait_for_syncs(&jobs, 2, Duration::from_secs(2)),
@@ -751,7 +1092,9 @@ mod loop_tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let watcher_stop = Arc::clone(&stop);
-        let watcher = std::thread::spawn(move || watch_over(&mut client, 7, &jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &jobs, &watcher_stop, super::TICK)
+        });
 
         std::thread::sleep(Duration::from_millis(300));
         let asked = Instant::now();
@@ -780,8 +1123,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         assert!(
             wait_for_syncs(&jobs, 1, Duration::from_secs(10)),
@@ -800,6 +1144,202 @@ mod loop_tests {
             "le chemin sans IDLE n'est pas arrêtable en une tranche : {:?}",
             asked.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod account_tests {
+    //! Les comptes changent pendant que l'application tourne.
+
+    use super::{Hold, Jobs, Watchers, watch_over};
+    use crate::jobs::Sources;
+    use mailcore::{AccountId, AuthKind, Mailbox, Security, Store};
+    use mailfake::{Config, Fault, Server};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Ce que les veilleurs ont fait, dans l'ordre : `+hôte` à l'ouverture, `-hôte` une fois la
+    /// connexion rendue.
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// Un veilleur qui tient une **vraie** connexion à `mailfake`, en clair : seuls TLS et le
+    /// trousseau sont remplacés.
+    fn holding(server: &Server, seen: &Seen) -> Arc<Hold> {
+        let (address, seen) = (server.address(), Arc::clone(seen));
+        Arc::new(move |account, jobs, stop| {
+            let host = account.server.as_ref().unwrap().host.clone();
+            let stream = TcpStream::connect(address).unwrap();
+            let mut client = mailsync::Client::greet(stream).unwrap();
+            client.login("marie@exemple.fr", "secret").unwrap();
+            seen.lock().unwrap().push(format!("+{host}"));
+            let outcome = watch_over(&mut client, account.id.0, jobs, stop, super::TICK);
+            drop(client);
+            assert!(outcome.is_ok(), "{outcome:?}");
+            seen.lock().unwrap().push(format!("-{host}"));
+        })
+    }
+
+    fn account(store: &Store, name: &str, host: &str) -> AccountId {
+        let writer = store.writer().unwrap();
+        let id = writer
+            .upsert_imap_account(
+                name,
+                &mailcore::Server {
+                    host: host.to_owned(),
+                    port: 993,
+                    username: name.to_owned(),
+                    auth: AuthKind::Password,
+                    security: Security::Tls,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        id
+    }
+
+    fn enable(store: &Store, id: AccountId, enabled: bool) {
+        let writer = store.writer().unwrap();
+        writer.set_account_enabled(id, enabled).unwrap();
+        writer.commit().unwrap();
+    }
+
+    /// Attend que `seen` vaille `wanted` ; la borne n'est là que pour un test qui échoue.
+    fn reaches(seen: &Seen, wanted: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = seen.lock().unwrap().clone();
+            if now == wanted {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{now:?} au lieu de {wanted:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn accounts_added_changed_and_forgotten_are_followed_without_a_restart() {
+        let server =
+            Server::start(Config::with_inbox().with_fault(Fault::IdleStaysSilent)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let mailbox = Arc::new(Mutex::new(Mailbox::open(&root).unwrap()));
+        let jobs = Jobs::start(mailbox, root.clone(), Sources::default());
+        let store = Store::open(&root).unwrap();
+        let seen: Seen = Arc::default();
+
+        // **La première utilisation** : aucun compte. Le superviseur sortait ici, pour toujours.
+        let watchers = Watchers::start_with(
+            &root,
+            jobs,
+            Duration::from_millis(20),
+            holding(&server, &seen),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        reaches(&seen, &[]);
+
+        let marie = account(&store, "marie@exemple.fr", "un.invalid");
+        reaches(&seen, &["+un.invalid"]);
+
+        // Une écriture qui ne touche pas au compte — le nom affiché, un autre compte en pause — ne
+        // coupe pas sa connexion.
+        let paul = account(&store, "paul@exemple.fr", "deux.invalid");
+        reaches(&seen, &["+un.invalid", "+deux.invalid"]);
+
+        // « Oublier… » met en pause : la connexion authentifiée restait ouverte.
+        enable(&store, paul, false);
+        reaches(&seen, &["+un.invalid", "+deux.invalid", "-deux.invalid"]);
+
+        // Un compte réactivé est repris ; celui qu'on n'a pas touché n'a pas bougé.
+        enable(&store, paul, true);
+        reaches(
+            &seen,
+            &[
+                "+un.invalid",
+                "+deux.invalid",
+                "-deux.invalid",
+                "+deux.invalid",
+            ],
+        );
+        assert!(
+            store
+                .usable_accounts()
+                .unwrap()
+                .iter()
+                .any(|it| it.id == marie)
+        );
+
+        // L'arrêt prévient tout le monde, y compris ceux arrivés après le démarrage.
+        watchers.stop();
+        let mut last = seen.lock().unwrap()[4..].to_vec();
+        last.sort();
+        assert_eq!(last, ["-deux.invalid", "-un.invalid"]);
+    }
+
+    #[test]
+    fn a_corrected_server_is_watched_and_the_old_one_is_left() {
+        let account = |host: &str| mailcore::Account {
+            server: Some(mailcore::Server {
+                host: host.to_owned(),
+                port: 993,
+                username: "marie@exemple.fr".to_owned(),
+                auth: AuthKind::Password,
+                security: Security::Tls,
+            }),
+            ..template()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let mailbox = Arc::new(Mutex::new(Mailbox::open(&root).unwrap()));
+        let jobs = Jobs::start(mailbox, root, Sources::default());
+        let hold: Arc<Hold> = Arc::new(|_, _, stop| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let (mut held, mut leaving) = (std::collections::HashMap::new(), Vec::new());
+
+        assert!(super::reconcile(
+            &[account("ancien.invalid")],
+            &mut held,
+            &mut leaving,
+            &jobs,
+            &hold
+        ));
+        let first = Arc::clone(&held[&1].stop);
+
+        // Renommé : la même connexion.
+        let mut renamed = account("ancien.invalid");
+        renamed.display_name = "Perso".to_owned();
+        super::reconcile(&[renamed], &mut held, &mut leaving, &jobs, &hold);
+        assert!(Arc::ptr_eq(&first, &held[&1].stop));
+        assert!(leaving.is_empty());
+
+        super::reconcile(
+            &[account("nouveau.invalid")],
+            &mut held,
+            &mut leaving,
+            &jobs,
+            &hold,
+        );
+        assert!(first.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(leaving.len(), 1);
+        assert_eq!(held[&1].server.host, "nouveau.invalid");
+
+        super::reconcile(&[], &mut held, &mut leaving, &jobs, &hold);
+        assert!(held.is_empty());
+        for thread in leaving {
+            thread.join().unwrap();
+        }
+    }
+
+    /// Un compte quelconque, numéro 1.
+    fn template() -> mailcore::Account {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(camino::Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        account(&store, "marie@exemple.fr", "x.invalid");
+        store.usable_accounts().unwrap().remove(0)
     }
 }
 
@@ -832,7 +1372,7 @@ mod courtesy_tests {
 
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -840,8 +1380,9 @@ mod courtesy_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         std::thread::sleep(Duration::from_secs(2));
         let queued = jobs.list();

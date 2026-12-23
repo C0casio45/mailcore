@@ -29,7 +29,9 @@
 
 use rusqlite::params;
 
+use crate::blobread::{self, Content};
 use crate::error::Result;
+use crate::model::FolderKind;
 use crate::store::Store;
 
 /// Le plafond des réceptions dans le classement.
@@ -131,6 +133,8 @@ pub struct ContactRow {
     pub from_name: Option<String>,
     /// La date, en secondes Unix.
     pub date: i64,
+    /// Le rôle des dossiers où il est rangé aujourd'hui.
+    pub kinds: Vec<FolderKind>,
 }
 
 /// Une adresse et son nom, tels qu'un en-tête les portait.
@@ -163,42 +167,38 @@ impl Store {
     /// [`crate::Error::Sqlite`] si l'écriture échoue.
     pub fn record_seen(&self, seen: &[Seen]) -> Result<()> {
         let tx = self.connection().unchecked_transaction()?;
+        for it in seen {
+            upsert_seen(&tx, it)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Compte ces messages dans le carnet : ce que chacun apprend, et le drapeau qui le dit,
+    /// **dans la même transaction**.
+    ///
+    /// Une coupure ne peut plus tomber entre les deux. Et un message que quelqu'un d'autre a
+    /// compté entre-temps — l'application et `mail` ouverts ensemble — n'ajoute rien : c'est le
+    /// drapeau relu dans la transaction qui décide, pas la lecture ancienne de l'appelant.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn count_for_contacts(&self, batch: &[(crate::MessageId, Vec<Seen>)]) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         {
-            let mut statement = tx.prepare_cached(
-                "INSERT INTO contacts (address, name, name_fold, seen_to, seen_from, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(address) DO UPDATE SET
-                     -- Le nom ne recule pas : plus récent, et non vide.
-                     name      = CASE
-                                     WHEN excluded.name IS NOT NULL
-                                      AND excluded.last_seen >= contacts.last_seen
-                                     THEN excluded.name
-                                     ELSE contacts.name
-                                 END,
-                     -- **La même condition, mot pour mot.** Deux conditions différentes
-                     -- feraient un nom affiché qui ne correspond pas au nom cherché.
-                     name_fold = CASE
-                                     WHEN excluded.name IS NOT NULL
-                                      AND excluded.last_seen >= contacts.last_seen
-                                     THEN excluded.name_fold
-                                     ELSE contacts.name_fold
-                                 END,
-                     seen_to   = contacts.seen_to   + excluded.seen_to,
-                     seen_from = contacts.seen_from + excluded.seen_from,
-                     last_seen = MAX(contacts.last_seen, excluded.last_seen)",
+            let mut mark = tx.prepare_cached(
+                "UPDATE messages SET contacts_counted = 1 WHERE id = ?1 AND contacts_counted = 0",
             )?;
-            for it in seen {
-                let (to, from) = if it.outgoing { (1, 0) } else { (0, 1) };
-                let name = it.name.as_deref().filter(|name| !name.trim().is_empty());
-                statement.execute(params![
-                    it.address,
-                    name,
-                    // `to_lowercase` de Rust et non `lower()` de SQLite : voir la migration.
-                    name.map(str::to_lowercase),
-                    to,
-                    from,
-                    it.date,
-                ])?;
+            for (id, seen) in batch {
+                if mark.execute([id.0])? > 0 {
+                    for it in seen {
+                        upsert_seen(&tx, it)?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -247,7 +247,10 @@ impl Store {
     /// [`crate::Error::Sqlite`].
     pub fn uncounted_for_contacts(&self, limit: usize) -> Result<Vec<ContactRow>> {
         let mut statement = self.connection().prepare_cached(
-            "SELECT id, blob_hash, from_addr, from_name, date
+            "SELECT id, blob_hash, from_addr, from_name, date,
+                    (SELECT GROUP_CONCAT(DISTINCT f.kind)
+                       FROM refs r JOIN folders f ON f.id = r.folder_id
+                      WHERE r.message_id = messages.id)
              FROM messages
              WHERE contacts_counted = 0
              ORDER BY id
@@ -255,12 +258,18 @@ impl Store {
         )?;
         let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             let hash: Vec<u8> = row.get(1)?;
+            let kinds: Option<String> = row.get(5)?;
             Ok(ContactRow {
                 id: crate::MessageId(row.get(0)?),
                 blob: crate::store::read::blob_hash(&hash),
                 from_addr: row.get(2)?,
                 from_name: row.get(3)?,
                 date: row.get(4)?,
+                kinds: kinds
+                    .iter()
+                    .flat_map(|list| list.split(','))
+                    .map(FolderKind::from_str_lossy)
+                    .collect(),
             })
         })?;
         let mut out = Vec::new();
@@ -284,28 +293,17 @@ impl Store {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    /// Marque des messages comme comptés.
-    ///
-    /// **À n'appeler qu'après que leur contribution est écrite.** L'ordre est celui qui rend une
-    /// interruption sans dommage : un lot compté puis non marqué sera recompté — le carnet
-    /// connaîtra quelqu'un un peu trop — alors qu'un lot marqué puis non compté serait perdu
-    /// pour toujours, en silence. Des deux dérives possibles, on choisit celle qui se voit et
-    /// que `rebuild` corrige.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::Sqlite`].
-    pub fn mark_contacts_counted(&self, ids: &[crate::MessageId]) -> Result<()> {
-        let tx = self.connection().unchecked_transaction()?;
-        {
-            let mut statement =
-                tx.prepare_cached("UPDATE messages SET contacts_counted = 1 WHERE id = ?1")?;
-            for id in ids {
-                statement.execute([id.0])?;
+    /// Vrai si le carnet propose l'une de ces adresses.
+    fn knows_any(&self, addresses: &std::collections::HashSet<String>) -> Result<bool> {
+        let mut statement = self
+            .connection()
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM contacts WHERE address = ?1)")?;
+        for address in addresses {
+            if statement.query_row([address], |row| row.get(0))? {
+                return Ok(true);
             }
         }
-        tx.commit()?;
-        Ok(())
+        Ok(false)
     }
 
     /// Retire une adresse du carnet.
@@ -449,6 +447,45 @@ impl Store {
     }
 }
 
+/// Ajoute au carnet ce qu'un message apprend d'une adresse. Voir [`Store::record_seen`].
+fn upsert_seen(tx: &rusqlite::Transaction<'_>, it: &Seen) -> Result<()> {
+    let (to, from) = if it.outgoing { (1, 0) } else { (0, 1) };
+    let name = it.name.as_deref().filter(|name| !name.trim().is_empty());
+    tx.prepare_cached(
+        "INSERT INTO contacts (address, name, name_fold, seen_to, seen_from, last_seen)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(address) DO UPDATE SET
+         -- Le nom ne recule pas : plus récent, et non vide.
+         name      = CASE
+                         WHEN excluded.name IS NOT NULL
+                          AND excluded.last_seen >= contacts.last_seen
+                         THEN excluded.name
+                         ELSE contacts.name
+                     END,
+         -- **La même condition, mot pour mot.** Deux conditions différentes
+         -- feraient un nom affiché qui ne correspond pas au nom cherché.
+         name_fold = CASE
+                         WHEN excluded.name IS NOT NULL
+                          AND excluded.last_seen >= contacts.last_seen
+                         THEN excluded.name_fold
+                         ELSE contacts.name_fold
+                     END,
+         seen_to   = contacts.seen_to   + excluded.seen_to,
+         seen_from = contacts.seen_from + excluded.seen_from,
+         last_seen = MAX(contacts.last_seen, excluded.last_seen)",
+    )?
+    .execute(params![
+        it.address,
+        name,
+        // `to_lowercase` de Rust et non `lower()` de SQLite : voir la migration.
+        name.map(str::to_lowercase),
+        to,
+        from,
+        it.date,
+    ])?;
+    Ok(())
+}
+
 /// La borne haute d'un préfixe, pour un parcours de plage.
 ///
 /// `None` quand le préfixe finit sur un octet qui ne peut pas être incrémenté — `0xFF`, ou un
@@ -489,16 +526,27 @@ pub struct ContactStats {
     /// donc que le classement n'a plus qu'un signal sur deux — et l'autocomplétion redevient
     /// « par ordre de réception », ce que le module existe pour éviter.
     pub outgoing: u64,
-    /// Messages dont le blob a disparu. Comptés, jamais propagés.
+    /// Messages dont le contenu a disparu ou ne se lit pas. Comptés, jamais propagés.
     pub missing: u64,
 }
 
 /// Reconstruit le carnet depuis le corpus.
 ///
-/// ## Le tri « envoyé » / « reçu » se fait sur les adresses des comptes
+/// ## « Envoyé » se lit à l'endroit où le message est rangé, pas dans son `From`
 ///
-/// Un message est **envoyé par l'utilisateur** si son `From` est l'une des adresses de ses
-/// comptes. Ses `To` et `Cc` sont alors des adresses à qui il a écrit, donc du `seen_to`.
+/// N'importe qui écrit ce qu'il veut dans un `From`, et un indésirable qui se fait passer pour son
+/// destinataire est courant : la première version le tenait pour un envoi, et l'adresse qu'il
+/// portait passait en tête de la complétion. Un message est donc **envoyé par l'utilisateur** si
+///
+/// - il est dans un dossier « Envoyés » — quel que soit son `From`, ce qui couvre les alias et un
+///   identifiant de connexion qui n'est pas une adresse ;
+/// - ou son `From` est l'adresse d'un compte **et** aucun `Received` ne dit qu'un serveur l'a livré.
+///   C'est la copie d'un envoi rangée ailleurs — archive, dossier de projet, corbeille. Un message
+///   venu du dehors porte toujours cet en-tête : le serveur qui le reçoit l'ajoute.
+///
+/// Ses `To` et `Cc` sont alors des adresses à qui il a écrit, donc du `seen_to`, **une fois par
+/// adresse et par message**. Un message qui n'est que dans les indésirables ou les brouillons
+/// n'apprend rien ; un message reçu qui n'est plus que dans la corbeille non plus.
 ///
 /// Sans cette règle, `seen_to` serait vide partout : le seul en-tête qu'on lirait avec certitude
 /// serait `From`, et le carnet ne saurait que « qui m'écrit ». C'est exactement le classement que
@@ -510,9 +558,8 @@ pub struct ContactStats {
 ///
 /// ## Seuls les en-têtes sont lus
 ///
-/// `mail-parser` a besoin du message entier pour rendre un `Message`, mais on ne touche que ses
-/// en-têtes : aucun corps n'est aplati, aucun HTML n'est assaini. Sur 6,3 Gio de corpus, c'est
-/// la différence entre quelques minutes et une heure.
+/// Et eux seuls : la lecture s'arrête à la première ligne vide, donc une pièce jointe de 25 Mio
+/// derrière ne coûte rien.
 ///
 /// ## Elle vide d'abord
 ///
@@ -547,35 +594,36 @@ pub fn rebuild(store: &Store, progress: &crate::Progress) -> Result<ContactStats
 /// même classement qu'un carnet tenu à jour serait le pire des deux mondes, parce que la
 /// différence ne se verrait qu'à l'usage.
 ///
+/// ## Un compte déclaré après coup fait tout recompter, une fois
+///
+/// Une passe n'écrit jamais une adresse de l'utilisateur. En trouver une dans le carnet veut donc
+/// dire qu'elle ne passait pas pour la sienne quand ses messages ont été comptés : ses envois l'ont
+/// peut-être été comme des réceptions, et seule une reconstruction le répare.
+///
 /// # Errors
 ///
 /// Les mêmes que [`rebuild`].
 pub fn update(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
+    if store.knows_any(&own_addresses(store)?)? {
+        tracing::info!("une adresse du carnet est devenue celle d'un compte : carnet reconstruit");
+        return rebuild(store, progress);
+    }
     advance(store, progress)
 }
 
 /// La boucle partagée : compte les messages non comptés, les marque, et rend le bilan.
 ///
-/// ## L'ordre des deux écritures, et pourquoi il n'est pas l'inverse
-///
-/// Un lot est **d'abord** enregistré dans le carnet, **ensuite** marqué compté. Une coupure
-/// entre les deux fait recompter le lot au prochain passage : le carnet connaît alors quelqu'un
-/// un peu trop, ce qui décale un classement et se corrige par `rebuild`. L'ordre inverse
-/// perdrait le lot pour toujours, en silence, sans que rien ne puisse le retrouver. Des deux
-/// dérives, on choisit celle qui se voit.
-///
-/// C'est le même raisonnement que `mailsmtp::queue::deliver_one` sur l'envoi, à enjeu moindre :
-/// on préfère le doublon visible à la perte muette.
+/// Chaque lot écrit ses adresses et ses drapeaux dans une même transaction : voir
+/// [`Store::count_for_contacts`].
 fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
     let own = own_addresses(store)?;
 
     let mut stats = ContactStats::default();
-    let parser = mail_parser::MessageParser::default();
 
     // **Une passe traite ce qui était en attente quand elle a commencé, et pas davantage.**
     //
     // Le relevé initial sert à deux choses. La première est la progression. La seconde est de
-    // **borner la boucle** : sans borne, elle ne s'arrête que parce que `mark_contacts_counted`
+    // **borner la boucle** : sans borne, elle ne s'arrête que parce que `count_for_contacts`
     // retire les lignes de la requête — et un jour où ce marquage ne ferait plus son travail,
     // le job de fond tournerait pour toujours en consommant un cœur. C'est ce qu'a montré le
     // contrôle négatif du 2026-09-11 : en retirant le marquage, les tests ne tombent pas, ils
@@ -590,8 +638,8 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
 
     // Les écritures sont groupées : une transaction par message coûterait un `fsync` par
     // message sur 48 000 messages.
-    let mut batch: Vec<Seen> = Vec::with_capacity(BATCH * 8);
-    let mut counted: Vec<crate::MessageId> = Vec::with_capacity(ROWS);
+    let mut batch: Vec<(crate::MessageId, Vec<Seen>)> = Vec::with_capacity(BATCH);
+    let latest = latest_credible_date();
 
     while remaining > 0 {
         // Les lignes sont relues par paquets plutôt que toutes d'un coup : la passe tourne
@@ -608,87 +656,103 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
                 tracing::info!(scanned = stats.scanned, "carnet interrompu");
                 // Ce qui est en main est écrit avant de partir : une annulation ne doit pas
                 // jeter le travail déjà fait, elle doit l'arrêter.
-                flush(store, &mut batch, &mut counted)?;
+                flush(store, &mut batch)?;
                 return finish(store, &own, stats);
             }
             progress.advance(1);
             stats.scanned += 1;
-            counted.push(row.id);
-
-            let raw = match store.blobs().read(row.blob) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    stats.missing += 1;
-                    continue;
-                }
-            };
-            let Some(parsed) = parser.parse(&raw) else {
-                // Un message que l'analyseur refuse en entier : son `From` est quand même connu
-                // du store, donc on le retient plutôt que de le perdre.
-                batch.push(Seen {
-                    address: row.from_addr.to_lowercase(),
-                    name: row.from_name.clone(),
-                    outgoing: false,
-                    date: row.date,
-                });
-                continue;
-            };
-
-            let sender = parsed
-                .from()
-                .and_then(|list| list.first())
-                .and_then(|it| it.address())
-                .map(str::to_lowercase)
-                .unwrap_or_else(|| row.from_addr.to_lowercase());
-            let outgoing = own.contains(&sender);
-            if outgoing {
-                stats.outgoing += 1;
-            }
-
-            if outgoing {
-                // L'utilisateur écrivait : ses destinataires sont ce qui compte.
-                harvest(&parsed, &mut batch, row.date, true);
-            } else {
-                batch.push(Seen {
-                    address: sender,
-                    name: parsed
-                        .from()
-                        .and_then(|list| list.first())
-                        .and_then(|it| it.name())
-                        .map(str::to_owned)
-                        .or_else(|| row.from_name.clone()),
-                    outgoing: false,
-                    date: row.date,
-                });
-                // Les co-destinataires. Les adresses des comptes de l'utilisateur y sont, et on
-                // les retire : se proposer soi-même en complétion n'aide personne.
-                harvest(&parsed, &mut batch, row.date, false);
-            }
-
+            let seen = learn(store, &own, &row, latest, &mut stats);
+            batch.push((row.id, seen));
             if batch.len() >= BATCH {
-                flush(store, &mut batch, &mut counted)?;
+                flush(store, &mut batch)?;
             }
         }
         // Fin du paquet : ce qui reste est écrit avant d'en relire un autre. Sans ça, la
         // requête suivante rendrait les **mêmes** lignes — elles ne sont marquées qu'ici — et
         // la boucle ne s'arrêterait jamais.
-        flush(store, &mut batch, &mut counted)?;
+        flush(store, &mut batch)?;
     }
 
     finish(store, &own, stats)
 }
 
-/// Écrit un lot dans le carnet, **puis** marque ses messages comptés.
-///
-/// L'ordre est la propriété de `advance` : voir sa documentation.
-fn flush(store: &Store, batch: &mut Vec<Seen>, counted: &mut Vec<crate::MessageId>) -> Result<()> {
-    if !batch.is_empty() {
-        store.record_seen(batch)?;
-        batch.clear();
+/// Ce qu'un message apprend sur des adresses. La règle est écrite à [`rebuild`].
+fn learn(
+    store: &Store,
+    own: &std::collections::HashSet<String>,
+    row: &ContactRow,
+    latest: i64,
+    stats: &mut ContactStats,
+) -> Vec<Seen> {
+    let only_in = |kinds: &[FolderKind]| {
+        !row.kinds.is_empty() && row.kinds.iter().all(|kind| kinds.contains(kind))
+    };
+    if only_in(&[FolderKind::Junk, FolderKind::Drafts]) {
+        return Vec::new();
     }
-    if !counted.is_empty() {
-        store.mark_contacts_counted(counted)?;
-        counted.clear();
+
+    // Une date à venir n'est pas une date : la croire donnerait à son message le dernier mot sur
+    // le nom affiché, pour des années. Le message compte, sa date non.
+    let date = if row.date > latest { 0 } else { row.date };
+    let raw = match blobread::headers(store.blobs(), row.id, row.blob, HEADERS) {
+        Content::Bytes(bytes) => bytes,
+        Content::Missing | Content::Unreadable => {
+            stats.missing += 1;
+            return Vec::new();
+        }
+    };
+    let parsed = crate::mime::headers(&raw);
+    let from = parsed
+        .as_ref()
+        .and_then(|it| it.from())
+        .and_then(|list| list.first());
+    let sender = from
+        .and_then(|it| it.address())
+        .unwrap_or(&row.from_addr)
+        .to_lowercase();
+
+    let delivered = parsed
+        .as_ref()
+        .is_some_and(|it| it.header("Received").is_some());
+    let outgoing = row.kinds.contains(&FolderKind::Sent) || (own.contains(&sender) && !delivered);
+    let mut seen = Vec::new();
+    if outgoing {
+        stats.outgoing += 1;
+    } else if only_in(&[FolderKind::Junk, FolderKind::Drafts, FolderKind::Trash]) {
+        return seen;
+    } else {
+        let name = from.and_then(|it| it.name()).map(str::to_owned);
+        seen.push(Seen {
+            address: sender,
+            name: name.or_else(|| row.from_name.clone()),
+            outgoing,
+            date,
+        });
+    }
+    // Ses destinataires s'il écrivait, les autres personnes en copie sinon.
+    if let Some(parsed) = &parsed {
+        harvest(parsed, &mut seen, date, outgoing);
+    }
+    // Se proposer soi-même en complétion n'aide personne, et `update` s'appuie sur leur absence.
+    seen.retain(|it| !own.contains(&it.address));
+    seen
+}
+
+/// La dernière date qu'un message peut porter sans mentir : un jour après maintenant, de quoi
+/// pardonner un fuseau ou une horloge mal réglés.
+fn latest_credible_date() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .map_or(i64::MAX, |now| now.saturating_add(24 * 60 * 60))
+}
+
+/// Écrit un lot de messages dans le carnet, drapeaux compris.
+fn flush(store: &Store, batch: &mut Vec<(crate::MessageId, Vec<Seen>)>) -> Result<()> {
+    if !batch.is_empty() {
+        store.count_for_contacts(batch)?;
+        batch.clear();
     }
     Ok(())
 }
@@ -716,11 +780,14 @@ fn finish(
     Ok(stats)
 }
 
-/// Combien d'adresses accumuler avant d'écrire.
+/// Combien de messages accumuler avant d'écrire.
 ///
-/// Mille. Le coût dominant est le `fsync` de la transaction, pas la mémoire : mille `Seen`
-/// tiennent dans quelques dizaines de kilooctets.
-const BATCH: usize = 1_000;
+/// Cinq cents. Le coût dominant est le `fsync` de la transaction, pas la mémoire.
+const BATCH: usize = 500;
+
+/// Ce qu'on lit d'un message au plus : ses en-têtes. Large, parce qu'un envoi à des centaines de
+/// personnes les nomme toutes ; une pièce jointe derrière n'est jamais lue.
+const HEADERS: usize = 1024 * 1024;
 
 /// Combien de lignes de message relire à la fois.
 ///
@@ -732,16 +799,28 @@ const BATCH: usize = 1_000;
 /// passe qui tourne après chaque arrivée de courrier.
 const ROWS: usize = 2_000;
 
-/// Ajoute les `To` et `Cc` d'un message au lot.
-fn harvest(parsed: &mail_parser::Message<'_>, batch: &mut Vec<Seen>, date: i64, outgoing: bool) {
+/// Ajoute les `To` et `Cc` d'un message, chaque adresse **une fois** : la répéter dix fois dans un
+/// en-tête ne dit rien de plus. Le premier nom rencontré est gardé.
+fn harvest(parsed: &mail_parser::Message<'_>, seen: &mut Vec<Seen>, date: i64, outgoing: bool) {
+    let mut places: std::collections::HashMap<String, usize> = seen
+        .iter()
+        .enumerate()
+        .map(|(place, it)| (it.address.clone(), place))
+        .collect();
     for header in [parsed.to(), parsed.cc()].into_iter().flatten() {
         for it in header.iter() {
-            let Some(address) = it.address() else {
+            let Some(address) = it.address().map(str::to_lowercase) else {
                 continue;
             };
-            batch.push(Seen {
-                address: address.to_lowercase(),
-                name: it.name().map(str::to_owned),
+            let name = it.name().map(str::to_owned);
+            if let Some(known) = places.get(&address).and_then(|place| seen.get_mut(*place)) {
+                known.name = known.name.take().or(name);
+                continue;
+            }
+            places.insert(address.clone(), seen.len());
+            seen.push(Seen {
+                address,
+                name,
                 outgoing,
                 date,
             });
@@ -1049,9 +1128,17 @@ mod tests {
     /// Extrait de `corpus` pour que les tests de la passe incrémentale puissent en ajouter
     /// **après** — c'est tout leur sujet : ce qui arrive entre deux passes.
     fn add_message(store: &Store, raw: &str, date: i64) {
+        add_in(store, "INBOX", crate::model::FolderKind::Inbox, raw, date);
+    }
+
+    /// Ajoute un message dans ce dossier, créé au besoin.
+    fn add_in(store: &Store, path: &str, kind: crate::model::FolderKind, raw: &str, date: i64) {
         use crate::store::write::NewMessage;
 
-        let folder = store.folders().unwrap()[0].id;
+        let writer = store.writer().unwrap();
+        let account = store.accounts().unwrap()[0].0;
+        let folder = writer.upsert_folder(account, path, kind).unwrap();
+        writer.commit().unwrap();
         let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
         let from = raw
             .lines()
@@ -1298,5 +1385,171 @@ mod tests {
 
         let stats = super::rebuild(&store, &progress).unwrap();
         assert_eq!(stats.scanned, 0, "un carnet annulé a quand même travaillé");
+    }
+
+    /// Un message forgé : `From` est l'adresse du destinataire, et un serveur l'a livré.
+    const FORGED: &str = "Received: from pirate.tld by mx.exemple.fr; Mon, 1 Jan 2024 00:00:00 +0000\r\n\
+         From: moi@exemple.fr\r\n\
+         To: \"Marie Dupont\" <marie@pirate.tld>\r\n\
+         Cc: marie@pirate.tld, marie@pirate.tld, Marie@pirate.tld\r\n\
+         Subject: bonjour\r\n\r\ncorps\r\n";
+
+    fn known(store: &Store, address: &str) -> Option<Contact> {
+        store
+            .complete(address, 50)
+            .unwrap()
+            .into_iter()
+            .find(|it| it.address == address)
+    }
+
+    #[test]
+    fn a_forged_message_from_oneself_is_not_a_message_sent() {
+        use crate::model::FolderKind;
+        for (path, kind) in [
+            ("INBOX", FolderKind::Inbox),
+            ("Archive", FolderKind::Archive),
+            ("Divers", FolderKind::Other),
+        ] {
+            let (_dir, store) = corpus(&[]);
+            add_in(&store, path, kind, FORGED, 1_000);
+            let stats = crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+            assert_eq!(stats.outgoing, 0, "{path}");
+            let marie = known(&store, "marie@pirate.tld").unwrap();
+            assert_eq!((marie.seen_to, marie.seen_from), (0, 1), "{path}");
+        }
+        // En indésirables, il n'apprend rien du tout.
+        let (_dir, store) = corpus(&[]);
+        add_in(&store, "Junk", FolderKind::Junk, FORGED, 1_000);
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        assert_eq!(known(&store, "marie@pirate.tld"), None);
+    }
+
+    #[test]
+    fn a_message_in_the_sent_folder_counts_once_per_address() {
+        use crate::model::FolderKind;
+        // Le même contenu, rangé dans « Envoyés » : le serveur dit qu'il a été envoyé.
+        let (_dir, store) = corpus(&[]);
+        add_in(&store, "Sent", FolderKind::Sent, FORGED, 1_000);
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        let marie = known(&store, "marie@pirate.tld").unwrap();
+        assert_eq!((marie.seen_to, marie.seen_from), (1, 0));
+        assert_eq!(marie.name.as_deref(), Some("Marie Dupont"));
+    }
+
+    #[test]
+    fn a_message_sent_from_an_unknown_alias_is_still_a_message_sent() {
+        use crate::model::FolderKind;
+        let (_dir, store) = corpus(&[]);
+        add_in(
+            &store,
+            "Envoyés",
+            FolderKind::Sent,
+            "From: alias@ailleurs.fr\r\nTo: collegue@bureau.fr\r\n\r\ncorps\r\n",
+            1_000,
+        );
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        let collegue = known(&store, "collegue@bureau.fr").unwrap();
+        assert_eq!((collegue.seen_to, collegue.seen_from), (1, 0));
+    }
+
+    #[test]
+    fn a_message_sent_then_filed_elsewhere_still_counts() {
+        use crate::model::FolderKind;
+        // Une copie que personne n'a livrée n'a pas de `Received` : elle vient d'ici.
+        let sent = "From: moi@exemple.fr\r\nTo: collegue@bureau.fr\r\n\r\ncorps\r\n";
+        for (path, kind) in [
+            ("Projets/2024", FolderKind::Other),
+            ("Archive", FolderKind::Archive),
+            ("Trash", FolderKind::Trash),
+        ] {
+            let (_dir, store) = corpus(&[]);
+            add_in(&store, path, kind, sent, 1_000);
+            crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+            assert_eq!(
+                known(&store, "collegue@bureau.fr").unwrap().seen_to,
+                1,
+                "{path}"
+            );
+        }
+        // Un brouillon n'est pas parti.
+        let (_dir, store) = corpus(&[]);
+        add_in(&store, "Drafts", FolderKind::Drafts, sent, 1_000);
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        assert_eq!(known(&store, "collegue@bureau.fr"), None);
+    }
+
+    #[test]
+    fn a_date_in_the_future_does_not_fix_a_name_for_ever() {
+        let (_dir, store) = corpus(&[
+            (
+                "From: Autre Nom <marie@x.fr>\r\nTo: moi@exemple.fr\r\n\r\ncorps\r\n",
+                4_070_908_800, // 2099
+            ),
+            (
+                "From: Marie Dupont <marie@x.fr>\r\nTo: moi@exemple.fr\r\n\r\ncorps\r\n",
+                1_700_000_000,
+            ),
+        ]);
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        let marie = known(&store, "marie@x.fr").unwrap();
+        assert_eq!(marie.name.as_deref(), Some("Marie Dupont"));
+        assert_eq!(marie.last_seen, 1_700_000_000);
+        assert_eq!(marie.seen_from, 2, "le message compte quand même");
+    }
+
+    #[test]
+    fn an_account_declared_after_the_count_gives_the_book_of_a_rebuild() {
+        use crate::model::{AuthKind, FolderKind, Security, Server};
+        let (_dir, store) = store();
+        let writer = store.writer().unwrap();
+        writer.upsert_account("mbox", "local").unwrap();
+        writer.commit().unwrap();
+        add_in(
+            &store,
+            "Projets",
+            FolderKind::Other,
+            "From: moi@exemple.fr\r\nTo: collegue@bureau.fr\r\n\r\ncorps\r\n",
+            1_000,
+        );
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+
+        let writer = store.writer().unwrap();
+        writer
+            .upsert_imap_account(
+                "moi",
+                &Server {
+                    host: "imap.exemple.fr".to_owned(),
+                    port: 993,
+                    username: "Moi@exemple.fr".to_owned(),
+                    auth: AuthKind::Password,
+                    security: Security::Tls,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        let updated = book(&store);
+        assert_eq!(updated, [("collegue@bureau.fr".to_owned(), 1, 0)]);
+        // Une fois, pas à chaque passe.
+        let again = crate::contacts::update(&store, &crate::Progress::new()).unwrap();
+        assert_eq!(again.scanned, 0);
+
+        crate::contacts::rebuild(&store, &crate::Progress::new()).unwrap();
+        assert_eq!(book(&store), updated);
+    }
+
+    #[test]
+    fn a_batch_read_by_two_passes_counts_once() {
+        let (_dir, store) = corpus(&[(
+            "From: contact@marchand.fr\r\nTo: moi@exemple.fr\r\n\r\ncorps\r\n",
+            1_000,
+        )]);
+        let id = store.uncounted_for_contacts(10).unwrap()[0].id;
+        let batch = [(id, vec![seen("contact@marchand.fr", None, false, 1_000)])];
+        store.count_for_contacts(&batch).unwrap();
+        store.count_for_contacts(&batch).unwrap();
+        assert_eq!(known(&store, "contact@marchand.fr").unwrap().seen_from, 1);
+        assert_eq!(store.uncounted_for_contacts_total().unwrap(), 0);
     }
 }

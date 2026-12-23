@@ -154,23 +154,21 @@ pub fn measure(store_root: &Utf8PathBuf, repeats: usize) -> Result<()> {
     report("Ouverture, corps HTML assaini — critère 5", &open_html, 0);
 
     println!("\n--- critères ---");
-    verdict(4, "recherche p95, bout en bout", percentile(&search, 0.95));
-    verdict(
-        5,
-        "ouverture d'un message p95, corps texte",
-        percentile(&open_text, 0.95),
-    );
-    // Celui-ci est le vrai, pour l'UI : c'est ce que le volet de lecture demandera.
-    verdict(
-        5,
-        "ouverture d'un message p95, corps HTML",
-        percentile(&open_html, 0.95),
-    );
+    let held = [
+        verdict(4, "recherche p95, bout en bout", &search),
+        verdict(5, "ouverture d'un message p95, corps texte", &open_text),
+        // Celui-ci est le vrai, pour l'UI : c'est ce que le volet de lecture demandera.
+        verdict(5, "ouverture d'un message p95, corps HTML", &open_html),
+    ];
 
     println!(
         "\nRelevé sur le bouclage, en clair. Le déploiement de référence ajoute la latence du\n\
          réseau local et le chiffrement TLS : ce relevé isole ce que notre code coûte au-delà\n\
          de l'index, la part réseau est à mesurer sur deux machines."
+    );
+    anyhow::ensure!(
+        held.iter().all(|it| *it),
+        "au moins un critère n'est pas tenu"
     );
     Ok(())
 }
@@ -275,25 +273,25 @@ fn report(label: &str, latencies: &[Duration], empty: usize) {
         ("p99", 0.99),
         ("max", 1.00),
     ] {
-        println!("  {name}       {:?}", percentile(latencies, quantile));
+        println!(
+            "  {name}       {:?}",
+            crate::semantic::percentile(latencies, quantile)
+        );
     }
 }
 
-/// Le percentile d'une série, qui n'a pas besoin d'être triée.
-fn percentile(latencies: &[Duration], quantile: f64) -> Duration {
-    if latencies.is_empty() {
-        return Duration::ZERO;
+/// Rend le verdict d'un critère, et dit s'il est tenu.
+fn verdict(number: u8, label: &str, latencies: &[Duration]) -> bool {
+    match crate::measure::within(label, latencies, BUDGET) {
+        Ok(p95) => {
+            println!("OK    critère {number} — {label} : {p95:?} (seuil < {BUDGET:?})");
+            true
+        }
+        Err(why) => {
+            println!("ÉCHEC critère {number} — {why}");
+            false
+        }
     }
-    let mut sorted = latencies.to_vec();
-    sorted.sort_unstable();
-    let index = ((sorted.len() as f64 - 1.0) * quantile).round() as usize;
-    sorted[index.min(sorted.len() - 1)]
-}
-
-/// Rend le verdict d'un critère.
-fn verdict(number: u8, label: &str, measured: Duration) {
-    let mark = if measured < BUDGET { "OK   " } else { "ÉCHEC" };
-    println!("{mark} critère {number} — {label} : {measured:?} (seuil < {BUDGET:?})");
 }
 
 /// Démarre `maild` sur un port libre du bouclage et attend qu'il accepte.
@@ -308,19 +306,21 @@ pub(crate) fn spawn(store_root: &Utf8PathBuf) -> Result<Daemon> {
     // `cargo xtask` compile en debug par défaut ; mesurer un binaire debug donnerait des
     // chiffres qui ne veulent rien dire. Le binaire release est donc construit d'abord, et
     // c'est lui qu'on lance.
-    println!("Compilation de maild en release…");
-    let built = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--release", "-p", "maild"])
-        .status()
-        .context("compilation de maild")?;
-    anyhow::ensure!(built.success(), "la compilation de maild a échoué");
-
-    let binary = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("racine du workspace")?
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) { "maild.exe" } else { "maild" });
+    crate::guard::silent(store_root)?;
+    let binary = crate::ui::release_path("maild")?;
+    if crate::ui::skip_build() {
+        anyhow::ensure!(
+            binary.exists(),
+            "`--no-build` demandé mais {binary} n'existe pas : compiler maild d'abord"
+        );
+    } else {
+        println!("Compilation de maild en release…");
+        let built = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--release", "-p", "maild"])
+            .status()
+            .context("compilation de maild")?;
+        anyhow::ensure!(built.success(), "la compilation de maild a échoué");
+    }
 
     let child = std::process::Command::new(binary.as_std_path())
         .args([

@@ -199,10 +199,14 @@ fn split(line: &str) -> Result<(u16, bool, &str)> {
             reason: format!("réponse trop courte : {}", head(line)),
         });
     }
-    let code: u16 = line[..3].parse().map_err(|_| Error::Malformed {
-        stage: None,
-        reason: format!("réponse sans code à trois chiffres : {}", head(line)),
-    })?;
+    // Trois octets ne font pas toujours trois caractères : `get` refuse d'en couper un.
+    let code: u16 = line
+        .get(..3)
+        .and_then(|it| it.parse().ok())
+        .ok_or_else(|| Error::Malformed {
+            stage: None,
+            reason: format!("réponse sans code à trois chiffres : {}", head(line)),
+        })?;
     // La RFC ne définit rien en dehors de 2xx–5xx. Un `100` ou un `600` est une réponse qu'on
     // ne sait pas classer, donc sur laquelle on ne sait pas décider.
     if !(200..600).contains(&code) {
@@ -413,6 +417,17 @@ mod tests {
         let line = format!("abc {}", "é".repeat(200));
         let refused = read(feed(&[&line]));
         assert!(matches!(refused, Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_reply_that_does_not_start_with_ascii_is_refused() {
+        // Le code se lit sur trois octets, et trois octets ne font pas toujours trois caractères.
+        for line in ["abé", "25\u{FFFD}", "é50 ok", "2é 5", "𝄞"] {
+            assert!(
+                matches!(read(feed(&[line])), Err(Error::Malformed { .. })),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

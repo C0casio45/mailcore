@@ -465,6 +465,9 @@ impl AccountReport {
     /// Vrai si **aucun** dossier n'a pu être relevé : la connexion au compte a réussi, et rien n'est
     /// entré. Un disque plein, une boîte verrouillée. L'annoncer comme un passage terminé serait
     /// faux.
+    ///
+    /// Un dossier sauté **est** relevé : le serveur vient de dire qu'il n'a rien de neuf. Et un
+    /// dossier jamais essayé, parce que la connexion s'est perdue avant lui, ne l'est pas.
     #[must_use]
     pub const fn nothing_read(&self) -> bool {
         self.folders > 0 && self.unread >= self.folders
@@ -785,7 +788,7 @@ fn up_to_date(
     // désigne pour tout nouveau. Le pré-passage l'a d'ordinaire terminé ; s'il reste une ligne —
     // verrou tenu par un autre pousseur, purge refusée, validité changée —, la moisson du dossier
     // doit passer : c'est elle qui voit une renumérotation et repose les lignes par message.
-    if store.has_moves(folder.folder)? {
+    if store.has_moves(folder.folder, now())? {
         return Ok(None);
     }
 
@@ -1877,11 +1880,18 @@ fn apply_flags(
     fetched: &[Fetched],
     report: &mut Report,
 ) -> Result<()> {
+    // Le cas de la plupart des passages : rien n'a changé. Ne pas prendre le verrou d'écriture
+    // pour rien, ni l'attendre.
+    if fetched.is_empty() {
+        return Ok(());
+    }
     let known = store.known_uids(folder)?;
     let writer = store.writer()?;
     let mut count = 0;
     for item in fetched {
-        if !known.contains(&item.uid) {
+        // `known_uids` rend une liste triée : la parcourir pour chaque réponse coûterait le carré
+        // de la taille du dossier.
+        if known.binary_search(&item.uid).is_err() {
             continue;
         }
         // Une réponse sans `FLAGS` ne dit pas « aucun drapeau ».

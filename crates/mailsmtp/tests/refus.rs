@@ -522,3 +522,40 @@ fn a_delivery_that_is_not_refused_still_goes_through() {
         left.message
     );
 }
+
+#[test]
+fn a_doubt_resent_by_the_user_survives_a_transient_refusal() {
+    // Cinq refus passagers, puis une coupure après le point final : la ligne est douteuse avec
+    // toutes ses tentatives consommées. L'utilisateur vérifie et demande le renvoi — un envoi
+    // neuf, comme `retry_outgoing` le dit de l'échec. Le premier refus passager ne doit pas
+    // l'enterrer.
+    let dir = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+    let (store, id) = queued(root);
+    for _ in 0..5 {
+        store
+            .record_attempt(id, SendState::Queued, 1_500, None, None, false)
+            .unwrap();
+    }
+    store.commit_outgoing(id, SendState::Committing).unwrap();
+    assert!(
+        store
+            .resolve_doubt(id, mailcore::store::outbox::Decision::Resend)
+            .unwrap()
+    );
+
+    let server = Fake::start(Script::refusing("RCPT TO", "452 4.2.2 Mailbox full"));
+    let pending = store.deliverable(i64::MAX, 10).unwrap();
+    let outcome =
+        deliver_one(&store, &mut Wired { port: server.port }, &pending[0], 2_000).unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Deferred,
+        "le renvoi demandé est abandonné"
+    );
+    assert_eq!(
+        store.outgoing(id).unwrap().unwrap().state,
+        SendState::Queued
+    );
+}

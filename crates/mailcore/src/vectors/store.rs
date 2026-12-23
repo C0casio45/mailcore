@@ -189,12 +189,15 @@ impl VectorWriter {
         }
 
         let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let scale = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+        // Une norme qui n'est pas finie — une composante `NaN` ou infinie — passe par le même zéro :
+        // au balayage, un `NaN` se classerait devant tout le monde.
+        let scale = (norm.is_finite() && norm > 0.0).then(|| 1.0 / norm);
 
         self.record.clear();
         self.record.extend_from_slice(&id.0.to_le_bytes());
         for x in vector {
-            self.record.extend_from_slice(&(x * scale).to_le_bytes());
+            self.record
+                .extend_from_slice(&scale.map_or(0.0, |scale| x * scale).to_le_bytes());
         }
         self.file.write_all(&self.record).map_err(|e| Error::Io {
             path: self.path.clone(),
@@ -871,5 +874,24 @@ mod tests {
             read.budget, 2_000,
             "la valeur injectée n'a pas pris la main"
         );
+    }
+
+    #[test]
+    fn a_vector_that_is_not_finite_never_ranks_first() {
+        let (_dir, path) = scratch();
+        let mut writer = VectorWriter::open(&path, 3, &prov()).unwrap();
+        writer.append(MessageId(1), &[f32::NAN, 0.0, 0.0]).unwrap();
+        writer
+            .append(MessageId(2), &[f32::INFINITY, 1.0, 0.0])
+            .unwrap();
+        writer.append(MessageId(3), &[1.0, 0.0, 0.0]).unwrap();
+        writer.sync().unwrap();
+
+        let hits = Vectors::load(&path, 3)
+            .unwrap()
+            .search(&[1.0, 0.0, 0.0], 5)
+            .unwrap();
+        assert_eq!(hits[0].id, MessageId(3));
+        assert!(hits.iter().all(|hit| hit.score.is_finite()), "{hits:?}");
     }
 }

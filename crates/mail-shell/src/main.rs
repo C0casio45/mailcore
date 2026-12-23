@@ -57,6 +57,11 @@ mod clock;
 mod drafting;
 mod failure;
 mod fetching;
+#[allow(
+    dead_code,
+    reason = "l'écran des gestes, qui s'en sert, n'est pas encore écrit"
+)]
+mod filing;
 mod filters;
 mod gesture;
 mod journal;
@@ -252,6 +257,7 @@ fn main() -> Result<()> {
                 .with_filter(filter),
         )
         .with(file_layer)
+        .with(maild::logging::barrier())
         .init();
     maild::panics::install();
     // Le répertoire, pas le fichier : le fichier change à chaque mégaoctet, et la page de

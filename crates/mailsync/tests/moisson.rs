@@ -2679,3 +2679,85 @@ fn a_pending_mark_never_lands_on_another_message_after_a_renumbering() {
         "le devis ouvert a perdu sa marque dans la renumérotation"
     );
 }
+
+#[test]
+fn a_cut_while_reharvesting_a_renumbered_folder_keeps_the_gestures_of_what_came_back() {
+    // La renumérotation relit les gestes en attente **en mémoire**, efface tout, puis
+    // retélécharge le dossier. Une coupure pendant ce téléchargement — le moment le plus long de
+    // tous — les perdait en entier, y compris ceux des messages déjà revenus.
+    let (_dir, store, folder) = store();
+    {
+        let server = Server::start(inbox_of(250)).unwrap();
+        harvest(&mut connect(&server), &store, folder, b"INBOX").unwrap();
+    }
+    let archives = {
+        let writer = store.writer().unwrap();
+        let account = store.full_accounts().unwrap()[0].id;
+        let id = writer
+            .upsert_folder(account, "Archives", FolderKind::Archive)
+            .unwrap();
+        writer.commit().unwrap();
+        id
+    };
+    let read = store.copy_message(folder, 1).unwrap().unwrap();
+    let moved = store.copy_message(folder, 2).unwrap().unwrap();
+    assert_eq!(store.mark_seen(read, folder, 1_000).unwrap(), 1);
+    store
+        .request_moves(
+            &mailcore::store::moves::MoveRequest {
+                account: store.full_accounts().unwrap()[0].id,
+                from: Some(folder),
+                messages: &[moved],
+                to: mailcore::store::moves::Destination::Folder(archives),
+                filter: None,
+            },
+            1_000,
+            false,
+        )
+        .unwrap();
+    // Le déplacement est déjà copié : refaire le geste ferait une seconde copie.
+    let rows = store.all_moves().unwrap();
+    store
+        .claim_moves(
+            &rows,
+            mailcore::store::moves::MoveState::Copying,
+            None,
+            1_001,
+        )
+        .unwrap();
+    store.mark_copied(&[(rows[0].id, None)], 1_002).unwrap();
+
+    let renumbered = |fault: Option<Fault>| {
+        let mut config = inbox_of(250);
+        config.mailboxes[0].uidvalidity = 4_242;
+        config.faults.extend(fault);
+        Server::start(config).unwrap()
+    };
+    {
+        let server = renumbered(Some(Fault::ClosesAfter { after: 50_000 }));
+        harvest(&mut connect(&server), &store, folder, b"INBOX")
+            .expect_err("la coupure devait se voir");
+    }
+    // Le contrôle du scénario : la coupure est tombée **au milieu**, les deux messages revenus.
+    let partial = count(&store, "remote_uids");
+    assert!(partial > 2 && partial < 250, "{partial} copies");
+
+    let pending = store.pending_seen(folder).unwrap();
+    assert_eq!(pending.len(), 1, "la marque « lu » a été perdue");
+    assert_eq!(pending[0].uid, 1);
+    let rows = store.all_moves().unwrap();
+    assert_eq!(rows.len(), 1, "le déplacement déjà copié a été perdu");
+    assert_eq!(rows[0].state, mailcore::store::moves::MoveState::Copied);
+    assert_eq!(rows[0].uidvalidity, 4_242);
+
+    // Et la reprise pousse la marque : c'est ce qui comptait.
+    let server = renumbered(None);
+    harvest(&mut connect(&server), &store, folder, b"INBOX").unwrap();
+    assert!(
+        server.mailbox("INBOX").unwrap().messages[0]
+            .flags
+            .iter()
+            .any(|it| it.eq_ignore_ascii_case("\\Seen")),
+        "le serveur n'a jamais reçu la marque"
+    );
+}

@@ -1251,6 +1251,8 @@ impl Shell {
                         account: filter.account,
                     });
                 }
+                // L'écran des gestes n'est pas encore écrit : personne ne les demande.
+                Reply::Moves(_) => {}
                 Reply::FilterDeleted { account, deleted } => {
                     if let Some(page) = &mut self.filters {
                         page.busy = false;
