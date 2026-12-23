@@ -2830,7 +2830,7 @@ mod tests {
             service.stop();
             stopped.send(()).unwrap();
         });
-        done.recv_timeout(PATIENCE).expect("l'arrêt n'aboutit pas");
+        done.recv_timeout(PATIENCE).unwrap();
         worker.ask(Request::Folders);
         let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
