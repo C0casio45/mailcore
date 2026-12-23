@@ -309,6 +309,12 @@ impl Client {
     /// [`Error::Rpc`] si le démon rend une erreur de protocole, les autres variantes si le
     /// transport échoue.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        // **Avant d'écrire, jamais après** : rien n'est parti, donc rouvrir ne peut pas faire deux
+        // envois d'un `outbox.send`. Une panne survenue ensuite reste une panne.
+        if self.is_stale() {
+            self.stream = Self::connect(&self.host, &self.token)?.stream;
+        }
+
         let id = self.next_id;
         self.next_id += 1;
 
@@ -348,6 +354,21 @@ impl Client {
             ));
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Vrai si le démon a refermé la connexion pendant qu'elle ne servait pas — il redémarre, ou il
+    /// ferme ce qui se tait trop longtemps. Des octets que personne n'a demandés valent autant : la
+    /// réponse suivante serait dépareillée.
+    fn is_stale(&self) -> bool {
+        let stream = self.stream.get_ref();
+        if !self.stream.buffer().is_empty() || stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let quiet = matches!(
+            stream.peek(&mut [0]),
+            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock
+        );
+        stream.set_nonblocking(false).is_err() || !quiet
     }
 
     /// Appelle une méthode et désérialise son résultat.
@@ -637,6 +658,59 @@ mod tests {
             answer(&mut stream);
         });
         address
+    }
+
+    /// Lit une demande entière et rend son identifiant.
+    fn asked(stream: &mut BufReader<TcpStream>) -> Value {
+        let (mut line, mut length) = (String::new(), 0);
+        while stream.read_line(&mut line).unwrap() > 2 {
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["id"].clone()
+    }
+
+    #[test]
+    fn a_connection_closed_while_idle_is_reopened_before_anything_is_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (closed, is_closed) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || {
+            // Deux demandes sur la première connexion : une connexion vivante est réutilisée.
+            for turns in [2, 1] {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                for _ in 0..turns {
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": asked(&mut stream),
+                        "result": turns})
+                    .to_string();
+                    write!(
+                        stream.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                drop(stream);
+                closed.send(()).unwrap();
+            }
+        });
+
+        let mut client = Client::connect(&address, "jeton").unwrap();
+        assert_eq!(client.call("a", Value::Null).unwrap(), 2);
+        assert_eq!(client.call("b", Value::Null).unwrap(), 2);
+        is_closed.recv().unwrap();
+        // La fermeture est faite ; le système la remet à ce bout-ci quand il veut.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !client.is_stale() {
+            assert!(Instant::now() < deadline, "fermeture jamais vue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.call("c", Value::Null).unwrap(), 1);
+        daemon.join().unwrap();
     }
 
     const QUICK: Limits = Limits {

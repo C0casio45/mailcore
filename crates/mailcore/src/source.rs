@@ -189,8 +189,18 @@ fn push(text: &str, out: &mut String, escaped: &mut usize) {
             // au bout de chaque ligne de tout message conforme. Un `\r` seul est un déplacement
             // de curseur, et il est échappé — c'est le contrôle négatif du test.
             '\r' if chars.peek() == Some(&'\n') => {}
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+            c if c.is_control() => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
+                *escaped += 1;
+            }
+            // Les marques de sens d'écriture : elles affichent la suite dans un autre ordre que
+            // celui des octets, donc elles cachent ce que cette vue est faite pour montrer.
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
                 *escaped += 1;
             }
             c => out.push(c),
@@ -343,5 +353,21 @@ mod tests {
         assert_eq!(rendered.body, "");
         assert!(!rendered.headers_truncated);
         assert!(!rendered.body_truncated);
+    }
+
+    #[test]
+    fn invisible_characters_that_hide_text_are_shown() {
+        // `U+009B` vaut `ESC [` pour certains terminaux ; `U+202E` affiche la suite à l'envers.
+        let rendered = source("X-Evil: \u{9b}2J \u{202e}gpj.exe \u{2066}x\r\n\r\n".as_bytes());
+        assert_eq!(rendered.escaped_controls, 3);
+        assert!(
+            rendered
+                .headers
+                .contains("\\x9b2J \\u{202e}gpj.exe \\u{2066}x")
+        );
+        // Le contrôle : une lettre accentuée et un emoji composé passent tels quels.
+        let plain = source("Subject: été 👩\u{200d}💻\r\n\r\n".as_bytes());
+        assert_eq!(plain.escaped_controls, 0);
+        assert!(plain.headers.contains("été 👩\u{200d}💻"));
     }
 }

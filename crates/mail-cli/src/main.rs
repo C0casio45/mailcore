@@ -537,9 +537,9 @@ enum Command {
     Stats,
     /// Diagnostic : cohérence du store, blobs orphelins, dérive de l'index.
     Doctor {
-        /// Supprime les blobs que plus aucun message et plus aucune ligne de file ne désignent.
+        /// Supprime les blobs que plus rien ne désigne, et les temporaires abandonnés.
         ///
-        /// ## À n'utiliser que quand rien n'écrit
+        /// ## Refusé tant qu'une application a le store ouvert
         ///
         /// Un import ou une moisson écrit ses blobs **avant** les lignes qui les désignent —
         /// c'est l'ordre qui évite qu'une ligne pointe vers un blob absent. Un blob

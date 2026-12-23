@@ -23,8 +23,10 @@
 //! visible est un blob complet. Le répertoire parent n'est pas synchronisé : après une
 //! coupure d'alimentation, un blob tout juste écrit peut manquer alors que l'index le
 //! référence. C'est un état **détectable** (`mail doctor`) et **réparable** (réimport du
-//! message), et le coût d'un `fsync` de répertoire par message sur un import de plusieurs
-//! centaines de milliers de messages ne le justifie pas. Choix assumé, pas oubli.
+//! message) — **pour un message reçu**. Le corps d'un envoi et la pièce d'un brouillon n'existent
+//! nulle part ailleurs : `mail doctor` les nomme, sans pouvoir les rendre. Et le coût d'un
+//! `fsync` de répertoire par message, sur un import de plusieurs centaines de milliers de
+//! messages, ne le justifie pas. Choix assumé, pas oubli.
 
 use std::io::{Read, Write};
 
@@ -385,7 +387,47 @@ fn io_err(path: &Utf8Path, source: std::io::Error) -> Error {
     }
 }
 
+/// L'âge à partir duquel un temporaire est celui d'un processus mort. Une écriture en cours touche
+/// le sien sans arrêt ; un jour est très au-delà de la plus lente.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3_600);
+
 impl FsBlobStore {
+    /// Les temporaires abandonnés dans `tmp/`, avec leur taille : ceux que personne n'a écrits
+    /// depuis un jour.
+    ///
+    /// Un temporaire s'efface de lui-même quand l'écriture échoue, pas quand le processus est
+    /// tué : celui d'une grosse pièce restait alors pour toujours, sans que rien ne le compte.
+    /// Un fichier dont l'âge ne se lit pas est laissé : dans le doute, il est peut-être vivant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] si `tmp/` est illisible.
+    pub fn stale_temporaries(&self) -> Result<Vec<(Utf8PathBuf, u64)>> {
+        let entries = match std::fs::read_dir(&self.tmp) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(io_err(&self.tmp, source)),
+        };
+        let mut stale = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let old = metadata
+                .modified()
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age > STALE_AFTER);
+            if metadata.is_file()
+                && old
+                && let Ok(path) = Utf8PathBuf::from_path_buf(entry.path())
+            {
+                stale.push((path, metadata.len()));
+            }
+        }
+        Ok(stale)
+    }
+
     /// Passe chaque empreinte présente sur le disque à `on`, **sans lire aucun contenu**.
     ///
     /// ## Pourquoi les noms suffisent

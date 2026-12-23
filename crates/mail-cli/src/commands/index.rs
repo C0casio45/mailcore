@@ -40,6 +40,12 @@ pub fn run(store_root: Option<&Utf8PathBuf>) -> Result<()> {
             stats.degraded
         );
     }
+    if stats.unreadable > 0 {
+        println!(
+            "Blobs illisibles   {} — indexés sur leurs métadonnées",
+            stats.unreadable
+        );
+    }
     if stats.missing_blobs > 0 {
         println!(
             "Blobs absents      {} — voir `mail doctor`",

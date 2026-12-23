@@ -36,6 +36,7 @@
 //! et il arrivera avec le client, à l'étape 8.
 
 pub mod auth;
+pub mod gate;
 pub mod http;
 pub mod jsonrpc;
 pub mod stdio;

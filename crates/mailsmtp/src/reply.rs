@@ -199,7 +199,8 @@ fn split(line: &str) -> Result<(u16, bool, &str)> {
             reason: format!("réponse trop courte : {}", head(line)),
         });
     }
-    // Trois octets ne font pas toujours trois caractères : `get` refuse d'en couper un.
+    // `get` et non `[..3]` : trois octets ne font pas toujours trois caractères, et couper au
+    // milieu d'un seul est une panique — que n'importe quel serveur pouvait provoquer.
     let code: u16 = line
         .get(..3)
         .and_then(|it| it.parse().ok())
@@ -420,9 +421,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_does_not_start_with_ascii_is_refused() {
-        // Le code se lit sur trois octets, et trois octets ne font pas toujours trois caractères.
-        for line in ["abé", "25\u{FFFD}", "é50 ok", "2é 5", "𝄞"] {
+    fn a_code_cut_in_the_middle_of_a_character_is_refused_not_a_panic() {
+        // Le code se lit sur trois **octets**, et la réponse est une chaîne : `abé` et `25` suivi
+        // d'un octet illisible paniquaient, ce qui tuait le fil du facteur. Avant `STARTTLS`, le
+        // salut est en clair : n'importe qui sur le réseau peut l'écrire.
+        for line in ["abé", "25\u{FFFD}", "é", "2é 5", "é50 ok", "𝄞"] {
             assert!(
                 matches!(read(feed(&[line])), Err(Error::Malformed { .. })),
                 "{line:?}"

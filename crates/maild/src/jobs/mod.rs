@@ -44,6 +44,8 @@
 //! une commande d'import et offrir à quiconque détient le jeton la lecture de n'importe quel
 //! fichier de la machine du démon.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -289,6 +291,25 @@ struct Entry {
 }
 
 impl Entry {
+    /// Une entrée neuve, en file.
+    fn queued(id: u64, kind: Kind, draft: Option<Draft>) -> Self {
+        Self {
+            snapshot: Snapshot {
+                id,
+                kind,
+                state: State::Queued,
+                done: 0,
+                total: 0,
+                message: None,
+                queued_at: now(),
+                finished_at: None,
+                filter: None,
+            },
+            progress: None,
+            draft,
+        }
+    }
+
     /// L'instantané, avec les compteurs relus dans la poignée vivante.
     fn read(&self) -> Snapshot {
         let mut snapshot = self.snapshot.clone();
@@ -477,6 +498,21 @@ impl Jobs {
         sources: Sources,
         activity: Activity,
     ) -> Self {
+        Self::start_over(mailbox, store, sources, activity, Box::new(sync), RETRY)
+    }
+
+    /// [`Self::start_with`], avec ce qui synchronise et les délais des reprises.
+    ///
+    /// [`sync`] exige TLS et un secret du trousseau : sans cette couture, la reprise d'une
+    /// synchronisation ratée n'aurait aucun test.
+    fn start_over(
+        mailbox: Arc<Mutex<Mailbox>>,
+        store: Utf8PathBuf,
+        sources: Sources,
+        activity: Activity,
+        harvest: Box<Harvest>,
+        pace: [Duration; 3],
+    ) -> Self {
         let (queue, receiver) = mpsc::channel::<u64>();
         let inner = Arc::new(Mutex::new(Vec::<Entry>::new()));
         let jobs = Self {
@@ -496,6 +532,10 @@ impl Jobs {
             store,
             sources: Arc::clone(&jobs.sources),
             activity,
+            next_id: Arc::clone(&jobs.next_id),
+            closed: Arc::clone(&jobs.closed),
+            harvest,
+            retries: RefCell::new(Retries::new(pace)),
         };
         std::thread::Builder::new()
             .name("mailcore-jobs".to_owned())
@@ -546,21 +586,7 @@ impl Jobs {
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let entry = Entry {
-            snapshot: Snapshot {
-                id,
-                kind,
-                state: State::Queued,
-                done: 0,
-                total: 0,
-                message: None,
-                queued_at: now(),
-                finished_at: None,
-                filter: None,
-            },
-            progress: None,
-            draft,
-        };
+        let entry = Entry::queued(id, kind, draft);
 
         {
             let mut registry = self.lock();
@@ -575,6 +601,10 @@ impl Jobs {
         self.activity.begin();
         if self.queue.send(id).is_err() {
             self.activity.end();
+            // **L'entrée repart avec l'envoi raté.** Laissée « en file », elle ne s'exécuterait
+            // jamais, et `watch::covered` y verrait la synchronisation à venir : chaque arrivée
+            // annoncée était avalée, sans un mot.
+            self.lock().retain(|entry| entry.snapshot.id != id);
             return Err(StartError::WorkerGone);
         }
         tracing::info!(id, kind = kind.as_str(), "job mis en file");
@@ -716,6 +746,29 @@ impl Jobs {
 const PANICKED: &str = "la tâche s'est arrêtée sur une erreur interne et n'est pas relancée : voir le \
                         journal du démon";
 
+/// Une passe de suivi d'une moisson, isolée des autres : `Err(())` si elle a échoué ou paniqué, la
+/// raison étant alors au journal.
+///
+/// Sans cette isolation, une passe qui panique à chaque fois — les filtres, sur un message que
+/// l'analyseur ne supporte pas — ferait échouer le job avant l'indexation, donc rendrait
+/// introuvable tout le courrier suivant.
+fn shielded<T>(passe: &'static str, work: impl FnOnce() -> mailcore::Result<T>) -> Result<T, ()> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(source)) => {
+            tracing::warn!(passe, %source, "passe non faite après la moisson");
+            Err(())
+        }
+        Err(_) => {
+            tracing::error!(
+                passe,
+                "panique d'une passe après la moisson : les autres continuent"
+            );
+            Err(())
+        }
+    }
+}
+
 /// Le fil de travail : un job à la fois, dans l'ordre de la file.
 struct Worker {
     registry: Arc<Mutex<Vec<Entry>>>,
@@ -723,15 +776,168 @@ struct Worker {
     store: Utf8PathBuf,
     sources: Arc<Sources>,
     activity: Activity,
+    next_id: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    /// Ce qui synchronise : [`sync`], ou un essai.
+    harvest: Box<Harvest>,
+    retries: RefCell<Retries>,
+}
+
+/// Ce qui synchronise un compte, ou tous.
+type Harvest = dyn Fn(&Store, Option<i64>, &Progress) -> Synced + Send;
+
+/// Les délais des reprises d'une synchronisation ratée : une minute, deux, cinq, puis plus rien
+/// avant une réussite.
+///
+/// Bornées parce qu'insister fait bloquer un compte ; et le veilleur, l'échéance et l'utilisateur
+/// demandent encore des synchronisations de leur côté.
+const RETRY: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
+/// Le bilan d'une synchronisation : la phrase, et ce qui mérite une reprise.
+struct Synced {
+    said: Result<String, String>,
+    /// Vrai si des comptes ont répondu sans qu'un seul dossier à lire n'ait pu l'être.
+    barren: bool,
+    /// Ce qui a raté pour une raison qui passe.
+    again: Vec<(Option<i64>, Missed)>,
+    /// Ce qui a marché : les reprises repartent de zéro.
+    sound: Vec<(Option<i64>, Missed)>,
+}
+
+/// Ce qui a manqué. Compté à part : un dossier que son serveur refuse pour toujours épuise ses
+/// reprises, et ne doit pas en priver le compte le jour où le réseau tombe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Missed {
+    /// Le compte entier.
+    Account,
+    /// Un ou plusieurs de ses dossiers.
+    Folders,
+}
+
+/// Les reprises en attente, par compte (`None` : tous, quand on n'a pas pu savoir lesquels).
+struct Retries {
+    pace: [Duration; 3],
+    /// Combien de reprises ont été demandées depuis la dernière réussite, et quand part la suivante.
+    missed: HashMap<(Option<i64>, Missed), (usize, Option<Instant>)>,
+}
+
+impl Retries {
+    fn new(pace: [Duration; 3]) -> Self {
+        Self {
+            pace,
+            missed: HashMap::new(),
+        }
+    }
+
+    /// Prend acte d'une synchronisation.
+    ///
+    /// Une reprise déjà prévue **garde son heure** : sans ça, une boîte où les annonces se suivent
+    /// repousserait la sienne indéfiniment, ou les userait toutes en une minute.
+    fn note(&mut self, synced: &Synced, now: Instant) {
+        for key in &synced.sound {
+            self.missed.remove(key);
+        }
+        for key in &synced.again {
+            let (tried, due) = self.missed.entry(*key).or_default();
+            if due.is_some() {
+                continue;
+            }
+            match self.pace.get(*tried) {
+                Some(wait) => {
+                    *tried += 1;
+                    *due = Some(now + *wait);
+                    tracing::info!(
+                        compte = key.0,
+                        attente = wait.as_secs(),
+                        "synchronisation ratée : reprise prévue"
+                    );
+                }
+                None => tracing::warn!(
+                    compte = key.0,
+                    "synchronisation encore ratée : plus de reprise avant une réussite"
+                ),
+            }
+        }
+    }
+
+    /// Quand part la prochaine.
+    fn next(&self) -> Option<Instant> {
+        self.missed.values().filter_map(|(_, due)| *due).min()
+    }
+
+    /// Retire et rend les comptes dont l'heure est venue.
+    fn take_due(&mut self, now: Instant) -> Vec<Option<i64>> {
+        let mut out = Vec::new();
+        for ((account, _), (_, due)) in &mut self.missed {
+            if due.is_some_and(|at| at <= now) {
+                *due = None;
+                if !out.contains(account) {
+                    out.push(*account);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Worker {
     /// Boucle jusqu'à ce que le dernier émetteur disparaisse.
     fn run(self, queue: &mpsc::Receiver<u64>) {
-        while let Ok(id) = queue.recv() {
-            self.run_one(id);
+        loop {
+            // L'emprunt est rendu avant l'attente : les reprises se notent pendant un job.
+            let next = self.retries.borrow().next();
+            let received = match next {
+                None => queue
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                Some(at) => queue.recv_timeout(at.saturating_duration_since(Instant::now())),
+            };
+            match received {
+                Ok(id) => self.run_one(id),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            let due = self.retries.borrow_mut().take_due(Instant::now());
+            for account in due {
+                self.sync_again(account);
+            }
         }
         tracing::debug!("fil de travail des jobs terminé");
+    }
+
+    /// Refait une synchronisation ratée. Un job ordinaire : il se voit, et s'annule.
+    fn sync_again(&self, account: Option<i64>) {
+        let id = {
+            let mut registry = self.lock();
+            // Une synchronisation **en file** la fera ; celle-là notera son propre échec.
+            let covered = registry.iter().any(|entry| {
+                entry.snapshot.state == State::Queued
+                    && matches!(entry.snapshot.kind, Kind::Sync { account: wanted }
+                        if wanted.is_none() || wanted == account)
+            });
+            if covered || self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            registry.push(Entry::queued(id, Kind::Sync { account }, None));
+            prune(&mut registry);
+            id
+        };
+        self.activity.begin();
+        self.run_one(id);
+    }
+
+    /// Synchronise, et prend acte de ce qui doit être repris.
+    fn harvest(&self, store: &Store, account: Option<i64>, progress: &Progress) -> Synced {
+        let synced = (self.harvest)(store, account, progress);
+        if !progress.is_cancelled() {
+            self.retries.borrow_mut().note(&synced, Instant::now());
+        }
+        synced
     }
 
     /// Exécute un job et met le registre à jour.
@@ -757,14 +963,15 @@ impl Worker {
         tracing::info!(id, kind = kind.as_str(), "job démarré");
         let mut filter = None;
         // **Une panique coûte ce job, pas le fil.** Elle l'emportait : le job restait « en cours »,
-        // et plus aucune synchronisation ni indexation ne tournait jusqu'au redémarrage. Le job
-        // est rendu `failed` et n'est pas rejoué. Son store se ferme avec lui, donc une transaction
-        // ouverte est annulée.
+        // et plus aucune synchronisation, poussée ni indexation ne tournait jusqu'au redémarrage —
+        // où la même entrée le tuait de nouveau. Le job est rendu `failed` et **n'est pas rejoué** :
+        // ce qu'il avait commencé chez un serveur est écrit dans le store, et c'est la prochaine
+        // synchronisation demandée qui le tranchera, en interrogeant (`mailsync::moves`, `sent`).
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.execute(kind, draft, &progress, &mut filter)
         }))
         .unwrap_or_else(|_| {
-            // Pas la charge de la panique, qui peut citer un message : `crate::panics` dit où.
+            // Ni la charge de la panique ni le sujet du message : `maild::panics` dit l'endroit.
             tracing::error!(id, kind = kind.as_str(), "panique d'un job");
             Err(PANICKED.to_owned())
         });
@@ -816,6 +1023,16 @@ impl Worker {
         );
         let store = Store::open(&self.store).map_err(|source| {
             tracing::error!(%source, "ouverture du store pour un job");
+            if source.is_newer_schema() {
+                return crate::UPDATED.to_owned();
+            }
+            if let Kind::Sync { account } = kind
+                && source.is_locked()
+            {
+                self.retries
+                    .borrow_mut()
+                    .note(&Synced::store_locked(account), Instant::now());
+            }
             "le store est inutilisable".to_owned()
         })?;
 
@@ -824,7 +1041,9 @@ impl Worker {
                 filter: id,
                 dry_run,
             } => {
-                let (said, applied) = apply_filter(&store, id, dry_run, progress)?;
+                let (said, applied) = apply_filter(&store, id, dry_run, progress, |account| {
+                    self.harvest(&store, Some(account), progress).said
+                })?;
                 *filter = Some(applied);
                 Ok(said)
             }
@@ -868,8 +1087,9 @@ impl Worker {
                 // jusqu'à son redémarrage.
                 let available = self.reload_search();
                 Ok(format!(
-                    "{} messages indexés, recherche {}",
+                    "{} messages indexés{}, recherche {}",
                     stats.indexed,
+                    unreadable(stats.unreadable),
                     if available {
                         "disponible"
                     } else {
@@ -921,7 +1141,8 @@ impl Worker {
             }
 
             Kind::Sync { account } => {
-                let said = sync(&store, account, progress)?;
+                let synced = self.harvest(&store, account, progress);
+                let said = synced.said?;
                 // **Le carnet suit la moisson**, depuis le 2026-09-11. Avant, une personne à qui
                 // on venait d'écrire n'apparaissait en complétion qu'après un
                 // `mail contacts rebuild` lancé à la main — autant dire jamais.
@@ -945,7 +1166,9 @@ impl Worker {
                 //
                 // Comme les trois passes qui suivent, un échec ici ne fait pas échouer la
                 // moisson : le courrier est arrivé.
-                match mailcore::filters::update(&store, account.map(mailcore::AccountId), now()) {
+                match shielded("filtres", || {
+                    mailcore::filters::update(&store, account.map(mailcore::AccountId), now())
+                }) {
                     Ok(stats) => {
                         if stats.staged > 0 {
                             said.push_str(&format!(
@@ -957,7 +1180,8 @@ impl Worker {
                             if progress.is_cancelled() {
                                 break;
                             }
-                            if let Err(reason) = sync(&store, Some(pushed.0), progress) {
+                            if let Err(reason) = self.harvest(&store, Some(pushed.0), progress).said
+                            {
                                 tracing::warn!(compte = pushed.0, "rangement non poussé");
                                 said.push_str(&format!(
                                     " — rangement en attente de la prochaine synchronisation \
@@ -966,8 +1190,7 @@ impl Worker {
                             }
                         }
                     }
-                    Err(source) => {
-                        tracing::warn!(%source, "filtres non appliqués après la moisson");
+                    Err(()) => {
                         said.push_str(" — filtres non appliqués, voir le journal");
                     }
                 }
@@ -976,18 +1199,21 @@ impl Worker {
                 // arrivait et la recherche l'ignorait jusqu'à une réindexation à la main.
                 // L'index d'abord, parce que c'est lui qu'on interroge en premier après une
                 // moisson.
-                match mailcore::index::update(&store, progress) {
+                match shielded("index", || mailcore::index::update(&store, progress)) {
                     Ok(stats) if stats.indexed > 0 => {
                         // Sans ce rechargement, le démon continuerait de chercher dans
                         // l'ancien index jusqu'à son redémarrage. Le même point que `Kind::Index`.
                         self.reload_search();
-                        said.push_str(&format!(" — {} message(s) indexés", stats.indexed));
+                        said.push_str(&format!(
+                            " — {} message(s) indexés{}",
+                            stats.indexed,
+                            unreadable(stats.unreadable)
+                        ));
                     }
                     Ok(_) => {}
                     // Aucune des trois passes de suivi ne fait échouer la moisson : le courrier
                     // est arrivé, et c'est ce que l'utilisateur attendait. Le dire, et continuer.
-                    Err(source) => {
-                        tracing::warn!(%source, "index non mis à jour après la moisson");
+                    Err(()) => {
                         said.push_str(" — index non mis à jour, voir le journal");
                     }
                 }
@@ -1002,7 +1228,7 @@ impl Worker {
                 // large, elle refait tout et le dit : c'est ce que `full_pass` porte, et il est
                 // rapporté parce qu'une passe qui a coûté une minute ne doit pas passer pour une
                 // passe qui a coûté un millième de seconde.
-                match mailcore::thread::update(&store, progress) {
+                match shielded("fils", || mailcore::thread::update(&store, progress)) {
                     Ok(stats) if stats.messages > 0 => {
                         said.push_str(&format!(
                             " — {} message(s) rattachés{}",
@@ -1015,21 +1241,24 @@ impl Worker {
                         ));
                     }
                     Ok(_) => {}
-                    Err(source) => {
-                        tracing::warn!(%source, "fils non mis à jour après la moisson");
+                    Err(()) => {
                         said.push_str(" — fils non mis à jour, voir le journal");
                     }
                 }
 
-                match mailcore::contacts::update(&store, progress) {
+                match shielded("carnet", || mailcore::contacts::update(&store, progress)) {
                     Ok(stats) if stats.scanned > 0 => {
                         said.push_str(&format!(" — carnet : {} adresses", stats.addresses));
                     }
                     Ok(_) => {}
-                    Err(source) => {
-                        tracing::warn!(%source, "carnet non mis à jour après la moisson");
+                    Err(()) => {
                         said.push_str(" — carnet non mis à jour, voir le journal");
                     }
+                }
+                // Décidé **après** les passes : ce qu'une moisson précédente a laissé se range et
+                // s'indexe quand même.
+                if synced.barren && !progress.is_cancelled() {
+                    return Err(format!("rien n'a pu être relevé : {said}"));
                 }
                 Ok(said)
             }
@@ -1050,6 +1279,15 @@ impl Worker {
         self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ce qu'une passe d'index dit des messages dont le contenu ne se lit pas. Rien s'il n'y en a pas.
+fn unreadable(count: u64) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!(", dont {count} au contenu illisible, trouvables par leurs seuls en-têtes")
     }
 }
 
@@ -1138,15 +1376,33 @@ fn imported(stats: &mailimport::import::ImportStats) -> String {
 /// Un refus du store — filtre supprimé entre-temps, cible disparue — est une phrase pour
 /// l'utilisateur : elle est rendue telle quelle. Tout autre échec est journalisé ici et rendu
 /// sans détail, comme pour les autres jobs.
+///
+/// `push` synchronise un compte : c'est [`sync`], et un paramètre parce qu'elle exige TLS et un
+/// secret du trousseau.
 fn apply_filter(
     store: &Store,
     id: i64,
     dry_run: bool,
     progress: &Progress,
+    push: impl FnOnce(i64) -> Result<String, String>,
 ) -> Result<(String, mailapi::dto::FilterApplied), String> {
     let filter = mailcore::store::filters::FilterId(id);
     let account = store.filter(filter).ok().flatten().map(|it| it.account);
-    let applied = mailcore::filters::apply_now(store, filter, dry_run, now(), progress)
+    // **Refusé avant toute mise en file**, à blanc compris : la synchronisation d'un compte en
+    // pause ne fait rien, donc les messages quitteraient la liste sans jamais partir. La règle de
+    // `outbox.send`.
+    if let Some(account) = account {
+        let accounts = store.usable_accounts().map_err(filter_refusal)?;
+        if accounts.iter().any(|it| it.id == account && !it.enabled) {
+            return Err(
+                "le compte de ce filtre est en pause : redéclarez-le dans Paramètres pour \
+                 appliquer le filtre"
+                    .to_owned(),
+            );
+        }
+    }
+    let started = now();
+    let applied = mailcore::filters::apply_now(store, filter, dry_run, started, progress)
         .map_err(filter_refusal)?;
     let numbers = mailapi::dto::FilterApplied {
         matched: applied.matched,
@@ -1184,11 +1440,20 @@ fn apply_filter(
     if numbers.staged > 0
         && let Some(account) = account
     {
-        match sync(store, Some(account.0), progress) {
+        match push(account.0) {
             Ok(_) if progress.is_cancelled() => {
                 said.push_str(" — poussée annulée, elle partira à la prochaine synchronisation")
             }
-            Ok(_) => said.push_str(", puis poussés chez le serveur"),
+            // **La phrase se compose sur ce qui reste, pas sur le succès de la synchronisation** :
+            // elle réussit aussi quand un dossier a refusé, ou quand le compte n'avait rien à
+            // synchroniser.
+            Ok(_) => match store.filter_leftovers(filter, started) {
+                Ok(left) => said.push_str(&pushed(left)),
+                Err(source) => {
+                    tracing::warn!(%source, "reste d'un filtre illisible");
+                    said.push_str(" — ce que le serveur en a fait n'a pas pu être relu");
+                }
+            },
             Err(reason) => {
                 tracing::warn!(compte = account.0, "application d'un filtre non poussée");
                 said.push_str(&format!(
@@ -1198,6 +1463,24 @@ fn apply_filter(
         }
     }
     Ok((said, numbers))
+}
+
+/// Ce qu'on dit d'une poussée, sur ce qu'elle a laissé.
+fn pushed(left: mailcore::store::filters::Leftovers) -> String {
+    if left.waiting == 0 && left.refused == 0 {
+        return ", puis poussés chez le serveur".to_owned();
+    }
+    let mut said = String::new();
+    if left.waiting > 0 {
+        said.push_str(&format!(
+            " — {} attend(ent) encore de partir chez le serveur, à la prochaine synchronisation",
+            left.waiting
+        ));
+    }
+    if left.refused > 0 {
+        said.push_str(&format!(" — {} refusé(s) par le serveur", left.refused));
+    }
+    said
 }
 
 /// Synchronise les comptes IMAP actifs. Le corps du job [`Kind::Sync`].
@@ -1216,7 +1499,115 @@ fn apply_filter(
 /// Même règle que le reste de l'API : un message d'erreur traverse le réseau et finit dans le
 /// journal d'un client. Le nom d'hôte et l'identifiant restent donc côté démon
 /// (`docs/PRIVACY.md` §8), et le client reçoit de quoi agir sans recevoir de quoi profiler.
-fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String, String> {
+///
+/// Quand **tous** les dossiers de **tous** les comptes joints ont échoué, aucun n'étant déjà à jour,
+/// rien n'a été reçu non plus : [`Synced::barren`], et le job finit en échec.
+fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
+    let mut fates = Vec::new();
+    let said = sync_each(store, only, progress, &mut |account, how| {
+        fates.push((account, how));
+    });
+    weigh(said, &fates)
+}
+
+/// Le bilan d'une synchronisation, d'après le sort de chaque compte.
+fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
+    let mut again = Vec::new();
+    let mut sound = Vec::new();
+    // Un seul compte relevé suffit : « rien n'a pu être relevé » serait faux. Un dossier sauté l'est
+    // aussi : le serveur vient de dire qu'il n'a rien de neuf. Sans lui, un dossier refusé pour
+    // toujours ferait échouer chaque synchronisation d'une boîte calme.
+    let (mut fruitless, mut fruitful) = (false, false);
+    for &(account, how) in fates {
+        let account = Some(account);
+        match how {
+            How::Retryable => again.push((account, Missed::Account)),
+            How::Final => {}
+            How::Reached {
+                folders,
+                skipped,
+                failed,
+            } => {
+                sound.push((account, Missed::Account));
+                if failed == 0 {
+                    sound.push((account, Missed::Folders));
+                } else {
+                    again.push((account, Missed::Folders));
+                }
+                if failed > 0 && skipped == 0 && failed >= folders {
+                    fruitless = true;
+                } else {
+                    fruitful = true;
+                }
+            }
+        }
+    }
+    if said.is_ok() {
+        sound.push((None, Missed::Account));
+    }
+    Synced {
+        said,
+        barren: fruitless && !fruitful,
+        again,
+        sound,
+    }
+}
+
+impl Synced {
+    /// Le store n'a pas pu être lu : on ne sait pas quels comptes attendent.
+    fn store_locked(account: Option<i64>) -> Self {
+        Self {
+            said: Err(String::new()),
+            barren: false,
+            again: vec![(account, Missed::Account)],
+            sound: Vec::new(),
+        }
+    }
+}
+
+/// Comment un compte s'en est sorti.
+#[derive(Debug, Clone, Copy)]
+enum How {
+    /// Pas joint, pour une raison qui passe : le réseau, un verrou.
+    Retryable,
+    /// Pas joint, et insister ferait bloquer le compte : un mot de passe refusé.
+    Final,
+    /// Joint : combien de dossiers a le compte, combien sont sautés car déjà à jour, combien ont
+    /// échoué.
+    Reached {
+        folders: usize,
+        skipped: usize,
+        failed: usize,
+    },
+}
+
+impl How {
+    /// Le sort d'un compte joint, d'après son bilan.
+    const fn reached(report: &mailsync::AccountReport) -> Self {
+        Self::Reached {
+            folders: report.folders,
+            skipped: report.skipped,
+            failed: report.failures.len(),
+        }
+    }
+}
+
+/// Le sort d'un compte qui n'a pas pu être joint.
+const fn how(retryable: bool) -> How {
+    if retryable {
+        How::Retryable
+    } else {
+        How::Final
+    }
+}
+
+/// Le corps de [`sync`]. `tell` reçoit le sort de chaque compte.
+fn sync_each(
+    store: &Store,
+    only: Option<i64>,
+    progress: &Progress,
+    tell: &mut dyn FnMut(i64, How),
+) -> Result<String, String> {
     // Même règle que pour un compte qui ne répond pas, un cran plus tôt : un compte incohérent
     // en base est écarté, les autres se synchronisent. Voir `Store::usable_accounts`.
     let accounts = store.usable_accounts().map_err(|source| {
@@ -1252,6 +1643,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
         // sans que ça serve à rien.
         let Some(server) = account.server.as_ref() else {
             tracing::warn!(compte = account.id.0, "compte imap sans serveur");
+            tell(account.id.0, How::Final);
             failed += 1;
             continue;
         };
@@ -1277,6 +1669,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
                     reessayable = source.retryable(),
                     "secret indisponible"
                 );
+                tell(account.id.0, how(source.retryable()));
                 failed += 1;
                 continue;
             }
@@ -1285,6 +1678,9 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
         let credential = mailsync::Credential::for_auth(server.auth, &secret);
         match mailsync::sync_account(store, account, credential, progress) {
             Ok(report) => {
+                if !report.cancelled {
+                    tell(account.id.0, How::reached(&report));
+                }
                 total.folders += report.folders;
                 total.skipped += report.skipped;
                 total.fetched += report.fetched;
@@ -1322,6 +1718,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
                     %source,
                     "compte en échec"
                 );
+                tell(account.id.0, how(source.retryable()));
                 failed += 1;
             }
         }
@@ -1374,6 +1771,384 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// Le filtre dont l'application panique, dans les tests seulement : aucune entrée connue ne
+    /// fait paniquer un job à coup sûr une fois corrigée.
+    pub(super) const PANICS: i64 = i64::MIN;
+
+    #[test]
+    fn a_job_that_panics_fails_alone_and_the_next_one_runs() {
+        let (_dir, jobs) = jobs(Sources::default());
+        let broken = jobs
+            .enqueue(Kind::FilterApply {
+                filter: PANICS,
+                dry_run: true,
+            })
+            .unwrap();
+        let next = jobs.enqueue(Kind::Contacts).unwrap();
+
+        // La suivante aboutit : le fil est toujours là.
+        assert_eq!(wait_final(&jobs, next).state, State::Done);
+
+        let broken = jobs.get(broken).unwrap();
+        assert_eq!(broken.state, State::Failed);
+        let said = broken.message.unwrap();
+        assert!(said.contains("n'est pas relancée"), "{said}");
+        assert!(!said.contains("contenu-de-message"), "{said}");
+        // Et rien ne l'a remise en file.
+        assert_eq!(jobs.list().len(), 2);
+        assert!(
+            jobs.settle(Duration::ZERO),
+            "un job passe encore pour en cours"
+        );
+    }
+
+    /// Un registre dont la synchronisation est `harvest`, aux reprises d'une milliseconde.
+    fn harvesting(
+        harvest: impl Fn(Option<i64>) -> Synced + Send + 'static,
+    ) -> (tempfile::TempDir, Jobs) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mailbox = Arc::new(Mutex::new(Mailbox::open(&root).unwrap()));
+        let jobs = Jobs::start_over(
+            mailbox,
+            root,
+            Sources::default(),
+            Activity::default(),
+            Box::new(move |_, account, _| harvest(account)),
+            [Duration::from_millis(1); 3],
+        );
+        (dir, jobs)
+    }
+
+    fn missed() -> Synced {
+        Synced {
+            said: Err("aucun compte joint".to_owned()),
+            ..Synced::store_locked(Some(4))
+        }
+    }
+
+    fn reached() -> Synced {
+        Synced {
+            said: Ok("joint".to_owned()),
+            barren: false,
+            again: Vec::new(),
+            sound: vec![(Some(4), Missed::Account), (Some(4), Missed::Folders)],
+        }
+    }
+
+    /// Attend que `count` jobs soient connus et finis, puis laisse au fil le temps d'en faire un de
+    /// trop.
+    fn wait_count(jobs: &Jobs, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while jobs.list().len() < count || jobs.list().iter().any(|it| !it.state.is_final()) {
+            assert!(Instant::now() < deadline, "{:?}", jobs.list());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(jobs.list().len(), count, "{:?}", jobs.list());
+    }
+
+    #[test]
+    fn a_failed_sync_is_tried_again_without_anyone_asking() {
+        let calls = AtomicU64::new(0);
+        let (_dir, jobs) = harvesting(move |_| match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => missed(),
+            _ => reached(),
+        });
+        jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
+        wait_count(&jobs, 2);
+        let list = jobs.list();
+        assert_eq!(list[0].state, State::Done);
+        assert_eq!(list[0].kind, Kind::Sync { account: Some(4) });
+        assert_eq!(list[1].state, State::Failed);
+    }
+
+    #[test]
+    fn a_sync_that_keeps_failing_is_tried_three_times_and_no_more() {
+        let (_dir, jobs) = harvesting(|_| missed());
+        jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
+        wait_count(&jobs, 4);
+    }
+
+    #[test]
+    fn a_refused_password_is_never_tried_again() {
+        let (_dir, jobs) = harvesting(|_| Synced {
+            again: Vec::new(),
+            ..missed()
+        });
+        jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
+        wait_count(&jobs, 1);
+        assert!(matches!(how(false), How::Final) && matches!(how(true), How::Retryable));
+    }
+
+    #[test]
+    fn a_retry_keeps_its_hour_and_a_success_starts_over() {
+        let mut retries = Retries::new(RETRY);
+        let start = Instant::now();
+        retries.note(&missed(), start);
+        // Les échecs des annonces suivantes ne la repoussent pas, et n'usent rien.
+        for second in 1..50 {
+            retries.note(&missed(), start + Duration::from_secs(second));
+        }
+        assert_eq!(retries.next(), Some(start + RETRY[0]));
+        let mut at = start;
+        for wait in RETRY {
+            assert_eq!(retries.next(), Some(at + wait));
+            assert!(retries.take_due(at).is_empty(), "avant l'heure");
+            at += wait;
+            assert_eq!(retries.take_due(at), [Some(4)]);
+            retries.note(&missed(), at);
+        }
+        assert_eq!(retries.next(), None, "une quatrième reprise");
+        retries.note(&reached(), at);
+        retries.note(&missed(), at);
+        assert_eq!(retries.next(), Some(at + RETRY[0]));
+    }
+
+    #[test]
+    fn one_account_whose_folders_all_failed_does_not_hide_what_another_received() {
+        let reached = |folders, failed| How::Reached {
+            folders,
+            skipped: 0,
+            failed,
+        };
+        let barren = |fates: &[(i64, How)]| weigh(Ok(String::new()), fates).barren;
+        assert!(barren(&[(1, reached(3, 3))]));
+        assert!(barren(&[(1, reached(3, 3)), (2, reached(1, 1))]));
+        assert!(barren(&[(1, How::Retryable), (2, reached(1, 1))]));
+        // Le contrôle inverse : un compte relevé, dans les deux ordres, et rien à lire du tout.
+        assert!(!barren(&[(1, reached(5, 0)), (2, reached(1, 1))]));
+        assert!(!barren(&[(1, reached(1, 1)), (2, reached(5, 0))]));
+        assert!(!barren(&[(1, reached(3, 2))]));
+        assert!(!barren(&[(1, reached(0, 0))]));
+        // Celui qui a échoué est repris quand même, et lui seul.
+        let synced = weigh(Ok(String::new()), &[(1, reached(5, 0)), (2, reached(1, 1))]);
+        assert_eq!(synced.again, [(Some(2), Missed::Folders)]);
+    }
+
+    #[test]
+    fn a_folder_always_refused_does_not_fail_a_mailbox_that_is_up_to_date() {
+        // Trente dossiers, vingt-neuf sautés, un refusé : la boîte est à jour, à un dossier près.
+        let report = |skipped, failures: usize| mailsync::AccountReport {
+            folders: 30,
+            skipped,
+            failures: vec!["refusé".to_owned(); failures],
+            ..Default::default()
+        };
+        let weighed = |report: &_| weigh(Ok(String::new()), &[(4, How::reached(report))]);
+        let synced = weighed(&report(29, 1));
+        assert!(!synced.barren, "« rien n'a pu être relevé » est faux");
+        // Le dossier est repris quand même.
+        assert_eq!(synced.again, [(Some(4), Missed::Folders)]);
+        // Le contrôle inverse : aucun sauté, aucun relevé.
+        assert!(weighed(&report(0, 30)).barren);
+    }
+
+    #[test]
+    fn a_sync_that_brought_nothing_from_any_folder_is_not_done() {
+        let (_dir, jobs) = harvesting(|_| Synced {
+            said: Ok("3 dossier(s), 3 dossier(s) en échec".to_owned()),
+            barren: true,
+            ..reached()
+        });
+        let id = jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
+        let ended = wait_final(&jobs, id);
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.message.unwrap().contains("3 dossier(s) en échec"));
+    }
+
+    #[test]
+    fn a_job_on_a_store_migrated_by_a_newer_binary_names_the_update() {
+        let (dir, jobs) = harvesting(|_| reached());
+        let newer = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+        let ours: u32 = newer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        newer.pragma_update(None, "user_version", ours + 1).unwrap();
+        let id = jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
+        let ended = wait_final(&jobs, id);
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.message.unwrap().contains("mis à jour"));
+        // Et rien n'est repris : seul un redémarrage y change quelque chose.
+        wait_count(&jobs, 1);
+    }
+
+    #[test]
+    fn a_pass_that_panics_leaves_the_others_their_turn() {
+        assert_eq!(shielded("essai", || Ok(3)), Ok(3));
+        assert_eq!(
+            shielded::<u64>("essai", || panic!("panique voulue par le test")),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn a_job_the_worker_never_receives_does_not_stay_queued() {
+        // Sans son fil, la file refuse ; l'entrée, elle, restait « en file » pour toujours, et
+        // `watch::covered` y voyait la synchronisation à venir de chaque arrivée.
+        let (queue, receiver) = mpsc::channel();
+        drop(receiver);
+        let jobs = Jobs {
+            inner: Arc::default(),
+            next_id: Arc::new(AtomicU64::new(1)),
+            queue,
+            sources: Arc::default(),
+            activity: Activity::default(),
+            closed: Arc::default(),
+        };
+        assert!(matches!(
+            jobs.enqueue(Kind::Sync { account: Some(4) }),
+            Err(StartError::WorkerGone)
+        ));
+        assert!(jobs.list().is_empty(), "{:?}", jobs.list());
+        assert!(!crate::watch::covered(&jobs.list(), 4));
+    }
+
+    /// Un store avec un compte, deux messages d'un expéditeur dans la boîte de réception, et un
+    /// filtre qui les range. Rend le store, le compte et le filtre.
+    fn filtered() -> (tempfile::TempDir, Store, mailcore::AccountId, i64) {
+        use mailcore::store::filters::{Condition, Field, FilterSpec, Operator};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(camino::Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer
+            .upsert_imap_account(
+                "marie@exemple.fr",
+                &mailcore::Server {
+                    host: "imap.exemple.invalid".to_owned(),
+                    port: 993,
+                    username: "marie@exemple.fr".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                },
+            )
+            .unwrap();
+        let inbox = writer
+            .upsert_folder(account, "INBOX", mailcore::FolderKind::Inbox)
+            .unwrap();
+        let target = writer
+            .upsert_folder(account, "Lettres", mailcore::FolderKind::Other)
+            .unwrap();
+        for folder in [inbox, target] {
+            writer
+                .set_sync_state(
+                    folder,
+                    &mailcore::SyncState {
+                        uidvalidity: Some(7),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        for uid in 1..=2_u32 {
+            let raw = format!("From: lettre@exemple.fr\r\nSubject: n{uid}\r\n\r\ncorps\r\n");
+            let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
+            let (id, _) = writer
+                .insert_message(&mailcore::NewMessage {
+                    blob,
+                    rfc822_id: None,
+                    date: 1_000,
+                    from_addr: "lettre@exemple.fr",
+                    from_name: None,
+                    subject: "lettre",
+                    size: raw.len() as u64,
+                    has_attachments: false,
+                })
+                .unwrap();
+            writer
+                .insert_ref(id, inbox, 1_000, mailcore::MessageFlags::empty())
+                .unwrap();
+            writer
+                .record_copy(&mailcore::RemoteCopy {
+                    folder: inbox,
+                    uid,
+                    message: id,
+                    flags: mailcore::MessageFlags::empty(),
+                    modseq: None,
+                })
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let filter = store
+            .save_filter(
+                None,
+                &FilterSpec {
+                    account,
+                    name: "Lettres".to_owned(),
+                    enabled: true,
+                    match_all: true,
+                    conditions: vec![Condition {
+                        field: Field::From,
+                        operator: Operator::Is,
+                        value: "lettre@exemple.fr".to_owned(),
+                    }],
+                    target,
+                },
+                1_000,
+            )
+            .unwrap();
+        (dir, store, account, filter.id.0)
+    }
+
+    #[test]
+    fn applying_a_filter_says_pushed_only_when_nothing_is_left() {
+        // Une synchronisation « réussie » qui n'a rien poussé : un dossier en échec n'est compté
+        // que dans son texte, que l'application du filtre jetait.
+        let (_dir, store, _, filter) = filtered();
+        let (said, numbers) = apply_filter(&store, filter, false, &Progress::new(), |_| {
+            Ok("2 dossier(s), 1 dossier(s) en échec".to_owned())
+        })
+        .unwrap();
+        assert_eq!(numbers.staged, 2, "{said}");
+        assert!(!said.contains("poussés"), "{said}");
+        assert!(said.contains("2 attend(ent) encore"), "{said}");
+
+        // Une partie refusée, le reste parti.
+        let (_dir, store, _, filter) = filtered();
+        let (said, _) = apply_filter(&store, filter, false, &Progress::new(), |_| {
+            let rows = store.all_moves().unwrap();
+            store.refuse_moves(&rows[..1], "non", now()).unwrap();
+            store.cancel_move(rows[1].id).unwrap();
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(!said.contains("poussés"), "{said}");
+        assert!(
+            said.contains("1 refusé(s)") && !said.contains("attend"),
+            "{said}"
+        );
+
+        // Le contrôle inverse : tout est parti, et la phrase le dit.
+        let (_dir, store, _, filter) = filtered();
+        let (said, _) = apply_filter(&store, filter, false, &Progress::new(), |_| {
+            for row in store.all_moves().unwrap() {
+                store.cancel_move(row.id).unwrap();
+            }
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(said.contains("puis poussés chez le serveur"), "{said}");
+    }
+
+    #[test]
+    fn a_filter_on_a_paused_account_moves_nothing_and_says_why() {
+        let (_dir, store, account, filter) = filtered();
+        let writer = store.writer().unwrap();
+        writer.set_account_enabled(account, false).unwrap();
+        writer.commit().unwrap();
+        for dry_run in [true, false] {
+            let refused = apply_filter(&store, filter, dry_run, &Progress::new(), |_| {
+                panic!("rien à pousser pour un compte en pause")
+            })
+            .unwrap_err();
+            assert!(refused.contains("en pause"), "{refused}");
+        }
+        assert!(
+            store.all_moves().unwrap().is_empty(),
+            "des messages ont quitté la liste"
+        );
+    }
+
     #[test]
     fn a_draft_shows_its_shape_and_never_its_values_when_debugged() {
         let draft = Draft(mailcore::store::filters::FilterSpec {
@@ -1404,37 +2179,6 @@ mod tests {
             assert!(Instant::now() < deadline, "le job n'a jamais fini");
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    /// Le filtre dont l'application panique, dans les tests seulement : aucune entrée connue ne
-    /// fait paniquer un job à coup sûr une fois corrigée.
-    pub(super) const PANICS: i64 = i64::MIN;
-
-    #[test]
-    fn a_job_that_panics_fails_alone_and_the_next_one_runs() {
-        let (_dir, jobs) = jobs(Sources::default());
-        let broken = jobs
-            .enqueue(Kind::FilterApply {
-                filter: PANICS,
-                dry_run: true,
-            })
-            .unwrap();
-        let next = jobs.enqueue(Kind::Contacts).unwrap();
-
-        // La suivante aboutit : le fil est toujours là.
-        assert_eq!(wait_final(&jobs, next).state, State::Done);
-
-        let broken = jobs.get(broken).unwrap();
-        assert_eq!(broken.state, State::Failed);
-        let said = broken.message.unwrap();
-        assert!(said.contains("n'est pas relancée"), "{said}");
-        assert!(!said.contains("contenu-de-message"), "{said}");
-        // Et rien ne l'a remise en file.
-        assert_eq!(jobs.list().len(), 2);
-        assert!(
-            jobs.settle(Duration::ZERO),
-            "un job passe encore pour en cours"
-        );
     }
 
     /// Un registre monté sur un store vide et jetable.

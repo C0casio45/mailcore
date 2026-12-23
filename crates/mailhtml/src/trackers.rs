@@ -79,6 +79,9 @@ pub fn scan(html: &str) -> Report {
     let mut seen: HashSet<Tracker> = HashSet::new();
 
     for element in elements(html) {
+        // Une fois par élément, jamais par adresse : la réponse relit tout l'attribut `style`, et un
+        // attribut porte autant d'adresses qu'on veut.
+        let pixel = element.is_pixel();
         // Les attributs porteurs d'une ressource *chargée*. `href` n'y est pas : un lien est
         // navigué au clic, pas récupéré, donc il ne fuite rien tant qu'on ne clique pas.
         for attribute in ["src", "background", "poster", "srcset", "data-src"] {
@@ -86,14 +89,14 @@ pub fn scan(html: &str) -> Report {
                 continue;
             };
             for url in split_srcset(value, attribute) {
-                classify(&url, &element, &mut report, &mut seen);
+                classify(&url, pixel, &mut report, &mut seen);
             }
         }
 
         // Le CSS embarqué, attribut comme bloc : `url()` et `@import` y chargent aussi.
         if let Some(style) = element.attribute("style") {
             for url in css_urls(style) {
-                classify(&url, &element, &mut report, &mut seen);
+                classify(&url, pixel, &mut report, &mut seen);
             }
         }
     }
@@ -101,7 +104,7 @@ pub fn scan(html: &str) -> Report {
     // Les blocs `<style>`, dont le contenu n'est pas un attribut.
     for block in style_blocks(html) {
         for url in css_urls(block) {
-            classify(&url, &Element::anonymous(), &mut report, &mut seen);
+            classify(&url, false, &mut report, &mut seen);
         }
     }
 
@@ -115,7 +118,7 @@ pub fn scan(html: &str) -> Report {
 }
 
 /// Classe une URL et met le rapport à jour.
-fn classify(url: &str, element: &Element<'_>, report: &mut Report, seen: &mut HashSet<Tracker>) {
+fn classify(url: &str, pixel: bool, report: &mut Report, seen: &mut HashSet<Tracker>) {
     let Some(host) = remote_host(url) else {
         // `data:`, `cid:`, relatif : rien ne part sur le réseau.
         return;
@@ -129,7 +132,7 @@ fn classify(url: &str, element: &Element<'_>, report: &mut Report, seen: &mut Ha
         });
     };
 
-    if element.is_pixel() {
+    if pixel {
         flag(Kind::Pixel);
     }
     if is_known_tracker(&host) {
@@ -353,18 +356,13 @@ fn css_urls(css: &str) -> Vec<String> {
 }
 
 /// Une balise ouvrante et ses attributs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Element<'a> {
     name: String,
     attributes: Vec<(String, &'a str)>,
 }
 
 impl<'a> Element<'a> {
-    /// Un élément sans identité, pour les URL qui ne viennent pas d'une balise.
-    fn anonymous() -> Self {
-        Self::default()
-    }
-
     /// La valeur d'un attribut, insensible à la casse du nom.
     fn attribute(&self, name: &str) -> Option<&'a str> {
         self.attributes
@@ -580,6 +578,28 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(scan(&html).remote_resources, 0);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    /// Le `style` d'un élément se relisait pour chacune de ses adresses. La borne est large ; sans la
+    /// correction, c'est plusieurs minutes.
+    #[test]
+    fn an_element_with_many_addresses_is_read_once() {
+        let style = "url(//a.fr)".repeat(100_000);
+        let srcset = "//a.fr/b,".repeat(100_000);
+        for html in [
+            format!("<img style=\"{style}\">"),
+            format!(
+                "<img srcset=\"{srcset}\" style=\"{}\">",
+                "color:red;".repeat(100_000)
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            assert_eq!(scan(&html).remote_resources, 100_000);
+            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        }
+        // Le contrôle : l'image cachée l'est toujours pour chacune de ses adresses.
+        let hidden = "<img srcset=\"//a.fr/1, //b.fr/2 2x\" style=\"DISPLAY : none\">";
+        assert_eq!(hosts(&scan(hidden), Kind::Pixel), ["a.fr", "b.fr"]);
     }
 
     fn hosts(report: &Report, kind: Kind) -> Vec<String> {

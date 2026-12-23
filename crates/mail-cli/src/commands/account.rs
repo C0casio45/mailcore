@@ -190,7 +190,7 @@ fn consent(
             "  Microsoft\n",
             "    1. entra.microsoft.com → Inscriptions d'applications → Nouvelle inscription\n",
             "    2. Type « client public », redirection « http://127.0.0.1 »\n",
-            "    3. Autorisations d'API → IMAP.AccessAsUser.All et offline_access\n",
+            "    3. Autorisations d'API → IMAP.AccessAsUser.All, SMTP.Send et offline_access\n",
             "    4. Reprendre l'ID d'application ici ; laisser le secret client vide\n",
             "\n",
             "L'ID client n'est pas un secret : il apparaît dans l'URL de consentement.",

@@ -31,6 +31,8 @@ use mailcore::Mailbox;
 use mailsmtp::queue::HOLD;
 use serde_json::{Value, json};
 
+mod filing;
+
 /// Délai d'attente par défaut de `store.wait`, en millisecondes.
 ///
 /// 30 s : assez long pour qu'un client au repos ne réveille pas le démon toutes les
@@ -103,10 +105,16 @@ impl PartError {
     }
 }
 
+/// Le nombre de messages ouverts à la fois. Le verrou de la boîte en tenait lieu quand le rendu se
+/// faisait dessous ; au-delà, une ouverture attend une place.
+const RENDERS: usize = 3;
+
 /// Le service JSON-RPC.
 #[derive(Clone)]
 pub struct Api {
     mailbox: Arc<Mutex<Mailbox>>,
+    /// Les places de [`RENDERS`].
+    renders: Arc<tokio::sync::Semaphore>,
     jobs: crate::jobs::Jobs,
     /// Le facteur, à réveiller après `outbox.send`.
     ///
@@ -119,6 +127,8 @@ pub struct Api {
     vectoriser: Option<Arc<crate::vectors::Vectoriser>>,
     /// Les veilleurs `IDLE`, tenus ici pour la même raison que la passe de fond.
     watchers: Option<Arc<crate::watch::Watchers>>,
+    /// Le berger des déplacements, à réveiller après un geste, et tenu ici pour la même raison.
+    shepherd: Option<Arc<crate::moves::Shepherd>>,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -129,16 +139,37 @@ impl std::fmt::Debug for Api {
     }
 }
 
+/// Les méthodes servies ici qui **n'écrivent pas** dans le store.
+///
+/// Toutes les autres demandent d'abord si le store est encore au schéma de ce binaire. La liste
+/// nomme les lectures et non les écritures : une méthode ajoutée sans y penser est contrôlée.
+const READS: &[&str] = &[
+    mailapi::method::STORE_WAIT,
+    mailapi::method::SEMANTIC_STATUS,
+    mailapi::method::JOBS_SOURCES,
+    mailapi::method::JOBS_LIST,
+    mailapi::method::JOBS_GET,
+    mailapi::method::JOBS_CANCEL,
+    mailapi::method::ACCOUNTS_LIST,
+    mailapi::method::ACCOUNTS_SIGNATURE,
+    mailapi::method::DRAFTS_LIST,
+    mailapi::method::OUTBOX_LIST,
+    mailapi::method::MOVES_LIST,
+    mailapi::method::FILTERS_LIST,
+];
+
 impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
-    pub const fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
+    pub fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
         Self {
             mailbox,
+            renders: Arc::new(tokio::sync::Semaphore::new(RENDERS)),
             jobs,
             postman: None,
             vectoriser: None,
             watchers: None,
+            shepherd: None,
             semantic: None,
         }
     }
@@ -168,6 +199,21 @@ impl Api {
             watchers: Some(watchers),
             ..self
         }
+    }
+
+    /// Attache le berger des déplacements, pour que `messages.file` le réveille.
+    #[must_use]
+    pub fn with_shepherd(self, shepherd: Arc<crate::moves::Shepherd>) -> Self {
+        Self {
+            shepherd: Some(shepherd),
+            ..self
+        }
+    }
+
+    /// Vrai si le berger des déplacements est attaché et tourne.
+    #[must_use]
+    pub fn shepherd_running(&self) -> bool {
+        self.shepherd.as_ref().is_some_and(|it| it.running())
     }
 
     /// Attache la recherche par le sens : `search.query` fusionne alors les deux moteurs.
@@ -238,6 +284,8 @@ impl Api {
         {
             self.index_ready().await;
             self.hybrid_search(engine, request.params.clone()).await
+        } else if request.method == mailapi::method::MESSAGES_GET {
+            self.message_get(request.params.clone()).await
         } else {
             if request.method == mailapi::method::SEARCH_QUERY {
                 self.index_ready().await;
@@ -283,6 +331,16 @@ impl Api {
     async fn transport_method(&self, method: &str, params: Value) -> Result<Value, Error> {
         use mailapi::method as m;
 
+        if !READS.contains(&method) {
+            self.read(|mailbox| match mailbox.store().require_current() {
+                Err(source) if source.is_newer_schema() => {
+                    Err(Error::new(jsonrpc::INTERNAL_ERROR, crate::UPDATED))
+                }
+                _ => Ok(()),
+            })
+            .await?;
+        }
+
         match method {
             m::STORE_WAIT => self.wait(params).await,
             m::SEMANTIC_STATUS => encode(&self.describe_semantic(None, false)),
@@ -309,6 +367,11 @@ impl Api {
             m::MOVES_LIST => self.moves_list().await,
             m::MOVES_CANCEL => self.moves_cancel(params).await,
             m::MOVES_RETRY => self.moves_retry(params).await,
+            m::MESSAGES_FILE => self.messages_file(params).await,
+            m::MOVES_UNDO => self.moves_undo(params).await,
+            m::MOVES_ATTENTION => self.moves_attention().await,
+            m::MOVES_CANCEL_MANY => self.moves_cancel_many(params).await,
+            m::MOVES_RETRY_MANY => self.moves_retry_many(params).await,
             m::FILTERS_LIST => self.filters_list(params).await,
             m::FILTERS_SAVE => self.filters_save(params).await,
             m::FILTERS_DELETE => self.filters_delete(params).await,
@@ -583,12 +646,17 @@ impl Api {
     /// sinon sous le verrou, et toutes les autres lectures avec elle : la liste d'un dossier,
     /// l'abonnement d'une coquille. La règle du sens, ci-dessus, appliquée au plein texte.
     async fn index_ready(&self) {
-        let ready = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .search_ready();
-        let _ = tokio::task::spawn_blocking(move || ready.wait()).await;
+        // Le verrou aussi se prend sur un fil qui peut attendre : tenu par un long travail, il
+        // immobilisait ici un fil du moteur par recherche, et avec eux toutes les connexions.
+        let mailbox = Arc::clone(&self.mailbox);
+        let _ = tokio::task::spawn_blocking(move || {
+            let ready = mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search_ready();
+            ready.wait();
+        })
+        .await;
     }
 
     /// Exécute une lecture sur la boîte, hors du fil du runtime.
@@ -619,6 +687,33 @@ impl Api {
                 ))
             }
         }
+    }
+
+    /// `messages.get`, le corps rendu **hors du verrou de la boîte** : un message lourd ne fait plus
+    /// attendre les autres clients. Celui qui l'ouvre, si : la coquille sert ses demandes une à une.
+    async fn message_get(&self, params: Value) -> Result<Value, Error> {
+        // Rendue à la fin du rendu, pas à l'abandon du client : un rendu abandonné va au bout.
+        let place = Arc::clone(&self.renders).acquire_owned().await;
+        let mailbox = Arc::clone(&self.mailbox);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            let opened = {
+                // Un verrou empoisonné se reprend : voir `read`.
+                let guard = mailbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mailapi::dispatch::open_message(&guard, params)?
+            };
+            opened.finish()
+        })
+        .await;
+        outcome.unwrap_or_else(|source| {
+            tracing::error!(%source, "ouverture d'un message interrompue");
+            Err(Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "la lecture a été interrompue",
+            ))
+        })
     }
 
     /// `accounts.list` : les comptes, et lesquels peuvent envoyer.
@@ -984,7 +1079,7 @@ impl Api {
                 )));
             }
 
-            let draft = draft_from(&params, account)?;
+            let draft = draft_from(mailbox.store(), &params, account)?;
             if draft.is_empty() {
                 // Vide : on jette ce qui existait, et on ne crée rien. Le client reçoit `null`,
                 // qui est la réponse honnête à « enregistre ceci » quand il n'y a rien.
@@ -1335,7 +1430,8 @@ impl Api {
         encode(&json!({ "queued": queued }))
     }
 
-    /// Retire un envoi que le facteur n'a pas encore pris.
+    /// Retire un envoi que le facteur n'a pas encore pris, et **le rend en brouillon** : `draft` le
+    /// porte tel que rangé. `null` quand il est trop tard, ou quand le contenu ne se relit pas.
     ///
     /// Elle ne réveille **pas** le facteur, contrairement à ses voisines : il n'y a rien de
     /// nouveau à remettre, et le réveiller ne ferait qu'ouvrir une connexion pour rien.
@@ -1343,25 +1439,36 @@ impl Api {
         let params: mailapi::dispatch::CancelParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
 
-        let cancelled = self
+        let (cancelled, draft) = self
             .read(move |mailbox| {
-                mailbox
-                    .store()
-                    .cancel_outgoing(mailcore::OutboxId(params.id))
+                let store = mailbox.store();
+                let recalled = store
+                    .recall_outgoing(mailcore::OutboxId(params.id), unix_now())
                     .map_err(|source| {
                         tracing::warn!(%source, "annulation non écrite");
                         Error::new(
                             jsonrpc::INTERNAL_ERROR,
                             "l'annulation n'a pas pu être écrite",
                         )
-                    })
+                    })?;
+                let draft = match recalled {
+                    mailcore::Recalled::TooLate => return Ok((false, None)),
+                    mailcore::Recalled::Unreadable => None,
+                    // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
+                    // un échec, et la liste des brouillons le montre.
+                    mailcore::Recalled::Draft(id) => store.draft(id).unwrap_or_else(|source| {
+                        tracing::warn!(%source, "brouillon rendu, illisible après écriture");
+                        None
+                    }),
+                };
+                Ok((true, draft.as_ref().map(draft_dto)))
             })
             .await?;
 
         // **`false` n'est pas une erreur.** La ligne était déjà partie : le client a perdu une
         // course, ce qui est un cas normal d'une fenêtre de rétractation, et l'interface doit
         // pouvoir dire « trop tard » plutôt qu'afficher une panne.
-        encode(&json!({ "cancelled": cancelled }))
+        encode(&json!({ "cancelled": cancelled, "draft": draft }))
     }
 
     /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
@@ -1759,6 +1866,7 @@ fn draft_dto(draft: &mailcore::Draft) -> mailapi::dto::Draft {
 /// nommerait un contenu absent produirait, au moment de l'envoi, un message dont une pièce
 /// manque — découvert par le destinataire. Mieux vaut refuser l'enregistrement et le dire.
 fn draft_from(
+    store: &mailcore::Store,
     params: &mailapi::dto::Draft,
     account: mailcore::AccountId,
 ) -> Result<mailcore::Draft, Error> {
@@ -1767,6 +1875,16 @@ fn draft_from(
         let blob = mailcore::BlobHash::from_hex(&piece.blob).map_err(|source| {
             Error::invalid_params(format!("pièce jointe {:?} : {source}", piece.filename))
         })?;
+        let present = store
+            .blobs()
+            .contains(blob)
+            .map_err(mailapi::dispatch::opaque)?;
+        if !present {
+            return Err(Error::invalid_params(format!(
+                "pièce jointe {:?} : son contenu n'est pas dans le magasin, joignez-la de nouveau",
+                piece.filename
+            )));
+        }
         attachments.push(mailcore::DraftAttachment {
             blob,
             filename: piece.filename.clone(),
@@ -1821,7 +1939,7 @@ fn draft(
     let parse_all = |raw: &[String]| -> Result<Vec<Address>, Error> {
         raw.iter()
             .map(|it| {
-                Address::parse(it, None)
+                Address::mailbox(it)
                     .map_err(|source| Error::invalid_params(format!("{it:?} : {source}")))
             })
             .collect()
@@ -2229,6 +2347,29 @@ mod tests {
         // resterait en file pour toujours, et un blob écrit pour rien est de la place perdue.
         let store = Store::open(&root).unwrap();
         assert!(store.outbox().unwrap().is_empty(), "une ligne a été écrite");
+    }
+
+    #[tokio::test]
+    async fn a_recipient_carrying_any_control_character_is_refused_in_every_field() {
+        // La coquille transmet un tel champ **intact**, en comptant sur ce refus. Lu comme un nom et
+        // son adresse, il ferait partir le message à la seconde.
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        for control in (0..=0x9f_u8).map(char::from).filter(|it| it.is_control()) {
+            for hostile in [
+                format!("jean@ailleurs.fr{control}RCPT TO:<ailleurs@encore.fr>"),
+                format!("je{control}an@ailleurs.fr"),
+                format!("jean@ailleurs.fr{control}<ailleurs@encore.fr>"),
+                format!("Jean <{control}ailleurs@encore.fr>"),
+            ] {
+                for field in ["to", "cc", "bcc"] {
+                    let mut sent = json!({"account": 1, "to": ["marie@ailleurs.fr"], "text": "x"});
+                    sent[field] = json!([hostile]);
+                    refusal(&api, "outbox.send", sent).await;
+                    assert!(store.outbox().unwrap().is_empty(), "{field} : {hostile:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3251,8 +3392,83 @@ mod tests {
         call(&api, "accounts.set_signature", set).await;
     }
 
-    /// Le corps s'assainit sous le verrou de la boîte : un message très imbriqué figeait toutes les
-    /// autres lectures. Il revient en texte, et vite.
+    /// Le rendu d'un message lourd, mais permis, laisse la boîte aux autres lectures. Rendu sous le
+    /// verrou, une ou deux passent avant lui et les suivantes attendent sa fin.
+    #[tokio::test]
+    async fn a_heavy_message_is_rendered_without_holding_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let raw = format!(
+            "Subject: x\r\nContent-Type: text/html\r\n\r\n{}",
+            "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000)
+        );
+        let (api, id) = api_with_message(&root, raw.as_bytes());
+
+        let opening = {
+            let api = api.clone();
+            tokio::spawn(async move {
+                call(&api, "messages.get", json!({"id": id, "body": "html"})).await
+            })
+        };
+        let mut served = 0;
+        while !opening.is_finished() {
+            call(&api, "folders.list", Value::Null).await;
+            served += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let message = opening.await.unwrap();
+        assert!(message["html"]["html"].as_str().unwrap().contains("vous"));
+        assert!(served > 10, "{served} lectures pendant le rendu");
+    }
+
+    /// Au-delà des places, une ouverture attend, et la boîte répond toujours. Une ouverture abandonnée
+    /// garde la sienne jusqu'au bout de son rendu, qui ne s'arrête pas.
+    #[tokio::test]
+    async fn only_so_many_messages_are_rendered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = |name: &str, body: &str| {
+            let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}");
+            let root = root.join(name);
+            std::fs::create_dir(&root).unwrap();
+            api_with_message(&root, raw.as_bytes())
+        };
+        let open = |api: &Api, id: i64| {
+            let api = api.clone();
+            tokio::spawn(async move {
+                call(&api, "messages.get", json!({"id": id, "body": "html"})).await
+            })
+        };
+
+        // Un message d'une ligne : seule la place manquante peut le retenir.
+        let (api, id) = store("court", "<p>Bonjour</p>");
+        let all = Arc::clone(&api.renders)
+            .acquire_many_owned(RENDERS as u32)
+            .await
+            .unwrap();
+        let waiting = open(&api, id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        call(&api, "folders.list", Value::Null).await;
+        assert!(!waiting.is_finished(), "ouvert sans place");
+        drop(all);
+        assert!(waiting.await.unwrap()["html"].is_object());
+
+        let heavy = "<p style=\"color:red\">Bonjour <b>vous</b></p>\r\n".repeat(45_000);
+        let (api, id) = store("lourd", &heavy);
+        let abandoned = open(&api, id);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while api.renders.available_permits() == RENDERS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aucune place prise");
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        assert_eq!(api.renders.available_permits(), RENDERS - 1);
+    }
+
+    /// Un message très imbriqué figeait toutes les autres lectures. Il revient en texte, et vite.
     #[tokio::test]
     async fn a_deeply_nested_message_comes_back_as_text_without_holding_the_mailbox() {
         let dir = tempfile::tempdir().unwrap();
@@ -3379,6 +3595,262 @@ mod tests {
             crate::jobs::Sources::default(),
         );
         (Api::new(shared, jobs), id.0)
+    }
+
+    /// Annuler rend tout ce qui a été écrit, depuis les seuls octets de la file.
+    #[tokio::test]
+    async fn a_cancelled_send_comes_back_whole_as_a_draft() {
+        let (_dir, api, root) = api_that_can_send();
+        let signature = json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []});
+        let params = json!({"account": 1, "signature": signature});
+        call(&api, "accounts.set_signature", params).await;
+        let store = Store::open(&root).unwrap();
+        let piece = store
+            .blobs()
+            .put(b"nom;ville\r\nEve;Ch\xe2teau\r\n")
+            .unwrap();
+        for signed in [true, false] {
+            let sent = json!({
+                "account": 1,
+                "to": ["\"Dupont, Jean\" <jean@ailleurs.fr>", "paul@ailleurs.fr"],
+                "cc": ["marie@ailleurs.fr"],
+                "bcc": ["cache@ailleurs.fr"],
+                "subject": "Réunion du 3, à l'étage",
+                "text": "Bonjour,\n\n> cité\n\nÀ demain — Éloïse",
+                "signature": signed,
+                "in_reply_to": "<parent@exemple.fr>",
+                "references": ["<aieul@exemple.fr>", "<parent@exemple.fr>"],
+                "attachments": [
+                    {"filename": "relevé.csv", "blob": piece.hash.to_hex(), "size": 24},
+                ],
+            });
+            let queued = call(&api, "outbox.send", sent.clone()).await;
+            let back = call(&api, "outbox.cancel", json!({"id": queued["id"]})).await;
+            assert_eq!(back["cancelled"], true);
+            let draft = &back["draft"];
+            assert_eq!(
+                draft["to"],
+                "\"Dupont, Jean\" <jean@ailleurs.fr>, paul@ailleurs.fr"
+            );
+            assert_eq!(draft["cc"], "marie@ailleurs.fr");
+            assert_eq!(draft["bcc"], "cache@ailleurs.fr");
+            assert_eq!(draft["subject"], sent["subject"]);
+            assert_eq!(draft["body"], sent["text"], "signé : {signed}");
+            assert_eq!(draft["sign"], signed);
+            let bare = |it: &Value| it.as_str().unwrap().trim_matches(['<', '>']).to_owned();
+            assert_eq!(bare(&draft["in_reply_to"]), "parent@exemple.fr");
+            let chain: Vec<String> = draft["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(bare)
+                .collect();
+            assert_eq!(chain, ["aieul@exemple.fr", "parent@exemple.fr"]);
+            // La même pièce, au bit près : pas une copie transcodée.
+            assert_eq!(draft["attachments"][0]["blob"], piece.hash.to_hex());
+            assert_eq!(draft["attachments"][0]["filename"], "relevé.csv");
+            // Dans la file ou dans les brouillons, jamais les deux, jamais aucun.
+            assert!(store.outbox().unwrap().is_empty());
+            let listed = call(&api, "drafts.list", Value::Null).await;
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            // Et il repart tel quel.
+            let again = json!({"account": 1, "to": [draft["to"].as_str().unwrap().split(", p").next()],
+                "text": draft["body"], "attachments": draft["attachments"]});
+            call(&api, "outbox.send", again).await;
+            for line in store.outbox().unwrap() {
+                store.cancel_outgoing(line.id).unwrap();
+            }
+            call(&api, "drafts.delete", json!({"id": draft["id"]})).await;
+        }
+    }
+
+    /// Ce que l'encodage du texte transforme en route revient tel que tapé, et la signature n'est
+    /// jamais prise pour du texte : elle serait doublée au prochain envoi.
+    #[tokio::test]
+    async fn a_cancelled_text_comes_back_as_typed_whatever_its_encoding() {
+        let (_dir, api, _root) = api_that_can_send();
+        let signature = json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []});
+        let params = json!({"account": 1, "signature": signature});
+        call(&api, "accounts.set_signature", params).await;
+        let texts = [
+            "Bonjour,\n\nune ligne ASCII.".to_owned(),
+            "Bonjour,\n\nà l'été, déjà — cœur €.".to_owned(),
+            format!("Début\n{}\nfin", "mot ".repeat(700).trim_end()),
+            format!("Début\n{}\nfin", "é".repeat(2_000)),
+            "total =\nsuite =3D\n=\nfin =".to_owned(),
+            ".\n..\n.début\n\n. fin".to_owned(),
+            format!("été =\n.{}\n.", "=.".repeat(900)),
+            "deux blancs  \nune tabulation\t\nfin".to_owned(),
+        ];
+        for text in &texts {
+            for signed in [true, false] {
+                let sent = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": text,
+                    "signature": signed});
+                let queued = call(&api, "outbox.send", sent).await;
+                let back = call(&api, "outbox.cancel", json!({"id": queued["id"]})).await;
+                let draft = &back["draft"];
+                assert_eq!(
+                    draft["body"],
+                    Value::from(text.as_str()),
+                    "signé : {signed}"
+                );
+                assert_eq!(draft["sign"], signed, "{text}");
+                // Rouvrir relit le brouillon rangé, pas la réponse de l'annulation.
+                let listed = call(&api, "drafts.list", Value::Null).await;
+                assert_eq!(listed[0]["body"], Value::from(text.as_str()));
+                call(&api, "drafts.delete", json!({"id": draft["id"]})).await;
+            }
+        }
+    }
+
+    /// Envoyer signé, annuler, renvoyer ce que l'annulation a rendu, deux fois : les octets qui
+    /// partiraient portent **une** signature, dans chacune de leurs parties, et sont les mêmes.
+    #[tokio::test]
+    async fn sending_again_what_a_cancellation_gave_back_signs_it_once() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let bold =
+            json!([{"at": 0, "len": 13, "style": {"bold": true, "italic": false, "link": null}}]);
+        for (signature, parts) in [
+            (
+                json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []}),
+                1,
+            ),
+            (
+                json!({"text": "Cordialement,\n\nÉloïse", "spans": bold,
+                "blocks": ["Paragraph", "Paragraph", "Paragraph"]}),
+                2,
+            ),
+        ] {
+            let params = json!({"account": 1, "signature": signature});
+            call(&api, "accounts.set_signature", params).await;
+            let mut sent = json!({"account": 1, "to": ["jean@ailleurs.fr"], "subject": "Devis",
+                "text": "Bonjour,\n\nvoici le devis.", "signature": true});
+            let mut first: Option<Vec<String>> = None;
+            for round in 0..3 {
+                let queued = call(&api, "outbox.send", sent.clone()).await;
+                let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+                let line = store.outgoing(id).unwrap().unwrap();
+                let raw = store.blobs().read(line.blob).unwrap();
+                let read = mail_parser::MessageParser::default().parse(&raw).unwrap();
+                let texts: Vec<String> = read
+                    .parts
+                    .iter()
+                    .filter_map(|it| it.text_contents().map(str::to_owned))
+                    .collect();
+                assert_eq!(texts.len(), parts, "passage {round}");
+                for text in &texts {
+                    assert_eq!(
+                        text.matches("Cordialement").count(),
+                        1,
+                        "passage {round} : {text}"
+                    );
+                    assert_eq!(text.matches("voici le devis").count(), 1);
+                }
+                assert_eq!(first.get_or_insert_with(|| texts.clone()), &texts);
+
+                let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+                let draft = &back["draft"];
+                sent["text"] = draft["body"].clone();
+                sent["signature"] = draft["sign"].clone();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_already_taken_is_neither_cancelled_nor_copied_into_the_drafts() {
+        let (_dir, api, root) = api_that_can_send();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
+        let queued = call(&api, "outbox.send", send).await;
+        let store = Store::open(&root).unwrap();
+        let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+        assert!(
+            store
+                .claim_outgoing(id, mailcore::SendState::Queued)
+                .unwrap()
+        );
+        let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+        assert_eq!(back, json!({"cancelled": false, "draft": null}));
+        assert!(
+            store.drafts().unwrap().is_empty(),
+            "il partirait, et resterait à écrire"
+        );
+        assert_eq!(store.outbox().unwrap().len(), 1);
+    }
+
+    /// Un contenu perdu n'empêche pas d'annuler : le message ne pourrait pas partir non plus.
+    #[tokio::test]
+    async fn a_send_whose_bytes_are_gone_is_cancelled_and_says_so() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let to = ["jean@ailleurs.fr".to_owned()];
+        let gone = mailcore::BlobHash::from_bytes([7; 32]);
+        let id = store
+            .enqueue(
+                mailcore::AccountId(1),
+                gone,
+                "marie@exemple.fr",
+                &to,
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+        assert_eq!(back, json!({"cancelled": true, "draft": null}));
+        assert!(store.outbox().unwrap().is_empty());
+    }
+
+    /// Le nom vient d'un tiers : il ne fait jamais un destinataire de plus.
+    #[tokio::test]
+    async fn a_named_recipient_is_one_recipient_whatever_the_name() {
+        let (_dir, api, _root) = api_that_can_send();
+        for name in [
+            "Marie Dupont",
+            "Dupont, Jean",
+            "Paul; pirate@exemple.invalid",
+            "Paul <pirate@exemple.invalid>",
+            "Paul \"le grand\", pirate@exemple.invalid",
+            "pirate@exemple.invalid",
+        ] {
+            let to = mailcore::addresses::write(Some(name), "jean@ailleurs.fr");
+            let queued = call(
+                &api,
+                "outbox.send",
+                json!({"account": 1, "to": [to], "text": "x"}),
+            )
+            .await;
+            assert_eq!(queued["recipients"], json!(["jean@ailleurs.fr"]), "{to}");
+        }
+        // Non cité, un nom à séparateur est ambigu : refusé, jamais deviné.
+        for to in [
+            "pirate@exemple.invalid, Paul <jean@ailleurs.fr>",
+            "a@ailleurs.fr, b@ailleurs.fr",
+            "\"Jean\r\nBcc: x\" <jean@ailleurs.fr>",
+            "<jean@ailleurs.fr, pirate@exemple.invalid>",
+        ] {
+            refusal(
+                &api,
+                "outbox.send",
+                json!({"account": 1, "to": [to], "text": "x"}),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_says_where_its_answers_must_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let raw =
+            b"From: formulaire@site.fr\r\nReply-To: \"Client, Jean\" <jean@ailleurs.fr>, rien\r\n\
+            To: moi@exemple.fr\r\nSubject: Contact\r\n\r\nBonjour\r\n";
+        let (api, id) = api_with_message(root, raw);
+        let message = call(&api, "messages.get", json!({"id": id})).await;
+        assert_eq!(
+            message["reply_to"],
+            json!(["\"Client, Jean\" <jean@ailleurs.fr>"])
+        );
     }
 
     #[tokio::test]
@@ -3509,17 +3981,89 @@ mod tests {
         // Un brouillon qui nommerait un contenu absent produirait, à l'envoi, un message dont
         // une pièce manque — découvert par le destinataire.
         let (_dir, api, _root) = api_that_can_send();
-        let refusal = refusal(
-            &api,
-            "drafts.save",
-            json!({
-                "account": 1,
-                "body": "avec pièce",
-                "attachments": [{"filename": "x.pdf", "blob": "pas du hex", "size": 10}],
-            }),
-        )
-        .await;
-        assert!(refusal.contains("x.pdf"), "{refusal}");
+        // Illisible, puis bien écrite mais désignant un contenu que personne n'a rangé.
+        for blob in ["pas du hex".to_owned(), "0".repeat(64)] {
+            let refusal = refusal(
+                &api,
+                "drafts.save",
+                json!({
+                    "account": 1,
+                    "body": "avec pièce",
+                    "attachments": [{"filename": "x.pdf", "blob": blob, "size": 10}],
+                }),
+            )
+            .await;
+            assert!(refusal.contains("x.pdf"), "{refusal}");
+            assert!(!refusal.contains(&"0".repeat(64)), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_migrated_by_a_newer_binary_refuses_writes_and_names_the_update() {
+        let (_dir, api, root) = api_that_can_send();
+        let newer = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+        let ours: u32 = newer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let draft = json!({"account": 1, "body": "bonjour"});
+
+        newer.pragma_update(None, "user_version", ours + 1).unwrap();
+        for method in mailapi::method::SERVED_BY_TRANSPORT {
+            if super::READS.contains(method) {
+                continue;
+            }
+            let said = refusal(&api, method, draft.clone()).await;
+            assert!(said.contains("mis à jour"), "{method} : {said}");
+        }
+        assert!(
+            api.mailbox
+                .lock()
+                .unwrap()
+                .store()
+                .drafts()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Contrôle inverse : au bon schéma, le même brouillon s'enregistre.
+        newer.pragma_update(None, "user_version", ours).unwrap();
+        api.transport_method("drafts.save", draft).await.unwrap();
+        assert_eq!(
+            api.mailbox.lock().unwrap().store().drafts().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_waiting_for_the_mailbox_does_not_hold_the_runtime() {
+        // Un moteur à un seul fil, et la boîte tenue par un long travail : la recherche attend,
+        // tout le reste doit continuer. Prise sur ce fil, l'attente figeait le moteur entier.
+        let (_dir, api, _root) = api_that_can_send();
+        let mailbox = Arc::clone(&api.mailbox);
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = mailbox.lock().unwrap();
+            held.send(()).unwrap();
+            // Rend vrai si on l'a libérée, faux si le moteur figé n'a jamais pu le faire.
+            released
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        is_held.recv().unwrap();
+        let search = tokio::spawn(async move {
+            api.handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"search.query","params":{"query":"x"}}"#,
+            )
+            .await
+        });
+        // Laisse la recherche prendre la main, jusqu'à son attente.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let _ = release.send(());
+        assert!(holder.join().unwrap(), "la recherche a figé le moteur");
+        assert!(search.await.unwrap().is_some());
     }
 
     /// Un message à deux pièces jointes distinctes, pour que l'ordre soit vérifiable.

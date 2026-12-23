@@ -122,8 +122,11 @@ impl Block {
 ///
 /// Une borne, pas une élégance : un message peut contenir des centaines de milliers de balises,
 /// et une interface qui en construirait autant de blocs se figerait. Le corps est déjà tronqué
-/// en amont par le service ; ceci est la ceinture.
+/// en amont par le service ; ceci est la ceinture. Un bloc de plus, [`CUT`], dit la coupe.
 const MAX_BLOCKS: usize = 20_000;
+
+/// Le dernier bloc d'un message coupé à [`MAX_BLOCKS`].
+const CUT: &str = "Message tronqué : sa fin n'est pas affichée.";
 
 /// Profondeur maximale prise en compte pour les citations et les listes.
 ///
@@ -176,7 +179,25 @@ pub fn blocks(html: &str) -> Vec<Block> {
     }
 
     state.flush();
+    if state.out.len() >= MAX_BLOCKS && shows_something(html.get(index..).unwrap_or_default()) {
+        state.out.push(Block {
+            kind: Kind::Paragraph,
+            runs: vec![Run {
+                text: CUT.to_owned(),
+                style: Style {
+                    bold: true,
+                    ..Style::default()
+                },
+            }],
+            tight: false,
+        });
+    }
     state.out
+}
+
+/// Vrai si la suite du document avait de quoi faire un bloc : des fermetures ne manquent à personne.
+fn shows_something(rest: &str) -> bool {
+    rest.contains("<img") || !crate::text::to_text(rest).is_empty()
 }
 
 /// L'état du parcours.
@@ -804,7 +825,8 @@ mod tests {
         assert_eq!(lines("<br><br></ul>a"), ["a"]);
         assert_eq!(lines("</ul></ol>a<br></p></p>b"), ["a", "¶b"]);
         let many = "<br>x".repeat(MAX_BLOCKS + 10) + "<hr><img>";
-        assert_eq!(blocks(&many).len(), MAX_BLOCKS);
+        // Le dernier dit la coupe.
+        assert_eq!(blocks(&many).len(), MAX_BLOCKS + 1);
     }
 
     #[test]
@@ -1053,22 +1075,27 @@ mod tests {
     #[test]
     fn a_huge_attribute_value_stays_linear() {
         // Le premier tokeniseur était quadratique : 200 Ko de `alt` contenant le nom cherché
-        // prenaient 204 ms, et le coût quadruplait à chaque doublement. Ici, deux tailles et un
-        // rapport qui doit rester proche de deux — la borne est large pour ne pas dépendre de la
-        // machine, mais un retour au comportement quadratique la dépasserait de loin.
+        // prenaient 204 ms, et le coût quadruplait à chaque doublement. Ici, une valeur huit
+        // fois plus longue : huit fois le temps d'un passage, soixante-quatre fois celui d'un retour
+        // au comportement quadratique. La borne est entre les deux.
+        //
+        // Le plus court de cinq relevés, jamais un seul : quelques millisecondes se font doubler par
+        // n'importe quel autre programme — 2 ms puis 43 ms, le 2026-12-23, sur une machine pleine.
         let modest = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(8_000));
-        let double = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(16_000));
+        let long = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(64_000));
+        let time = |html: &str| {
+            let start = std::time::Instant::now();
+            let _ = blocks(html);
+            start.elapsed()
+        };
+        let (mut first, mut second) = (time(&modest), time(&long));
+        for _ in 0..4 {
+            first = first.min(time(&modest));
+            second = second.min(time(&long));
+        }
 
-        let start = std::time::Instant::now();
-        let _ = blocks(&modest);
-        let first = start.elapsed();
-        let start = std::time::Instant::now();
-        let _ = blocks(&double);
-        let second = start.elapsed();
-
-        // Le doublement de la taille ne doit pas multiplier le temps par plus de six.
         assert!(
-            second < first.saturating_mul(6) + std::time::Duration::from_millis(5),
+            second < first.saturating_mul(24),
             "temps non linéaire : {first:?} puis {second:?}"
         );
     }
@@ -1113,6 +1140,12 @@ mod tests {
     #[test]
     fn the_block_count_is_bounded() {
         let many = "<p>x</p>".repeat(MAX_BLOCKS + 500);
-        assert!(blocks(&many).len() <= MAX_BLOCKS);
+        let cut = blocks(&many);
+        assert_eq!(cut.len(), MAX_BLOCKS + 1);
+        assert_eq!(cut[MAX_BLOCKS].text(), CUT);
+        // Le contrôle : un message qui tient tout juste ne dit rien.
+        let whole = blocks(&format!("<div>{}</div>", "<p>x</p>".repeat(MAX_BLOCKS)));
+        assert_eq!(whole.len(), MAX_BLOCKS);
+        assert_eq!(whole[MAX_BLOCKS - 1].text(), "x");
     }
 }

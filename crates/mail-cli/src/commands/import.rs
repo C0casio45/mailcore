@@ -101,6 +101,7 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
 
     let anomalies = stats.expunged
         + stats.degraded
+        + stats.costly
         + stats.undated
         + stats.unreadable_files
         + stats.aborted_files
@@ -119,6 +120,12 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
         println!(
             "  {} en-têtes illisibles — messages stockés quand même",
             stats.degraded
+        );
+    }
+    if stats.costly > 0 {
+        println!(
+            "  {} au contenu trop long à analyser — importés sur leurs en-têtes",
+            stats.costly
         );
     }
     if stats.undated > 0 {

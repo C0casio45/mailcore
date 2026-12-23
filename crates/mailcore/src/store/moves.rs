@@ -59,6 +59,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use crate::error::{Error, Result};
 use crate::model::{AccountId, FolderId, FolderKind, MessageFlags, MessageId, RemoteCopy};
 use crate::store::Store;
+use crate::store::filters::{FilterId, emptied_by_the_provider};
 
 /// L'identifiant d'une ligne de `moves`, tel que `mail move --pending` l'affiche.
 ///
@@ -168,7 +169,8 @@ pub struct Move {
     pub target: MoveTarget,
     /// L'état.
     pub state: MoveState,
-    /// Le geste, en secondes Unix.
+    /// **Pas avant** cette heure, en secondes Unix : celle du geste, ou celle du geste plus son
+    /// délai d'annulation. Voir [`Move::held`].
     pub asked_at: i64,
     /// La dernière tentative — ou, quand la même erreur se répète, depuis quand elle dure :
     /// [`Store::note_move_errors`] ne réécrit pas une phrase identique.
@@ -180,9 +182,23 @@ pub struct Move {
     /// La copie faite, en `copied` : ce que `COPYUID` en a dit, ou celle qu'une vérification a
     /// retrouvée avec les mêmes octets. `None` : aucune copie n'est désignée.
     pub copied: Option<CopiedAs>,
+    /// Le filtre qui a demandé, `None` pour un geste.
+    pub filter: Option<FilterId>,
 }
 
 impl Move {
+    /// Vrai si la ligne est **retenue** : rien n'est parti, et le délai d'annulation court encore.
+    /// La poussée ne la voit pas ; la liste, elle, l'a déjà quittée.
+    ///
+    /// La même règle que [`DUE`], pour qui tient déjà la ligne ; un test vérifie qu'elles sont
+    /// d'accord, seconde par seconde.
+    #[must_use]
+    pub const fn held(&self, now: i64) -> bool {
+        matches!(self.state, MoveState::Pending)
+            && now < self.asked_at
+            && self.asked_at <= now.saturating_add(HOLD_BOUND)
+    }
+
     /// Vrai si [`Store::cancel_move`] retirera cette ligne. **La même règle que son `WHERE`**,
     /// dite ici pour un client qui doit savoir quel geste proposer sans connaître la machine
     /// d'états ; un test vérifie qu'elles sont d'accord, état par état.
@@ -268,6 +284,7 @@ pub struct Carried {
     last_error: Option<String>,
     witness: Option<Witness>,
     copied: Option<CopiedAs>,
+    filter: Option<FilterId>,
 }
 
 impl Carried {
@@ -290,15 +307,48 @@ pub struct MovesLock {
     _file: std::fs::File,
 }
 
+/// Le plus loin qu'une ligne peut être retenue, en secondes. Au-delà, l'heure écrite est celle
+/// d'une horloge qui a reculé depuis : la ligne part, elle ne reste pas en file pour toujours.
+const HOLD_BOUND: i64 = 60;
+
+/// Une ligne que la poussée peut regarder à l'heure `?2` : tout, sauf une ligne `pending` dont le
+/// délai d'annulation court encore. **L'inverse de [`Move::held`]**, `60` étant [`HOLD_BOUND`].
+///
+/// Le délai est porté par la ligne, pas par qui met la synchronisation en file : une moisson déjà
+/// en file, ou lancée par un autre processus, ne pousse pas trop tôt. La forme de
+/// `outbox.retry_after`.
+const DUE: &str = "NOT (state = 'pending' AND asked_at > ?2 AND asked_at <= ?2 + 60)";
+
+/// L'utilisateur garde le message `?1` dans le dossier `?2`, si c'est une boîte de réception.
+///
+/// `messages.filtered` vaut 0 — jamais examiné —, 1 — examiné —, et **au-delà, un compte** de ces
+/// gestes. Tout ce qui n'est pas 0 veut dire « examiné », comme avant. Le compte sert à voir un geste
+/// fait puis annulé pendant qu'un filtre lisait la boîte : il ne laisse aucune ligne dans `moves`.
+pub(super) const KEEP_IN_INBOX: &str = "
+    UPDATE messages SET filtered = max(filtered, 1) + 1
+     WHERE id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')";
+
+/// Les copies d'un message dans un dossier, avec l'état de leur ligne.
+///
+/// **L'index est nommé.** Laissé libre, SQLite prend la clé primaire pour servir l'`ORDER BY`, et lit
+/// le dossier entier à **chaque** message : une milliseconde par message sur une boîte de trente
+/// mille, une seconde sous le verrou pour un lot de mille (`cargo xtask measure-gestures`).
+pub(super) const COPIES_IN_FOLDER: &str = "
+    SELECT u.uid, m.state, u.flags FROM remote_uids u INDEXED BY remote_uids_message
+      LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
+     WHERE u.folder_id = ?1 AND u.message_id = ?2
+     ORDER BY u.uid";
+
 /// Le fichier du verrou de poussée, à la racine du store.
 const MOVES_LOCK: &str = "moves.lock";
 
-const COLUMNS: &str = "id, folder_id, uid, uidvalidity, message_id, target_id, target_path, state,
+pub(super) const COLUMNS: &str =
+    "id, folder_id, uid, uidvalidity, message_id, target_id, target_path, state,
      asked_at, tried_at, last_error, target_validity_before, target_uidnext_before, copied_uid,
-     copied_validity";
+     copied_validity, filter_id";
 
 /// Lit une ligne de `moves` dans l'ordre de [`COLUMNS`].
-fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
+pub(super) fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
     let target = match (
         row.get::<_, Option<i64>>(5)?,
         row.get::<_, Option<String>>(6)?,
@@ -342,13 +392,14 @@ fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Move, String)> {
             last_error: row.get(10)?,
             witness,
             copied,
+            filter: row.get::<_, Option<i64>>(15)?.map(FilterId),
         },
         state,
     ))
 }
 
 /// Les deux colonnes de la cible, pour un `WHERE … IS ?` ou un `INSERT`.
-fn target_columns(target: &MoveTarget) -> (Option<i64>, Option<&str>) {
+pub(super) fn target_columns(target: &MoveTarget) -> (Option<i64>, Option<&str>) {
     match target {
         MoveTarget::Folder(id) => (Some(id.0), None),
         MoveTarget::Create(path) => (None, Some(path.as_str())),
@@ -389,13 +440,99 @@ impl Store {
             let tx = self.connection().unchecked_transaction()?;
             return plan_moves(&tx, request);
         }
+        let tx = self.immediate_moves()?;
+        Self::write_moves(tx, request, now)
+    }
+
+    /// Demande le déplacement d'**arrivées**, pour un filtre : comme [`Self::request_moves`], sans
+    /// les messages examinés depuis que la passe a lu la boîte.
+    ///
+    /// Un geste annulé pendant ce temps ne laisse aucune ligne pour l'arrêter : seul reste le
+    /// drapeau que l'annulation a posé, et il se relit ici, dans la transaction qui écrit. Un
+    /// filtre appliqué **à la main** ne passe pas par là : il vise aussi ce qui a été examiné.
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::request_moves`].
+    pub fn request_arrival_moves(&self, request: &MoveRequest<'_>, now: i64) -> Result<MovePlan> {
+        self.request_still(request, now, |_, mark| mark == 0)
+    }
+
+    /// Demande les déplacements d'un filtre appliqué **à la main** : comme [`Self::request_moves`],
+    /// sans les messages que l'utilisateur a gardés depuis que `kept` a été lu
+    /// ([`Self::kept_marks`]).
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::request_moves`].
+    pub fn request_applied_moves(
+        &self,
+        request: &MoveRequest<'_>,
+        now: i64,
+        kept: &HashMap<MessageId, i64>,
+    ) -> Result<MovePlan> {
+        self.request_still(request, now, |message, mark| {
+            mark <= 1 || kept.get(&message) == Some(&mark)
+        })
+    }
+
+    /// Les messages que l'utilisateur a gardés dans une boîte de réception — un geste annulé, ou un
+    /// geste vers elle —, avec leur marque, qui change à chaque fois ([`KEEP_IN_INBOX`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn kept_marks(&self) -> Result<HashMap<MessageId, i64>> {
+        let mut statement = self
+            .connection()
+            .prepare_cached("SELECT id, filtered FROM messages WHERE filtered > 1")?;
+        let rows = statement.query_map([], |row| Ok((MessageId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// La demande, réduite aux messages dont la marque convient encore dans la transaction qui écrit.
+    fn request_still(
+        &self,
+        request: &MoveRequest<'_>,
+        now: i64,
+        wanted: impl Fn(MessageId, i64) -> bool,
+    ) -> Result<MovePlan> {
+        let tx = self.immediate_moves()?;
+        let mut messages = Vec::with_capacity(request.messages.len());
+        {
+            let mut marks = tx.prepare_cached("SELECT filtered FROM messages WHERE id = ?1")?;
+            for &message in request.messages {
+                let mark: Option<i64> = marks
+                    .query_row(params![message.0], |row| row.get(0))
+                    .optional()?;
+                if mark.is_some_and(|mark| wanted(message, mark)) {
+                    messages.push(message);
+                }
+            }
+        }
+        let request = MoveRequest {
+            messages: &messages,
+            ..request.clone()
+        };
+        Self::write_moves(tx, &request, now)
+    }
+
+    fn immediate_moves(&self) -> Result<rusqlite::Transaction<'_>> {
         // **Immédiate** : la planification lit, puis l'écriture écrit. Une transaction différée
         // échouerait en `SQLITE_BUSY` au passage de la lecture à l'écriture si un autre processus
         // validait entre les deux — la coquille et `mail move` sur le même store.
-        let tx = rusqlite::Transaction::new_unchecked(
+        Ok(rusqlite::Transaction::new_unchecked(
             self.connection(),
             TransactionBehavior::Immediate,
-        )?;
+        )?)
+    }
+
+    /// Planifie, écrit et valide : la fin commune des deux demandes.
+    fn write_moves(
+        tx: rusqlite::Transaction<'_>,
+        request: &MoveRequest<'_>,
+        now: i64,
+    ) -> Result<MovePlan> {
         let plan = plan_moves(&tx, request)?;
         let plan = stage(&tx, plan, now, request.filter)?;
         tx.commit()?;
@@ -410,14 +547,37 @@ impl Store {
     }
 }
 
+/// Retire une ligne que [`Store::cancel_move`] peut retirer, et garde le message dans sa boîte de
+/// réception : un filtre qui l'avait lu avant ne doit pas l'emporter.
+pub(super) fn cancel_row(tx: &rusqlite::Connection, id: MoveId) -> Result<Option<MoveState>> {
+    let row: Option<(String, i64, i64)> = tx
+        .query_row(
+            "DELETE FROM moves
+              WHERE id = ?1
+                AND (state IN ('pending', 'refused')
+                     OR (state = 'copied' AND copied_uid IS NULL))
+          RETURNING state, message_id, folder_id",
+            params![id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((state, message, folder)) = row else {
+        return Ok(None);
+    };
+    tx.prepare_cached(KEEP_IN_INBOX)?
+        .execute(params![message, folder])?;
+    MoveState::parse(&state).map(Some)
+}
+
 /// L'écriture du geste : chaque ligne planifiée est écrite ou **remplace** la précédente, sauf si
-/// la poussée l'a prise — le refus est dans le `WHERE` de l'`UPSERT`.
+/// la poussée l'a prise, ou si un **filtre** remplacerait un geste — les deux refus sont dans le
+/// `WHERE` de l'`UPSERT`.
 ///
 /// Séparée de [`plan_moves`] pour qu'un test puisse prendre une ligne **entre** les deux : sous la
 /// transaction immédiate de [`Store::request_moves`], c'est impossible, et la planification refuse
 /// déjà une ligne prise. Ce `WHERE` est la seconde barrière, et sans ce découpage aucun test ne
 /// pourrait tomber s'il manquait.
-fn stage(
+pub(super) fn stage(
     tx: &rusqlite::Connection,
     mut plan: MovePlan,
     now: i64,
@@ -445,17 +605,14 @@ fn stage(
                      target_uidnext_before  = NULL,
                      copied_uid      = NULL,
                      copied_validity = NULL
-                  WHERE moves.state IN ('pending', 'refused')",
+                  WHERE moves.state IN ('pending', 'refused')
+                    AND (excluded.filter_id IS NULL OR moves.filter_id IS NOT NULL)",
         )?;
         // Un geste vers la boîte de réception veut dire « garde-le là » : le message reçoit le
         // drapeau des filtres, sinon sa copie neuve — un UID au-dessus du repère — serait prise
         // pour une arrivée et rangée aussitôt ailleurs. Un filtre, lui, ne vise jamais la boîte
         // de réception (`save_filter` le refuse).
-        let mut keep_in_inbox = tx.prepare_cached(
-            "UPDATE messages SET filtered = 1
-              WHERE id = ?1 AND filtered = 0
-                AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')",
-        )?;
+        let mut keep_in_inbox = tx.prepare_cached(KEEP_IN_INBOX)?;
         for row in plan.staged.drain(..) {
             let (target_id, target_path) = target_columns(&row.target);
             let changed = upsert.execute(params![
@@ -467,6 +624,12 @@ fn stage(
                 now,
                 filter.map(|it| it.0)
             ])?;
+            if changed == 0 && filter.is_some() {
+                // **Le geste de l'utilisateur gagne** : la ligne est la sienne, écrite depuis que le
+                // filtre a lu la boîte — ou la poussée vient de prendre celle d'un filtre. Le
+                // message part déjà, et le dire comme un refus ferait chercher une panne.
+                continue;
+            }
             if changed == 0 {
                 // Prise entre la planification et l'écriture : la poussée l'a.
                 if !raced.contains(&row.message) {
@@ -493,17 +656,18 @@ fn stage(
 }
 
 impl Store {
-    /// Les intentions d'un dossier source que la poussée doit regarder : tout sauf `refused`,
-    /// par numéro croissant.
+    /// Les intentions d'un dossier source que la poussée doit regarder à l'heure `now` : tout sauf
+    /// `refused` et les lignes retenues ([`Move::held`]), par numéro croissant.
     ///
     /// # Errors
     ///
     /// [`Error::Sqlite`], [`Error::CorruptRow`].
-    pub fn moves_in(&self, folder: FolderId) -> Result<Vec<Move>> {
+    pub fn moves_in(&self, folder: FolderId, now: i64) -> Result<Vec<Move>> {
         let mut statement = self.connection().prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM moves WHERE folder_id = ?1 AND state <> 'refused' ORDER BY id"
+            "SELECT {COLUMNS} FROM moves
+              WHERE folder_id = ?1 AND state <> 'refused' AND {DUE} ORDER BY id"
         ))?;
-        let rows = statement.query_map(params![folder.0], row_of)?;
+        let rows = statement.query_map(params![folder.0, now], row_of)?;
         collect_moves(rows)
     }
 
@@ -533,7 +697,7 @@ impl Store {
         Ok(collect_moves(rows)?.into_iter().next())
     }
 
-    /// Vrai si le dossier a une intention que la poussée doit regarder.
+    /// Vrai si le dossier a une intention que la poussée doit regarder à l'heure `now`.
     ///
     /// C'est la question de `mailsync::sync::up_to_date` : avec `\Seen`, la seule raison
     /// **locale** de ne pas sauter un dossier.
@@ -541,13 +705,14 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::Sqlite`].
-    pub fn has_moves(&self, folder: FolderId) -> Result<bool> {
+    pub fn has_moves(&self, folder: FolderId, now: i64) -> Result<bool> {
         Ok(self
             .connection()
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM moves WHERE folder_id = ?1 AND state <> 'refused')",
-            )?
-            .query_row(params![folder.0], |row| row.get(0))?)
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM moves
+                                 WHERE folder_id = ?1 AND state <> 'refused' AND {DUE})"
+            ))?
+            .query_row(params![folder.0, now], |row| row.get(0))?)
     }
 
     /// Le nombre de lignes de la file, refusées comprises. Pour `mail doctor`.
@@ -597,11 +762,13 @@ impl Store {
     }
 
     /// Prend des lignes pour les pousser : `to`, **pour celles qui sont encore telles qu'elles ont
-    /// été lues** — état **et** cible. Rend les lignes prises, dans leur nouvel état.
+    /// été lues** — état, cible **et** heure. Rend les lignes prises, dans leur nouvel état.
     ///
     /// L'état seul ne suffit pas : une ligne **reciblée** entre la lecture et la prise reste
     /// `pending`, et partirait vers l'ancienne cible. Une ligne qui a bougé n'est pas prise ; la
-    /// condition est dans le `WHERE`, pour la raison de `Store::claim_outgoing`.
+    /// condition est dans le `WHERE`, pour la raison de `Store::claim_outgoing`. L'heure compte
+    /// aussi : une ligne redemandée vers la même cible est de nouveau retenue, et la prendre
+    /// ferait partir un geste que l'utilisateur peut encore annuler.
     ///
     /// Écrit **durablement**, et en **une** transaction pour le lot : c'est la transition qu'une
     /// coupure ne doit pas défaire, puisqu'elle précède la commande qu'elle décrit — et une par
@@ -626,7 +793,8 @@ impl Store {
                 "UPDATE moves SET state = ?5, tried_at = ?6,
                         target_validity_before = coalesce(?7, target_validity_before),
                         target_uidnext_before  = coalesce(?8, target_uidnext_before)
-                  WHERE id = ?1 AND state = ?2 AND target_id IS ?3 AND target_path IS ?4",
+                  WHERE id = ?1 AND state = ?2 AND target_id IS ?3 AND target_path IS ?4
+                    AND asked_at = ?9",
             )?;
             let mut taken = Vec::with_capacity(seen.len());
             for row in seen {
@@ -640,6 +808,7 @@ impl Store {
                     now,
                     witness.map(|it| it.uidvalidity),
                     witness.map(|it| it.uidnext),
+                    row.asked_at,
                 ])?;
                 if changed == 1 {
                     let mut claimed = row.clone();
@@ -964,6 +1133,9 @@ impl Store {
     /// dossier. **Relire les lignes après** : celles qu'on tenait en main ont changé de cible, et
     /// [`Store::claim_moves`] ne prend qu'une ligne telle qu'elle a été lue.
     ///
+    /// Si ce chemin était la boîte de réception, les messages reçoivent le drapeau des filtres,
+    /// comme à l'écriture d'un geste vers un dossier connu : la cible ne se savait qu'ici.
+    ///
     /// # Errors
     ///
     /// [`Error::Sqlite`].
@@ -973,11 +1145,22 @@ impl Store {
         path: &str,
         created: FolderId,
     ) -> Result<usize> {
-        Ok(self.connection().execute(
+        let tx = self.connection().unchecked_transaction()?;
+        tx.execute(
+            "UPDATE messages SET filtered = max(filtered, 1) + 1
+              WHERE EXISTS (SELECT 1 FROM folders WHERE id = ?3 AND kind = 'inbox')
+                AND id IN (SELECT message_id FROM moves
+                            WHERE folder_id = ?1 AND state = 'pending' AND target_path = ?2
+                              AND filter_id IS NULL)",
+            params![folder.0, path, created.0],
+        )?;
+        let changed = tx.execute(
             "UPDATE moves SET target_id = ?3, target_path = NULL
               WHERE folder_id = ?1 AND state = 'pending' AND target_path = ?2",
             params![folder.0, path, created.0],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Termine des déplacements : la source n'a plus ces copies.
@@ -1056,6 +1239,16 @@ impl Store {
                         modseq: None,
                     })?;
                     writer.insert_ref(row.message, *target, date, flags)?;
+                    // **Une marque pas encore poussée suit la copie.** Un clic tombé après la
+                    // poussée des marques de ce passage n'est connu que sous l'UID source, qui
+                    // disparaît : sans ça, le serveur ne l'apprendrait jamais.
+                    tx.prepare_cached(
+                        "INSERT INTO flag_pushes (folder_id, uid, marked_at, seen)
+                         SELECT ?3, ?4, marked_at, seen FROM flag_pushes
+                          WHERE folder_id = ?1 AND uid = ?2
+                         ON CONFLICT (folder_id, uid) DO NOTHING",
+                    )?
+                    .execute(params![folder.0, row.uid, target.0, copy.uid])?;
                     if !targets.contains(target) {
                         targets.push(*target);
                     }
@@ -1065,6 +1258,10 @@ impl Store {
             if let Some(message) = writer.forget_copy(folder, row.uid)? {
                 writer.remove_ref(message, folder)?;
             }
+            writer
+                .transaction()
+                .prepare_cached("DELETE FROM flag_pushes WHERE folder_id = ?1 AND uid = ?2")?
+                .execute(params![folder.0, row.uid])?;
             // `forget_copy` a retiré la ligne ; celle-ci couvre la ligne dont la copie n'était
             // déjà plus connue du store — une moisson l'avait vue partir.
             writer
@@ -1118,19 +1315,10 @@ impl Store {
     ///
     /// [`Error::Sqlite`], [`Error::CorruptRow`].
     pub fn cancel_move_saying(&self, id: MoveId) -> Result<Option<MoveState>> {
-        let state: Option<String> = self
-            .connection()
-            .query_row(
-                "DELETE FROM moves
-                  WHERE id = ?1
-                    AND (state IN ('pending', 'refused')
-                         OR (state = 'copied' AND copied_uid IS NULL))
-              RETURNING state",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .optional()?;
-        state.as_deref().map(MoveState::parse).transpose()
+        let tx = self.immediate_moves()?;
+        let state = cancel_row(&tx, id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     /// Relance une ligne refusée : `refused` → `pending`. Seulement depuis `refused`, qui ne
@@ -1177,6 +1365,7 @@ impl Store {
                 last_error: row.last_error,
                 witness: row.witness,
                 copied: row.copied,
+                filter: row.filter,
             });
         }
         Ok(carried)
@@ -1201,7 +1390,12 @@ impl Store {
         if carried.is_empty() {
             return Ok(0);
         }
-        let tx = self.connection().unchecked_transaction()?;
+        // **Immédiate**, comme dans [`Store::request_moves`] : elle lit avant d'écrire, et un refus
+        // ici perd les gestes, qui ne vivent plus qu'en mémoire.
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            TransactionBehavior::Immediate,
+        )?;
         let mut placed = 0;
         let mut lost = 0;
         {
@@ -1214,8 +1408,10 @@ impl Store {
                 "INSERT INTO moves (folder_id, uid, uidvalidity, message_id, target_id,
                                     target_path, state, asked_at, tried_at, last_error,
                                     target_validity_before, target_uidnext_before, copied_uid,
-                                    copied_validity)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                    copied_validity, filter_id)
+                 -- Le filtre a pu être supprimé pendant la moisson : la ligne reste, sans lui.
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         (SELECT id FROM filters WHERE id = ?15))
                  ON CONFLICT (folder_id, uid) DO NOTHING",
             )?;
             for intent in carried {
@@ -1245,6 +1441,7 @@ impl Store {
                         intent.witness.map(|it| it.uidnext),
                         intent.copied.map(|it| it.uid),
                         intent.copied.map(|it| it.uidvalidity),
+                        intent.filter.map(|it| it.0),
                     ])?;
                 }
             }
@@ -1283,7 +1480,7 @@ impl Store {
 }
 
 /// La phrase d'une ligne déjà prise par une poussée.
-const IN_PROGRESS: &str =
+pub(super) const IN_PROGRESS: &str =
     "déplacement en cours : la poussée a déjà commencé, attendez qu'elle se termine";
 
 /// La phrase d'un message qu'un autre client a marqué supprimé sans le purger. La poussée a la
@@ -1293,7 +1490,7 @@ pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre 
      Retirez la marque dans ce client d'abord";
 
 /// Relit l'état de chaque ligne, en refusant une valeur inconnue.
-fn collect_moves(
+pub(super) fn collect_moves(
     rows: impl Iterator<Item = rusqlite::Result<(Move, String)>>,
 ) -> Result<Vec<Move>> {
     let mut out = Vec::new();
@@ -1306,8 +1503,25 @@ fn collect_moves(
 }
 
 /// La planification, **en lecture seule** : commune au geste et à `--dry-run`.
-fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<MovePlan> {
+pub(super) fn plan_moves(
+    conn: &rusqlite::Connection,
+    request: &MoveRequest<'_>,
+) -> Result<MovePlan> {
     let target = resolve_destination(conn, request.account, &request.to)?;
+    // **Un filtre ne supprime jamais.** Sa cible a été vérifiée quand il a été écrit ; le rôle du
+    // dossier est relu à chaque découverte, et a pu changer depuis.
+    if let (Some(_), MoveTarget::Folder(folder)) = (request.filter, &target) {
+        let kind: String = conn.query_row(
+            "SELECT kind FROM folders WHERE id = ?1",
+            params![folder.0],
+            |row| row.get(0),
+        )?;
+        if let Some(reason) = emptied_by_the_provider(FolderKind::from_str_lossy(&kind)) {
+            return Err(Error::MoveRefused {
+                reason: reason.to_owned(),
+            });
+        }
+    }
     if let Some(from) = request.from {
         let account: Option<i64> = conn
             .query_row(
@@ -1330,12 +1544,7 @@ fn plan_moves(conn: &rusqlite::Connection, request: &MoveRequest<'_>) -> Result<
           WHERE u.message_id = ?1 AND f.account_id = ?2
           ORDER BY u.folder_id",
     )?;
-    let mut uids = conn.prepare_cached(
-        "SELECT u.uid, m.state, u.flags FROM remote_uids u
-           LEFT JOIN moves m ON m.folder_id = u.folder_id AND m.uid = u.uid
-          WHERE u.folder_id = ?1 AND u.message_id = ?2
-          ORDER BY u.uid",
-    )?;
+    let mut uids = conn.prepare_cached(COPIES_IN_FOLDER)?;
     let mut path_of = conn.prepare_cached("SELECT path FROM folders WHERE id = ?1")?;
 
     for &message in request.messages {
@@ -1837,7 +2046,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let read = f.store.moves_in(f.inbox).unwrap();
+        let read = f.store.moves_in(f.inbox, 1_000).unwrap();
         // Le geste arrive entre la lecture et la prise.
         f.store
             .request_moves(
@@ -2149,7 +2358,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let row = f.store.moves_in(f.inbox).unwrap()[0].clone();
+        let row = f.store.moves_in(f.inbox, 1_000).unwrap()[0].clone();
         assert_eq!(row.target, MoveTarget::Folder(created));
     }
 
@@ -2741,5 +2950,286 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// Tient le verrou d'écriture du store depuis une autre connexion pendant 300 ms. Rend la main
+    /// une fois le verrou **pris** : sans ce signal, le test passerait par chance.
+    fn busy_writer(f: &Fixture) -> std::thread::JoinHandle<()> {
+        let root = camino::Utf8PathBuf::from_path_buf(f._dir.path().to_path_buf()).unwrap();
+        let (held, wait) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let other = Store::open(&root).unwrap();
+            other.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.connection().execute_batch("COMMIT").unwrap();
+        });
+        wait.recv().unwrap();
+        other
+    }
+
+    #[test]
+    fn reattaching_waits_for_a_busy_writer_instead_of_losing_the_moves() {
+        // Une transaction qui lit avant d'écrire échoue tout de suite devant un autre écrivain,
+        // sans le `busy_timeout` : à la renumérotation, tous les déplacements étaient perdus.
+        let f = fixture();
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..2], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+        let carried = f.store.pending_moves_by_message(f.inbox).unwrap();
+        f.store
+            .connection()
+            .execute("DELETE FROM moves", [])
+            .unwrap();
+
+        let other = busy_writer(&f);
+        let placed = f.store.reattach_moves(f.inbox, &carried);
+        other.join().unwrap();
+        assert_eq!(placed.unwrap(), 2);
+    }
+
+    #[test]
+    fn a_writer_that_reads_first_waits_for_a_busy_writer() {
+        // Le même piège pour tout `Writer` : `upsert_folder` commence par un `SELECT`, et une
+        // découverte de dossiers échouait pour un verrou d'un instant.
+        let f = fixture();
+        let other = busy_writer(&f);
+        let outcome = f.store.writer().and_then(|writer| {
+            writer.upsert_folder(f.account, "Archives", FolderKind::Archive)?;
+            writer.commit()
+        });
+        other.join().unwrap();
+        outcome.unwrap();
+    }
+
+    #[test]
+    fn a_message_brought_back_by_path_is_kept_from_the_filters() {
+        // `--create INBOX` depuis un autre dossier : la cible est un chemin jusqu'à la poussée, et
+        // c'est elle qui découvre que ce chemin est la boîte de réception. Le geste veut dire
+        // « garde-le là », comme quand la cible est un dossier connu.
+        let f = fixture();
+        let filtered = |message: MessageId| -> bool {
+            f.store
+                .connection()
+                .query_row(
+                    "SELECT filtered FROM messages WHERE id = ?1",
+                    params![message.0],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        {
+            let writer = f.store.writer().unwrap();
+            for (uid, message) in [(8, f.messages[0]), (9, f.messages[1])] {
+                writer
+                    .record_copy(&RemoteCopy {
+                        folder: f.archives,
+                        uid,
+                        message,
+                        flags: MessageFlags::empty(),
+                        modseq: None,
+                    })
+                    .unwrap();
+                writer
+                    .insert_ref(message, f.archives, 1_700_000_000, MessageFlags::empty())
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        for (message, path) in [(f.messages[0], "Reception"), (f.messages[1], "Ailleurs")] {
+            f.store
+                .request_moves(
+                    &MoveRequest {
+                        account: f.account,
+                        from: Some(f.archives),
+                        messages: &[message],
+                        to: Destination::Create(path.to_owned()),
+                        filter: None,
+                    },
+                    10,
+                    false,
+                )
+                .unwrap();
+        }
+        assert!(!filtered(f.messages[0]));
+
+        f.store
+            .retarget_created(f.archives, "Reception", f.inbox)
+            .unwrap();
+        f.store
+            .retarget_created(f.archives, "Ailleurs", f.trash)
+            .unwrap();
+        assert!(
+            filtered(f.messages[0]),
+            "un filtre renverrait le message d'où il vient"
+        );
+        assert!(
+            !filtered(f.messages[1]),
+            "un geste vers un autre dossier n'examine pas le message"
+        );
+    }
+
+    #[test]
+    fn a_mark_made_while_the_move_was_pushed_follows_the_copy() {
+        // Le clic « lu » tombe après la poussée des marques et avant la fin du déplacement : sa
+        // ligne désigne l'UID source, qui disparaît. Elle doit suivre la copie, sinon le serveur
+        // n'apprend jamais la marque.
+        let f = fixture();
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..2], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+        let rows = f.store.all_moves().unwrap();
+        assert_eq!(f.store.mark_seen(f.messages[0], f.inbox, 11).unwrap(), 1);
+        let copied = HashMap::from([
+            (
+                1,
+                CopiedAs {
+                    uid: 50,
+                    uidvalidity: 2_000,
+                },
+            ),
+            (
+                2,
+                CopiedAs {
+                    uid: 51,
+                    uidvalidity: 2_000,
+                },
+            ),
+        ]);
+        f.store.finish_moves(f.inbox, &rows, &copied).unwrap();
+
+        let pending: Vec<(u32, bool)> = f
+            .store
+            .pending_seen(f.trash)
+            .unwrap()
+            .iter()
+            .map(|it| (it.uid, it.seen))
+            .collect();
+        assert_eq!(
+            pending,
+            [(50, true)],
+            "la marque n'a pas suivi le message, et lui seul"
+        );
+        assert!(
+            f.store.pending_seen(f.inbox).unwrap().is_empty(),
+            "la marque de la source désigne une copie qui n'existe plus"
+        );
+    }
+
+    /// Un filtre actif de la boîte de réception vers `Archives`.
+    fn a_filter(f: &Fixture) -> crate::store::filters::FilterId {
+        f.store
+            .save_filter(
+                None,
+                &crate::store::filters::FilterSpec {
+                    account: f.account,
+                    name: "un filtre".to_owned(),
+                    enabled: true,
+                    match_all: true,
+                    conditions: vec![crate::store::filters::Condition {
+                        field: crate::store::filters::Field::From,
+                        operator: crate::store::filters::Operator::Is,
+                        value: "a@b.c".to_owned(),
+                    }],
+                    target: f.archives,
+                },
+                1,
+            )
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn a_renumbered_move_still_belongs_to_its_filter() {
+        // Un refus du serveur se lit sur le filtre qui a demandé (`moves.filter_id`) : perdu à la
+        // renumérotation, il ne s'affichait plus nulle part.
+        let f = fixture();
+        let filter = a_filter(&f);
+        let mut asked = request(&f, &f.messages[..1], Destination::Folder(f.archives));
+        asked.filter = Some(filter);
+        f.store.request_moves(&asked, 10, false).unwrap();
+
+        let carried = f.store.pending_moves_by_message(f.inbox).unwrap();
+        f.store
+            .connection()
+            .execute("DELETE FROM moves", [])
+            .unwrap();
+        f.store.reattach_moves(f.inbox, &carried).unwrap();
+        let rows = f.store.all_moves().unwrap();
+        f.store.refuse_moves(&rows, "refusé", 11).unwrap();
+
+        assert_eq!(
+            f.store.filter_refusals(filter).unwrap(),
+            [(f.messages[0], Some("refusé".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn a_filter_never_replaces_the_target_the_user_chose() {
+        // Un filtre appliqué à toute la boîte retient ses messages, puis met en file des secondes
+        // plus tard. Un geste écrit entre les deux gagne : le refus est dans le `WHERE`.
+        let f = fixture();
+        let filter = a_filter(&f);
+        let mut asked = request(&f, &f.messages[..2], Destination::Folder(f.archives));
+        asked.filter = Some(filter);
+        f.store
+            .request_moves(
+                &request(&f, &f.messages[..1], Destination::Trash),
+                10,
+                false,
+            )
+            .unwrap();
+
+        let plan = f.store.request_moves(&asked, 11, false).unwrap();
+
+        let target = |message: MessageId| {
+            let rows = f.store.all_moves().unwrap();
+            rows.into_iter()
+                .find(|it| it.message == message)
+                .unwrap()
+                .target
+        };
+        assert_eq!(
+            target(f.messages[0]),
+            MoveTarget::Folder(f.trash),
+            "le filtre a remplacé la cible du geste"
+        );
+        assert_eq!(plan.staged.len(), 1, "le filtre compte un message rendu");
+        assert_eq!(
+            plan.refused,
+            Vec::new(),
+            "le geste de l'utilisateur n'est pas une panne du filtre"
+        );
+
+        // Un geste **refusé** reste à l'utilisateur aussi : sa phrase attend qu'il la lise.
+        let rows = f.store.all_moves().unwrap();
+        let first: Vec<Move> = rows
+            .into_iter()
+            .filter(|it| it.message == f.messages[0])
+            .collect();
+        f.store.refuse_moves(&first, "refusé", 12).unwrap();
+        f.store.request_moves(&asked, 13, false).unwrap();
+        assert_eq!(target(f.messages[0]), MoveTarget::Folder(f.trash));
+
+        // Le contrôle inverse : un geste remplace un filtre.
+        assert_eq!(target(f.messages[1]), MoveTarget::Folder(f.archives));
+        let plan = f
+            .store
+            .request_moves(
+                &request(&f, &f.messages[1..2], Destination::Trash),
+                14,
+                false,
+            )
+            .unwrap();
+        assert_eq!(plan.staged.len(), 1);
+        assert_eq!(target(f.messages[1]), MoveTarget::Folder(f.trash));
     }
 }

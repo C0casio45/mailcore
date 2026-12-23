@@ -37,7 +37,10 @@ Pas de `allow-scripts`, pas de `allow-same-origin`, pas de `allow-forms`.
 
 ## 2. Le déblocage est explicite, par message
 
-Un bandeau : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les images] ».
+**La coquille native n'offre pas ce déblocage.** Son bandeau dit ce qui a été bloqué et n'a pas de
+bouton : son rendu ne sait charger aucune image distante, et celui qui existait annonçait des requêtes
+qui ne partaient pas. Les règles ci-dessous sont celles de l'API et de la coquille Tauri, qui le
+proposent : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les images] ».
 
 - Le déblocage vaut **pour ce message uniquement**, pas pour l'expéditeur, pas pour
   la session, jamais globalement.
@@ -47,7 +50,7 @@ Un bandeau : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les
 
 ## 3. Détection et comptage des traceurs
 
-À l'indexation, on relève les ressources distantes du corps HTML :
+À l'**ouverture** d'un message, on relève les ressources distantes de son corps HTML :
 
 - images de 1×1 ou de dimensions déclarées nulles ;
 - URL portant un identifiant unique corrélé au destinataire ;
@@ -75,9 +78,8 @@ tous les deux messages. Ce n'est pas un cas limite qu'on prévient par principe.
 et ne déclenchent **jamais** de fenêtre de confirmation. Une fenêtre est déjà une
 fuite d'attention, et un clic mal placé une fuite tout court.
 
-Comportement : un badge discret « l'expéditeur a demandé un accusé de réception ».
-Une action manuelle enfouie dans le menu du message permet d'en envoyer un si
-l'utilisateur le veut vraiment.
+Rien ne signale la demande aujourd'hui, et rien ne permet d'y répondre : ces en-têtes sont ignorés.
+Le badge discret et l'action de menu que ce document annonçait n'ont pas été écrits.
 
 ## 5. Assainissement avant rendu
 
@@ -99,7 +101,9 @@ porteuse d'`url()` — ni `background`, ni `background-image`, ni `content`, ni 
 `filter`. Ce texte en concluait qu'il n'y avait aucune valeur à inspecter ; c'était faux, voir plus
 bas la correction du 2026-12-22. `position`, `top`, `left`, `z-index` et
 `transform` sont exclues aussi : superposer du contenu permet de faire lire autre chose que
-ce qui est affiché.
+ce qui est affiché. Pour la même raison, une déclaration `margin` à valeur négative est retirée ; un
+`text-indent` négatif reste, parce que toutes les puces de Word en sont et qu'il ne déplace qu'une
+ligne.
 
 Une exception de lecture, pas de permission, depuis le 2026-12-22 : un `background` dont la valeur
 **entière** est une couleur (`#rrggbb`, `rgb()`, un nom d'une liste close) est réécrit en
@@ -124,11 +128,17 @@ ressortait intact ; un moteur conforme jette la déclaration, mais la garantie d
 Toute déclaration dont la valeur contient une fonction qui désigne une ressource (`url(`, `src(`,
 `image-set(`…) ou un échappement CSS part entière.
 
-**Un document démesuré est rendu en texte — 2026-12-22.** L'assainissement a lieu sous le verrou de
-la boîte, et l'analyse HTML a des règles quadratiques : un demi-mégaoctet de `<div>` figeait toutes
-les lectures plus de vingt secondes. Le coût se mesure donc avant, avec l'analyseur d'`ammonia`
-lui-même et sans construire l'arbre (`mailhtml::bounds`) : 8 Mio, 512 niveaux, 100 000 éléments, et
-un plafond de comparaisons. Au-delà, le message s'affiche en texte et le dit.
+**Un document démesuré est rendu en texte — 2026-12-22.** L'analyse HTML a des règles quadratiques :
+un demi-mégaoctet de `<div>` figeait toutes les lectures plus de vingt secondes, parce que
+l'assainissement avait lieu sous le verrou de la boîte. Il en est sorti, et le coût se mesure avant,
+avec l'analyseur d'`ammonia` lui-même et sans construire l'arbre (`mailhtml::bounds`) : 8 Mio,
+512 niveaux, 100 000 éléments, 500 000 morceaux de texte, 16 Mio recopiés, un plafond de comparaisons,
+et cinq secondes pour le compte lui-même. Au-delà, le message s'affiche en texte et le dit.
+
+**Un message trop coûteux à analyser est illisible — 2026-12-22.** L'analyse MIME a les siennes, et
+elle sert à tout : moisson, index, ouverture. `mailcore::mime` compte avant elle ce qu'elle relirait,
+2 Gio au plus, et refuse 64 messages joints les uns dans les autres. Un message refusé garde son
+expéditeur, son objet et sa source ; son contenu n'est ni affiché ni cherché, et l'ouvrir le dit.
 
 ### La coquille native change la nature de la garantie — 2026-09-02
 
@@ -180,7 +190,11 @@ d'un corps choisissent **quels rangs** de ses propres pièces sont demandés, à
 partent l'identifiant du message et ces rangs, vers le démon de l'utilisateur ; l'identifiant écrit
 par l'expéditeur reste dans la coquille.
 
-D'où l'échappatoire, et elle est bornée : **« Ouvrir dans le navigateur »** écrit le HTML
+**Retiré depuis — voir `docs/PHASE-2.md`, « Ouvrir dans le navigateur ».** Les deux paragraphes qui
+suivent décrivent une échappatoire qui n'existe plus ; le rendu fidèle est maintenant celui de
+l'enfant, plus bas.
+
+D'où l'échappatoire, et elle était bornée : **« Ouvrir dans le navigateur »** écrivait le HTML
 **déjà assaini** dans un fichier temporaire, avec `mailhtml::MESSAGE_CSP` en `<meta>` dans son
 en-tête — un fichier local n'a pas d'en-tête HTTP pour la porter — puis le confie au navigateur
 du système. Ce qui s'ouvre là est soumis à la même politique que ce que le service sert à la
@@ -346,7 +360,9 @@ Ce que ça ajoute comme obligations :
 
 - **Chiffrement obligatoire hors interface locale.** Un corps de message, ses en-têtes
   et ses pièces jointes ne circulent jamais en clair sur un réseau, même un LAN
-  domestique. TLS, ou un tunnel déjà chiffré monté en dehors de mailcore.
+  domestique. TLS, ou un tunnel déjà chiffré monté en dehors de mailcore. Ce second cas s'affirme :
+  `--insecure-no-tls` lève le refus de servir en clair hors bouclage, et rien ne vérifie que le tunnel
+  existe. Le `compose.yaml` du dépôt l'emploie, avec un port publié sur le seul bouclage de l'hôte.
 - **Authentification obligatoire hors interface locale**, par jeton porteur généré par
   le démon. Le jeton va dans le trousseau du système, comme les identifiants mail.
 - **Fail closed.** Un démon configuré pour écouter sur une interface non locale sans
@@ -359,11 +375,22 @@ Ce que ça ajoute comme obligations :
 - **Le cache de lecture du client est une donnée sensible.** Il contient des sujets, des
   expéditeurs et des dates, donc les métadonnées de toute la boîte. Il vit dans le
   répertoire de données de l'utilisateur, jamais dans un emplacement partagé ou
-  synchronisé, et se supprime avec l'application.
-- **Aucun journal de contenu.** Ni sujet, ni adresse, ni corps dans les logs du démon,
-  quel que soit le niveau de `tracing`. Un identifiant interne et un compteur suffisent
+  synchronisé. **Rien ne le supprime avec l'application**, qui n'a pas de désinstalleur : il s'efface
+  par le bouton de purge ou par `--purge-cache`.
+- **À côté, `plis-<démon ou store>.json`** retient ce que l'utilisateur a déplié dans la colonne de
+  gauche : une liste de clés comme `compte-1` ou `dossier-3`. Des numéros internes, ni nom de dossier,
+  ni adresse. Il vit dans `%LOCALAPPDATA%\mailcore`, comme le cache ; son nom porte l'hôte du démon ou
+  le chemin du store, et la purge du cache ne l'efface pas.
+- **Aucun journal de contenu.** Ni sujet, ni corps dans les logs du démon, quel que soit le niveau de
+  `tracing`. Ni adresse que nous y écririons ; les réponses des serveurs, elles, y restent telles
+  quelles et peuvent en citer une — voir plus bas. Un identifiant interne et un compteur suffisent
   à déboguer ; un `tracing::debug!` qui recopie un en-tête crée un deuxième exemplaire
   du mail, en clair, dans un fichier que personne ne surveille.
+- **`RUST_LOG` ne passe pas cette règle** (`maild::logging`). À `debug`, la bibliothèque MCP écrit
+  chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
+  barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
+  demande ; seuls nos propres crates descendent sous `info`. `crates/maild/tests/journal_contenu.rs`
+  ouvre un message par le vrai binaire, à `trace`, et cherche le corps dans le journal.
 
 ### Le journal de la coquille va sur disque — 2026-10-19
 
@@ -504,6 +531,9 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
   accusé ne part vers l'**expéditeur**. Un déplacement est un geste de l'utilisateur, un clic ou
   une commande — **ou, depuis la version 20, une règle qu'il a écrite** (§8 quinquies) : la règle
   5 est intacte, aucune requête ne part ailleurs que chez son propre fournisseur.
+- **Un geste annulé dans les dix secondes n'est jamais dit au fournisseur** : aucune commande n'est
+  partie (`crates/mailsync/tests/gestes.rs`). Annulé après, il voit le retour. Et ranger dans les
+  indésirables lui apprend ce que vous jugez indésirable : la plupart s'en servent pour leur filtre.
 - **Rien n'est supprimé définitivement.** La corbeille garde le message ; c'est le fournisseur qui
   la vide selon sa propre rétention, pas mailcore.
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
