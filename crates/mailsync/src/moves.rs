@@ -59,18 +59,21 @@ use crate::sync::Discovered;
 /// certains serveurs refusent.
 const BATCH: usize = 100;
 
+// Ces phrases vont autant à un écran qu'à un terminal : aucune ne cite d'option de commande.
+// `mail move` ajoute la sienne (`commands::moves::for_terminal`).
+
 /// Ni `MOVE` ni `UIDPLUS` : la seule façon de retirer de la source serait une purge de boîte.
 pub const NO_EXTENSION: &str = "le serveur n'annonce ni MOVE ni UIDPLUS : déplacer demanderait une \
      purge qui emporterait aussi les messages qu'un autre client a marqués supprimés. Rien n'a été \
      touché.";
 
 /// La cible n'existe pas chez le serveur, et le geste n'a pas demandé de la créer.
-pub const NO_TARGET: &str =
-    "le dossier n'existe pas sur le serveur ; relancez avec --create. Rien n'a été touché.";
+pub const NO_TARGET: &str = "le dossier n'existe pas sur le serveur, et le geste ne demandait pas de le créer. Rien n'a été \
+     touché.";
 
 /// La cible connue du store n'est plus dans le `LIST` du passage.
 pub const TARGET_GONE: &str = "le dossier cible n'est plus annoncé par le serveur ; choisissez-en \
-     un autre, ou relancez avec --create. Rien n'a été touché.";
+     un autre, ou créez-le de nouveau. Rien n'a été touché.";
 
 /// Gmail : sortir de « Tous les messages » autrement que vers la corbeille.
 pub const GMAIL_FROM_ALL: &str = "Gmail : un message ne sort de « Tous les messages » que vers la \
@@ -96,7 +99,7 @@ const READ_ONLY_TAKEN: &str = "le serveur n'ouvre plus le dossier source qu'en l
 /// La copie source porte un `\Deleted` qui n'est pas le nôtre.
 pub const MARKED_DELETED: &str = "ce message est marqué supprimé par un autre client, sans être \
      purgé : le déplacer emporterait la marque, et la cible le perdrait à la première purge. \
-     Retirez la marque dans ce client, puis --retry. Rien n'a été touché.";
+     Retirez la marque dans ce client, puis relancez le déplacement. Rien n'a été touché.";
 
 /// La cible, une fois résolue, est le dossier source.
 pub const SAME_AS_SOURCE: &str =
@@ -107,9 +110,9 @@ const COPY_VANISHED: &str = "la copie faite dans la cible a disparu — supprim�
      client ? La source a été laissée intacte, et le déplacement repart du début.";
 
 /// Une ligne `copied` dont la copie n'a pas pu être cherchée dans la cible.
-const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vérifiée — la cible \
+pub const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vérifiée — la cible \
      n'annonce pas de validité, ou le store n'a plus le contenu du message : la source n'est ni \
-     purgée ni recopiée, le passage suivant redemandera. mail move --cancel rend le message à la \
+     purgée ni recopiée, le passage suivant redemandera. Annuler le déplacement rend le message à la \
      source ; une copie peut alors rester dans la cible.";
 
 /// Une ligne `copied` dont la copie n'a été retrouvée ni par son UID, ni par sa taille et son
@@ -117,7 +120,7 @@ const COPY_UNVERIFIED: &str = "la copie faite dans la cible n'a pas pu être vé
 pub const COPY_NOT_FOUND: &str = "le serveur n'a pas dit où il a copié ce message, et la cible \
      n'en montre aucune copie identique — ni par la taille, ni par le Message-ID : elle y est \
      peut-être sous une forme qu'on ne reconnaît pas. La source n'est ni purgée ni recopiée ; le \
-     passage suivant cherchera encore. mail move --cancel rend le message à la source ; une copie \
+     passage suivant cherchera encore. Annuler le déplacement rend le message à la source ; une copie \
      peut alors rester dans la cible.";
 
 /// Le plus de candidats qu'une recherche par `Message-ID` télécharge pour une ligne. Les plus
