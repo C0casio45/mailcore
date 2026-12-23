@@ -645,30 +645,31 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap_or_else(|it| panic!("{it}"));
-        let long = std::time::Duration::from_millis(600);
+        // La boîte n'est rendue qu'une fois l'autre tâche passée. Si le moteur attendait la boîte,
+        // elle ne passerait jamais : le délai ne sert qu'à le dire au lieu de se pendre.
         let (held, is_held) = std::sync::mpsc::channel();
+        let (passed, has_passed) = std::sync::mpsc::channel();
         let mailbox = Arc::clone(&server.mailbox);
         let reading = std::thread::spawn(move || {
             let _guard = lock(&mailbox);
             let _ = held.send(());
-            std::thread::sleep(long);
+            has_passed.recv_timeout(std::time::Duration::from_secs(60))
         });
         let _ = is_held.recv();
-        let started = std::time::Instant::now();
-        let other = runtime.block_on(async {
-            let (other, ()) = tokio::join!(
+        runtime.block_on(async {
+            tokio::join!(
                 biased;
                 async {
                     tokio::task::yield_now().await;
-                    started.elapsed()
+                    let _ = passed.send(());
                 },
                 server.index_ready()
-            );
-            other
+            )
         });
-        assert!(other < long / 2, "le fil du moteur a attendu {other:?}");
-        assert!(started.elapsed() >= long / 2, "personne ne tenait la boîte");
-        let _ = reading.join();
+        let seen = reading
+            .join()
+            .unwrap_or_else(|_| panic!("lecture interrompue"));
+        assert!(seen.is_ok(), "le fil du moteur a attendu la boîte");
     }
 
     #[tokio::test]
