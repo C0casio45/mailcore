@@ -319,13 +319,13 @@ fn converse(stream: TcpStream, received: &Mutex<Vec<Vec<u8>>>) -> std::io::Resul
 mod tests {
     use super::*;
 
-    /// Un serveur qui rend chaque ligne reçue, et ce qu'il a reçu.
-    fn echo() -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    /// Un serveur qui rend tout ce qu'il reçoit. Son fil finit avec la connexion.
+    fn echo() -> (SocketAddr, Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&got);
-        std::thread::spawn(move || {
+        let serving = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0; 64];
             while let Ok(read) = stream.read(&mut buffer) {
@@ -338,26 +338,43 @@ mod tests {
                 }
             }
         });
-        (address, got)
+        (address, got, serving)
     }
 
-    /// Envoie `parts` à travers un relais armé ; rend ce que le serveur a reçu et ce que le client a lu.
-    fn through(hold: Hold, parts: &[&str]) -> (String, String) {
-        let (address, got) = echo();
+    /// Ne borne qu'un blocage : rien ici ne se juge au temps.
+    const PATIENCE: Duration = Duration::from_secs(120);
+
+    /// Envoie des morceaux à travers un relais armé ; rend ce que le client a lu une fois tout lâché.
+    ///
+    /// Chaque morceau vient avec la réponse à lire avant le suivant : c'est elle, et pas une pause, qui
+    /// dit que le serveur l'a eu. `wanted` est tout ce que le serveur doit recevoir, ni plus ni moins.
+    fn through(hold: Hold, parts: &[(&str, &str)], wanted: &str) -> String {
+        let (address, got, serving) = echo();
         let relay = Relay::to(address).unwrap();
         relay.arm(hold);
         let mut client = TcpStream::connect(relay.address()).unwrap();
-        for part in parts {
+        client.set_nodelay(true).unwrap();
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        for (part, reply) in parts {
             client.write_all(part.as_bytes()).unwrap();
-            std::thread::sleep(Duration::from_millis(80));
+            let mut read = vec![0; reply.len()];
+            client.read_exact(&mut read).unwrap();
+            assert_eq!(String::from_utf8(read).unwrap(), *reply);
         }
-        assert!(relay.wait_held(Duration::from_secs(10)), "rien de retenu");
-        std::thread::sleep(Duration::from_millis(80));
-        let received = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        assert!(relay.wait_held(PATIENCE), "rien de retenu");
+        let began = Instant::now();
+        while got.lock().unwrap().len() < wanted.len() {
+            assert!(began.elapsed() < PATIENCE, "le serveur attend la suite");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Lâcher ferme : le serveur a alors tout lu, un octet de trop compris.
         relay.release();
-        let mut read = String::new();
-        let _ = client.read_to_string(&mut read);
-        (received, read)
+        serving.join().unwrap();
+        let received = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        assert_eq!(received, wanted);
+        let mut read = Vec::new();
+        let _ = client.read_to_end(&mut read);
+        String::from_utf8(read).unwrap()
     }
 
     #[test]
@@ -367,10 +384,13 @@ mod tests {
             nth: 2,
             after: After::Nothing,
         };
-        let (received, _) = through(hold, &["a COPY\r\n", "b CO", "PY\r\n"]);
-        assert_eq!(received, "a COPY\r\nb CO");
-        let (received, _) = through(hold, &["a COPY\r\nb COPY\r\n"]);
-        assert_eq!(received, "a COPY\r\nb ");
+        let split = [
+            ("a COPY\r\n", "a COPY\r\n"),
+            ("b CO", "b CO"),
+            ("PY\r\n", ""),
+        ];
+        through(hold, &split, "a COPY\r\nb CO");
+        through(hold, &[("a COPY\r\nb COPY\r\n", "")], "a COPY\r\nb ");
     }
 
     #[test]
@@ -380,9 +400,8 @@ mod tests {
             nth: 1,
             after: After::Reply(0),
         };
-        let (received, read) = through(hold, &["x\r\n", "a COPY\r\n"]);
-        assert_eq!(received, "x\r\na COPY\r\n");
-        assert_eq!(read, "x\r\n");
+        let parts = [("x\r\n", "x\r\n"), ("a COPY\r\n", "")];
+        assert_eq!(through(hold, &parts, "x\r\na COPY\r\n"), "");
     }
 
     #[test]
@@ -392,9 +411,8 @@ mod tests {
             nth: 1,
             after: After::Request(5),
         };
-        let (received, _) = through(hold, &["DATA\r\n12", "3456789"]);
-        assert_eq!(received, "DATA\r\n12345");
-        let (received, _) = through(hold, &["DATA\r\n123456789"]);
-        assert_eq!(received, "DATA\r\n12345");
+        let split = [("DATA\r\n12", "DATA\r\n12"), ("3456789", "")];
+        through(hold, &split, "DATA\r\n12345");
+        through(hold, &[("DATA\r\n123456789", "")], "DATA\r\n12345");
     }
 }
