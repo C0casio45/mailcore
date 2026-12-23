@@ -1431,31 +1431,40 @@ impl Api {
         let params: mailapi::dispatch::CancelParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
 
-        // **Une seule tâche pour les trois temps** : un client qui raccroche au milieu n'arrête pas
-        // l'annulation qu'il a demandée.
-        let mailbox = Arc::clone(&self.mailbox);
         let id = mailcore::OutboxId(params.id);
-        let outcome =
-            tokio::task::spawn_blocking(move || recall(&mailbox, id, unix_now(), || {})).await;
-        let (recalled, draft) = match outcome {
-            Ok(Ok(done)) => done,
-            Ok(Err(source)) => {
-                tracing::warn!(%source, "annulation non écrite");
-                return Err(Error::new(
-                    jsonrpc::INTERNAL_ERROR,
-                    "l'annulation n'a pas pu être écrite",
-                ));
-            }
-            Err(source) => {
-                tracing::error!(%source, "annulation interrompue");
-                return Err(Error::new(
-                    jsonrpc::INTERNAL_ERROR,
-                    "l'annulation a été interrompue",
-                ));
-            }
+        let refused = |source: mailcore::Error| {
+            tracing::warn!(%source, "annulation non écrite");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "l'annulation n'a pas pu être écrite",
+            )
         };
-        let cancelled = recalled != mailcore::Recalled::TooLate;
-        let draft = draft.as_ref().map(draft_dto);
+
+        let (cancelled, draft) = self
+            .apart(move |mailbox| {
+                let started = held(mailbox).store().start_recall(id).map_err(refused)?;
+                let Some(started) = started else {
+                    return Ok((false, None));
+                };
+                // **Sans la boîte** : avec de grosses pièces, tous les autres clients attendaient. Rien
+                // n'est décidé avant le second verrou — voir `mailcore::store::recall`.
+                let reread = started.reread();
+
+                let guard = held(mailbox);
+                let store = guard.store();
+                let draft = match store.finish_recall(reread, unix_now()).map_err(refused)? {
+                    mailcore::Recalled::TooLate => return Ok((false, None)),
+                    mailcore::Recalled::Unreadable => None,
+                    // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
+                    // un échec, et la liste des brouillons le montre.
+                    mailcore::Recalled::Draft(id) => store.draft(id).unwrap_or_else(|source| {
+                        tracing::warn!(%source, "brouillon rendu, illisible après écriture");
+                        None
+                    }),
+                };
+                Ok((true, draft.as_ref().map(draft_dto)))
+            })
+            .await?;
 
         // **`false` n'est pas une erreur.** La ligne était déjà partie : le client a perdu une
         // course, ce qui est un cas normal d'une fenêtre de rétractation, et l'interface doit
@@ -1800,42 +1809,6 @@ fn listed(
             Ok(mailapi::dto::Filter::new(it, &server))
         })
         .collect()
-}
-
-/// Annule un envoi et rend son brouillon, **la boîte rendue pendant qu'on relit le message** : avec de
-/// grosses pièces, tous les autres clients attendaient. `between` est appelée à ce moment-là, pour
-/// qu'un test regarde le verrou et la file.
-///
-/// Rien n'est décidé avant le second verrou : voir `mailcore::store::recall`.
-fn recall(
-    mailbox: &Mutex<Mailbox>,
-    id: mailcore::OutboxId,
-    now: i64,
-    between: impl FnOnce(),
-) -> mailcore::Result<(mailcore::Recalled, Option<mailcore::Draft>)> {
-    // Un verrou empoisonné se reprend : voir `Api::read`.
-    let lock = || {
-        mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let Some(started) = lock().store().start_recall(id)? else {
-        return Ok((mailcore::Recalled::TooLate, None));
-    };
-    let reread = started.reread();
-    between();
-    let guard = lock();
-    let recalled = guard.store().finish_recall(reread, now)?;
-    let draft = match recalled {
-        mailcore::Recalled::TooLate | mailcore::Recalled::Unreadable => None,
-        // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas un échec, et la
-        // liste des brouillons le montre.
-        mailcore::Recalled::Draft(id) => guard.store().draft(id).unwrap_or_else(|source| {
-            tracing::warn!(%source, "brouillon rendu, illisible après écriture");
-            None
-        }),
-    };
-    Ok((recalled, draft))
 }
 
 /// Une erreur du store sur un filtre. Un refus porte sa phrase, composée pour l'utilisateur et
@@ -4066,44 +4039,79 @@ mod tests {
         assert!(store.outbox().unwrap().is_empty());
     }
 
-    /// Pendant qu'un message se relit, la boîte est aux autres, et le facteur garde le dernier mot :
-    /// une ligne qu'il prend à ce moment-là n'est ni annulée ni copiée dans les brouillons.
+    /// Le disque retient l'**annulation** : elle doit ranger de nouveau une pièce que le magasin n'a
+    /// plus. La boîte est aux autres pendant ce temps, et le facteur garde le dernier mot : une ligne
+    /// qu'il prend alors n'est ni annulée ni copiée dans les brouillons.
     #[tokio::test]
-    async fn a_cancellation_rereads_without_the_mailbox_and_yields_to_the_postman() {
-        for (readable, taken, expected) in [
-            (true, false, None),
-            (true, true, Some(mailcore::Recalled::TooLate)),
-            (false, false, Some(mailcore::Recalled::Unreadable)),
-            (false, true, Some(mailcore::Recalled::TooLate)),
-        ] {
-            let (_dir, api, root) = api_that_can_send();
-            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
-            let queued = call(&api, "outbox.send", send).await;
-            let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+    async fn a_slow_disk_holds_the_cancellation_and_the_postman_has_the_last_word() {
+        for taken in [false, true] {
+            let (_dir, api, root, message) = api_with_a_part_that_can_send();
             // Le facteur a son store à lui, comme en vrai.
-            let postman = Store::open(&root).unwrap();
-            if !readable {
-                let blob = postman.outgoing(id).unwrap().unwrap().blob;
-                assert!(postman.blobs().delete(blob).unwrap());
+            let store = Store::open(&root).unwrap();
+            let piece = store.blobs().put(b"une piece").unwrap().hash;
+            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour.",
+                "attachments": [{"filename": "a.bin", "blob": piece.to_hex(), "size": 9}]});
+            let id = call(&api, "outbox.send", send).await["id"].clone();
+            let id = mailcore::OutboxId(id.as_i64().unwrap());
+            assert!(store.blobs().delete(piece).unwrap());
+
+            let disk = Stall::new(&root);
+            let cancelling = tokio::spawn({
+                let api = api.clone();
+                async move { call(&api, "outbox.cancel", json!({"id": id.0})).await }
+            });
+            stuck(&disk).await;
+            reads_go_on(&api, &disk, message).await;
+            // Rien n'est tranché : ni annulé, ni rendu.
+            assert_eq!(store.outbox().unwrap().len(), 1);
+            assert!(store.drafts().unwrap().is_empty());
+            if taken {
+                let queued = mailcore::SendState::Queued;
+                assert!(store.claim_outgoing(id, queued).unwrap());
             }
-            let mailbox = Arc::clone(&api.mailbox);
-            let (recalled, draft) = recall(&mailbox, id, 2_000, || {
-                assert!(mailbox.try_lock().is_ok(), "la boîte est tenue");
-                if taken {
-                    let queued = mailcore::SendState::Queued;
-                    assert!(postman.claim_outgoing(id, queued).unwrap());
-                }
-            })
-            .unwrap();
-            match expected {
-                Some(expected) => assert_eq!(recalled, expected),
-                None => assert!(matches!(recalled, mailcore::Recalled::Draft(_))),
-            }
-            let drafts = usize::from(readable && !taken);
-            assert_eq!(usize::from(draft.is_some()), drafts);
-            assert_eq!(postman.drafts().unwrap().len(), drafts);
-            assert_eq!(postman.outbox().unwrap().len(), usize::from(taken));
+            drop(disk);
+
+            let back = cancelling.await.unwrap();
+            assert_eq!(back["cancelled"], !taken);
+            assert_eq!(back["draft"].is_null(), taken);
+            assert_eq!(store.drafts().unwrap().len(), usize::from(!taken));
+            assert_eq!(store.outbox().unwrap().len(), usize::from(taken));
         }
+    }
+
+    /// Annuler pendant que le contenu s'écrit encore : il n'y a rien à annuler, et l'envoi n'en est ni
+    /// perdu ni doublé. Une fois en file, il s'annule, et rend **un** brouillon.
+    #[tokio::test]
+    async fn a_send_still_being_written_is_not_cancelled_and_then_comes_back_once() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let send = |text: &str| json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": text});
+        let first = call(&api, "outbox.send", send("premier")).await["id"].clone();
+
+        let disk = Stall::new(&root);
+        let sending = tokio::spawn({
+            let (api, params) = (api.clone(), send("second"));
+            async move { call(&api, "outbox.send", params).await }
+        });
+        stuck(&disk).await;
+        // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
+        let next = first.as_i64().unwrap() + 1;
+        let early = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(early, json!({"cancelled": false, "draft": null}));
+        let other = call(&api, "outbox.cancel", json!({"id": first})).await;
+        assert_eq!(other["draft"]["body"], "premier");
+        assert!(!sending.is_finished());
+        drop(disk);
+
+        let queued = sending.await.unwrap();
+        assert_eq!(queued["id"], next);
+        assert_eq!(store.outbox().unwrap().len(), 1);
+        let back = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(back["draft"]["body"], "second");
+        assert!(store.outbox().unwrap().is_empty());
+        let drafts = store.drafts().unwrap();
+        assert_eq!(drafts.iter().filter(|it| it.body == "second").count(), 1);
+        assert_eq!(drafts.len(), 2);
     }
 
     /// La phrase d'un envoi refusé va au client, qui peut être une autre machine.

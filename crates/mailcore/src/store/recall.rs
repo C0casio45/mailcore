@@ -125,7 +125,7 @@ impl Store {
             line,
             signature: signature.ok().flatten().map(|it| it.to_text()),
             signature_unread,
-            blobs: self.blob_store(),
+            blobs: self.blobs_apart(),
         }))
     }
 
