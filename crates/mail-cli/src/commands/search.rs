@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use mailcore::Store;
-use mailcore::index::{Searcher, open_or_create};
+use mailcore::index::{Order, Searcher, open_or_create};
 
 /// Point d'entrée de la sous-commande.
 ///
@@ -19,7 +19,9 @@ pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Resul
     let searcher = Searcher::open(&index).context("ouverture du chercheur")?;
 
     let started = std::time::Instant::now();
-    let hits = searcher.search(query, limit).context("recherche")?;
+    let hits = searcher
+        .search_by(Some(&store), query, limit, Order::Relevance)
+        .context("recherche")?;
     let elapsed = started.elapsed();
 
     if hits.is_empty() {

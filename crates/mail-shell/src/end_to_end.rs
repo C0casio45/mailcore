@@ -206,7 +206,7 @@ impl Window {
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
         let mut shell = Shell::new(Setup {
-            worker: Worker::start(Backend::Embedded(service), std::sync::Arc::default()),
+            worker: Worker::start(Backend::Embedded(service.into()), std::sync::Arc::default()),
             started: Instant::now(),
             bench: Bench::None,
             cache_host: None,

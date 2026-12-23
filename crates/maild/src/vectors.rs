@@ -782,6 +782,13 @@ fn read_pdfs(
     shared: &Shared,
     follow: &mut Follow,
 ) -> bool {
+    // Migré par plus récent que nous : la réouverture le refuse, et rien ne s'écrit.
+    if store
+        .as_ref()
+        .is_some_and(|it| it.require_current().is_err())
+    {
+        *store = None;
+    }
     if store.is_none() {
         match mailcore::Store::open(root) {
             Ok(opened) => *store = Some(opened),

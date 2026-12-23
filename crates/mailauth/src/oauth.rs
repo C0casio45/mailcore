@@ -54,6 +54,12 @@ const B64URL: base64::engine::general_purpose::GeneralPurpose =
 /// serveur, qui n'est pas la nôtre.
 pub const EXPIRY_MARGIN: u64 = 120;
 
+/// La durée de vie supposée d'un jeton d'accès quand le fournisseur ne la dit pas.
+///
+/// Une heure, celle de Google et de Microsoft. Ne rien supposer faisait durer le jeton pour
+/// toujours.
+pub const DEFAULT_LIFETIME: u64 = 3_600;
+
 /// Les points de terminaison d'un fournisseur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Provider {
@@ -93,11 +99,15 @@ impl Provider {
     /// jeton de rafraîchissement, là où Google veut `access_type=offline`. Les deux
     /// fournisseurs demandent la même chose de deux façons, et confondre les deux donne le
     /// piège 1.
+    ///
+    /// L'envoi a son propre droit, `SMTP.Send` : sans lui, la lecture marche et tout envoi est
+    /// refusé. Un compte autorisé avant qu'il soit demandé doit refaire son consentement.
     pub const MICROSOFT: Self = Self {
         authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
         token_host: "login.microsoftonline.com",
         token_path: "/common/oauth2/v2.0/token",
-        scope: "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+        scope: "https://outlook.office.com/IMAP.AccessAsUser.All \
+                https://outlook.office.com/SMTP.Send offline_access",
     };
 
     /// Le fournisseur d'un hôte IMAP, quand on le reconnaît.
@@ -107,13 +117,15 @@ impl Provider {
     #[must_use]
     pub fn for_host(host: &str) -> Option<Self> {
         let host = host.trim().to_ascii_lowercase();
-        if host.ends_with("gmail.com") || host.ends_with("googlemail.com") {
+        // Le domaine ou un de ses sous-domaines : `fakegmail.com` finit aussi par `gmail.com`.
+        let within = |domain: &str| {
+            host.strip_suffix(domain)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        };
+        if within("gmail.com") || within("googlemail.com") {
             return Some(Self::GOOGLE);
         }
-        if host.ends_with("outlook.com")
-            || host.ends_with("office365.com")
-            || host.ends_with("outlook.office365.com")
-        {
+        if within("outlook.com") || within("office365.com") {
             return Some(Self::MICROSOFT);
         }
         None
@@ -129,12 +141,22 @@ impl Provider {
 /// confidentiel pour une application de bureau, mais il se fait détourner pour le quota.
 ///
 /// Il vit donc dans le trousseau, à côté du jeton de rafraîchissement.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientCredentials {
     /// L'identifiant client.
     pub client_id: String,
     /// Le secret client. Absent pour un client public au sens de la RFC 8252.
     pub client_secret: Option<String>,
+}
+
+/// À la main, comme tout type qui porte un secret : la dérivation l'afficherait.
+impl std::fmt::Debug for ClientCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientCredentials")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 /// Un couple vérificateur / défi PKCE.
@@ -147,10 +169,20 @@ pub struct ClientCredentials {
 ///
 /// Ce n'est pas une redondance avec le secret client : le secret protège l'échange contre un
 /// tiers, PKCE protège le code contre un voisin.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pkce {
     verifier: String,
     challenge: String,
+}
+
+/// Le vérificateur est le secret ; le défi voyage dans une URL.
+impl std::fmt::Debug for Pkce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkce")
+            .field("verifier", &"…")
+            .field("challenge", &self.challenge)
+            .finish()
+    }
 }
 
 impl Pkce {
@@ -213,8 +245,9 @@ pub fn random_state() -> Result<String> {
 /// L'URL de la page de consentement.
 ///
 /// `login_hint` évite à l'utilisateur de choisir un compte quand il en a plusieurs — c'est une
-/// commodité, pas une sécurité : le fournisseur peut l'ignorer, et le compte réellement
-/// autorisé est vérifié après l'échange.
+/// commodité, pas une sécurité : le fournisseur peut l'ignorer. Et **rien ne vérifie** ensuite
+/// que le compte qui a consenti est celui qui était demandé — c'est la première connexion qui le
+/// dira, par un refus ; les phrases qui annoncent un jeton le précisent.
 #[must_use]
 pub fn authorization_url(
     provider: &Provider,
@@ -247,7 +280,7 @@ pub fn authorization_url(
 }
 
 /// Ce qu'un point de terminaison de jeton a rendu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tokens {
     /// Le jeton d'accès, à passer à `AUTHENTICATE XOAUTH2`.
     pub access: String,
@@ -260,17 +293,26 @@ pub struct Tokens {
     pub expires_in: Option<u64>,
 }
 
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("access", &"…")
+            .field("refresh", &self.refresh.as_ref().map(|_| "…"))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
 impl Tokens {
     /// L'instant, en secondes Unix, à partir duquel il faut rafraîchir.
     ///
-    /// Compté depuis `now` et diminué de [`EXPIRY_MARGIN`]. Sans durée annoncée, rend `None` :
-    /// on rafraîchira quand le serveur refusera, ce qui est le seul comportement correct quand
-    /// on ne sait pas.
+    /// Compté depuis `now` et diminué de [`EXPIRY_MARGIN`]. Sans durée annoncée, celle de
+    /// [`DEFAULT_LIFETIME`].
     #[must_use]
-    pub fn refresh_after(&self, now: i64) -> Option<i64> {
-        let lifetime = self.expires_in?;
+    pub fn refresh_after(&self, now: i64) -> i64 {
+        let lifetime = self.expires_in.unwrap_or(DEFAULT_LIFETIME);
         let usable = lifetime.saturating_sub(EXPIRY_MARGIN);
-        Some(now.saturating_add(i64::try_from(usable).unwrap_or(i64::MAX)))
+        now.saturating_add(i64::try_from(usable).unwrap_or(i64::MAX))
     }
 }
 
@@ -288,6 +330,11 @@ impl Tokens {
 /// reconsentir, et réessayer ne sert à rien. [`Error::Provider`] pour les autres refus.
 /// [`Error::Protocol`] si la réponse n'est pas du JSON exploitable.
 pub fn parse_token_response(status: u16, body: &str) -> Result<Tokens> {
+    // Une panne du fournisseur, souvent dite par une page HTML : ce n'est pas un refus du compte,
+    // et conseiller de le redéclarer serait faux. Elle se réessaie comme une panne réseau.
+    if status == 429 || (500..600).contains(&status) {
+        return Err(unavailable(&format!("état {status}")));
+    }
     let json: serde_json::Value = serde_json::from_str(body).map_err(|_| Error::Protocol {
         reason: format!("réponse de jeton illisible ({status})"),
     })?;
@@ -305,6 +352,9 @@ pub fn parse_token_response(status: u16, body: &str) -> Result<Tokens> {
             return Err(Error::Consent {
                 reason: format!("{code} : {description}"),
             });
+        }
+        if matches!(code, "temporarily_unavailable" | "server_error") {
+            return Err(unavailable(code));
         }
         return Err(Error::Provider {
             code: code.to_owned(),
@@ -342,6 +392,13 @@ pub fn parse_token_response(status: u16, body: &str) -> Result<Tokens> {
                 .or_else(|| it.as_str().and_then(|text| text.parse().ok()))
         }),
     })
+}
+
+/// Le fournisseur répond qu'il ne peut pas répondre.
+fn unavailable(what: &str) -> Error {
+    Error::Network(std::io::Error::other(format!(
+        "le fournisseur est indisponible ({what})"
+    )))
 }
 
 /// Les champs du `POST` qui échange un code d'autorisation contre des jetons.
@@ -560,6 +617,13 @@ mod tests {
         // Le même besoin, exprimé autrement. Confondre les deux donne le piège 1 chez l'un
         // ou chez l'autre.
         assert!(Provider::MICROSOFT.scope.contains("offline_access"));
+        // Lire et envoyer sont deux droits.
+        let asked: Vec<&str> = Provider::MICROSOFT.scope.split(' ').collect();
+        assert!(asked.contains(&"https://outlook.office.com/IMAP.AccessAsUser.All"));
+        assert!(
+            asked.contains(&"https://outlook.office.com/SMTP.Send"),
+            "{asked:?}"
+        );
         assert!(!Provider::GOOGLE.scope.contains("offline_access"));
     }
 
@@ -585,6 +649,10 @@ mod tests {
     fn a_lookalike_host_is_not_recognised() {
         // `gmail.com.attaquant.fr` ne se termine pas par `gmail.com`, et c'est ce qui compte.
         assert_eq!(Provider::for_host("gmail.com.attaquant.fr"), None);
+        // Et l'autre sens : un domaine qui **finit** par le même texte sans en être un.
+        assert_eq!(Provider::for_host("fakegmail.com"), None);
+        assert_eq!(Provider::for_host("imap.monoutlook.com"), None);
+        assert_eq!(Provider::for_host("gmail.com"), Some(Provider::GOOGLE));
     }
 
     // ------------------------------------------------------------------
@@ -671,7 +739,7 @@ mod tests {
     #[test]
     fn a_failure_status_without_an_error_field_is_a_protocol_error() {
         assert!(matches!(
-            parse_token_response(500, r#"{"quelque":"chose"}"#),
+            parse_token_response(400, r#"{"quelque":"chose"}"#),
             Err(Error::Protocol { .. })
         ));
     }
@@ -686,6 +754,40 @@ mod tests {
                 "accepté : {body}"
             );
         }
+    }
+
+    #[test]
+    fn a_provider_in_trouble_is_not_a_refusal_of_the_account() {
+        for (status, body) in [
+            (503, "<html>Service Unavailable</html>"),
+            (429, "{}"),
+            (400, r#"{"error":"temporarily_unavailable"}"#),
+        ] {
+            let error = parse_token_response(status, body).unwrap_err();
+            assert!(error.retryable(), "{status} {body} : {error:?}");
+        }
+        // Le contrôle : un vrai refus reste un refus.
+        let error = parse_token_response(400, r#"{"error":"invalid_client"}"#).unwrap_err();
+        assert!(!error.retryable(), "{error:?}");
+    }
+
+    #[test]
+    fn nothing_that_carries_a_secret_shows_it() {
+        let pkce = Pkce::new().unwrap();
+        let tokens = Tokens {
+            access: "ya29.acces".to_owned(),
+            refresh: Some("1//refresh".to_owned()),
+            expires_in: Some(1),
+        };
+        let response = http::Response {
+            status: 200,
+            body: "ya29.acces".to_owned(),
+        };
+        let shown = format!("{:?} {pkce:?} {tokens:?} {response:?}", credentials());
+        for secret in ["GOCSPX-secret", pkce.verifier(), "ya29.acces", "1//refresh"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(shown.contains("googleusercontent"), "{shown}");
     }
 
     #[test]
@@ -729,7 +831,7 @@ mod tests {
             refresh: None,
             expires_in: Some(3600),
         };
-        assert_eq!(tokens.refresh_after(1000), Some(1000 + 3600 - 120));
+        assert_eq!(tokens.refresh_after(1000), 1000 + 3600 - 120);
     }
 
     #[test]
@@ -741,19 +843,20 @@ mod tests {
             refresh: None,
             expires_in: Some(30),
         };
-        assert_eq!(tokens.refresh_after(1000), Some(1000));
+        assert_eq!(tokens.refresh_after(1000), 1000);
     }
 
     #[test]
-    fn no_announced_lifetime_means_no_deadline() {
-        // On rafraîchira quand le serveur refusera. C'est le seul comportement correct quand
-        // on ne sait pas, et inventer une durée ferait rafraîchir trop tôt ou trop tard.
+    fn no_announced_lifetime_means_one_hour() {
+        // **Ce test demandait « pas d'échéance »**, en comptant sur un refus du serveur pour
+        // rafraîchir. Rien ne le faisait, et le jeton mort servait pour toujours. Trop tôt coûte un
+        // aller-retour ; jamais coûtait le compte.
         let tokens = Tokens {
             access: "a".to_owned(),
             refresh: None,
             expires_in: None,
         };
-        assert_eq!(tokens.refresh_after(1000), None);
+        assert_eq!(tokens.refresh_after(1000), 1000 + 3600 - 120);
     }
 
     #[test]
@@ -763,7 +866,7 @@ mod tests {
             refresh: None,
             expires_in: Some(u64::MAX),
         };
-        assert_eq!(tokens.refresh_after(1000), Some(i64::MAX));
+        assert_eq!(tokens.refresh_after(1000), i64::MAX);
     }
 
     // ------------------------------------------------------------------

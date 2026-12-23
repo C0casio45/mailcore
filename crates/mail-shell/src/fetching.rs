@@ -125,10 +125,12 @@ impl Key {
         }
     }
 
-    /// Vrai si renoncer à `part` — ou au message entier, pour `None` — y renonce aussi.
+    /// Vrai si renoncer à `part` — ou aux images du message, pour `None` — y renonce aussi.
+    ///
+    /// Une pièce lue seule ne s'arrête que nommée : elle sert peut-être un enregistrement, et seul
+    /// `crate::parts` le sait.
     fn stops_with(self, id: i64, part: Option<usize>) -> bool {
-        let (own_id, own_part) = self.target();
-        own_id == id && (part.is_none() || own_part == part)
+        self.target() == (id, part)
     }
 }
 
@@ -163,7 +165,7 @@ pub struct Fetched {
 }
 
 /// Ce qu'une demande a donné.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Outcome {
     Read(Box<Piece>),
     Saved(Saved),
@@ -613,7 +615,7 @@ impl Fetcher {
         }
     }
 
-    /// Renonce à lire une pièce — ou, avec `None`, à tout ce qu'un message montrait. Chaque demande
+    /// Renonce à lire une pièce — ou, avec `None`, les images du corps d'un message. Chaque demande
     /// arrêtée répond [`Reason::Cancelled`]. **Un enregistrement n'est jamais arrêté** : il a été
     /// demandé pour plus tard, et son arrêt ne se dirait nulle part.
     pub fn cancel(&self, id: i64, part: Option<usize>) {

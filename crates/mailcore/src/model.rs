@@ -878,7 +878,7 @@ pub struct Outgoing {
     /// n'existe pas renverrait à la même adresse ; sur un serveur qui était occupé, il marche.
     ///
     /// Le store ne le calcule pas et ne le lit pas : seule la couche qui a parlé au serveur sait
-    /// pourquoi il a refusé. Voir `mailsmtp::Refusal::worth_retrying`, et la migration v10 pour
+    /// pourquoi il a refusé. Voir `mailsmtp::Error::worth_resending`, et la migration v10 pour
     /// la raison de ranger un booléen plutôt que la famille du refus.
     ///
     /// Faux sur tout ce qui n'est pas fini : une ligne encore en file n'a rien à renvoyer.

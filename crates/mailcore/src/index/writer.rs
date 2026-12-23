@@ -13,11 +13,11 @@
 
 use crate::progress::Progress;
 
-use mail_parser::MessageParser;
 use tantivy::directory::error::OpenReadError;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexSettings, IndexWriter, ReloadPolicy, TantivyError, doc};
 
+use crate::blobread::{self, Content};
 use crate::error::Result;
 use crate::index::directory::Patient;
 use crate::index::schema::{self, Fields};
@@ -42,6 +42,8 @@ pub struct IndexStats {
     pub indexed: u64,
     /// Messages dont le blob était introuvable. Signalés, jamais fatals.
     pub missing_blobs: u64,
+    /// Messages dont le blob est là et ne se lit pas : indexés sur leurs seules métadonnées.
+    pub unreadable: u64,
     /// Messages dont le MIME n'a pas pu être analysé : indexés sur leurs seules métadonnées.
     pub degraded: u64,
     /// Octets de texte envoyés à l'index.
@@ -54,8 +56,13 @@ pub struct IndexStats {
 /// L'incrémental viendra avec la sync, quand il y aura des messages à ajouter un par un ;
 /// pour un import en masse, tout refaire est plus simple et plus rapide.
 ///
-/// `cancelled` permet à un job de fond d'être interrompu proprement — l'index reste
-/// simplement incomplet, et une réindexation le refera.
+/// ## L'ancien index sert jusqu'à ce que le nouveau soit complet
+///
+/// Tout est validé d'un coup, à la fin. Une reconstruction qui échoue ou qu'on annule laisse donc
+/// l'index et les drapeaux **tels qu'ils étaient** : la première version validait l'effacement
+/// d'abord, et une panne en route remplaçait une recherche qui marchait par une recherche presque
+/// vide. Un index qui n'a encore aucun document n'a rien à protéger : il se remplit paquet par
+/// paquet, comme une mise à jour, et une interruption y garde le travail fait.
 ///
 /// # Errors
 ///
@@ -96,16 +103,83 @@ pub fn rebuild(store: &Store, progress: &Progress) -> Result<IndexStats> {
         }
         Err(error) => return Err(error),
     };
-    {
-        let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
-        writer.delete_all_documents()?;
-        writer.commit()?;
+    if document_count(&index)? == 0 {
+        store.reset_indexed()?;
+        return advance(store, &index, fields, progress);
     }
-    // Vider l'index **et** remettre les drapeaux : les deux vont ensemble, comme pour le
-    // carnet. N'en faire qu'un donnerait soit un index vide que rien ne remplit, soit une
-    // réindexation qui ne se déclenche jamais.
-    store.reset_indexed()?;
-    advance(store, &index, fields, progress)
+    replace(store, &index, fields, progress)
+}
+
+/// Remplace tout le contenu de l'index en **une** validation — voir [`rebuild`].
+///
+/// L'effacement et les documents neufs restent invisibles jusqu'au `commit` : une sortie par `?`
+/// lâche l'écrivain, et `meta.json` désigne toujours les anciens segments. Les drapeaux ne sont
+/// touchés qu'ensuite, et sous la révision lue avec chaque texte : un message arrivé ou un PDF lu
+/// pendant la passe reste à indexer.
+fn replace(
+    store: &Store,
+    index: &Index,
+    fields: Fields,
+    progress: &Progress,
+) -> Result<IndexStats> {
+    let mut stats = IndexStats::default();
+    let mut text = String::with_capacity(64 * 1024);
+    let rows = store.all_for_indexing()?;
+    progress.set_total(rows.len() as u64);
+
+    let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
+    writer.delete_all_documents()?;
+    let mut done: Vec<(MessageId, i64)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if progress.is_cancelled() {
+            tracing::info!("reconstruction interrompue : l'ancien index est gardé");
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            // Rien n'est validé : on attend seulement les fils de l'écrivain.
+            if let Err(error) = writer.wait_merging_threads() {
+                tracing::warn!(%error, "écrivain de l'index mal arrêté");
+            }
+            return Ok(IndexStats::default());
+        }
+        let revision = index_one(store, &writer, fields, row, &mut text, &mut stats)?;
+        done.push((row.id, revision));
+        progress.advance(1);
+    }
+    writer.commit()?;
+    for marked in done.chunks(ROWS) {
+        store.mark_indexed(marked)?;
+    }
+    finish(writer, &stats);
+    Ok(stats)
+}
+
+/// Combien de documents porte l'index.
+///
+/// Un lecteur **sans veilleur**. Celui par défaut lance un fil qui rouvre `meta.json` toutes les
+/// 500 ms tant que l'index vit — toute la passe, donc — et sous Windows, un `meta.json` ouvert,
+/// même par nous, fait refuser son remplacement au `commit` : voir `directory`. Ce compte se lit
+/// une fois ; il n'a rien à suivre.
+fn document_count(index: &Index) -> Result<u64> {
+    let reader: tantivy::IndexReader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    Ok(reader.searcher().num_docs())
+}
+
+/// Attend les fusions de l'écrivain, et dit ce que la passe a fait.
+fn finish(writer: IndexWriter, stats: &IndexStats) {
+    if let Err(error) = writer.wait_merging_threads() {
+        // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
+        // message, et la suivante la retentera.
+        tracing::warn!(%error, "fusion des segments de l'index interrompue");
+    }
+    tracing::info!(
+        indexed = stats.indexed,
+        degraded = stats.degraded,
+        missing = stats.missing_blobs,
+        unreadable = stats.unreadable,
+        "index avancé"
+    );
 }
 
 /// Indexe ce que l'index n'a pas encore vu, et s'arrête là.
@@ -153,17 +227,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<IndexStats> {
 
     let (index, fields) = open_or_create(store)?;
 
-    // Un lecteur **sans veilleur**. Celui par défaut lance un fil qui rouvre `meta.json` toutes
-    // les 500 ms tant que l'index vit — toute la passe, donc — et sous Windows, un `meta.json`
-    // ouvert, même par nous, fait refuser son remplacement au `commit` : voir `directory`. Ce
-    // compte se lit une fois ; il n'a rien à suivre.
-    let reader: tantivy::IndexReader = index
-        .reader_builder()
-        .reload_policy(ReloadPolicy::Manual)
-        .try_into()?;
-    let documents = reader.searcher().num_docs();
-    drop(reader);
-    if documents == 0 && store.indexed_count()? > 0 {
+    if document_count(&index)? == 0 && store.indexed_count()? > 0 {
         tracing::warn!(
             "index vide alors que des messages se disent indexés : réindexation complète"
         );
@@ -215,7 +279,6 @@ fn advance(
     progress: &Progress,
 ) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
-    let parser = MessageParser::default();
     let mut text = String::with_capacity(64 * 1024);
 
     // Bornée par ce qui était en attente au départ, pour la même raison que le carnet : sans
@@ -246,7 +309,7 @@ fn advance(
                 cancelled = true;
                 break;
             }
-            let revision = index_one(store, writer, fields, &parser, row, &mut text, &mut stats)?;
+            let revision = index_one(store, writer, fields, row, &mut text, &mut stats)?;
             done.push((row.id, revision));
             progress.advance(1);
 
@@ -267,20 +330,9 @@ fn advance(
         }
     }
 
-    if let Some(writer) = writer
-        && let Err(error) = writer.wait_merging_threads()
-    {
-        // Les documents sont validés et marqués : une fusion ratée coûte de la vitesse, pas un
-        // message, et la suivante la retentera.
-        tracing::warn!(%error, "fusion des segments de l'index interrompue");
+    if let Some(writer) = writer {
+        finish(writer, &stats);
     }
-
-    tracing::info!(
-        indexed = stats.indexed,
-        degraded = stats.degraded,
-        missing = stats.missing_blobs,
-        "index avancé"
-    );
     Ok(stats)
 }
 
@@ -363,21 +415,24 @@ pub(super) fn index_one(
     store: &Store,
     writer: &IndexWriter,
     fields: Fields,
-    parser: &MessageParser,
     row: &crate::store::read::IndexRow,
     text: &mut String,
     stats: &mut IndexStats,
 ) -> Result<i64> {
-    let raw = match store.blobs().read(row.blob) {
-        Ok(bytes) => bytes,
-        Err(crate::Error::BlobNotFound(hash)) => {
+    let raw = match blobread::message(store.blobs(), row.id, row.blob) {
+        Content::Bytes(bytes) => Some(bytes),
+        Content::Missing => {
             // L'index référence un blob absent : diagnostiquable par `mail doctor`, pas de
             // quoi interrompre une indexation de 73 000 messages.
-            tracing::warn!(%hash, id = row.id.0, "blob absent, message non indexé");
             stats.missing_blobs += 1;
             return Ok(row.attach_rev);
         }
-        Err(other) => return Err(other),
+        // Un document quand même, avec ce que SQLite sait : `Coverage` compte ce blob comme
+        // présent, et sans document l'index se dirait incomplet pour toujours.
+        Content::Unreadable => {
+            stats.unreadable += 1;
+            None
+        }
     };
 
     // Le texte des PDF que l'enfant extracteur a rangé, et la révision qui va avec, **lus
@@ -388,17 +443,32 @@ pub(super) fn index_one(
     text.clear();
     let mut recipients = String::new();
 
-    match parser.parse(&raw) {
-        Some(parsed) => {
-            body_text(&parsed, &stored, text);
-            addresses(parsed.to(), &mut recipients);
-            addresses(parsed.cc(), &mut recipients);
-        }
-        None => {
-            // En-têtes illisibles : on indexe quand même sur ce que SQLite sait déjà. Un
-            // message introuvable serait pire qu'un message mal indexé.
-            stats.degraded += 1;
-        }
+    let read = contained(|| {
+        // Un blob illisible est déjà compté : il n'a rien à lire.
+        let Some(raw) = raw.as_deref() else {
+            return true;
+        };
+        let Some(parsed) = crate::mime::parse(raw) else {
+            return false;
+        };
+        body_text(&parsed, &stored, text);
+        addresses(parsed.to(), &mut recipients);
+        addresses(parsed.cc(), &mut recipients);
+        true
+    });
+    if read != Some(true) {
+        // En-têtes illisibles : on indexe quand même sur ce que SQLite sait déjà. Un
+        // message introuvable serait pire qu'un message mal indexé.
+        stats.degraded += 1;
+    }
+    if read.is_none() {
+        // Le crochet de panique a déjà dit où. Rien de ce qui a été lu à moitié n'est gardé.
+        tracing::error!(
+            id = row.id.0,
+            "contenu illisible, message indexé sans son texte"
+        );
+        text.clear();
+        recipients.clear();
     }
 
     let sender = match &row.from_name {
@@ -433,6 +503,16 @@ pub(super) fn index_one(
     writer.add_document(document)?;
     stats.indexed += 1;
     Ok(revision)
+}
+
+/// Lit le contenu d'un message ; `None` si la lecture a paniqué.
+///
+/// Un message qui arrêterait la passe ne serait jamais marqué : il reviendrait en tête à chaque
+/// fois, et aucun message arrivé après lui ne serait indexé. Seule la lecture passe par ici — ni le
+/// store, ni l'écrivain de l'index —, donc une panique ne laisse à moitié écrits que les tampons
+/// que l'appelant vide.
+fn contained<T>(read: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()
 }
 
 /// Aplatit le corps du message en texte indexable.
@@ -491,7 +571,131 @@ mod tests {
     use tantivy::directory::error::LockError;
     use tantivy::error::DataCorruption;
 
-    use super::unreadable;
+    use super::{contained, unreadable};
+    use crate::model::{FolderKind, MessageFlags};
+    use crate::{NewMessage, Progress, Store};
+
+    /// Une pièce que la lecture ne comprend pas ne prive d'index ni son message, ni les suivants.
+    #[test]
+    fn a_message_with_an_odd_calendar_is_indexed_and_so_is_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        let calendar = [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTIMEZONE",
+            "TZID:Ailleurs",
+            "BEGIN:STANDARD",
+            "DTSTART:16011028T030000",
+            "TZOFFSETTO:+0100",
+            "RRULE:FREQ=YEARLY;BYDAY=é€;BYMONTH=10",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+            "BEGIN:VEVENT",
+            "DTSTART;TZID=Ailleurs:20260910T140000",
+            "SUMMARY:Bibliothèque",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ]
+        .join("\r\n");
+        let first = format!(
+            "From: a@exemple.invalid\r\nSubject: premier\r\n\
+             Content-Type: text/calendar; charset=utf-8\r\n\r\n{calendar}\r\n"
+        );
+        let second = "From: b@exemple.invalid\r\nSubject: second\r\n\r\nLe pamplemousse.\r\n";
+
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("imap", "compte").unwrap();
+        let inbox = writer
+            .upsert_folder(account, "INBOX", FolderKind::Inbox)
+            .unwrap();
+        for (raw, subject) in [(first.as_str(), "premier"), (second, "second")] {
+            let put = store.blobs().put(raw.as_bytes()).unwrap();
+            let (id, _) = writer
+                .insert_message(&NewMessage {
+                    blob: put.hash,
+                    rfc822_id: None,
+                    date: 1_700_000_000,
+                    from_addr: "a@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: raw.len() as u64,
+                    has_attachments: false,
+                })
+                .unwrap();
+            writer
+                .insert_ref(id, inbox, 1_700_000_000, MessageFlags::empty())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let stats = super::update(&store, &Progress::default()).unwrap();
+        assert_eq!(stats.indexed, 2);
+        assert_eq!(store.unindexed_total().unwrap(), 0);
+        drop(store);
+
+        let mailbox = crate::Mailbox::open(root).unwrap();
+        for word in ["premier", "pamplemousse"] {
+            assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
+        }
+        assert_eq!(stats.degraded, 0);
+    }
+
+    /// Un message trop coûteux à lire se trouve par son objet, s'ouvre avec ses en-têtes et une
+    /// phrase, et n'arrête pas la passe.
+    #[test]
+    fn a_message_too_costly_to_read_is_found_by_its_subject_and_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        let costly = crate::mime::tests::without_boundaries(12_000);
+        let next = "From: b@exemple.invalid\r\nSubject: suite\r\n\r\nLe pamplemousse.\r\n";
+
+        let writer = store.writer().unwrap();
+        let mut ids = Vec::new();
+        for (raw, subject) in [(costly.as_str(), "devis"), (next, "suite")] {
+            let put = store.blobs().put(raw.as_bytes()).unwrap();
+            let (id, _) = writer
+                .insert_message(&NewMessage {
+                    blob: put.hash,
+                    rfc822_id: None,
+                    date: 1_700_000_000,
+                    from_addr: "marie@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: raw.len() as u64,
+                    has_attachments: false,
+                })
+                .unwrap();
+            ids.push(id);
+        }
+        writer.commit().unwrap();
+
+        let started = std::time::Instant::now();
+        let stats = super::update(&store, &Progress::default()).unwrap();
+        assert_eq!((stats.indexed, stats.degraded), (2, 1));
+        assert_eq!(store.unindexed_total().unwrap(), 0);
+        drop(store);
+
+        let mailbox = crate::Mailbox::open(root).unwrap();
+        for word in ["devis", "pamplemousse"] {
+            assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
+        }
+        let opened = mailbox.message(ids[0]).unwrap().unwrap();
+        assert_eq!(opened.body, crate::mime::UNREADABLE);
+        assert!(opened.attachments.is_empty());
+        let shown = mailbox.render(ids[0], mailhtml::Policy::default()).unwrap();
+        assert!(shown.unwrap().html.contains(crate::mime::UNREADABLE));
+        let opened = mailbox.message(ids[1]).unwrap().unwrap();
+        assert!(opened.body.contains("pamplemousse"));
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_reading_that_panics_is_contained() {
+        assert_eq!(contained(|| 3), Some(3));
+        assert_eq!(contained(|| -> u8 { panic!("lecture impossible") }), None);
+    }
 
     #[test]
     fn only_an_index_that_cannot_be_read_any_more_makes_a_rebuild_erase() {

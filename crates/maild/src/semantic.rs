@@ -788,6 +788,11 @@ impl Engine {
             return Err(Unavailable::Empty);
         }
         let mut inner = self.inner.lock().map_err(|_| Unavailable::Failed)?;
+        // Une recherche reçue pendant l'arrêt relançait un enfant que plus personne n'arrêterait.
+        // Relu **sous le verrou** que [`Self::stop`] prend après avoir posé le drapeau.
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Unavailable::Disabled);
+        }
         inner.last_used = Instant::now();
         match &inner.slot {
             Slot::Ready(_) => {}

@@ -85,7 +85,16 @@ pub fn scan(profile: &Path) -> Result<()> {
 /// Le fichier de sortie est **hors du profil**, toujours. Écrire le relevé à côté de ce
 /// qu'il observe invaliderait le relevé suivant.
 pub fn snapshot(profile: &Path, out: &Utf8PathBuf) -> Result<()> {
-    if out.as_std_path().starts_with(profile) {
+    let observed = std::fs::canonicalize(profile)
+        .with_context(|| format!("profil introuvable : {}", profile.display()))?;
+    anyhow::ensure!(
+        observed.is_dir(),
+        "{} n'est pas un répertoire",
+        profile.display()
+    );
+    // Les chemins **résolus** : une casse, un `..` ou une jonction donnent un autre texte pour le
+    // même endroit.
+    if crate::pdf::resolved(out)?.starts_with(&observed) {
         bail!("le relevé écrirait dans le profil observé : {out}");
     }
     if let Some(parent) = out.parent() {
@@ -96,6 +105,17 @@ pub fn snapshot(profile: &Path, out: &Utf8PathBuf) -> Result<()> {
     let mut unreadable = 0u64;
     collect(profile, profile, &mut rows, &mut unreadable)?;
     rows.sort();
+    anyhow::ensure!(
+        rows.iter().any(|(path, _, _)| is_mbox(path)),
+        "aucun mbox dans {} : ce n'est pas un profil, ou il est illisible",
+        profile.display()
+    );
+    // Un relevé troué ne prouve rien sur ce qu'il n'a pas vu.
+    anyhow::ensure!(
+        unreadable == 0,
+        "{unreadable} entrée(s) illisibles dans {} : le relevé serait incomplet",
+        profile.display()
+    );
 
     let file =
         std::fs::File::create(out.as_std_path()).with_context(|| format!("écriture de {out}"))?;
@@ -106,9 +126,6 @@ pub fn snapshot(profile: &Path, out: &Utf8PathBuf) -> Result<()> {
     writer.flush()?;
 
     println!("{} fichiers relevés dans {out}", rows.len());
-    if unreadable > 0 {
-        println!("{unreadable} entrées illisibles, ignorées");
-    }
     Ok(())
 }
 
@@ -116,11 +133,18 @@ pub fn snapshot(profile: &Path, out: &Utf8PathBuf) -> Result<()> {
 ///
 /// Nuance qui rend le critère 7 exploitable : Thunderbird tourne en parallèle et modifie
 /// légitimement ses propres fichiers. Une différence sur un `.msf` est du travail de
-/// Thunderbird ; une différence sur un mbox, que nous sommes seuls à lire, est un échec.
-/// La sortie sépare les deux.
+/// Thunderbird ; une différence sur un mbox est un échec. **Thunderbird écrit aussi dans ses mbox**,
+/// à chaque message reçu : le relevé se prend Thunderbird fermé, sinon son courrier compte comme un
+/// échec. La sortie sépare les deux.
 pub fn diff(before: &Utf8PathBuf, after: &Utf8PathBuf) -> Result<()> {
     let before_rows = read_snapshot(before)?;
     let after_rows = read_snapshot(after)?;
+    for (path, rows) in [(before, &before_rows), (after, &after_rows)] {
+        anyhow::ensure!(
+            rows.keys().any(|it| is_mbox(it)),
+            "{path} ne porte aucun mbox : le comparer ne prouverait rien"
+        );
+    }
 
     let mut changed_mbox = Vec::new();
     let mut changed_other = Vec::new();
@@ -351,7 +375,11 @@ fn collect(
         }
     };
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            *unreadable += 1;
+            continue;
+        };
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             *unreadable += 1;
@@ -401,18 +429,29 @@ fn read_snapshot(path: &Utf8PathBuf) -> Result<std::collections::HashMap<String,
 
 /// Range une différence selon qu'elle porte sur un mbox ou sur un fichier de Thunderbird.
 fn classify(path: &str, what: &str, mbox: &mut Vec<String>, other: &mut Vec<String>) {
-    let is_index = path.rsplit_once('.').is_some_and(|(_, ext)| {
+    let line = format!("{what} : {path}");
+    if looks_like_mbox(path) {
+        mbox.push(line);
+    } else {
+        other.push(line);
+    }
+}
+
+/// Vrai pour tout ce qui n'est pas un fichier annexe connu : dans le doute, un changement compte.
+fn looks_like_mbox(path: &str) -> bool {
+    !path.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
             "msf" | "dat" | "log" | "html" | "json" | "sqlite" | "sqlite3" | "bak" | "tmp"
         )
-    });
-    let line = format!("{what} : {path}");
-    if is_index {
-        other.push(line);
-    } else {
-        mbox.push(line);
-    }
+    })
+}
+
+/// Vrai pour un fichier qui est **sûrement** un dossier de courrier : rangé là où Thunderbird les
+/// met. Plus étroit que [`looks_like_mbox`], parce que la question est l'inverse — a-t-on vu au
+/// moins un mbox ? — et qu'un `prefs.js` ne doit pas y répondre.
+fn is_mbox(path: &str) -> bool {
+    path.split('/').any(|it| it == "Mail" || it == "ImapMail") && looks_like_mbox(path)
 }
 
 fn human(bytes: u64) -> String {
@@ -435,4 +474,76 @@ fn percent(part: u64, whole: u64) -> String {
         return "n/a".to_owned();
     }
     format!("{:.1} %", (part as f64 / whole as f64) * 100.0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn at(dir: &Path, name: &str) -> Utf8PathBuf {
+        Utf8PathBuf::from_path_buf(dir.join(name)).unwrap()
+    }
+
+    fn profile(dir: &Path) -> std::path::PathBuf {
+        let profile = dir.join("profil");
+        std::fs::create_dir_all(profile.join("ImapMail/exemple.invalid")).unwrap();
+        std::fs::write(profile.join("prefs.js"), "// rien").unwrap();
+        std::fs::write(profile.join("ImapMail/exemple.invalid/INBOX"), "From - a").unwrap();
+        profile
+    }
+
+    #[test]
+    fn a_changed_mbox_is_seen_and_an_untouched_profile_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let (before, after) = (at(dir.path(), "avant"), at(dir.path(), "apres"));
+        snapshot(&profile, &before).unwrap();
+        snapshot(&profile, &after).unwrap();
+        diff(&before, &after).unwrap();
+
+        std::fs::write(profile.join("ImapMail/exemple.invalid/INBOX"), "From - ab").unwrap();
+        snapshot(&profile, &after).unwrap();
+        assert!(diff(&before, &after).is_err());
+    }
+
+    #[test]
+    fn a_missing_or_foreign_directory_is_not_a_clean_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = at(dir.path(), "releve");
+        assert!(snapshot(&dir.path().join("absent"), &out).is_err());
+
+        // Un `prefs.js` seul n'est pas du courrier.
+        let foreign = dir.path().join("autre");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("prefs.js"), "// rien").unwrap();
+        assert!(snapshot(&foreign, &out).is_err());
+
+        let (a, b) = (at(dir.path(), "vide-a"), at(dir.path(), "vide-b"));
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        assert!(diff(&a, &b).is_err(), "deux relevés vides ne prouvent rien");
+    }
+
+    #[test]
+    fn the_record_is_never_written_inside_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        for inside in [
+            "profil/x",
+            "profil/../profil/x",
+            "PROFIL/x",
+            "profil/neuf/x",
+        ] {
+            // La casse ne désigne le même répertoire que là où le système le veut.
+            if inside.starts_with("PROFIL") && !cfg!(windows) {
+                continue;
+            }
+            assert!(
+                snapshot(&profile, &at(dir.path(), inside)).is_err(),
+                "{inside}"
+            );
+        }
+        assert!(!profile.join("x").exists() && !profile.join("neuf").exists());
+    }
 }

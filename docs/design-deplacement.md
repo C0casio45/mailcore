@@ -242,8 +242,7 @@ discover → enable → [pour chaque dossier avec des lignes : push_seen, puis p
   poussée faite dans la boucle laisserait une cible déjà sautée attendre le passage suivant ;
 - **`push_seen` d'abord**, pour que le drapeau voyage avec le message : un `\Seen` en attente sur
   une copie déplacée ensuite tomberait sur un UID disparu ;
-- `harvest_watched` appelle aussi `push_moves` après `push_seen`, pour l'appel isolé ; il n'y
-  trouve rien quand le pré-passage a tourné. Une seule fonction, deux appelants ;
+- `harvest_watched` **n'appelle pas** `push_moves` : corrigé à l'écriture, voir plus bas ;
 - `up_to_date` gagne le refus de tête : une ligne `pending`, `moving`, `copying` ou `copied` est,
   avec `\Seen`, une raison locale de ne pas sauter le dossier. C'est le point que `CLAUDE.md`
   désigne pour tout nouvel état poussable.
@@ -472,10 +471,28 @@ mail move --retry <n>               # refused → pending
 le même raisonnement qui sépare `messages.mark_read` de `messages.get`. Un test vérifie que la liste
 des outils MCP ne le porte pas.
 
-### Coquille
+### Les gestes d'une interface — 2026-12-22
 
-Plus tard. Le geste passera par `request_moves`, la liste lit déjà la vue, et un refus devra
-s'afficher sur le message réapparu.
+`store::filing`, `mailapi::filing`, `maild::moves`. Le moteur est celui de ce document ; s'y ajoutent :
+
+- **une retenue de dix secondes, dans la ligne.** `asked_at` veut dire « pas avant » : le geste y
+  écrit maintenant + 10. `moves_in`, `has_moves` et `claim_moves` ne prennent pas une ligne `pending`
+  dont l'heure n'est pas venue — donc aucune synchronisation, d'où qu'elle vienne, ne part trop tôt.
+  Au-delà de soixante secondes l'heure vient d'une horloge qui a reculé, et la ligne part. Le berger
+  (`maild::moves::Shepherd`) demande la synchronisation à l'heure dite, une seule par rafale ;
+- **`messages.file`** `{items: [{id, from}], to, hold}` : `from` vaut `{folder}`, `"inboxes"` ou
+  `"anywhere"`, `to` vaut `{role}`, `{folder}` ou `{create: {account, path}}`. Mille messages au plus,
+  tous comptes confondus, en une transaction. Un rôle qui ne désigne pas **un** dossier et un seul
+  n'est pas deviné : `undecided`, et rien ne bouge pour ce compte. Chez Gmail, archiver est refusé au
+  geste. La réponse porte un **reçu** ;
+- **`moves.undo`** `{receipt}` : le store tranche, message par message, dans une transaction
+  immédiate — retirer la ligne, attendre (`busy`, `unseen`), ou demander le déplacement inverse
+  (`returning`). Jamais l'horloge du client. Rejouer un reçu est sans danger ;
+- **`moves.attention`**, `moves.cancel_many`, `moves.retry_many` : ce qui est refusé, ou n'est pas
+  parti depuis deux minutes, et ses gestes de groupe.
+
+Des méthodes neuves, pas des champs de plus : un service d'avant répond « méthode inconnue » et ne
+fait rien, là où il aurait ignoré le champ en répondant « fait ».
 
 ## `mailfake` : ce qu'il faut lui ajouter d'abord
 
@@ -683,7 +700,11 @@ Ouvertes, et qui ne se tranchent pas d'ici :
   `a_renumbered_source_sends_nothing_and_the_intent_follows_its_message`.
 - **Un passage coupé pendant la moisson d'un dossier renuméroté** perd les gestes des messages
   pas encore relus : `forget_copies` a effacé leurs lignes, et la reposée vient après la moisson.
-  Le message réapparaît dans la source, et le journal le compte ; refaire le geste suffit.
+  Le message réapparaît dans la source, et le journal le compte ; refaire le geste suffit — **sauf
+  pour une ligne déjà copiée**, dont la copie existe : refaire le geste en ferait une seconde.
+  Jusqu'au 2026-12-22, une coupure réseau perdait aussi les gestes des messages déjà relus, la
+  reposée n'ayant lieu que sur une moisson finie ou annulée. Ce qui reste demande de ranger les
+  intentions dans le store, donc une migration.
 - **`--all` et `--dry-run` ne passent pas par le démon.** `--dry-run` lit le store sans l'écrire,
   ce qui n'a de sens que là où est le store ; `--all` demanderait au démon de lister un dossier
   entier pour un client. `messages.move` prend le compte, et `create` y est un chemin plutôt

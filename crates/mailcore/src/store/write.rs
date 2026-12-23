@@ -730,13 +730,22 @@ impl<'a> Writer<'a> {
 }
 
 impl Store {
-    /// Ouvre une transaction d'écriture.
+    /// Ouvre une transaction d'écriture, **immédiate**.
+    ///
+    /// Une transaction différée qui lit d'abord — `upsert_folder`, `finish_moves` — échoue en
+    /// `SQLITE_BUSY` au passage à l'écriture si un autre écrivain est actif, **sans attendre** le
+    /// `busy_timeout` : SQLite ne l'applique qu'à une transaction qui n'a encore rien lu. Prendre
+    /// le verrou à l'ouverture fait attendre. Un [`Writer`] ne reste donc jamais ouvert pendant du
+    /// réseau, ni pendant qu'on attend quelqu'un.
     ///
     /// # Errors
     ///
     /// [`crate::Error::Sqlite`] si la transaction ne peut pas être ouverte.
     pub fn writer(&self) -> Result<Writer<'_>> {
-        Ok(Writer::new(self.connection().unchecked_transaction()?))
+        Ok(Writer::new(rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?))
     }
 }
 

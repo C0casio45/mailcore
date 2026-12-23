@@ -10,13 +10,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod attachtext;
+mod blobread;
 pub mod contacts;
 pub mod dedup;
 pub mod error;
 pub mod filters;
 pub mod fusion;
 pub mod index;
+pub mod mime;
 pub mod model;
 pub mod progress;
 pub mod query;
@@ -33,12 +36,14 @@ pub use model::{
 };
 pub use progress::Progress;
 pub use query::{
-    Attachment, FolderSummary, Mailbox, MessageDetail, Rendered, SearchReady, SearchResult,
-    SearchState, attachment_bytes, attachments_bytes, calendar_parts, invitation_of,
+    Attachment, BodySource, ContactSearch, FolderSummary, Mailbox, MessageDetail, Rendered,
+    SearchReady, SearchResult, SearchState, attachment_bytes, attachments_bytes, calendar_parts,
+    invitation_of,
 };
 pub use source::Source;
 pub use store::Store;
 pub use store::blobs::{BlobStore, PutOutcome};
 pub use store::drafts::{Draft, DraftAttachment, DraftId};
 pub use store::read::{Cursor, ListItem, StoreStats};
+pub use store::recall::Recalled;
 pub use store::write::{NewMessage, Writer};

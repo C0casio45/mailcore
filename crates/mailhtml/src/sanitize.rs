@@ -208,8 +208,8 @@ fn filter_attribute<'v>(
     Some(Cow::Borrowed(value))
 }
 
-/// Retire d'un attribut `style` les déclarations qui portent de quoi demander une ressource, ou un
-/// échappement CSS, qui l'écrirait autrement.
+/// Retire d'un attribut `style` les déclarations qui portent de quoi demander une ressource, un
+/// échappement CSS, qui l'écrirait autrement, ou une marge négative, qui pose un bloc sur un autre.
 ///
 /// La liste blanche des propriétés ne suffit pas : elle juge le nom, et `border: url(…)` a un nom
 /// permis. Un moteur conforme jetterait la déclaration ; la garantie ne doit pas dépendre de lui.
@@ -220,7 +220,9 @@ fn filter_attribute<'v>(
 fn without_css_requests(style: &str) -> Cow<'_, str> {
     let harmless = |css: &str| {
         let css = css.to_ascii_lowercase();
-        !css.contains('\\') && !CSS_REQUESTS.iter().any(|it| css.contains(it))
+        !css.contains('\\')
+            && !CSS_REQUESTS.iter().any(|it| css.contains(it))
+            && !has_negative_margin(&css)
     };
     if harmless(style) {
         return Cow::Borrowed(style);
@@ -230,6 +232,14 @@ fn without_css_requests(style: &str) -> Cow<'_, str> {
         .filter(|it| harmless(it))
         .collect();
     Cow::Owned(kept.join(";"))
+}
+
+/// Vrai si ce CSS, en minuscules, parle de marge et porte un nombre négatif ou un calcul.
+///
+/// `text-indent` reste : les puces de Word sont un retrait négatif, qui ne déplace qu'une ligne.
+fn has_negative_margin(css: &str) -> bool {
+    let negative = |pair: &[u8]| pair[0] == b'-' && (pair[1].is_ascii_digit() || pair[1] == b'.');
+    css.contains("margin") && (css.contains('(') || css.as_bytes().windows(2).any(negative))
 }
 
 /// Les fonctions CSS qui désignent une ressource. Les formes préfixées contiennent ces noms.
@@ -324,11 +334,32 @@ fn is_image_data_url(value: &str) -> bool {
         .split_once(':')
         .map_or("", |(_, rest)| rest)
         .trim_start();
-    let media_type = rest.split([';', ',']).next().unwrap_or_default();
-    // `image/svg+xml` est exclu : un SVG est un document, il peut porter des scripts et des
-    // références externes. Une image qui peut faire des requêtes n'est pas une image.
-    media_type.to_lowercase().starts_with("image/")
-        && !media_type.to_lowercase().starts_with("image/svg")
+    let media_type = rest.split([';', ',']).next().unwrap_or_default().trim_end();
+    // Une liste blanche : `image/svg+xml` n'y est pas, un SVG est un document, il peut porter des
+    // scripts et des références externes. L'exclure par son nom ne suffisait pas : un navigateur
+    // retire les tabulations d'une URL, et `s\tvg` en est un pour lui.
+    const IMAGES: &[&str] = &[
+        "png",
+        "x-png",
+        "apng",
+        "jpeg",
+        "jpg",
+        "pjpeg",
+        "gif",
+        "webp",
+        "avif",
+        "bmp",
+        "x-ms-bmp",
+        "tiff",
+        "x-icon",
+        "vnd.microsoft.icon",
+        // Le nom que `mailview` donne, avant d'assainir, aux images jointes au message.
+        "x-mailview-part",
+    ];
+    media_type
+        .to_ascii_lowercase()
+        .strip_prefix("image/")
+        .is_some_and(|kind| IMAGES.contains(&kind))
 }
 
 /// Les balises autorisées.
@@ -904,6 +935,14 @@ mod tests {
         assert!(!is_image_data_url("data:image/svg+xml,<svg/>"));
         assert!(!is_image_data_url("data:text/html,<b>x</b>"));
         assert!(!is_image_data_url("data:,rien"));
+        assert!(is_image_data_url("data:IMAGE/JPEG ;base64,AAAA"));
+        // Sans elle, plus aucune image jointe ne se dessine.
+        assert!(is_image_data_url("data:image/x-mailview-part;0,"));
+        for blank in ["\t", "\n", "\r"] {
+            let hidden = format!("data:image/s{blank}vg+xml,<svg/>");
+            assert!(!is_image_data_url(&hidden));
+            assert!(!blocked(&format!("<img src='{hidden}'>")).contains("data:"));
+        }
     }
 
     /// Le nom permis ne suffit pas : la valeur est jugée aussi, et la déclaration part entière.
@@ -1000,6 +1039,29 @@ mod tests {
                 "propriété de superposition autorisée : {overlay}"
             );
         }
+    }
+
+    /// Une marge négative superpose autant qu'une position.
+    #[test]
+    fn a_negative_margin_goes_and_the_others_stay() {
+        for hostile in [
+            "margin-top:-40px",
+            "margin:0 0 -9px",
+            "MARGIN-LEFT : -.5em",
+            "margin-top:calc(0px - 40px)",
+            "margin-bottom/**/:-4px",
+        ] {
+            let out = blocked(&format!("<p style=\"color:red;{hostile};width:5px\">x</p>"));
+            assert!(!out.to_lowercase().contains("margin"), "{hostile} → {out}");
+            assert!(
+                out.contains("color:red") && out.contains("width:5px"),
+                "{out}"
+            );
+        }
+        // Les puces de Word, et des marges ordinaires.
+        let word = "margin-left:36.0pt;text-indent:-18.0pt;margin:0 auto";
+        assert!(matches!(without_css_requests(word), Cow::Owned(it) if it == word));
+        assert!(blocked(&format!("<p style=\"{word}\">x</p>")).contains("margin:0 auto"));
     }
 
     #[test]

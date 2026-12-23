@@ -24,6 +24,7 @@ mod demobox;
 mod filters;
 mod findq;
 mod followup;
+mod gestures;
 mod guard;
 mod inspect;
 mod measure;
@@ -152,6 +153,14 @@ enum Command {
         /// Tours de la mesure du coût ; le premier est jeté.
         #[arg(long, default_value_t = 3)]
         rounds: usize,
+    },
+
+    /// Ce que coûtent ranger et annuler par lots, sous le verrou de la boîte. **Aucun `--store`** :
+    /// le banc écrit.
+    MeasureGestures {
+        /// Taille de la boîte de réception synthétique.
+        #[arg(long, default_value_t = 30_000)]
+        messages: usize,
     },
 
     /// Ce que coûte et rapporte la fusion des segments de l'index plein texte, sur deux répliques
@@ -1167,6 +1176,7 @@ fn run() -> Result<()> {
             Some(messages) => tolerance::cost(&work, messages, rounds),
             None => tolerance::measure(&work),
         },
+        Command::MeasureGestures { messages } => gestures::measure(messages),
         Command::MeasureMerge {
             store,
             arrivals,

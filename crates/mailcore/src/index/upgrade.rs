@@ -26,7 +26,6 @@ use std::io::Write;
 use std::path::Path;
 
 use camino::Utf8Path;
-use mail_parser::MessageParser;
 use tantivy::directory::{Directory, INDEX_WRITER_LOCK, TerminatingWrite};
 use tantivy::{Index, IndexWriter, TantivyError};
 
@@ -93,14 +92,13 @@ fn build(store: &Store, aside: &Utf8Path, progress: &Progress) -> Result<Option<
     progress.set_total(rows.len() as u64);
     let mut writer: IndexWriter = index.writer(WRITER_HEAP)?;
     let mut stats = IndexStats::default();
-    let parser = MessageParser::default();
     let mut text = String::with_capacity(64 * 1024);
     for row in &rows {
         if progress.is_cancelled() {
             tracing::info!("passage de l'index à la nouvelle forme interrompu");
             return Ok(None);
         }
-        index_one(store, &writer, fields, &parser, row, &mut text, &mut stats)?;
+        index_one(store, &writer, fields, row, &mut text, &mut stats)?;
         progress.advance(1);
     }
     writer.commit()?;
@@ -469,7 +467,7 @@ mod tests {
         let (index, _) = open_or_create(&store).unwrap();
         let searcher = Searcher::open(&index).unwrap();
         let ids = |query: &str, limit: usize, order: Order| -> Vec<MessageId> {
-            let hits = searcher.search_by(query, limit, order).unwrap();
+            let hits = searcher.search_by(None, query, limit, order).unwrap();
             hits.into_iter().map(|hit| hit.id).collect()
         };
         assert_eq!(ids("facture plombier", 10, Order::Date), [variant, old]);

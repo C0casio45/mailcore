@@ -209,7 +209,8 @@ impl Vectors {
     ///
     /// # Errors
     ///
-    /// Celles de [`Self::load`]. Après une erreur, le magasin en mémoire est vide.
+    /// Celles de [`Self::load`]. Après une erreur d'entrée-sortie, le magasin en mémoire peut avoir
+    /// gardé son ancien contenu ou être vide : l'appelant ne doit compter ni sur l'un ni sur l'autre.
     pub fn refresh(&mut self, path: impl AsRef<Utf8Path>) -> Result<Refreshed> {
         let path: Utf8PathBuf = path.as_ref().to_owned();
         let dim = self.dim;

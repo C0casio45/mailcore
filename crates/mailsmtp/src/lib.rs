@@ -41,6 +41,7 @@
 
 pub mod client;
 pub mod compose;
+mod encoding;
 pub mod error;
 pub mod queue;
 pub mod reply;

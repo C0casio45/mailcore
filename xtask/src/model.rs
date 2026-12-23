@@ -350,19 +350,24 @@ pub fn check(
     let rows = store.all_for_indexing()?;
     anyhow::ensure!(!rows.is_empty(), "aucun message dans {store_root}");
 
-    let texts: Vec<String> = rows
-        .iter()
-        .take(count)
-        .map(|row| {
-            let body = mailbox
-                .message(row.id)
-                .ok()
-                .flatten()
-                .map(|it| it.body)
-                .unwrap_or_default();
-            format!("{} {} {}", row.subject, row.from_addr, body)
-        })
-        .collect();
+    let mut texts: Vec<String> = Vec::new();
+    let mut unreadable = 0usize;
+    for row in rows.iter().take(count) {
+        // Un message illisible est écarté, et compté : le comparer vide comparerait son sujet.
+        match mailbox.message(row.id) {
+            Ok(Some(message)) => {
+                texts.push(format!(
+                    "{} {} {}",
+                    row.subject, row.from_addr, message.body
+                ));
+            }
+            Ok(None) | Err(_) => unreadable += 1,
+        }
+    }
+    anyhow::ensure!(
+        !texts.is_empty(),
+        "aucun message à comparer ({unreadable} illisibles) : l'identité des modèles n'est pas vérifiée"
+    );
 
     let before =
         model2vec_rs::model::StaticModel::from_pretrained(model.as_str(), None, None, None)
@@ -397,6 +402,7 @@ pub fn check(
     }
 
     println!("Messages comparés  {}", texts.len());
+    println!("Illisibles         {unreadable}");
     println!(
         "Dimensions         {}",
         reference.first().map_or(0, Vec::len)

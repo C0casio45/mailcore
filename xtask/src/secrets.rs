@@ -39,7 +39,7 @@
 //! impossible ici. La lecture est donc par blocs, avec un recouvrement d'une aiguille moins un
 //! octet pour qu'aucune ne puisse se cacher à cheval sur deux blocs.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -170,9 +170,19 @@ pub fn audit(store_root: &Utf8PathBuf, only: Option<i64>) -> Result<()> {
         label: "sentinelle de contrôle".to_owned(),
         bytes: SENTINEL.as_bytes().to_vec(),
     }];
+    // La même, compressée comme le magasin compresse : les octets bruts n'y sont plus.
+    let packed = control_dir.path().join("controle-compresse.bin");
+    let bytes = zstd::encode_all(scattered(SENTINEL).as_slice(), 3)?;
+    anyhow::ensure!(
+        scan_reader(&mut bytes.as_slice(), &sentinel)?.is_empty(),
+        "la sentinelle se lit sans décompresser : le contrôle ne prouverait rien"
+    );
+    std::fs::write(&packed, bytes).context("écriture du contrôle compressé")?;
     let (found, _) = scan_tree(control_dir.path(), &sentinel)?;
     anyhow::ensure!(
-        found.iter().any(|(path, _)| path == &control),
+        [&control, &packed]
+            .iter()
+            .all(|it| found.iter().any(|(path, _)| path == *it)),
         "le parcours d'arborescence ne trouve pas un fichier qu'on vient d'écrire"
     );
     drop(control_dir);
@@ -215,7 +225,21 @@ pub fn audit(store_root: &Utf8PathBuf, only: Option<i64>) -> Result<()> {
         "
 Sonde SMTP — authentification réelle, aucun envoi…"
     );
-    let (exercised, unconfigured) = exercise_smtp(&store, &accounts)?;
+    // **Dans un store à elle.** La ligne que la sonde met en file resterait sinon dans la file de
+    // l'utilisateur, et un serveur injoignable l'y laisserait « à réessayer » : le facteur de
+    // l'application l'enverrait pour de vrai.
+    let probe_dir = tempfile::tempdir().context("store de la sonde")?;
+    let probe_root = Utf8PathBuf::from_path_buf(probe_dir.path().to_path_buf())
+        .map_err(|it| anyhow::anyhow!("chemin non UTF-8 : {}", it.display()))?;
+    let (exercised, unconfigured) =
+        exercise_smtp(&probe_root, &accounts, |reading, submission| {
+            Ok(mailauth::session::secret_for(
+                &reading.host,
+                &reading.username,
+                submission.auth.as_str(),
+                now(),
+            )?)
+        })?;
     if unconfigured > 0 {
         println!(
             "  {unconfigured} compte(s) sans serveur d'envoi : leur chemin SMTP n'est pas mesuré."
@@ -242,7 +266,11 @@ Sonde SMTP — authentification réelle, aucun envoi…"
 
     // --- les trois balayages ---
     println!("\nBalayage…");
-    let (leaks, store_unreadable) = scan_tree(store_root.as_std_path(), &needles)?;
+    let (mut leaks, mut store_unreadable) = scan_tree(store_root.as_std_path(), &needles)?;
+    // Le store de la sonde porte `last_error`, donc le texte du serveur : même exigence.
+    let (probe_leaks, probe_unreadable) = scan_tree(probe_dir.path(), &needles)?;
+    leaks.extend(probe_leaks);
+    store_unreadable += probe_unreadable;
     verdict(
         "le store",
         &leaks
@@ -352,6 +380,9 @@ fn verdict(where_: &str, found: &[String]) {
 struct AuthOnly<'a> {
     server: &'a mailcore::Server,
     credential: mailsmtp::client::Credential<'a>,
+    /// Vrai une fois l'authentification **acceptée**. Un refus d'authentification finit lui aussi en
+    /// `Failed` : le verdict de la file ne dit pas à lui seul que le secret a servi.
+    authenticated: bool,
 }
 
 impl mailsmtp::queue::Transport for AuthOnly<'_> {
@@ -363,6 +394,7 @@ impl mailsmtp::queue::Transport for AuthOnly<'_> {
     ) -> mailsmtp::Result<()> {
         let mut client = mailsmtp::connect(self.server)?;
         client.auth(&self.server.username, self.credential)?;
+        self.authenticated = true;
         // **Le point d'arrêt.** `quit` est poli ; ce qui compte est qu'aucun `open_data` ne
         // suive, donc qu'aucun corps ne puisse partir.
         client.quit();
@@ -379,7 +411,19 @@ impl mailsmtp::queue::Transport for AuthOnly<'_> {
 /// Rend le nombre de comptes exercés. Un compte sans serveur de soumission est **compté à part**
 /// et non silencieusement ignoré : le dire est ce qui empêche un balayage sur zéro compte de
 /// passer pour une preuve.
-fn exercise_smtp(store: &Store, accounts: &[mailcore::Account]) -> Result<(usize, usize)> {
+///
+/// `root` est un répertoire vide, à la sonde seule : les comptes y sont recopiés. Les secrets
+/// viennent de `secret`, qui reçoit le serveur de lecture et celui de soumission.
+fn exercise_smtp(
+    root: &Utf8PathBuf,
+    accounts: &[mailcore::Account],
+    secret: impl Fn(&mailcore::Server, &mailcore::Server) -> Result<String>,
+) -> Result<(usize, usize)> {
+    anyhow::ensure!(
+        !root.join("index.sqlite").exists(),
+        "la sonde écrit dans une file d'envoi : elle demande un store neuf, pas {root}"
+    );
+    let store = Store::open(root).context("store de la sonde")?;
     let mut exercised = 0_usize;
     let mut unconfigured = 0_usize;
 
@@ -388,13 +432,15 @@ fn exercise_smtp(store: &Store, accounts: &[mailcore::Account]) -> Result<(usize
             unconfigured += 1;
             continue;
         };
-        let secret = mailauth::session::secret_for(
-            &reading.host,
-            &reading.username,
-            submission.auth.as_str(),
-            now(),
-        )
-        .with_context(|| format!("secret du compte #{}", account.id.0))?;
+        let secret = secret(reading, submission)
+            .with_context(|| format!("secret du compte #{}", account.id.0))?;
+        let copy = {
+            let writer = store.writer()?;
+            let copy = writer.upsert_imap_account(&account.display_name, reading)?;
+            writer.set_submission(copy, Some(submission))?;
+            writer.commit()?;
+            copy
+        };
 
         // Un message minimal, mis en file par le chemin réel : c'est lui qui écrira
         // `last_error`, et c'est ce champ qu'on veut voir balayé.
@@ -410,7 +456,7 @@ fn exercise_smtp(store: &Store, accounts: &[mailcore::Account]) -> Result<(usize
             "sonde du critère 7",
             "Ce message n'est jamais envoyé.\r\n",
         );
-        let (id, _) = mailsmtp::queue::stage(store, account.id, &draft, now(), 0)
+        let (id, _) = mailsmtp::queue::stage(&store, copy, &draft, now(), 0)
             .with_context(|| format!("mise en file pour le compte #{}", account.id.0))?;
         let job = store
             .outgoing(id)?
@@ -419,23 +465,80 @@ fn exercise_smtp(store: &Store, accounts: &[mailcore::Account]) -> Result<(usize
         let mut transport = AuthOnly {
             server: submission,
             credential: mailsmtp::client::Credential::for_auth(submission.auth, &secret),
+            authenticated: false,
         };
-        let outcome = mailsmtp::queue::deliver_one(store, &mut transport, &job, now())
+        let outcome = mailsmtp::queue::deliver_one(&store, &mut transport, &job, now())
             .with_context(|| format!("sonde SMTP du compte #{}", account.id.0))?;
-        println!(
-            "  #{} — authentifié sur {}, verdict {outcome:?}",
-            account.id.0, submission.host
-        );
-        // **Le contrôle de la sonde.** Un `Sent` voudrait dire que le transport a envoyé
-        // quelque chose, ce qui est impossible par construction — donc que la construction a
-        // changé. Le dire tout de suite vaut mieux que de le découvrir en balayant.
+        // **Le contrôle de la sonde.** Le seul verdict attendu est le refus qu'elle fabrique, une
+        // fois authentifiée. Un `Sent` voudrait dire que la construction a changé ; un report, que
+        // le serveur n'a pas répondu — donc que le secret n'est pas passé par là, et que le
+        // balayage ne dirait rien du critère 7.
         anyhow::ensure!(
-            outcome != mailsmtp::queue::Outcome::Sent,
-            "la sonde a rendu `Sent` : le transport a envoyé un message, ce qu'il ne doit pas"
+            outcome == mailsmtp::queue::Outcome::Failed && transport.authenticated,
+            "compte #{} : la sonde ne s'est pas authentifiée sur {} (verdict {outcome:?})",
+            account.id.0,
+            submission.host
         );
+        println!("  #{} — authentifié sur {}", account.id.0, submission.host);
         exercised += 1;
     }
     Ok((exercised, unconfigured))
+}
+
+/// Un texte qui porte `secret` une fois entier, après ses morceaux : compressé, le secret n'est plus
+/// que des renvois vers eux, et ses octets ne se suivent nulle part.
+fn scattered(secret: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        for piece in secret.as_bytes().chunks(6) {
+            out.extend_from_slice(b"morceau ");
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b", ");
+        }
+    }
+    out.extend_from_slice(secret.as_bytes());
+    out
+}
+
+/// Un secret, et chaque forme sous laquelle il part sur le fil.
+///
+/// Une ligne de commande journalisée par erreur ne porte pas le mot de passe : `AUTH PLAIN` et
+/// `XOAUTH2` l'encodent en base64 **avec l'identifiant**, `LOGIN` le cite, et le point de terminaison
+/// OAuth2 le reçoit encodé en pourcent. Chercher les seuls octets bruts passerait à côté de tout ça.
+/// Une réponse SASL se cherche entière : le base64 d'un secret seul dépend de ce qui le précède.
+fn forms(label: &str, secret: &str, usernames: &[&str]) -> Vec<Needle> {
+    use base64::Engine as _;
+    if secret.is_empty() {
+        // Une aiguille vide trouverait partout : ce serait un échec fabriqué, pas une fuite.
+        return Vec::new();
+    }
+    let mut out = vec![Needle {
+        label: label.to_owned(),
+        bytes: secret.as_bytes().to_vec(),
+    }];
+    let mut push = |form: &str, value: String| {
+        if !out.iter().any(|it| it.bytes == value.as_bytes()) {
+            out.push(Needle {
+                label: format!("{label}, {form}"),
+                bytes: value.into_bytes(),
+            });
+        }
+    };
+    push("cité", secret.replace('\\', "\\\\").replace('"', "\\\""));
+    let encoded = mailauth::http::form_encode(&[("", secret)]);
+    push(
+        "encodé en pourcent",
+        encoded.trim_start_matches('=').to_owned(),
+    );
+    for username in usernames {
+        let plain = format!("\0{username}\0{secret}");
+        push(
+            "réponse AUTH PLAIN",
+            base64::engine::general_purpose::STANDARD.encode(plain),
+        );
+        push("réponse XOAUTH2", mailsync::sasl::xoauth2(username, secret));
+    }
+    out
 }
 
 /// Lit les secrets du trousseau pour les comptes donnés.
@@ -452,13 +555,16 @@ fn collect(accounts: &[mailcore::Account], when: &str) -> Result<Vec<Needle>> {
             continue;
         };
         let id = account.id.0;
+        let mut usernames = vec![server.username.as_str()];
+        usernames.extend(account.submission.iter().map(|it| it.username.as_str()));
         match server.auth {
             AuthKind::Password => {
                 if let Ok(secret) = mailauth::load(&server.host, &server.username) {
-                    out.push(Needle {
-                        label: format!("compte #{id}, mot de passe ({when})"),
-                        bytes: secret.into_bytes(),
-                    });
+                    out.extend(forms(
+                        &format!("compte #{id}, mot de passe ({when})"),
+                        &secret,
+                        &usernames,
+                    ));
                 }
             }
             AuthKind::OAuth2 => {
@@ -466,27 +572,28 @@ fn collect(accounts: &[mailcore::Account], when: &str) -> Result<Vec<Needle>> {
                 else {
                     continue;
                 };
-                out.push(Needle {
-                    label: format!("compte #{id}, jeton de rafraîchissement ({when})"),
-                    bytes: record.refresh.into_bytes(),
-                });
+                out.extend(forms(
+                    &format!("compte #{id}, jeton de rafraîchissement ({when})"),
+                    &record.refresh,
+                    &[],
+                ));
                 if let Some(secret) = record.client_secret {
-                    out.push(Needle {
-                        label: format!("compte #{id}, secret client ({when})"),
-                        bytes: secret.into_bytes(),
-                    });
+                    out.extend(forms(
+                        &format!("compte #{id}, secret client ({when})"),
+                        &secret,
+                        &[],
+                    ));
                 }
                 if let Some(access) = record.access {
-                    out.push(Needle {
-                        label: format!("compte #{id}, jeton d'accès ({when})"),
-                        bytes: access.into_bytes(),
-                    });
+                    out.extend(forms(
+                        &format!("compte #{id}, jeton d'accès ({when})"),
+                        &access,
+                        &usernames,
+                    ));
                 }
             }
         }
     }
-    // Une aiguille vide trouverait partout : ce serait un échec fabriqué, pas une fuite.
-    out.retain(|it| !it.bytes.is_empty());
     Ok(out)
 }
 
@@ -506,6 +613,11 @@ fn collect(accounts: &[mailcore::Account], when: &str) -> Result<Vec<Needle>> {
 ///
 /// Les compter et les dire est la seule réponse honnête : un fichier non inspecté est un trou
 /// dans la couverture, et cacher le trou serait pire que le nombre.
+///
+/// ## Un blob est compressé
+///
+/// Le magasin range ses contenus en zstd : les octets d'un secret n'y apparaissent pas. Un fichier qui
+/// commence comme une trame zstd est donc lu deux fois, tel quel puis décompressé, au fil de l'eau.
 fn scan_tree(root: &Path, needles: &[Needle]) -> Result<(Vec<(PathBuf, usize)>, usize)> {
     let mut found = Vec::new();
     let mut unreadable = 0_usize;
@@ -525,18 +637,38 @@ fn scan_tree(root: &Path, needles: &[Needle]) -> Result<(Vec<(PathBuf, usize)>, 
                 unreadable += 1;
                 continue;
             };
-            match scan_reader(&mut std::io::BufReader::new(file), needles) {
+            match scan_file(file, needles) {
                 Ok(hits) => {
                     for at in hits {
                         found.push((path.clone(), at));
                     }
                 }
-                // Verrouillé, ou disparu entre l'ouverture et la lecture. Compté, pas propagé.
+                // Verrouillé, disparu entre l'ouverture et la lecture, ou trame zstd abîmée.
+                // Compté, pas propagé.
                 Err(_) => unreadable += 1,
             }
         }
     }
     Ok((found, unreadable))
+}
+
+/// Les aiguilles d'un fichier : dans ses octets, et dans ce qu'ils décompressent.
+fn scan_file(mut file: std::fs::File, needles: &[Needle]) -> Result<Vec<usize>> {
+    /// Les quatre premiers octets d'une trame zstd — RFC 8878 §3.1.1.
+    const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+    let mut head = [0u8; 4];
+    let read = read_up_to(&mut file, &mut head)?;
+    file.rewind()?;
+    let mut found = scan_reader(&mut std::io::BufReader::new(&file), needles)?;
+    if read == head.len() && head == ZSTD {
+        file.rewind()?;
+        let mut inside = zstd::stream::read::Decoder::new(&file)?;
+        found.extend(scan_reader(&mut inside, needles)?);
+        found.sort_unstable();
+        found.dedup();
+    }
+    Ok(found)
 }
 
 /// Les aiguilles présentes dans un flux, **lu par blocs**.
@@ -693,7 +825,101 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{CHUNK, Needle, scan_reader};
+    use super::{CHUNK, Needle, exercise_smtp, forms, scan_reader, scan_tree, scattered};
+    use camino::Utf8PathBuf;
+
+    /// Un serveur injoignable **fait tomber** la sonde. Elle se disait authentifiée, et laissait dans
+    /// la file une ligne à réessayer — que le facteur aurait envoyée.
+    #[test]
+    fn an_unreachable_server_fails_the_probe() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let server = |port| mailcore::Server {
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: "marie@exemple.invalid".to_owned(),
+            auth: mailcore::AuthKind::Password,
+            security: mailcore::Security::Tls,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let given = Utf8PathBuf::from_path_buf(dir.path().join("donne")).unwrap();
+        let store = mailcore::Store::open(&given).unwrap();
+        {
+            let writer = store.writer().unwrap();
+            let id = writer.upsert_imap_account("essai", &server(993)).unwrap();
+            writer.set_submission(id, Some(&server(port))).unwrap();
+            writer.commit().unwrap();
+        }
+        let accounts = store.full_accounts().unwrap();
+
+        let probe = Utf8PathBuf::from_path_buf(dir.path().join("sonde")).unwrap();
+        let failed = exercise_smtp(&probe, &accounts, |_, _| Ok("secret".to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("ne s'est pas authentifiée"), "{failed}");
+        assert!(store.outbox().unwrap().is_empty());
+
+        // Et le store de l'utilisateur, donné par erreur, est refusé.
+        assert!(exercise_smtp(&given, &accounts, |_, _| Ok("secret".to_owned())).is_err());
+        assert!(store.outbox().unwrap().is_empty());
+    }
+
+    /// La ligne telle qu'elle partirait, écrite ici sans le code qui fabrique les aiguilles.
+    #[test]
+    fn a_logged_auth_line_is_found_in_every_form() {
+        let needles = forms("essai", "s3cret/\"x", &["marie@exemple.invalid"]);
+        for line in [
+            // "\0marie@exemple.invalid\0s3cret/\"x"
+            "AUTH PLAIN AG1hcmllQGV4ZW1wbGUuaW52YWxpZABzM2NyZXQvIng=",
+            "a1 LOGIN \"marie@exemple.invalid\" \"s3cret/\\\"x\"",
+            "grant_type=refresh_token&refresh_token=s3cret%2F%22x&client_id=a",
+        ] {
+            assert!(
+                !scan_reader(&mut line.as_bytes(), &needles)
+                    .unwrap()
+                    .is_empty(),
+                "{line}"
+            );
+        }
+        // Le contrôle inverse : le même identifiant, un autre mot de passe.
+        let other = "AUTH PLAIN AG1hcmllQGV4ZW1wbGUuaW52YWxpZABhdXRyZQ==";
+        assert!(
+            scan_reader(&mut other.as_bytes(), &needles)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(forms("essai", "", &["marie"]).is_empty());
+    }
+
+    /// Un secret dans un blob du magasin, que la compression cache à une recherche d'octets.
+    #[test]
+    fn a_secret_inside_a_compressed_blob_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let store = mailcore::Store::open(&root).unwrap();
+        let secret = "SENTINELLE-COMPRESSEE";
+        let put = store.blobs().put(&scattered(secret)).unwrap();
+        let needles = [needle(secret)];
+        let hex = put.hash.to_string();
+        // Fermé : ouvert, il verrouille une partie de `-shm`, que le balayage compte illisible.
+        drop(store);
+        let (found, unreadable) = scan_tree(dir.path(), &needles).unwrap();
+        assert_eq!(unreadable, 0);
+        let (blob, _) = found
+            .iter()
+            .find(|(path, _)| path.to_string_lossy().contains(&hex[4..]))
+            .expect("le blob n'a pas été fouillé");
+        // Sans quoi l'essai ne prouverait rien : les octets bruts du fichier ne le montrent pas.
+        let raw = std::fs::read(blob).unwrap();
+        assert!(
+            scan_reader(&mut raw.as_slice(), &needles)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     fn needle(value: &str) -> Needle {
         Needle {

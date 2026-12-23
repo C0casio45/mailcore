@@ -20,6 +20,7 @@ use std::io::{Read, Write};
 
 use mailcore::BlobHash;
 
+use crate::encoding::{filename_parameter, name_parameter, write_text};
 use crate::error::{Error, Result};
 
 /// Longueur maximale d'une ligne d'en-tête avant pliage.
@@ -27,6 +28,18 @@ use crate::error::{Error, Result};
 /// La RFC 5322 §2.1.1 recommande 78 caractères et impose 998. On plie à 76 pour laisser la
 /// place au `=?UTF-8?B?…?=` d'un mot encodé sans franchir la recommandation.
 const FOLD_AT: usize = 76;
+
+/// Le plus long mot écrit tel quel dans un en-tête.
+///
+/// Le pliage ne coupe que sur les espaces : un mot plus long que 998 octets donnerait une ligne
+/// interdite. La marge couvre le nom de l'en-tête et l'échappement d'un nom cité, qui double.
+const WORD_MAX: usize = 400;
+
+/// Le plus long `Message-ID` recopié, et la plus longue adresse acceptée.
+///
+/// L'adresse : 64 octets de partie locale et 255 de domaine, RFC 5321 §4.5.3.1.
+const MSG_ID_MAX: usize = 900;
+const ADDRESS_MAX: usize = 320;
 
 /// Une adresse, validée.
 ///
@@ -82,6 +95,16 @@ impl Address {
         if addr.contains([' ', '\t', '<', '>', ',', ';']) {
             return refuse("adresse contenant un séparateur : espace, chevron ou virgule");
         }
+        // Une adresse accentuée demande `SMTPUTF8`, qu'on ne négocie pas : partie telle quelle, elle
+        // se fait refuser ou mutiler par le serveur, et la phrase accuserait le destinataire.
+        if !addr.bytes().all(|it| it.is_ascii_graphic()) {
+            return refuse(
+                "adresse contenant un caractère accentué ou invisible : l'envoi ne les accepte pas",
+            );
+        }
+        if addr.len() > ADDRESS_MAX {
+            return refuse("adresse trop longue");
+        }
         // `rsplit_once` et non `split_once` : une partie locale peut contenir un `@` si elle
         // est citée, et c'est le **dernier** qui sépare le domaine.
         let Some((local, domain)) = addr.rsplit_once('@') else {
@@ -98,6 +121,11 @@ impl Address {
             Some(name) if name.contains(['\r', '\n', '\0']) => {
                 return refuse("nom affiché contenant un retour à la ligne");
             }
+            // Un champ de destinataire qui en porte un est transmis entier par la coquille, pour être
+            // refusé ici : le lire comme un nom ferait partir le message à l'adresse qui suit.
+            Some(name) if name.contains(char::is_control) => {
+                return refuse("nom affiché contenant un caractère de contrôle");
+            }
             other => other.map(str::to_owned),
         };
 
@@ -105,6 +133,32 @@ impl Address {
             addr: addr.to_owned(),
             name,
         })
+    }
+
+    /// Relit **une** boîte telle qu'un champ l'écrit : `marie@x.fr`, `Marie <marie@x.fr>` ou
+    /// `"Dupont, Marie" <marie@x.fr>`.
+    ///
+    /// Tout ce qui rendrait autre chose qu'exactement une boîte est refusé, jamais découpé : le nom
+    /// affiché vient souvent d'un tiers — voir [`mailcore::addresses`].
+    ///
+    /// # Errors
+    ///
+    /// Les refus de [`Self::parse`], et une liste là où une seule adresse est attendue.
+    pub fn mailbox(written: &str) -> Result<Self> {
+        // Avant de découper : au bord d'un nom, un caractère de contrôle passe pour un blanc, et le
+        // champ se lirait comme un nom suivi de l'adresse de quelqu'un d'autre.
+        if written.trim().contains(char::is_control) {
+            return Err(Error::Unsendable {
+                reason: "destinataire contenant un caractère de contrôle".to_owned(),
+            });
+        }
+        if mailcore::addresses::split(written).len() > 1 {
+            return Err(Error::Unsendable {
+                reason: "plusieurs adresses là où une seule est attendue".to_owned(),
+            });
+        }
+        let (name, address) = mailcore::addresses::one(written);
+        Self::parse(&address, name.as_deref())
     }
 
     /// La partie adresse, telle qu'elle va dans l'enveloppe SMTP.
@@ -164,7 +218,10 @@ pub fn encoded_word(value: &str) -> String {
 #[must_use]
 pub fn display_name(value: &str) -> String {
     if is_plain_ascii(value) {
-        if value.contains([',', ';', '<', '>', '"', '@', ':']) {
+        // Tout ce qui n'est pas un `atom` se cite : une parenthèse ouvre un commentaire, un
+        // crochet un domaine, et deux espaces de suite se replieraient en une.
+        let atom = |it: u8| it.is_ascii_alphanumeric() || b" !#$%&'*+-/=?^_`{|}~".contains(&it);
+        if !value.bytes().all(atom) || value.contains("  ") {
             return format!("\"{}\"", value.replace('\\', r"\\").replace('"', "\\\""));
         }
         return value.to_owned();
@@ -176,9 +233,13 @@ pub fn display_name(value: &str) -> String {
 ///
 /// Les `\r` et `\n` sont exclus parce qu'ils termineraient l'en-tête — c'est l'injection que
 /// [`Address::parse`] refuse déjà — et `?` et `=` parce qu'ils pourraient être relus comme le
-/// début d'un mot encodé.
+/// début d'un mot encodé. Les autres caractères de contrôle le sont aussi, ainsi qu'un mot ou une
+/// suite d'espaces que le pliage ne saurait pas ramener sous la limite d'une ligne.
 fn is_plain_ascii(value: &str) -> bool {
-    value.is_ascii() && !value.contains(['\r', '\n', '?', '='])
+    value.bytes().all(|it| matches!(it, b' '..=b'~'))
+        && !value.contains(['?', '='])
+        && !value.contains("        ")
+        && value.split(' ').all(|word| word.len() <= WORD_MAX)
 }
 
 /// Un `Message-ID` sous la forme que l'en-tête demande : `<quelque-chose@domaine>`.
@@ -203,33 +264,44 @@ pub fn canonical_msg_id(value: &str) -> Option<String> {
         || bare.contains(char::is_whitespace)
         || bare.contains(['<', '>'])
         || !bare.is_ascii()
+        || bare.len() > MSG_ID_MAX
     {
         return None;
     }
     Some(format!("<{bare}>"))
 }
 
-/// Une valeur destinée à l'**intérieur** d'un paramètre MIME déjà entre guillemets.
+/// Encode une valeur en mots encodés RFC 2047, séparés d'une espace.
 ///
-/// Elle est échappée, pas citée : les guillemets sont posés par l'appelant, et en ajouter une
-/// paire donnerait `filename=""rapport""`. Un nom non ASCII part en mot encodé, ce qui ne
-/// contient ni guillemet ni blanc.
-#[must_use]
-fn quoted_parameter(value: &str) -> String {
-    if is_plain_ascii(value) {
-        return value.replace('\\', r"\\").replace('"', "\\\"");
-    }
-    encode_word(value)
-}
-
-/// Encode une valeur en mot encodé RFC 2047.
-fn encode_word(value: &str) -> String {
+/// **Plusieurs mots, et courts** : la RFC 2047 §2 borne un mot encodé à 75 caractères, et le pliage
+/// ne coupe pas un mot. D'un seul tenant, un sujet arabe un peu long donnait une ligne interdite.
+/// Le lecteur retire l'espace entre deux mots encodés (§6.2), donc le texte revient entier.
+pub(crate) fn encode_word(value: &str) -> String {
     use base64::Engine as _;
+    /// Les octets d'un mot : 52 caractères de base64, qui tiennent avec `Subject: ` sur la
+    /// première ligne.
+    const PIECE: usize = 39;
+
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        // Jamais au milieu d'un caractère : chaque mot se décode seul.
+        let cut = rest.floor_char_boundary(PIECE);
+        let (piece, tail) = rest.split_at(cut);
+        pieces.push(piece);
+        rest = tail;
+    }
     // `B` et non `Q` : le base64 est plus court dès qu'un mot sur trois est non ASCII, et
     // surtout il ne peut pas produire d'espace — le `Q` en produit, et une espace dans un mot
     // encodé le termine.
-    let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
-    format!("=?UTF-8?B?{encoded}?=")
+    let words: Vec<String> = pieces
+        .iter()
+        .map(|it| {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(it.as_bytes());
+            format!("=?UTF-8?B?{encoded}?=")
+        })
+        .collect();
+    words.join(" ")
 }
 
 /// Plie une ligne d'en-tête trop longue, sur les espaces.
@@ -243,7 +315,9 @@ pub fn fold(header: &str) -> String {
     let mut column = 0_usize;
     for (index, word) in header.split(' ').enumerate() {
         if index > 0 {
-            if column + 1 + word.len() > FOLD_AT {
+            // Un mot vide est une espace de plus : plier devant lui donnerait une ligne faite de
+            // blancs, que des lecteurs prennent pour la fin des en-têtes.
+            if !word.is_empty() && column + 1 + word.len() > FOLD_AT {
                 out.push_str("\r\n ");
                 column = 1;
             } else {
@@ -524,13 +598,25 @@ impl Draft {
     /// L'enveloppe SMTP et les en-têtes ne disent pas la même chose, et c'est le mécanisme même
     /// de la copie cachée : un `bcc` reçoit le message parce qu'il est dans un `RCPT TO`, et
     /// personne ne le sait parce qu'il n'est dans aucun en-tête.
+    ///
+    /// Une même adresse n'y est qu'une fois : écrite en `À` et en `Cc`, elle partait en deux
+    /// `RCPT TO`, et certains serveurs livrent alors deux fois. Le domaine ne distingue pas la
+    /// casse, la partie locale peut-être — on ne réunit donc que ce qui est sûr.
     #[must_use]
     pub fn envelope_recipients(&self) -> Vec<&Address> {
-        self.to
-            .iter()
-            .chain(self.cc.iter())
-            .chain(self.bcc.iter())
-            .collect()
+        let same = |a: &Address, b: &Address| {
+            let split = |it: &'_ Address| it.addr.rfind('@').unwrap_or(0);
+            let (local_a, domain_a) = a.addr.split_at(split(a));
+            let (local_b, domain_b) = b.addr.split_at(split(b));
+            local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
+        };
+        let mut envelope: Vec<&Address> = Vec::new();
+        for address in self.to.iter().chain(&self.cc).chain(&self.bcc) {
+            if !envelope.iter().any(|it| same(it, address)) {
+                envelope.push(address);
+            }
+        }
+        envelope
     }
 
     /// Assemble le message RFC 5322 complet.
@@ -630,7 +716,13 @@ impl Draft {
         };
 
         line(&format!("From: {}", self.from.to_header()));
-        line(&format!("To: {}", list(&self.to)));
+        // Un `To:` vide est hors RFC 5322 §3.6.3 et compte contre le message chez les filtres. Sans
+        // `Cc` non plus, la forme consacrée dit qu'il y a des destinataires, sans dire lesquels.
+        if !self.to.is_empty() {
+            line(&format!("To: {}", list(&self.to)));
+        } else if self.cc.is_empty() {
+            line("To: undisclosed-recipients:;");
+        }
         if !self.cc.is_empty() {
             line(&format!("Cc: {}", list(&self.cc)));
         }
@@ -687,11 +779,7 @@ impl Draft {
     /// Le corps : `text/plain` seul, ou `multipart/alternative`.
     fn write_body<W: Write>(&self, sink: &mut W) -> Result<()> {
         match &self.html {
-            None => {
-                put(sink, b"Content-Type: text/plain; charset=utf-8\r\n")?;
-                put(sink, b"Content-Transfer-Encoding: 8bit\r\n\r\n")?;
-                put(sink, self.text.as_bytes())
-            }
+            None => write_text(sink, "plain", &self.text),
             Some(html) => {
                 let inner = boundary()?;
                 put(
@@ -702,13 +790,9 @@ impl Draft {
                 // L'ordre compte : la RFC 2046 §5.1.4 dit que la **dernière** partie est la
                 // préférée. Le texte d'abord, le HTML ensuite.
                 put(sink, format!("--{inner}\r\n").as_bytes())?;
-                put(sink, b"Content-Type: text/plain; charset=utf-8\r\n")?;
-                put(sink, b"Content-Transfer-Encoding: 8bit\r\n\r\n")?;
-                put(sink, self.text.as_bytes())?;
+                write_text(sink, "plain", &self.text)?;
                 put(sink, format!("\r\n--{inner}\r\n").as_bytes())?;
-                put(sink, b"Content-Type: text/html; charset=utf-8\r\n")?;
-                put(sink, b"Content-Transfer-Encoding: 8bit\r\n\r\n")?;
-                put(sink, html.as_bytes())?;
+                write_text(sink, "html", html)?;
                 put(sink, format!("\r\n--{inner}--\r\n").as_bytes())
             }
         }
@@ -723,18 +807,18 @@ impl Draft {
     ) -> Result<()> {
         // **Le nom de fichier est encodé, jamais recopié tel quel.** Un nom accentué en octets
         // bruts dans un en-tête est hors RFC 5322, et un nom qui porterait un guillemet ou un
-        // retour à la ligne casserait la structure MIME — ou y injecterait un en-tête.
-        // `quoted_parameter` refuse les deux par construction : il n'émet que de l'ASCII sûr,
-        // et il **échappe** au lieu de citer — les guillemets sont déjà dans le format
-        // ci-dessous, et en ajouter une paire produirait `filename=""x""`.
-        let name = quoted_parameter(&attachment.filename);
+        // retour à la ligne casserait la structure MIME — ou y injecterait un en-tête. Voir
+        // `encoding::filename_parameter`.
         put(
             sink,
-            format!("Content-Type: {}; name=\"{name}\"\r\n", attachment.mime).as_bytes(),
-        )?;
-        put(
-            sink,
-            format!("Content-Disposition: attachment; filename=\"{name}\"\r\n").as_bytes(),
+            format!(
+                "Content-Type: {}{}\r\n\
+                 Content-Disposition: attachment{}\r\n",
+                attachment.mime,
+                name_parameter(&attachment.filename),
+                filename_parameter(&attachment.filename)
+            )
+            .as_bytes(),
         )?;
         put(sink, b"Content-Transfer-Encoding: base64\r\n\r\n")?;
 
@@ -865,14 +949,14 @@ const BASE64_LINE: usize = 76;
 /// zéro à chaque appel produirait des lignes de longueur aléatoire. C'est le seul état de cette
 /// structure, et c'est celui qui est facile à oublier.
 #[derive(Debug)]
-struct Wrapping<'a, W: Write> {
+pub(crate) struct Wrapping<'a, W: Write> {
     sink: &'a mut W,
     /// Combien de caractères ont déjà été écrits sur la ligne courante.
     on_line: usize,
 }
 
 impl<'a, W: Write> Wrapping<'a, W> {
-    const fn new(sink: &'a mut W) -> Self {
+    pub(crate) const fn new(sink: &'a mut W) -> Self {
         Self { sink, on_line: 0 }
     }
 
@@ -880,7 +964,7 @@ impl<'a, W: Write> Wrapping<'a, W> {
     ///
     /// Sans ce `CRLF` final, la frontière `--…` qui suit se collerait à la fin du base64 et ne
     /// serait pas reconnue : le lecteur verrait une seule partie, tronquée.
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.on_line > 0 {
             put(self.sink, b"\r\n")?;
         }
@@ -915,7 +999,7 @@ impl<W: Write> Write for Wrapping<'_, W> {
 ///
 /// L'étape est `Data` : une erreur d'écriture pendant l'assemblage arrive **avant** tout octet
 /// réseau, donc elle ne doit surtout pas porter `Committing` — ce serait un doute inventé.
-fn put<W: Write>(sink: &mut W, bytes: &[u8]) -> Result<()> {
+pub(crate) fn put<W: Write>(sink: &mut W, bytes: &[u8]) -> Result<()> {
     sink.write_all(bytes).map_err(|source| Error::Network {
         stage: crate::Stage::Data,
         source,
@@ -1009,6 +1093,45 @@ mod tests {
                 "accepté : {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_control_character_in_a_name_is_refused_even_at_its_edge() {
+        for control in (0..=0x9f_u8).map(char::from).filter(|it| it.is_control()) {
+            assert!(Address::parse("jean@exemple.fr", Some(&format!("Je{control}an"))).is_err());
+            let edge = format!("Jean{control}<ailleurs@encore.fr>");
+            assert!(Address::mailbox(&edge).is_err(), "{edge:?}");
+        }
+        assert!(Address::mailbox("Jean <jean@exemple.fr>").is_ok());
+    }
+
+    #[test]
+    fn an_address_the_envelope_cannot_carry_is_refused_with_its_reason() {
+        for bad in [
+            "éloïse@exemple.fr",
+            "jean@éxemple.fr",
+            "je\u{7f}an@exemple.fr",
+        ] {
+            let error = Address::parse(bad, None).unwrap_err().to_string();
+            assert!(error.contains("accentué"), "{error}");
+        }
+        let long = format!("{}@exemple.fr", "a".repeat(400));
+        assert!(Address::parse(&long, None).is_err());
+    }
+
+    #[test]
+    fn a_line_made_of_spaces_is_never_written() {
+        let folded = fold(&format!(
+            "Subject: {}{}{}",
+            "x".repeat(66),
+            " ".repeat(6),
+            "y".repeat(75)
+        ));
+        assert!(
+            folded.split("\r\n").all(|line| !line.trim().is_empty()),
+            "{folded:?}"
+        );
+        assert_eq!(folded.replace("\r\n", "").matches(' ').count(), 7);
     }
 
     #[test]
@@ -1120,7 +1243,7 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod draft_tests {
-    use super::{Address, Draft, reply_subject, reply_threading, rfc5322_date};
+    use super::{Address, Draft, display_name, reply_subject, reply_threading, rfc5322_date};
     use crate::error::Error;
 
     fn who(addr: &str) -> Address {
@@ -1428,7 +1551,17 @@ mod draft_tests {
         // Et le message assemblé porte bien les deux parties.
         let out = assembled(&it);
         assert!(out.contains("multipart/alternative"), "{out}");
-        assert!(out.contains("Éloïse") || out.contains("=?utf-8?"), "{out}");
+        // Relu, et non cherché dans les octets : le corps accentué part encodé.
+        let parsed = mail_parser::MessageParser::default()
+            .parse(out.as_bytes())
+            .unwrap();
+        assert!(parsed.body_text(0).unwrap().contains("Éloïse Durand"));
+        assert!(
+            parsed
+                .body_html(0)
+                .unwrap()
+                .contains("<b>Éloïse Durand</b>")
+        );
     }
 
     #[test]
@@ -1624,6 +1757,59 @@ mod draft_tests {
     }
 
     #[test]
+    fn a_name_that_is_not_made_of_atoms_is_quoted() {
+        // Une parenthèse ouvre un commentaire : `Jean (compta)` arrivait en `Jean`. Et deux
+        // espaces de suite se replient en une chez le lecteur.
+        for name in [
+            "Jean (compta)",
+            "M. Durand",
+            "Durand [RH]",
+            "a\\b",
+            "Jean  Dupont",
+        ] {
+            let it = Address::parse("e@x.fr", Some(name)).unwrap();
+            assert!(it.to_header().starts_with('"'), "{}", it.to_header());
+            let mut message = draft();
+            message.from = it;
+            let bytes = message.assemble(0).unwrap();
+            let parsed = mail_parser::MessageParser::default().parse(&bytes).unwrap();
+            let read = parsed.from().unwrap().first().unwrap().name().unwrap();
+            assert_eq!(read, name);
+        }
+        let it = Address::parse("e@x.fr", Some("Jean Dupont")).unwrap();
+        assert_eq!(it.to_header(), "Jean Dupont <e@x.fr>");
+        assert!(display_name("Jean\u{1b}[2J").starts_with("=?UTF-8?B?"));
+    }
+
+    #[test]
+    fn a_message_without_a_visible_recipient_has_no_empty_field() {
+        let mut it = draft();
+        it.bcc = std::mem::take(&mut it.to);
+        let out = assembled(&it);
+        assert!(
+            out.contains("\r\nTo: undisclosed-recipients:;\r\n"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("ailleurs.fr"),
+            "la copie cachée a fui : {out}"
+        );
+        it.cc = vec![who("temoin@ailleurs.fr")];
+        assert!(!has_header(&assembled(&it), "to"));
+    }
+
+    #[test]
+    fn the_same_address_is_delivered_once() {
+        let mut it = draft();
+        it.to = vec![who("jean@ailleurs.fr"), who("jean@AILLEURS.fr")];
+        it.cc = vec![who("Jean@ailleurs.fr")];
+        it.bcc = vec![who("jean@ailleurs.fr")];
+        // La partie locale peut distinguer la casse : on ne réunit pas `Jean` et `jean`.
+        let envelope: Vec<&str> = it.envelope_recipients().iter().map(|a| a.addr()).collect();
+        assert_eq!(envelope, ["jean@ailleurs.fr", "Jean@ailleurs.fr"]);
+    }
+
+    #[test]
     fn the_thread_rule_appends_the_parent_without_repeating_it() {
         // La règle de fil elle-même, qui vivait dans la coquille et n'était donc vérifiable
         // nulle part ailleurs.
@@ -1779,14 +1965,16 @@ mod attachment_tests {
         it.attachments.push(attached("relevé \"été\".pdf", 1));
         let out = written(&it, b"a");
 
-        let header = out
-            .lines()
-            .find(|line| line.starts_with("Content-Disposition:"))
-            .expect("pas de disposition");
-        assert!(header.is_ascii(), "{header}");
-        assert!(!header.contains("relev"), "{header}");
-        // Un seul niveau de guillemets : celui de `filename="…"`.
-        assert_eq!(header.matches('"').count(), 2, "{header}");
+        assert!(out.is_ascii(), "{out}");
+        // La forme de la RFC 2231, sans guillemet : un mot encodé **entre guillemets**, que ce
+        // test demandait, est interdit par la RFC 2047 §5.
+        assert!(
+            out.contains(
+                "Content-Disposition: attachment;\r\n \
+                 filename*=UTF-8''relev%C3%A9%20%22%C3%A9t%C3%A9%22.pdf\r\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1797,7 +1985,7 @@ mod attachment_tests {
         let out = written(&it, b"a");
 
         assert!(
-            !out.contains("X-Injecte"),
+            !out.contains("\nX-Injecte") && !out.contains("%0A"),
             "un en-tête a été injecté par un nom de fichier : {out}"
         );
     }
@@ -1950,10 +2138,13 @@ mod attachment_tests {
             out.contains(r#"filename="rapport \"final\".pdf""#),
             "guillemet non échappé : {out}"
         );
-        // Et un nom accentué part en mot encodé, qui ne contient ni guillemet ni blanc.
+        // Et un nom accentué part encodé, dans une forme qui ne contient ni guillemet ni blanc.
         let mut it = draft();
         it.attachments.push(attached("réglé.pdf", 7));
         let out = written(&it, b"contenu");
-        assert!(out.contains("filename=\"=?UTF-8?B?"), "{out}");
+        assert!(
+            out.contains("filename*=UTF-8''r%C3%A9gl%C3%A9.pdf"),
+            "{out}"
+        );
     }
 }

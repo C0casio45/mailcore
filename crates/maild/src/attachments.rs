@@ -191,6 +191,12 @@ pub enum Status {
     Waiting,
     /// Rien à lire.
     Idle,
+    /// Il ne reste que des messages mis de côté : leur lecture n'a rien dit, et ils ne seront
+    /// repris qu'au prochain lancement.
+    SetAside {
+        /// Combien.
+        messages: u64,
+    },
     /// Un job ou la recherche par le sens tient la machine : la lecture attend.
     Paused,
     /// L'enfant lit ; `pending` messages restaient à lire au lancement.
@@ -233,6 +239,16 @@ pub fn describe(status: Status) -> mailapi::dto::Attachments {
             State::Idle,
             0,
             "Le texte des PDF joints est lu : il se cherche comme celui des messages.".to_owned(),
+        ),
+        // `Waiting` et non un état de plus : un client qui ne le connaîtrait pas ne lirait plus rien.
+        Status::SetAside { messages } => said(
+            State::Waiting,
+            messages,
+            format!(
+                "Le texte des PDF joints est lu, sauf celui de {} mis de côté jusqu'au prochain \
+                 démarrage : leur lecture ne répondait pas.",
+                crate::semantic::messages(messages)
+            ),
         ),
         Status::Working { pending } => said(
             State::Working,
@@ -475,6 +491,7 @@ pub(crate) mod child {
                 hash: hash.to_hex(),
                 size: bytes.len() as u64,
             });
+            let lingers = hook.is_some_and(|hook| hook.lingers(&bytes));
             let extract = extract_apart(bytes, hook.cloned());
             spent += extract.text.len();
             say(&Said::Text {
@@ -483,6 +500,9 @@ pub(crate) mod child {
                 text: extract.text,
             });
             known.insert(hash);
+            if let Some(hook) = hook.filter(|_| lingers) {
+                hook.linger();
+            }
         }
         say(&Said::Scanned {
             message: item.message,
@@ -494,7 +514,7 @@ pub(crate) mod child {
     /// sont lâchés avant la première extraction, et la mémoire que celle-ci trouve est celle de la
     /// pièce, pas du message entier.
     fn pieces_of(rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let Some(parsed) = mail_parser::MessageParser::default().parse(rfc822) else {
+        let Some(parsed) = mailcore::mime::parse(rfc822) else {
             return Vec::new();
         };
         mailcore::attachtext::pieces(&parsed)
@@ -543,17 +563,32 @@ pub(crate) mod child {
             dir: PathBuf,
         }
 
+        fn marked(pdf: &[u8], mark: &str) -> bool {
+            let mark = format!("%mailcore-test:{mark}\n");
+            pdf.windows(mark.len())
+                .any(|window| window == mark.as_bytes())
+        }
+
         impl Hook {
             pub(crate) fn from_env() -> Option<Self> {
                 std::env::var_os(crate::attachments::HOOK_ENV).map(|dir| Self { dir: dir.into() })
             }
 
+            /// Si ce PDF demande une attente entre son texte et la fin de son message.
+            pub(crate) fn lingers(&self, pdf: &[u8]) -> bool {
+                marked(pdf, "linger")
+            }
+
+            /// Le texte est rendu, la fin du message ne le sera pas.
+            pub(crate) fn linger(&self) {
+                let _ = std::fs::write(self.dir.join("lingering"), b"");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
+
             pub(crate) fn act(&self, pdf: &[u8]) {
-                let marked = |mark: &str| {
-                    let mark = format!("%mailcore-test:{mark}\n");
-                    pdf.windows(mark.len())
-                        .any(|window| window == mark.as_bytes())
-                };
+                let marked = |mark: &str| marked(pdf, mark);
                 if marked("crash") {
                     std::process::abort();
                 }
@@ -830,7 +865,17 @@ impl Extractor {
                     remarked: 0,
                 };
             }
-            self.set(Status::Idle);
+            // Ce qui reste, compté par le store et non par la liste : un message mis de côté puis
+            // supprimé n'est plus à lire.
+            let left = if self.silent.is_empty() {
+                0
+            } else {
+                store.unscanned_total().unwrap_or(self.silent.len() as u64)
+            };
+            self.set(match left {
+                0 => Status::Idle,
+                messages => Status::SetAside { messages },
+            });
             return Passed::Nothing;
         }
         let pending = store
@@ -1550,7 +1595,25 @@ impl<'a> Supervision<'a> {
         };
 
         loop {
-            let received = lines.recv_timeout(WATCH);
+            // **Ce qui est déjà arrivé se lit avant d'arrêter l'enfant ou de le juger.** Relever son
+            // temps processeur parcourt la table des processus : une à deux secondes sur une machine
+            // pleine. Fait à chaque ligne, ce relevé laissait un texte et la fin de son message
+            // attendre dans la file, où un arrêt les jetait.
+            let received = match lines.try_recv() {
+                Ok(line) => Ok(line),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if supervision.kill.is_none()
+                        && let Some(reason) = supervision.watch.interrupt()
+                    {
+                        supervision.kill(reason);
+                    }
+                    lines.recv_timeout(WATCH)
+                }
+            };
+            // Le budget et le silence se comptent depuis la dernière ligne : ils ne se regardent que
+            // quand il n'y en a plus.
+            let quiet = matches!(received, Err(mpsc::RecvTimeoutError::Timeout));
             // **Après un `kill`, plus rien n'entre dans l'automate.** La mort s'attribue à ce qui
             // était en cours quand elle a été décidée : une ligne écrite entre le relevé et le
             // `kill` — le texte d'une pièce qui finissait, le début du message suivant — ferait
@@ -1589,13 +1652,11 @@ impl<'a> Supervision<'a> {
                 // Le lecteur a vu la fin du flux : l'enfant est sorti, ou va sortir.
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if supervision.kill.is_none() {
-                if let Some(reason) = supervision.watch.interrupt() {
-                    supervision.kill(reason);
+            if quiet && supervision.kill.is_none() {
+                if heard.elapsed() > supervision.limits.silence {
+                    supervision.kill(Kill::Wall);
                 } else if supervision.over_budget() {
                     supervision.kill(Kill::Cpu);
-                } else if heard.elapsed() > supervision.limits.silence {
-                    supervision.kill(Kill::Wall);
                 }
             }
             if !batch.is_empty() && flushed.elapsed() >= COMMIT_EVERY {

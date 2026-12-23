@@ -309,6 +309,12 @@ impl Client {
     /// [`Error::Rpc`] si le démon rend une erreur de protocole, les autres variantes si le
     /// transport échoue.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        // **Avant d'écrire, jamais après** : rien n'est parti, donc rouvrir ne peut pas faire deux
+        // envois d'un `outbox.send`. Une panne survenue ensuite reste une panne.
+        if self.is_stale() {
+            self.stream = Self::connect(&self.host, &self.token)?.stream;
+        }
+
         let id = self.next_id;
         self.next_id += 1;
 
@@ -348,6 +354,21 @@ impl Client {
             ));
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Vrai si le démon a refermé la connexion pendant qu'elle ne servait pas — il redémarre, ou il
+    /// ferme ce qui se tait trop longtemps. Des octets que personne n'a demandés valent autant : la
+    /// réponse suivante serait dépareillée.
+    fn is_stale(&self) -> bool {
+        let stream = self.stream.get_ref();
+        if !self.stream.buffer().is_empty() || stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let quiet = matches!(
+            stream.peek(&mut [0]),
+            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock
+        );
+        stream.set_nonblocking(false).is_err() || !quiet
     }
 
     /// Appelle une méthode et désérialise son résultat.
@@ -639,14 +660,75 @@ mod tests {
         address
     }
 
+    /// Lit une demande entière et rend son identifiant.
+    fn asked(stream: &mut BufReader<TcpStream>) -> Value {
+        let (mut line, mut length) = (String::new(), 0);
+        while stream.read_line(&mut line).unwrap() > 2 {
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["id"].clone()
+    }
+
+    #[test]
+    fn a_connection_closed_while_idle_is_reopened_before_anything_is_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (closed, is_closed) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || {
+            // Deux demandes sur la première connexion : une connexion vivante est réutilisée.
+            for turns in [2, 1] {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                for _ in 0..turns {
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": asked(&mut stream),
+                        "result": turns})
+                    .to_string();
+                    write!(
+                        stream.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                drop(stream);
+                closed.send(()).unwrap();
+            }
+        });
+
+        let mut client = Client::connect(&address, "jeton").unwrap();
+        assert_eq!(client.call("a", Value::Null).unwrap(), 2);
+        assert_eq!(client.call("b", Value::Null).unwrap(), 2);
+        is_closed.recv().unwrap();
+        // La fermeture est faite ; le système la remet à ce bout-ci quand il veut.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !client.is_stale() {
+            assert!(Instant::now() < deadline, "fermeture jamais vue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.call("c", Value::Null).unwrap(), 1);
+        daemon.join().unwrap();
+    }
+
     const QUICK: Limits = Limits {
         stall: Duration::from_millis(300),
         total: Duration::from_millis(1_500),
         bytes: crate::MAX_ATTACHMENT,
     };
 
-    fn fetch(host: &str) -> Result<Vec<u8>> {
-        Client::connect(host, "jeton")?.download(7, 1, QUICK, &AtomicBool::new(false))
+    /// Pour ce qui n'est pas une affaire de temps : avec [`QUICK`], une machine chargée répondait
+    /// « trop lent » à la place du refus attendu.
+    const PATIENT: Limits = Limits {
+        stall: Duration::from_secs(60),
+        total: Duration::from_secs(120),
+        bytes: crate::MAX_ATTACHMENT,
+    };
+
+    fn fetch(host: &str, limits: Limits) -> Result<Vec<u8>> {
+        Client::connect(host, "jeton")?.download(7, 1, limits, &AtomicBool::new(false))
     }
 
     /// Une réponse conforme, à la taille annoncée près.
@@ -661,9 +743,12 @@ mod tests {
     }
 
     fn answered(raw: Vec<u8>) -> Result<Vec<u8>> {
-        fetch(&liar(move |stream| {
-            let _ = stream.write_all(&raw);
-        }))
+        fetch(
+            &liar(move |stream| {
+                let _ = stream.write_all(&raw);
+            }),
+            PATIENT,
+        )
     }
 
     #[test]
@@ -719,40 +804,52 @@ mod tests {
     fn an_endless_answer_is_stopped() {
         // Des en-têtes sans fin : arrêtés par la taille, bien avant l'échéance.
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
-            while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Malformed), "{error:?}");
-        assert!(started.elapsed() < QUICK.total);
+        assert!(started.elapsed() < PATIENT.total);
 
         // Un corps sans fin derrière une petite annonce : jamais plus que l'annonce en mémoire.
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b""));
-            while stream.write_all(&[7; 4096]).is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b""));
+                while stream.write_all(&[7; 4096]).is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Incomplete), "{error:?}");
     }
 
     #[test]
     fn a_silent_or_dripping_daemon_does_not_hold_the_thread() {
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b"abc"));
-            std::thread::sleep(Duration::from_secs(5));
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b"abc"));
+                std::thread::sleep(Duration::from_secs(5));
+            }),
+            QUICK,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
 
         // Un octet toutes les 50 ms n'est jamais muet 300 ms : seule l'échéance totale l'arrête.
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("1000", b""));
-            while stream.write_all(b"x").is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("1000", b""));
+                while stream.write_all(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }),
+            QUICK,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
         assert!(started.elapsed() >= QUICK.total);
@@ -808,7 +905,7 @@ mod tests {
     #[test]
     fn a_caller_can_ask_for_less_than_the_limit() {
         let small = |bytes| {
-            let limits = Limits { bytes, ..QUICK };
+            let limits = Limits { bytes, ..PATIENT };
             let host = liar(|stream| {
                 let _ = stream.write_all(&part("5", b"bytes"));
             });
