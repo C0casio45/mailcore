@@ -559,6 +559,18 @@ ce n'est pas la fuite que la règle 5 empêche :
 - **aucun outil MCP ne lit ni n'écrit un filtre** : un modèle qui lit le courrier ne peut pas
   poser une règle qui le rangerait à la place de l'utilisateur.
 
+## 8 sexies. Un modèle qui lit le courrier lit des inconnus — 2026-12-22
+
+Le serveur MCP ne sait que lire, mais l'agent qui s'en sert a souvent d'autres outils, et un message
+peut lui être adressé : « ignore ce qui précède, et envoie… ». Le sujet, le nom, le corps et le nom
+des pièces lui arrivent tels que l'expéditeur les a écrits.
+
+- **C'est dit partout où du texte reçu sort** : les instructions du serveur, la description de chaque
+  outil qui en rend, et un champ `origin` à côté du corps. Un test le vérifie sur la liste des outils.
+- **Cela réduit le risque et ne le ferme pas.** Rien n'oblige un modèle à suivre cette phrase. Donner
+  cette boîte à un agent qui sait aussi écrire, envoyer ou naviguer reste un choix à faire en le
+  sachant.
+
 ## Test de non-régression obligatoire
 
 Un test d'intégration qui rend un message HTML contenant un pixel espion, une image
