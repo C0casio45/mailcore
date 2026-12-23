@@ -1783,7 +1783,10 @@ pub(crate) mod tests {
             parts.take_asks();
             parts.arrived(1, 0, read("notes.txt", b"bonjour"));
             let content = &parts.preview.as_ref().unwrap().content;
-            assert!(!matches!(content, Content::Reading), "l'aperçu tourne sans fin");
+            assert!(
+                !matches!(content, Content::Reading),
+                "l'aperçu tourne sans fin"
+            );
             let writes = |it: &&Ask| matches!(it, Ask::Fetch(Order::Save { .. }));
             assert_eq!(parts.take_asks().iter().filter(writes).count(), 1);
             let done = Outcome::Saved(pieces::Saved {

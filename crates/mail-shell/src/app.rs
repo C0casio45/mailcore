@@ -833,7 +833,8 @@ impl Shell {
         self.home_unknown = true;
         self.home = None;
         if self.current == Some(HOME)
-            && let Some(id) = self.first_folder() {
+            && let Some(id) = self.first_folder()
+        {
             self.open_folder(id);
         }
     }
@@ -1676,8 +1677,9 @@ impl Shell {
                         if let Some(editor) = &mut self.editor {
                             editor.saving = false;
                         }
-                        self.closing
-                            .failed(format!("La signature n'a pas pu être enregistrée — {message}"));
+                        self.closing.failed(format!(
+                            "La signature n'a pas pu être enregistrée — {message}"
+                        ));
                         self.say(
                             theme::Tone::Failed,
                             format!("Signature non enregistrée — {message}"),

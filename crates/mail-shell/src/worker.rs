@@ -2059,7 +2059,10 @@ fn extract(response: &str) -> Outcome {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("erreur sans message");
-        return refusal(error.get("code").and_then(Value::as_i64), message.to_owned());
+        return refusal(
+            error.get("code").and_then(Value::as_i64),
+            message.to_owned(),
+        );
     }
     Outcome::Done(
         parsed
@@ -3023,7 +3026,10 @@ mod tests {
                 said["id"] = call["id"].clone();
                 let body = said.to_string();
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                stream.get_mut().write_all((head + &body).as_bytes()).unwrap();
+                stream
+                    .get_mut()
+                    .write_all((head + &body).as_bytes())
+                    .unwrap();
             }
         });
         Link::Remote {
@@ -3057,7 +3063,11 @@ mod tests {
             };
             match super::serve(&mut link, page) {
                 Reply::HomeUnknown => assert!(ancient, "{code}"),
-                Reply::Failed { what: "page", transport: false, .. } => assert!(!ancient, "{code}"),
+                Reply::Failed {
+                    what: "page",
+                    transport: false,
+                    ..
+                } => assert!(!ancient, "{code}"),
                 other => panic!("{other:?}"),
             }
             match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {
@@ -3105,7 +3115,10 @@ mod tests {
                         "result": {"revision": revision}})
                     .to_string();
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                    stream.get_mut().write_all((head + &body).as_bytes()).unwrap();
+                    stream
+                        .get_mut()
+                        .write_all((head + &body).as_bytes())
+                        .unwrap();
                 }
             }
         });
@@ -3117,7 +3130,13 @@ mod tests {
         let (outbox, replies) = std::sync::mpsc::channel();
         std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
         let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
-        assert!(matches!(next(), Ok(Reply::Failed { transport: true, .. })));
+        assert!(matches!(
+            next(),
+            Ok(Reply::Failed {
+                transport: true,
+                ..
+            })
+        ));
         // Tout de suite, pas au bout d'une attente ; et ce qui a bougé se relit.
         assert!(matches!(next(), Ok(Reply::Online)));
         assert!(matches!(next(), Ok(Reply::Changed)));
