@@ -2435,6 +2435,19 @@ fn a_bye_during_an_idle_ends_the_wait_rather_than_looping() {
 }
 
 #[test]
+fn a_line_cut_in_the_middle_of_a_character_does_not_kill_the_watcher() {
+    // `* BYE` se cherchait sur les trois premiers **octets** de la suite : `* abé` coupait au
+    // milieu d'un caractère, et la panique emportait le fil qui veille sur le compte.
+    for line in ["* abé", "* é", "* 𝄞"] {
+        let server = Server::start(Config::with_inbox().announcing_on_idle(line)).unwrap();
+        let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+        let _tag = client.idle_start().unwrap();
+        let outcome = client.idle_wait(std::time::Duration::from_millis(200));
+        assert!(matches!(outcome, Ok(None)), "{line} : {outcome:?}");
+    }
+}
+
+#[test]
 fn a_purge_and_an_arrival_that_cancel_each_other_out_are_still_seen() {
     // **Le contre-exemple qui a servi d'argument, et qui ne tient pas.**
     //

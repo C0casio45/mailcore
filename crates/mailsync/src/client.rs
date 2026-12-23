@@ -1412,10 +1412,10 @@ impl<S: Read + Write> Client<S> {
         // **`* BYE` met fin à l'`IDLE`, il ne l'anime pas.** Le serveur ferme ; continuer à
         // attendre sur cette connexion attendrait pour toujours. C'est une erreur, donc une
         // reconnexion chez l'appelant.
-        if line
-            .strip_prefix("* ")
-            .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("BYE"))
-        {
+        if line.strip_prefix("* ").is_some_and(|rest| {
+            rest.get(..3)
+                .is_some_and(|it| it.eq_ignore_ascii_case("BYE"))
+        }) {
             return Err(Error::Malformed {
                 reason: format!("le serveur met fin à la connexion : {}", head(&line)),
             });
