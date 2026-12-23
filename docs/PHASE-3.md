@@ -1740,6 +1740,13 @@ enregistré après que quelqu'un d'autre a supprimé le sien peut donc recevoir 
 vient d'être rendu. Le test a été retourné pour dire ce qui est vrai — il y a une ligne, et elle
 porte le texte en cours — plutôt que d'affirmer une unicité que le moteur ne promet pas.
 
+*Corrigé le 2026-12-23.* Un numéro redonné laissait une fenêtre, ou un autre poste, effacer ou écraser
+le brouillon suivant — parfois la seule copie d'un message annulé. Le store garde maintenant le plus
+grand numéro donné dans `sqlite_sequence`, écrit avec la ligne, et n'en redonne plus aucun ; la première
+fois, il laisse mille numéros d'écart. **La limite** : un programme d'avant sur le même store ignore cette
+marque. Il peut redonner le numéro d'un brouillon supprimé, et un numéro qu'il aurait donné au-dessus de la
+marque, puis supprimé, peut l'être aussi par le programme neuf.
+
 La migration a été vérifiée sur une **copie** du vrai index, comme le veut la règle : 41,2 Mo,
 73 825 messages, migration en **2,4 ms**, aucune ligne perdue, aucune référence orpheline,
 intégrité SQLite intacte.
@@ -3007,12 +3014,18 @@ chercher n'en est pas une. Le panneau reste le chemin de celui qui a fermé trop
 *Précisé le 2026-12-23.* L'annulation passe maintenant par `Store::recall_outgoing`, qui rend le
 message : la ligne de file redevient un **brouillon**, dans la même transaction et avec le même refus
 dans le `WHERE`. Un message qui ne se relit pas s'annule quand même, sans brouillon, et l'écran le dit.
+Une pièce qui ne se range plus ne fait plus perdre le texte : le brouillon revient sans elle, et elle est
+nommée.
 `cancel_outgoing` reste pour ce cas-là.
 
 **Un reste connu, laissé tel quel.** Si le service se coupe pendant « Envoyer », la fenêtre garde le
 message : elle ne sait pas s'il est en file. S'il y était et qu'on l'annule ensuite depuis « File
 d'envoi », le service en refait un brouillon à côté de celui de la fenêtre. Il peut donc y avoir deux
 brouillons du même message. Rien n'est perdu et rien n'est parti ; il faut en supprimer un.
+
+*Complété le 2026-12-23.* Pendant que le service écrit encore le contenu, `outbox.list` montre l'envoi
+« EN PRÉPARATION », depuis sa mémoire : « regardez la boîte d'envoi avant de renvoyer » disait vrai trop tôt.
+Un service arrêté à cet instant n'a rien mis en file.
 
 #### Ce qui reste ouvert
 

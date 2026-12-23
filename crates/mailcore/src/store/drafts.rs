@@ -283,6 +283,44 @@ pub(super) fn write_draft(tx: &rusqlite::Connection, draft: &Draft, now: i64) ->
     Ok(id)
 }
 
+/// L'écart laissé la première fois au-dessus des numéros présents : une fenêtre ouverte pendant la mise
+/// à jour tient peut-être celui d'un brouillon déjà jeté.
+const FIRST_GAP: i64 = 1_000;
+
+/// Un numéro que ce store n'a jamais donné à un brouillon.
+///
+/// SQLite redonne celui d'un brouillon supprimé. Une fenêtre, ou un autre poste, qui le tenait encore
+/// effaçait alors le brouillon suivant, ou écrivait par-dessus — parfois la seule copie d'un message
+/// annulé.
+///
+/// Le plus grand numéro donné est gardé dans `sqlite_sequence`, que SQLite tient pour `outbox` et
+/// laisse modifier : il l'ignore pour `drafts`, qui n'est pas `AUTOINCREMENT`. Écrit dans la
+/// transaction de l'appelant : annulée, elle rend le numéro que personne n'a vu.
+///
+/// **La limite** : un programme d'avant sur le même store ignore cette marque. Il peut redonner le numéro
+/// d'un brouillon supprimé ; et s'il en donne un au-dessus d'elle puis le supprime, celui-ci le redonnera.
+fn fresh_id(tx: &rusqlite::Connection) -> Result<i64> {
+    // L'écriture d'abord : elle prend le verrou, donc le maximum lu est encore vrai.
+    let next = |tx: &rusqlite::Connection| {
+        tx.prepare_cached(
+            "UPDATE sqlite_sequence
+                SET seq = max(seq, (SELECT coalesce(max(id), 0) FROM drafts)) + 1
+              WHERE name = 'drafts' RETURNING seq",
+        )?
+        .query_row([], |row| row.get(0))
+        .optional()
+    };
+    if let Some(id) = next(tx)? {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO sqlite_sequence (name, seq)
+         SELECT 'drafts', coalesce(max(id), 0) + ?1 FROM drafts",
+        params![FIRST_GAP],
+    )?;
+    Ok(next(tx)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
+}
+
 /// Insère une ligne de brouillon et rend son identifiant.
 fn insert_draft(
     tx: &rusqlite::Connection,
@@ -290,30 +328,26 @@ fn insert_draft(
     references: &str,
     now: i64,
 ) -> Result<DraftId> {
-    let id = tx
-        .prepare_cached(
-            "INSERT INTO drafts (account_id, to_field, cc_field, bcc_field, subject, body,
+    let id = fresh_id(tx)?;
+    tx.prepare_cached(
+        "INSERT INTO drafts (id, account_id, to_field, cc_field, bcc_field, subject, body,
                                  in_reply_to, refs, sign, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             RETURNING id",
-        )?
-        .query_row(
-            params![
-                draft.account.0,
-                draft.to,
-                draft.cc,
-                draft.bcc,
-                draft.subject,
-                draft.body,
-                draft.in_reply_to,
-                references,
-                draft.sign,
-                now,
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    Ok(DraftId(id.unwrap_or_default()))
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?
+    .execute(params![
+        id,
+        draft.account.0,
+        draft.to,
+        draft.cc,
+        draft.bcc,
+        draft.subject,
+        draft.body,
+        draft.in_reply_to,
+        references,
+        draft.sign,
+        now,
+    ])?;
+    Ok(DraftId(id))
 }
 
 /// Découpe une chaîne `References` en identifiants.
@@ -376,6 +410,68 @@ mod tests {
         assert!(back.sign);
         assert_eq!(back.updated_at, 1_000);
         assert_eq!(back.account, account);
+    }
+
+    /// Une fenêtre qui tient encore le numéro d'un brouillon supprimé n'atteint jamais le suivant.
+    #[test]
+    fn the_number_of_a_deleted_draft_is_never_given_again() {
+        let (dir, store, account) = store();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        // Rien n'est jamais parti de ce store.
+        assert!(store.outbox().unwrap().is_empty());
+        let first = store.save_draft(&draft(account), 1).unwrap();
+        assert!(first.0 > 1_000, "{first:?}");
+        store.delete_draft(first).unwrap();
+        let second = store.save_draft(&draft(account), 2).unwrap();
+        assert!(second > first);
+        store.delete_draft(second).unwrap();
+
+        // Une transaction annulée ne donne ni ne perd rien.
+        {
+            let tx = store.connection().unchecked_transaction().unwrap();
+            let unseen = super::write_draft(&tx, &draft(account), 3).unwrap();
+            assert!(unseen > second);
+        }
+        assert!(store.drafts().unwrap().is_empty());
+        let third = store.save_draft(&draft(account), 4).unwrap();
+        assert_eq!(third.0, second.0 + 1);
+
+        store.delete_draft(third).unwrap();
+        store.connection().execute_batch("VACUUM").unwrap();
+        drop(store);
+        let store = Store::open(root).unwrap();
+        let fourth = store.save_draft(&draft(account), 5).unwrap();
+        assert_eq!(fourth.0, third.0 + 1);
+
+        // Périmés : l'un n'efface rien, l'autre se range à part.
+        assert!(!store.delete_draft(third).unwrap());
+        let mut stale = draft(account);
+        stale.id = Some(first);
+        stale.body = "tout autre chose".to_owned();
+        assert!(store.save_draft(&stale, 6).unwrap() > fourth);
+        assert_eq!(
+            store.draft(fourth).unwrap().unwrap().body,
+            draft(account).body
+        );
+    }
+
+    /// Un store d'avant, et un programme d'avant qui y écrit encore.
+    #[test]
+    fn the_numbers_already_there_are_passed_by() {
+        let (_dir, store, account) = store();
+        let plain = |id: Option<i64>| {
+            let sql = "INSERT INTO drafts (id, account_id, updated_at) VALUES (?1, ?2, 1)";
+            store
+                .connection()
+                .execute(sql, rusqlite::params![id, account.0])
+                .unwrap();
+        };
+        plain(Some(40));
+        assert_eq!(store.save_draft(&draft(account), 1).unwrap().0, 1_041);
+        plain(Some(5_000));
+        plain(None);
+        assert_eq!(store.save_draft(&draft(account), 1).unwrap().0, 5_002);
+        assert_eq!(store.drafts().unwrap().len(), 5);
     }
 
     #[test]
@@ -547,11 +643,8 @@ mod tests {
         mine.subject = "Écrit pendant ce temps".to_owned();
         let again = store.save_draft(&mine, 2_000).unwrap();
 
-        // Une **ligne neuve**, avec ce qui était à l'écran. Son identifiant peut être celui qui
-        // vient d'être libéré — SQLite réattribue le plus petit `rowid` disponible sur une table
-        // vidée, et c'est exactement ce qui se passe ici. Un appelant ne doit donc pas croire
-        // qu'un identifiant de brouillon ne revient jamais : ce qui compte est qu'il y ait une
-        // ligne, et qu'elle porte le texte en cours.
+        // Une **ligne neuve**, avec ce qui était à l'écran, sous un numéro que personne ne tient.
+        assert_ne!(again, id);
         let listed = store.drafts().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, Some(again));

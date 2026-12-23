@@ -671,6 +671,13 @@ pub struct Account {
     pub enabled: bool,
 }
 
+/// L'état d'un envoi accepté dont le contenu s'écrit encore : il va entrer dans la file. Son `id` est
+/// négatif et ne désigne aucune ligne ; il ne s'annule pas, et sa source ne se lit pas.
+///
+/// En français, à l'inverse des autres : une application d'avant montre tel quel un état qu'elle ne
+/// connaît pas.
+pub const PREPARING: &str = "EN PRÉPARATION";
+
 /// Combien d'envois **terminés** — les plus récents — reçoivent leur objet dans `outbox.list`.
 ///
 /// Lire un objet coûte de l'ordre de 0,2 ms — ouvrir le blob, démarrer sa décompression, lire
@@ -695,7 +702,7 @@ pub struct Outgoing {
     /// file est celle de l'utilisateur, et ce qu'il a caché aux destinataires n'a pas à lui
     /// être caché à lui.
     pub recipients: Vec<String>,
-    /// `queued`, `sending`, `committing`, `sent` ou `failed`.
+    /// `queued`, `sending`, `committing`, `sent` ou `failed` — ou [`PREPARING`].
     pub state: String,
     /// Vrai pour `committing` et pour rien d'autre — sauf la ligne [`Self::in_flight`].
     ///

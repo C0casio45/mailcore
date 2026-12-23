@@ -446,6 +446,14 @@ impl Shell {
             );
             return;
         }
+        if self.flight.sends(window) {
+            // Le service a déjà pris le message : la pièce disparaîtrait avec sa fenêtre.
+            self.say(
+                Tone::Attention,
+                "Ce message est en train de partir : les fichiers n'y sont pas joints.",
+            );
+            return;
+        }
         for file in files {
             match Utf8PathBuf::from_path_buf(file) {
                 Ok(path) => {
@@ -565,8 +573,12 @@ impl Shell {
             return;
         };
         let closing = std::mem::take(&mut self.writing.back);
-        let unsaved = editor.unsaved();
-        let closed = editor.leaving.settle(ui, closing, unsaved);
+        // Pendant l'enregistrement, on reste : l'envoi a son propre fil, et un « Envoyer » cliqué dessous
+        // le doublait. Le message partait avec la signature d'avant.
+        let closed = !editor.saving && {
+            let unsaved = editor.unsaved();
+            editor.leaving.settle(ui, closing, unsaved)
+        };
         let name = self
             .accounts
             .iter()
@@ -591,6 +603,7 @@ impl Shell {
                 });
                 self.editor = Some(editor);
             }
+            crate::signature::Outcome::Cancel if editor.saving => self.editor = Some(editor),
             crate::signature::Outcome::Cancel => {}
             crate::signature::Outcome::Idle => self.editor = (!closed).then_some(editor),
         }

@@ -776,7 +776,11 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     let store = open(root)?;
     let target = mailcore::OutboxId(id);
     let now = now();
-    let recalled = store.recall_outgoing(target, now)?;
+    let reread = store.start_recall(target)?.map(|it| it.reread());
+    let missing = reread.as_ref().map_or(&[][..], |it| it.missing()).to_vec();
+    let recalled = reread.map_or(Ok(mailcore::Recalled::TooLate), |it| {
+        store.finish_recall(it, now)
+    })?;
     if recalled == mailcore::Recalled::TooLate {
         let state = store.outgoing(target)?.map_or_else(
             || "inexistant".to_owned(),
@@ -795,6 +799,13 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
             _ => "Son texte n'a pas pu être rendu : il n'est pas dans les brouillons.",
         }
     );
+    for name in missing {
+        // `escape_debug` : un nom de fichier peut porter de quoi effacer l'écran.
+        println!(
+            "Sans sa pièce « {} », qui n'a pas pu être reprise : joignez-la de nouveau.",
+            name.escape_debug()
+        );
+    }
     Ok(())
 }
 

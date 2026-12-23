@@ -132,6 +132,8 @@ pub struct Api {
     shepherd: Option<Arc<crate::moves::Shepherd>>,
     /// Tenu, jamais appelé : le lâcher arrêterait la construction de l'index.
     improver: Option<Arc<crate::improve::Improver>>,
+    /// Les envois dont le contenu s'écrit encore.
+    preparing: crate::preparing::Preparing,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -165,7 +167,9 @@ impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
     pub fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
+        let moved = held(&mailbox).outside_changes();
         Self {
+            preparing: crate::preparing::Preparing::new(moved),
             mailbox,
             renders: Arc::new(tokio::sync::Semaphore::new(RENDERS)),
             jobs,
@@ -1166,7 +1170,8 @@ impl Api {
     }
     /// `outbox.list` : la file d'envoi, états compris.
     async fn outbox_list(&self) -> Result<Value, Error> {
-        self.read(|mailbox| {
+        let preparing = self.preparing.clone();
+        self.read(move |mailbox| {
             let outbox = mailbox.store().outbox().map_err(|source| {
                 tracing::warn!(%source, "file d'envoi illisible");
                 Error::new(jsonrpc::INTERNAL_ERROR, "la file d'envoi n'est pas lisible")
@@ -1184,7 +1189,7 @@ impl Api {
             // rafraîchissement : l'écriture qui la termine change la révision du store, et
             // déclenche le suivant.
             let moving = mailbox.store().in_flight_or_none();
-            let out: Vec<mailapi::dto::Outgoing> = outbox
+            let mut out: Vec<mailapi::dto::Outgoing> = outbox
                 .iter()
                 .map(|it| {
                     // La file est rendue du plus ancien au plus récent : les premiers terminés
@@ -1200,6 +1205,9 @@ impl Api {
                     mailapi::dto::Outgoing::with_subject(it, subject, moving)
                 })
                 .collect();
+            // Sous le même verrou que leur ligne : un envoi est ici ou dans la file, jamais ni l'un ni
+            // l'autre.
+            out.extend(preparing.lines());
             encode(&out)
         })
         .await
@@ -1225,9 +1233,13 @@ impl Api {
         let params: mailapi::dispatch::SendParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
         let postman = self.postman.clone();
+        // Montré avant même d'attendre la boîte. La garde part avec le travail, qui va au bout, et non
+        // avec la demande : un client parti est justement celui qui viendra regarder.
+        let shown = self.preparing.begin(&params, unix_now());
 
         let queued = self
             .apart(move |mailbox| {
+                let shown = shown;
                 // 1. Sous le verrou, ce que la base sait : le compte et sa signature.
                 let (mut draft, signature, blobs) = {
                     let guard = held(mailbox);
@@ -1289,6 +1301,8 @@ impl Api {
                     HOLD,
                 )
                 .map_err(refused)?;
+                // Avant de rendre la boîte : sa ligne a pris le relais.
+                drop(shown);
 
                 Ok(mailapi::dto::Queued {
                     id: id.0,
@@ -1444,6 +1458,7 @@ impl Api {
 
     /// Retire un envoi que le facteur n'a pas encore pris, et **le rend en brouillon** : `draft` le
     /// porte tel que rangé. `null` quand il est trop tard, ou quand le contenu ne se relit pas.
+    /// `missing` nomme les pièces qui n'ont pas pu le suivre.
     ///
     /// Elle ne réveille **pas** le facteur, contrairement à ses voisines : il n'y a rien de
     /// nouveau à remettre, et le réveiller ne ferait qu'ouvrir une connexion pour rien.
@@ -1460,20 +1475,21 @@ impl Api {
             )
         };
 
-        let (cancelled, draft) = self
+        let (cancelled, draft, missing) = self
             .apart(move |mailbox| {
                 let started = held(mailbox).store().start_recall(id).map_err(refused)?;
                 let Some(started) = started else {
-                    return Ok((false, None));
+                    return Ok((false, None, Vec::new()));
                 };
                 // **Sans la boîte** : avec de grosses pièces, tous les autres clients attendaient. Rien
                 // n'est décidé avant le second verrou — voir `mailcore::store::recall`.
                 let reread = started.reread();
+                let missing = reread.missing().to_vec();
 
                 let guard = held(mailbox);
                 let store = guard.store();
                 let draft = match store.finish_recall(reread, unix_now()).map_err(refused)? {
-                    mailcore::Recalled::TooLate => return Ok((false, None)),
+                    mailcore::Recalled::TooLate => return Ok((false, None, Vec::new())),
                     mailcore::Recalled::Unreadable => None,
                     // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
                     // un échec, et la liste des brouillons le montre.
@@ -1482,14 +1498,14 @@ impl Api {
                         None
                     }),
                 };
-                Ok((true, draft.as_ref().map(draft_dto)))
+                Ok((true, draft.as_ref().map(draft_dto), missing))
             })
             .await?;
 
         // **`false` n'est pas une erreur.** La ligne était déjà partie : le client a perdu une
         // course, ce qui est un cas normal d'une fenêtre de rétractation, et l'interface doit
         // pouvoir dire « trop tard » plutôt qu'afficher une panne.
-        encode(&json!({ "cancelled": cancelled, "draft": draft }))
+        encode(&json!({ "cancelled": cancelled, "draft": draft, "missing": missing }))
     }
 
     /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
@@ -4028,7 +4044,10 @@ mod tests {
                 .unwrap()
         );
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": false, "draft": null}));
+        assert_eq!(
+            back,
+            json!({"cancelled": false, "draft": null, "missing": []})
+        );
         assert!(
             store.drafts().unwrap().is_empty(),
             "il partirait, et resterait à écrire"
@@ -4055,7 +4074,10 @@ mod tests {
             )
             .unwrap();
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": true, "draft": null}));
+        assert_eq!(
+            back,
+            json!({"cancelled": true, "draft": null, "missing": []})
+        );
         assert!(store.outbox().unwrap().is_empty());
     }
 
@@ -4117,7 +4139,10 @@ mod tests {
         // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
         let next = first.as_i64().unwrap() + 1;
         let early = call(&api, "outbox.cancel", json!({"id": next})).await;
-        assert_eq!(early, json!({"cancelled": false, "draft": null}));
+        assert_eq!(
+            early,
+            json!({"cancelled": false, "draft": null, "missing": []})
+        );
         let other = call(&api, "outbox.cancel", json!({"id": first})).await;
         assert_eq!(other["draft"]["body"], "premier");
         assert!(!sending.is_finished());

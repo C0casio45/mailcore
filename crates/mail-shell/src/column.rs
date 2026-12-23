@@ -429,7 +429,7 @@ impl Shell {
 
     /// Ce que la file d'envoi a à dire. Un doute et un refus demandent une décision : ils passent
     /// devant le compte de ce qui part tout seul.
-    fn waiting(&self) -> Mark {
+    pub(super) fn waiting(&self) -> Mark {
         let to_decide = |it: &&mailapi::dto::Outgoing| it.doubtful || it.state == "failed";
         let deciding = self.outbox.iter().filter(to_decide).count();
         if deciding > 0 {
@@ -438,7 +438,10 @@ impl Shell {
         let leaving = self
             .outbox
             .iter()
-            .filter(|it| it.state == "queued" || it.state == "sending" || it.in_flight)
+            .filter(|it| {
+                let state = it.state.as_str();
+                it.in_flight || matches!(state, "queued" | "sending" | mailapi::dto::PREPARING)
+            })
             .count();
         match leaving {
             0 => Mark::None,

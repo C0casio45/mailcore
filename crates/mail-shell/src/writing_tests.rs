@@ -472,6 +472,7 @@ fn a_cancelled_answer_comes_back_under_its_message() {
         id: 3,
         cancelled: true,
         draft: None,
+        missing: Vec::new(),
     });
     assert!(desk.it.shell.writes_under());
 }
@@ -491,4 +492,97 @@ fn a_signature_being_written_asks_before_another_message_opens() {
     assert!(says(&desk.play(Vec::new()), "Abandonner"));
     desk.click("Abandonner");
     assert!(desk.it.shell.editor.is_none());
+}
+
+/// L'envoi a son propre fil : cliqué pendant que la signature s'enregistre, il partait avec l'ancienne.
+#[test]
+fn nothing_is_sent_while_the_signature_is_being_stored() {
+    let sent = |desk: &Desk| {
+        let asked = desk.it.take();
+        asked.iter().any(|it| matches!(it, Request::Send(_)))
+    };
+    let mut desk = Desk::new();
+    desk.it.shell.compose = Some(written("bonjour", None, 5));
+    let mut editor = crate::signature::Editor::new(1, None);
+    editor.type_in_the_middle('é');
+    desk.it.shell.editor = Some(editor);
+    desk.click("Enregistrer");
+    let asked = desk.it.take();
+    assert!(
+        asked
+            .iter()
+            .any(|it| matches!(it, Request::SetSignature { .. }))
+    );
+    // Tout ce qui ramenait à la rédaction.
+    desk.press(egui::Key::Escape);
+    desk.click("Annuler");
+    desk.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(desk.it.shell.editor.is_some() && !sent(&desk));
+
+    // Le contrôle : rangée, le même geste envoie.
+    desk.it.say(Reply::Signature {
+        account: 1,
+        found: None,
+    });
+    desk.play_still();
+    desk.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(sent(&desk));
+}
+
+/// Un fichier déposé pendant que son message part disparaissait avec la fenêtre, sans un mot.
+#[test]
+fn a_file_dropped_on_a_leaving_message_is_refused_aloud() {
+    for leaving in [true, false] {
+        let mut desk = Desk::new();
+        desk.it.shell.compose = Some(written("bonjour", None, 5));
+        if leaving {
+            desk.it.shell.flight.send(5, None);
+        }
+        desk.it
+            .shell
+            .join(5, vec![std::path::PathBuf::from("devis.pdf")]);
+        let asked = desk.it.take();
+        let joined = asked.iter().any(|it| matches!(it, Request::Attach { .. }));
+        assert_eq!(joined, !leaving);
+        assert_eq!(desk.it.shell.flight.awaited(5), usize::from(!leaving));
+        assert_eq!(desk.it.shell.status.is_some(), leaving);
+        if leaving {
+            assert!(desk.status().contains("pas joints"));
+        }
+    }
+}
+
+/// L'annulation répond avant l'envoi, qui a son fil : le service a rendu le message sans dire à quoi il
+/// répondait, et la réponse s'ouvrait en plein volet.
+#[test]
+fn an_answer_cancelled_before_it_is_queued_comes_back_under_its_message() {
+    for same in [true, false] {
+        let mut desk = Desk::new();
+        desk.it.shell.start_reply(false);
+        let compose = desk.it.shell.compose.take().unwrap();
+        desk.it.shell.flight.send(compose.window, None);
+        desk.it.shell.sending = Some(compose);
+        let draft: dto::Draft = serde_json::from_value(serde_json::json!({
+            "id": 8, "account": 1, "to": "b@exemple.invalid", "cc": "", "bcc": "", "subject": "",
+            "body": "rendu", "in_reply_to": null, "references": [], "sign": true,
+            "attachments": [], "updated_at": 1, "label": "",
+        }))
+        .unwrap();
+        desk.it.say(Reply::Cancelled {
+            // Un autre envoi, plus ancien : celui qui part n'a rien à lui prêter.
+            id: if same { 3 } else { 2 },
+            cancelled: true,
+            draft: Some(Box::new(draft)),
+            missing: Vec::new(),
+        });
+        assert_eq!(desk.compose().text, "rendu");
+        desk.it.say(Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        })));
+        assert_eq!(desk.compose().text, "rendu");
+        assert_eq!(desk.it.shell.writes_under(), same);
+    }
 }

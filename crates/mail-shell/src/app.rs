@@ -458,11 +458,18 @@ pub struct Shell {
     sending: Option<Compose>,
     /// Le dernier mis en file, avec sa ligne : de quoi le rouvrir s'il est annulé.
     last_sent: Option<(i64, Compose)>,
-    /// Les envois annulés pendant qu'un envoi est en vol, et si le service en a rendu le message.
+    /// Les envois annulés pendant qu'un envoi est en vol, et la rédaction revenue si le service en a
+    /// rendu le message.
     ///
     /// L'envoi a son propre fil : sa ligne se voit dans la file, donc s'annule, avant que sa réponse
     /// n'arrive. Celle-ci annoncerait alors un message en file, et effacerait la seule copie de l'autre.
-    undone: Vec<(i64, bool)>,
+    undone: Vec<(i64, Option<u64>)>,
+    /// Les pièces qu'un message annulé n'a pas pu reprendre, par brouillon. Rouvert plus tard, il
+    /// partirait sans elles et sans un mot.
+    lacking: std::collections::HashMap<i64, Vec<String>>,
+    /// Les envois annulés d'ici : un second « Annuler » du même ne trouve plus sa ligne, et ce n'est pas
+    /// que le message est parti.
+    called_off: Vec<i64>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
     /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
@@ -837,6 +844,8 @@ impl Shell {
             sending: None,
             last_sent: None,
             undone: Vec::new(),
+            lacking: std::collections::HashMap::new(),
+            called_off: Vec::new(),
             unsaved: Vec::new(),
             reopening: None,
             suggestions: Vec::new(),
@@ -1552,7 +1561,10 @@ impl Shell {
                     if self.was_dropped(window) {
                         continue;
                     }
-                    self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
+                    let said = format!("Pièce non jointe — {message}");
+                    // Le message se range sans elle : l'application ne se ferme pas toute seule.
+                    self.closing.failed(said.clone());
+                    self.say(theme::Tone::Failed, said);
                 }
                 // Une écriture est passée. Le `Changed` de l'abonnement suivra et rechargera
                 // ce qu'il faut ; il n'y a rien à faire ici.
@@ -1611,7 +1623,7 @@ impl Shell {
                     self.status = Some((theme::Tone::Failed, said));
                 }
                 Reply::Saved { window, id } => {
-                    self.flight.saved(window);
+                    let id = self.flight.saved(window, id);
                     self.flight.keep(window, id);
                     self.closing.stored(window);
                     if self.flight.was_sent(window) {
@@ -1630,7 +1642,7 @@ impl Shell {
                     message,
                     transport,
                 } => {
-                    self.flight.saved(draft.window);
+                    self.flight.saved(draft.window, None);
                     if transport {
                         self.offline = Some(message.clone());
                     }
@@ -1710,11 +1722,19 @@ impl Shell {
                         // Annulé, il n'est plus en file : un brouillon resté ne dira pas qu'il l'est.
                         self.delete_draft(id, undone.is_none());
                     }
-                    if let Some((_, known)) = undone {
+                    if let Some(&(_, back)) = undone {
                         // Annulé avant cette réponse : rien ne partira, donc rien à annoncer.
-                        let back = self.sending.take().filter(|_| !known);
-                        if let Some(back) = back {
-                            self.bring_back(back, false);
+                        match (self.sending.take(), back) {
+                            // Revenue sans qu'on sache encore que c'était ce message : sa place aussi.
+                            (Some(sent), Some(back)) => {
+                                if let Some(back) = self.written_by(back) {
+                                    back.under = sent.under;
+                                }
+                            }
+                            (Some(sent), None) => {
+                                self.bring_back(sent, false);
+                            }
+                            (None, _) => {}
                         }
                         self.worker.ask(Request::Outbox);
                         self.worker.ask(Request::Drafts { opening: None });
@@ -1745,7 +1765,15 @@ impl Shell {
                     id,
                     cancelled,
                     draft,
-                } => self.cancelled(id, cancelled, draft.map(|it| *it)),
+                    missing,
+                } => {
+                    if let Some(draft) = draft.as_ref().and_then(|it| it.id)
+                        && !missing.is_empty()
+                    {
+                        self.lacking.insert(draft, missing);
+                    }
+                    self.cancelled(id, cancelled, draft.map(|it| *it));
+                }
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1944,6 +1972,10 @@ impl Shell {
         self.flight.cancelled();
         self.worker.ask(Request::Outbox);
         let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+        if !cancelled && self.called_off.contains(&id) {
+            // Ce qu'a dit la première réponse reste vrai.
+            return;
+        }
         if !cancelled {
             // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
             // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
@@ -1953,15 +1985,17 @@ impl Shell {
             );
             return;
         }
+        self.called_off.push(id);
         let known = draft.is_some();
         let under = kept.as_ref().and_then(|(_, it)| it.under);
-        if kept.is_none() && self.flight.is_sending() {
-            self.undone.push((id, known));
-        }
+        let early = kept.is_none() && self.flight.is_sending();
         let back = draft
             .map(|it| self.reopened(it))
             .or_else(|| kept.map(|(_, it)| it));
         let Some(mut back) = back else {
+            if early {
+                self.undone.push((id, None));
+            }
             self.say(
                 theme::Tone::Attention,
                 "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
@@ -1971,34 +2005,47 @@ impl Shell {
         };
         // Une réponse revient sous son message.
         back.under = under;
-        self.bring_back(back, known);
+        let window = self.bring_back(back, known);
+        if early {
+            self.undone.push((id, Some(window)));
+        }
     }
 
     /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
-    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte.
-    fn bring_back(&mut self, mut back: Compose, known: bool) {
+    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte. Rend sa fenêtre.
+    fn bring_back(&mut self, mut back: Compose, known: bool) -> u64 {
         self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
-        back.window = self.flight.open();
+        let window = self.flight.open();
+        back.window = window;
         if !known {
             back.draft = None;
         }
-        if self.compose.is_none() {
+        let without = match &back.missing[..] {
+            [] => None,
+            [name] => Some(format!("sans sa pièce {}", elide(name, 60))),
+            many => Some(format!("sans {} de ses pièces", many.len())),
+        };
+        let place = if self.compose.is_none() {
             self.put_on_screen(back);
-            self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
-            return;
-        }
-        if !known {
-            self.save_draft(back);
-        }
-        self.say(
-            theme::Tone::Done,
-            "Envoi annulé : le message est dans les brouillons.",
-        );
+            "rouvert"
+        } else {
+            if !known {
+                self.save_draft(back);
+            }
+            "dans les brouillons"
+        };
+        let (tone, end) = match without {
+            Some(without) => (theme::Tone::Attention, format!(", {without}")),
+            None => (theme::Tone::Done, String::new()),
+        };
+        self.say(tone, format!("Envoi annulé : le message est {place}{end}."));
+        window
     }
 
     /// La fenêtre de rédaction d'un brouillon rangé.
     fn reopened(&mut self, draft: dto::Draft) -> Compose {
+        let lacking = draft.id.and_then(|it| self.lacking.get(&it));
         Compose {
             account: draft.account,
             to: draft.to,
@@ -2013,7 +2060,7 @@ impl Shell {
             draft: draft.id,
             window: self.flight.open(),
             notice: None,
-            missing: Vec::new(),
+            missing: lacking.cloned().unwrap_or_default(),
             under: None,
         }
     }
@@ -2559,14 +2606,21 @@ impl Shell {
     /// l'application attend tout ce qui passe par ici.
     fn save_draft(&mut self, draft: Compose) {
         self.flight.save(draft.window);
+        if let Some(id) = draft.draft
+            && draft.missing.is_empty()
+        {
+            // Jointes de nouveau, ou laissées de côté en connaissance de cause.
+            self.lacking.remove(&id);
+        }
         self.worker.ask(Request::SaveDraft(Box::new(draft)));
     }
 
     /// Demande la suppression d'un brouillon ; `sent` quand son message est en file. **Le seul
     /// endroit qui la demande** : la fermeture de l'application l'attend aussi.
     fn delete_draft(&mut self, id: i64, sent: bool) {
-        self.flight.delete(id, sent);
-        self.worker.ask(Request::DeleteDraft { id });
+        if self.flight.delete(id, sent) {
+            self.worker.ask(Request::DeleteDraft { id });
+        }
     }
 
     fn say_leaving(&mut self) {
@@ -2912,7 +2966,8 @@ impl Shell {
                 outgoing_subject(ui, line);
                 ui.weak(format!("→ {}", line.recipients.join(", ")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if source_button(ui).clicked() {
+                    // En préparation, son contenu ne se relit pas encore.
+                    if line.state != dto::PREPARING && source_button(ui).clicked() {
                         show_source = Some((line.id, outgoing_title(line)));
                     }
                     ui.weak(list_date(line.queued_at));
@@ -5539,7 +5594,7 @@ mod tests {
         );
         assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
         // Le contrôle : trop tard ne promet pas que rien ne part.
-        shell.cancelled(7, false, None);
+        shell.cancelled(8, false, None);
         let (_, said) = shell.status.clone().unwrap();
         assert!(!said.contains("ne partira pas"), "{said}");
     }

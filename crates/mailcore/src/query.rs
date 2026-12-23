@@ -109,6 +109,8 @@ pub struct Mailbox {
     tried: std::cell::Cell<Option<Footprint>>,
     /// Voir [`Self::give_up_upgrade`].
     upgrade_given_up: bool,
+    /// Voir [`Self::outside_changes`].
+    outside: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Ce qu'un lecteur regarde de `search/`, en deux `stat`, avant de réessayer d'en ouvrir l'index.
@@ -464,7 +466,15 @@ impl Mailbox {
             late: std::cell::OnceCell::new(),
             tried: std::cell::Cell::new(None),
             upgrade_given_up: false,
+            outside: Arc::default(),
         }
+    }
+
+    /// Un compteur à faire avancer quand change ce qu'un client voit et qui n'est écrit nulle part :
+    /// un envoi en préparation. Il entre dans [`Self::revision`].
+    #[must_use]
+    pub fn outside_changes(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.outside)
     }
 
     /// Ouvre une boîte **en lecture** : rien n'est créé, migré ni écrit — ni le store, ni l'index.
@@ -724,7 +734,10 @@ impl Mailbox {
             SearchState::Absent => 2,
         };
 
-        Ok(format!("{data}.{mine}.{search}.{moving}.{opening}"))
+        let outside = self.outside.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(format!(
+            "{data}.{mine}.{search}.{moving}.{outside}.{opening}"
+        ))
     }
 
     /// Tous les dossiers, avec leurs compteurs.
