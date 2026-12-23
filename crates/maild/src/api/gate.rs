@@ -5,18 +5,20 @@
 //! une fois ceux du processus épuisés, le démon ne peut plus ouvrir ni connexion IMAP, ni SMTP, ni
 //! fichier. Deux bornes, donc :
 //!
-//! - **un délai pour dire quelque chose** ([`Limits::head`]), sur les en-têtes seulement. Le corps
-//!   n'en a pas : à ce stade le jeton est vérifié, et une pièce de 25 Mo sur une liaison lente est
-//!   honnête ;
+//! - **un délai pour dire quelque chose** ([`Limits::head`]), sur les premiers en-têtes seulement.
+//!   Le corps n'en a pas : à ce stade le jeton est vérifié, et une pièce de 25 Mo sur une liaison
+//!   lente est honnête. Entre deux requêtes le délai est bien plus long ([`Limits::idle`]) : une
+//!   coquille garde sa connexion pendant qu'on lit un message ;
 //! - **un plafond de connexions simultanées** ([`Limits::connections`]). Au-delà, une connexion est
 //!   refermée aussitôt : la faire attendre garderait le descripteur qu'il s'agit d'épargner.
 //!
 //! ## Pourquoi le délai est à deux endroits
 //!
-//! `hyper` borne la lecture des en-têtes HTTP/1, si on lui donne une minuterie. Mais avant lui,
-//! `hyper-util` lit jusqu'à vingt-quatre octets pour savoir s'il a affaire à HTTP/2, **sans aucun
-//! délai** : une connexion muette, ou qui n'envoie que `P`, n'atteint jamais le délai de `hyper`.
-//! [`Timed`] couvre ce début-là.
+//! `hyper` n'a qu'une minuterie pour les en-têtes HTTP/1, et elle court aussi entre deux requêtes :
+//! elle tient [`Limits::idle`]. Et avant lui, `hyper-util` lit jusqu'à vingt-quatre octets pour
+//! savoir s'il a affaire à HTTP/2, **sans aucun délai** : une connexion muette, ou qui n'envoie que
+//! `P`, n'atteint jamais celui de `hyper`. [`Timed`] tient donc [`Limits::head`], de l'ouverture à la
+//! fin des premiers en-têtes.
 
 use std::future::Future;
 use std::io;
@@ -33,33 +35,37 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
 
-/// Les deux bornes.
+/// Les bornes.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Pour envoyer des en-têtes complets, depuis l'ouverture ou depuis la réponse précédente.
+    /// Pour envoyer ses premiers en-têtes complets, depuis l'ouverture.
     pub head: Duration,
+    /// Pour envoyer les suivants, depuis la réponse précédente.
+    pub idle: Duration,
     /// Connexions tenues en même temps.
     pub connections: usize,
 }
 
 impl Default for Limits {
     /// Trente secondes : une requête tient dans un paquet ou deux, et le client le plus lent du
-    /// monde les envoie en moins que ça. Deux cent cinquante-six connexions : une coquille en tient
+    /// monde les envoie en moins que ça. Une heure de repos : `mailapi::client` rouvre une connexion
+    /// refermée, mais pas les clients d'avant le 2026-12-23. Deux cent cinquante-six connexions : une coquille en tient
     /// une poignée, et un processus a mille vingt-quatre descripteurs sur un Linux ordinaire.
     fn default() -> Self {
         Self {
             head: Duration::from_secs(30),
+            idle: Duration::from_secs(3_600),
             connections: 256,
         }
     }
 }
 
-/// Pose le délai des en-têtes, et le ping d'une connexion HTTP/2 au repos.
+/// Pose le délai entre deux requêtes, et le ping d'une connexion HTTP/2 au repos.
 pub fn hold_headers_to(builder: &mut Builder<TokioExecutor>, limits: Limits) {
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(limits.head);
+        .header_read_timeout(limits.idle);
     builder
         .http2()
         .timer(TokioTimer::new())
@@ -127,13 +133,17 @@ const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Une connexion qui doit se déclarer dans le délai, et qui rend sa place en se fermant.
 ///
-/// Le délai tombe dès que le début lu n'est plus un début de préface HTTP/2, ou qu'elle est
-/// complète : `hyper` a alors choisi son protocole, et ses propres délais prennent la suite.
+/// Le délai tombe quand des en-têtes complets sont passés — une ligne vide — ou la préface HTTP/2
+/// **entière**, qui contient elle aussi une ligne vide avant sa fin : `hyper` a alors choisi son
+/// protocole, et ses propres délais prennent la suite.
 #[derive(Debug)]
 pub struct Timed<S> {
     stream: S,
-    /// Combien d'octets de la préface sont déjà passés.
-    matched: usize,
+    /// Combien d'octets de la préface sont déjà passés ; `None` si ce n'en est pas une.
+    preface: Option<usize>,
+    /// Fins de ligne de suite. `None` tant qu'il n'est passé que des lignes vides, qui ne sont pas
+    /// une fin d'en-têtes.
+    ends: Option<u8>,
     deadline: Option<Pin<Box<Sleep>>>,
     _place: OwnedSemaphorePermit,
 }
@@ -142,10 +152,36 @@ impl<S> Timed<S> {
     fn new(stream: S, head: Duration, place: OwnedSemaphorePermit) -> Self {
         Self {
             stream,
-            matched: 0,
+            preface: Some(0),
+            ends: None,
             deadline: Some(Box::pin(tokio::time::sleep(head))),
             _place: place,
         }
+    }
+}
+
+impl<S> Timed<S> {
+    /// Suit ce qui vient d'être lu. Vrai si la connexion s'est déclarée.
+    fn declared(&mut self, new: &[u8]) -> bool {
+        for &byte in new {
+            self.preface = self
+                .preface
+                .filter(|&at| PREFACE.get(at) == Some(&byte))
+                .map(|at| at + 1);
+            self.ends = match (byte, self.ends) {
+                (b'\r', ends) => ends,
+                (b'\n', ends) => ends.map(|it| it + 1),
+                _ => Some(0),
+            };
+            let declared = match self.preface {
+                Some(at) => at == PREFACE.len(),
+                None => self.ends >= Some(2),
+            };
+            if declared {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -161,23 +197,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
         let Some(deadline) = this.deadline.as_mut() else {
             return read;
         };
-        match read {
-            Poll::Ready(Ok(())) => {
-                let new = &buffer.filled()[before..];
-                let rest = &PREFACE[this.matched..];
-                let still = new.len() < rest.len() && rest.starts_with(new);
-                if still {
-                    this.matched += new.len();
-                } else {
-                    this.deadline = None;
-                }
-                Poll::Ready(Ok(()))
+        if read.is_pending() {
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
-            Poll::Pending if deadline.as_mut().poll(cx).is_ready() => {
-                Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
-            }
-            other => other,
+        } else if this.declared(&buffer.filled()[before..]) {
+            this.deadline = None;
         }
+        read
     }
 }
 
@@ -250,6 +277,7 @@ mod tests {
     fn quick() -> Limits {
         Limits {
             head: Duration::from_millis(300),
+            idle: PATIENCE * 10,
             connections: 64,
         }
     }
@@ -266,19 +294,46 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_does_not_say_what_it_wants_is_closed() {
         let address = server(quick()).await;
-        // Muette ; à moitié HTTP/2 — les deux que le délai de `hyper` ne voit pas — ; un en-tête
-        // commencé ; et une requête servie, puis plus rien.
+        // Muette ; à moitié HTTP/2, avant et après sa ligne vide ; un en-tête commencé ; des lignes
+        // vides.
         for start in [
             "",
             "P",
             "PRI * HTTP/2.0\r\n",
+            "PRI * HTTP/2.0\r\n\r\n",
             "POST /echo HTTP/1.1\r\n",
-            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok",
+            "\r\n\r\n",
         ] {
             let mut stream = TcpStream::connect(address).await.unwrap();
             stream.write_all(start.as_bytes()).await.unwrap();
             assert!(closed(&mut stream).await, "jamais refermée après {start:?}");
         }
+    }
+
+    const ECHO: &[u8] = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok";
+
+    #[tokio::test]
+    async fn a_client_that_pauses_between_two_requests_keeps_its_connection() {
+        let limits = quick();
+        let address = server(limits).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        for _ in 0..2 {
+            stream.write_all(ECHO).await.unwrap();
+            assert_ne!(stream.read(&mut [0; 512]).await.unwrap(), 0, "refermée");
+            // On lit un message pendant plus longtemps que le délai des premiers en-têtes.
+            tokio::time::sleep(limits.head * 3).await;
+        }
+
+        // Le contrôle inverse : le repos a une fin.
+        let address = server(Limits {
+            head: PATIENCE * 10,
+            idle: Duration::from_millis(300),
+            connections: 64,
+        })
+        .await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(ECHO).await.unwrap();
+        assert!(closed(&mut stream).await, "une connexion au repos reste");
     }
 
     #[tokio::test]
@@ -321,6 +376,7 @@ mod tests {
         // Le délai est long exprès : ce qui referme la troisième est le plafond, pas l'horloge.
         let address = server(Limits {
             head: PATIENCE * 10,
+            idle: PATIENCE * 10,
             connections: 2,
         })
         .await;
