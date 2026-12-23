@@ -1565,6 +1565,16 @@ mod tests {
             !few.truncated,
             "un seul résultat sur mille demandés n'est pas une coupe"
         );
+
+        // Une requête hors bornes dit pourquoi, sans quoi l'utilisateur ne sait pas la corriger.
+        for (query, reason) in [
+            ("a ".repeat(600), "requête trop longue"),
+            ("(".repeat(9), "trop de parenthèses"),
+        ] {
+            let error =
+                call(&mailbox, method::SEARCH_QUERY, json!({ "query": query })).unwrap_err();
+            assert!(error.message.contains(reason), "{error:?}");
+        }
     }
 
     #[test]

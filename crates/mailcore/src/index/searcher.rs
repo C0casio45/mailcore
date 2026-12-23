@@ -12,13 +12,15 @@
 //! et c'est voulu : une seule source de vérité par donnée.
 
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::{Index, IndexReader, TantivyError};
+use tantivy::query::{Query, QueryParser, QueryParserError};
+use tantivy::query_grammar::{self, UserInputAst, UserInputLeaf};
+use tantivy::{Index, IndexReader, Order, TantivyError};
 
 use crate::error::Result;
 use crate::index::directory::Readonly;
 use crate::index::schema::{self, Fields};
-use crate::model::MessageId;
+use crate::model::{FolderId, MessageId};
+use crate::store::Store;
 
 /// Ouvre l'index **existant** de `dir`, sans jamais rien y créer ni écrire.
 ///
@@ -119,14 +121,67 @@ impl Searcher {
     /// [`crate::Error::Tantivy`] si l'index est illisible, ou si la saisie est refusée pour autre
     /// chose qu'une apostrophe.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.run(None, query, limit)
+    }
+
+    /// [`Self::search`], où `folder:` répond avec les dossiers **d'aujourd'hui**.
+    ///
+    /// L'index retient les dossiers du jour où le message a été indexé, et un déplacement ne le
+    /// réindexe pas : `folder:INBOX` rendait un message rangé ailleurs depuis longtemps. La
+    /// condition est donc remplacée, avant la recherche, par les messages que le store référence
+    /// dans les dossiers qui portent ces mots.
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::search`], et [`crate::Error::Sqlite`].
+    pub fn search_in(&self, store: &Store, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.run(Some(store), query, limit)
+    }
+
+    /// Les messages qui répondent à une requête, du plus récent au plus ancien.
+    pub(crate) fn recent(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageId>> {
+        let parsed = self.parser.parse_query(query)?;
+        let searcher = self.reader.searcher();
+        let collector = TopDocs::with_limit(limit)
+            .and_offset(offset)
+            .order_by_fast_field::<i64>("date", Order::Desc);
+        let mut ids = Vec::new();
+        for (_, address) in searcher.search(&parsed, &collector)? {
+            let segment = searcher.segment_reader(address.segment_ord);
+            if let Some(id) = segment.fast_fields().i64("id")?.first(address.doc_id) {
+                ids.push(MessageId(id));
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Analyse une requête déjà bornée et débarrassée de ses élisions.
+    fn parse(&self, store: Option<&Store>, query: &str) -> Result<Box<dyn Query>> {
+        let Some(store) = store.filter(|_| query.contains("folder")) else {
+            return Ok(self.parser.parse_query(query)?);
+        };
+        let mut ast = query_grammar::parse_query(query)
+            .map_err(|_| QueryParserError::SyntaxError(query.to_owned()))?;
+        resolve_folders(store, &mut ast)?;
+        Ok(self.parser.build_query_from_user_input_ast(ast)?)
+    }
+
+    fn run(&self, store: Option<&Store>, query: &str, limit: usize) -> Result<Vec<Hit>> {
         // Une requête vide ne remonte rien plutôt que tout : renvoyer 73 000 résultats
         // parce que l'utilisateur a effacé sa saisie serait le pire des comportements.
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let parsed = match self.parser.parse_query(query) {
+        refuse_costly(query)?;
+        let query = &without_elisions(query);
+        let parsed = match self.parse(store, query) {
             Ok(parsed) => parsed,
-            Err(refused) => {
+            Err(refused @ crate::Error::Query(_)) => {
                 // **Le repli est étroit, et il doit le rester.** Neutraliser toute la syntaxe
                 // ferait rendre des résultats à `subject:(` — une saisie où quelqu'un a
                 // *voulu* la grammaire et s'est trompé. Il y lirait des messages contenant le
@@ -136,15 +191,16 @@ impl Searcher {
                 // Seule l'apostrophe est reprise, parce qu'elle seule apparaît dans une phrase
                 // que personne n'a voulue comme une requête.
                 let Some(plain) = without_apostrophes(query) else {
-                    return Err(refused.into());
+                    return Err(refused);
                 };
                 // Sa longueur, pas son texte : ce qu'on cherche dit ce qu'on a reçu.
                 tracing::debug!(
                     caracteres = query.chars().count(),
                     "requête relue sans ses apostrophes"
                 );
-                self.parser.parse_query(&plain)?
+                self.parse(store, &plain)?
             }
+            Err(other) => return Err(other),
         };
         // Zéro résultat demandé, zéro rendu. Sans ce retour, `TopDocs::with_limit(0)` **panique**
         // dans tantivy (`assert_ne!(limit, 0)`) — et la limite vient d'un client, donc d'une entrée
@@ -321,6 +377,149 @@ impl std::fmt::Debug for Searcher {
             .field("documents", &self.document_count())
             .finish_non_exhaustive()
     }
+}
+
+/// La plus longue requête analysée, en caractères.
+const MAX_QUERY: usize = 1_000;
+
+/// La plus grande imbrication de parenthèses analysée.
+const MAX_NESTING: usize = 8;
+
+/// Refuse, **avant l'analyse**, ce qu'elle ne sait pas faire en un temps raisonnable.
+///
+/// La grammaire de tantivy relit l'opérande de tête à chaque niveau de parenthèses : le travail
+/// double à chacun. Et sa descente est récursive sans limite, donc assez de parenthèses font
+/// déborder la pile, ce qui arrête le processus au lieu de rendre une erreur.
+///
+/// Une fermante citée ou échappée ne referme rien. Plutôt que de refaire la grammaire pour le
+/// savoir, dès que la requête porte de quoi citer, plus aucune fermante ne compte.
+fn refuse_costly(query: &str) -> Result<()> {
+    if query.chars().nth(MAX_QUERY).is_some() {
+        return Err(QueryParserError::UnsupportedQuery(format!(
+            "requête trop longue, {MAX_QUERY} caractères au plus"
+        ))
+        .into());
+    }
+    let quoting = query.contains(['"', '\'', '\\', '/']);
+    let mut depth = 0usize;
+    for c in query.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if !quoting => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_NESTING {
+            return Err(QueryParserError::UnsupportedQuery(format!(
+                "trop de parenthèses imbriquées, {MAX_NESTING} au plus"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Remplace par une espace l'apostrophe droite d'une élision — celle qui suit une lettre ou un
+/// chiffre —, hors de toute chaîne citée.
+///
+/// Dans la grammaire, l'apostrophe ouvre une chaîne. Quand la requête en porte deux, elle est
+/// **acceptée** et relue de travers : `facture d'Anna pour l'eau` cherchait la phrase
+/// « Anna pour l », et plus « Anna ». Le repli de [`without_apostrophes`] ne voit que les refus.
+/// Une chaîne voulue commence après une espace ou un deux-points, et reste intacte.
+fn without_elisions(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut chars = query.chars();
+    let mut quoted: Option<char> = None;
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('\\', _) => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            ('\'', None) if previous.is_alphanumeric() => out.push(' '),
+            ('"' | '\'', None) => {
+                quoted = Some(c);
+                out.push(c);
+            }
+            _ => {
+                if quoted == Some(c) {
+                    quoted = None;
+                }
+                out.push(c);
+            }
+        }
+        previous = c;
+    }
+    out
+}
+
+/// Remplace chaque condition `folder:` par les messages que ces dossiers portent.
+fn resolve_folders(store: &Store, ast: &mut UserInputAst) -> Result<()> {
+    let leaf = match ast {
+        UserInputAst::Clause(clauses) => {
+            for (_, clause) in clauses {
+                resolve_folders(store, clause)?;
+            }
+            return Ok(());
+        }
+        UserInputAst::Boost(inner, _) => return resolve_folders(store, inner),
+        UserInputAst::Leaf(leaf) => leaf,
+    };
+    let (names, prefix): (Vec<&str>, bool) = match leaf.as_ref() {
+        UserInputLeaf::Literal(it) if it.field_name.as_deref() == Some("folder") => {
+            (vec![&it.phrase], it.prefix)
+        }
+        UserInputLeaf::Set {
+            field: Some(field),
+            elements,
+        } if field == "folder" => (elements.iter().map(String::as_str).collect(), false),
+        _ => return Ok(()),
+    };
+    let names: Vec<Vec<String>> = names.into_iter().map(words).collect();
+    let folders: Vec<FolderId> = store
+        .folders()?
+        .into_iter()
+        .filter(|folder| {
+            let path = words(&folder.path);
+            names.iter().any(|name| names_folder(name, prefix, &path))
+        })
+        .map(|folder| folder.id)
+        .collect();
+
+    let mut elements = Vec::new();
+    let mut statement = store
+        .connection()
+        .prepare_cached("SELECT message_id FROM refs WHERE folder_id = ?1")?;
+    for folder in folders {
+        for id in statement.query_map([folder.0], |row| row.get::<_, i64>(0))? {
+            elements.push(id?.to_string());
+        }
+    }
+    **leaf = UserInputLeaf::Set {
+        field: Some("id".to_owned()),
+        elements,
+    };
+    Ok(())
+}
+
+/// Les mots d'un chemin ou d'une condition, découpés comme l'index découpe son texte.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Vrai si ces mots se suivent dans le chemin ; le dernier peut n'être qu'un début si `prefix`.
+fn names_folder(name: &[String], prefix: bool, path: &[String]) -> bool {
+    let Some((last, first)) = name.split_last() else {
+        return false;
+    };
+    path.windows(name.len()).any(|window| {
+        window.split_last().is_some_and(|(end, start)| {
+            start == first && (end == last || (prefix && end.starts_with(last.as_str())))
+        })
+    })
 }
 
 /// Remplace les apostrophes par des espaces, ou rend `None` s'il n'y en avait pas.
