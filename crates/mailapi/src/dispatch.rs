@@ -683,7 +683,8 @@ pub struct SetSignatureParams {
 /// Paramètres de `jobs.start`, servis par le transport.
 #[derive(Debug, Deserialize)]
 pub struct StartJobParams {
-    /// `import`, `index` ou `thread`.
+    /// Le genre de tâche, tel que `maild` le nomme : `import`, `index`, `thread`, `contacts`,
+    /// `sync`…
     pub kind: String,
     /// Le rang du profil à importer dans la liste rendue par `jobs.sources`.
     ///
@@ -808,6 +809,10 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: PageParams = decode(params)?;
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // **La révision avant les lignes.** Une écriture arrivée entre les deux donnait
+            // d'anciennes lignes sous la nouvelle révision, et le client qui attend sur ce nombre
+            // n'était jamais réveillé. Dans cet ordre, l'erreur est une relecture de trop.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox
                 .page(FolderId(params.folder), after, limit)
                 .map_err(opaque)?;
@@ -829,7 +834,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(|item| dto::Row::new(item, None)).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
@@ -837,6 +842,8 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: InboxParams = decode::<Option<_>>(params)?.unwrap_or_default();
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // Avant les lignes, comme `messages.page`.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox.inboxes_page(after, limit).map_err(opaque)?;
             // La règle de `messages.page`.
             let next = mailcore::query::truncated(items.len(), limit as usize)
@@ -849,7 +856,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(row).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
@@ -1827,16 +1834,27 @@ mod tests {
 
     #[test]
     fn a_malformed_query_blames_the_client() {
-        let (_dir, mailbox, _) = mailbox(1);
-        // Sans index, la recherche rend une liste vide plutôt qu'une erreur : c'est le
-        // contrat de `mailcore`, et le drapeau dit au client de ne pas mentir à l'utilisateur.
-        let results: dto::Results = serde_json::from_value(ok(
+        // **Avec un index** : sans lui, toute requête rend une liste vide, et ce test passait sur
+        // une requête bien formée.
+        let (dir, _, _) = mailbox(1);
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        mailcore::index::rebuild(&Store::open(root).unwrap(), &mailcore::Progress::new()).unwrap();
+        let mailbox = Mailbox::open(root).unwrap();
+
+        let found = ok(&mailbox, method::SEARCH_QUERY, json!({"query": "sujet"}));
+        assert_eq!(
+            found["search_available"],
+            json!(true),
+            "le test ne dirait rien"
+        );
+
+        let refused = call(
             &mailbox,
             method::SEARCH_QUERY,
-            json!({"query": "sujet"}),
-        ))
-        .unwrap();
-        assert!(results.rows.is_empty() || results.search_available);
+            json!({"query": "champinconnu:x"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, jsonrpc::INVALID_PARAMS, "{}", refused.message);
     }
 
     #[test]
