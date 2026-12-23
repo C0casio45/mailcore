@@ -302,11 +302,15 @@ fn a_giant_style_ends() {
     assert!(survives(format!("<style>{sheet}</style><p>x</p>")).is_ok());
     let huge =
         r#"<div style="width:99999999px;height:99999999px;padding:1e30px;font-size:1e9px">x</div>"#;
-    if let Ok(page) = survives(huge.to_owned()) {
-        assert!(page.width <= mailview::MAX_WIDTH);
-        assert!(u64::from(page.width) * u64::from(page.height) <= mailview::MAX_PIXELS);
-        assert!(page.truncated);
-    }
+    // Des longueurs démesurées sont oubliées : la page reste courte, et son texte se lit.
+    let page = survives(huge.to_owned()).unwrap();
+    assert!(!page.truncated && page.height < 1_000, "{}", page.height);
+    // Des longueurs permises qui s'additionnent font une page trop longue : elle est coupée.
+    let tall = r#"<div style="height:19000px">x</div>"#.repeat(200);
+    let page = survives(tall).unwrap();
+    assert!(page.width <= mailview::MAX_WIDTH);
+    assert!(u64::from(page.width) * u64::from(page.height) <= mailview::MAX_PIXELS);
+    assert!(page.truncated);
 }
 
 fn nested_tables_end() {
