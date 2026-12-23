@@ -289,7 +289,7 @@ fn choosing_keeps_what_was_being_written() {
     // Et écrire finit le choix.
     desk.it
         .shell
-        .bring_back(super::super::answers::written("suite", None, 6));
+        .put_on_screen(super::super::answers::written("suite", None, 6));
     assert!(!desk.it.shell.is_picking());
 }
 

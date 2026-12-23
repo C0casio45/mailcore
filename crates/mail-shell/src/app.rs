@@ -1614,7 +1614,7 @@ impl Shell {
                         // Un refus ne se répare pas en réessayant : la fenêtre revient, si la place
                         // est libre.
                         if self.compose.is_none() {
-                            self.bring_back(*draft);
+                            self.put_on_screen(*draft);
                         } else {
                             self.unsaved.push(*draft);
                         }
@@ -1909,7 +1909,7 @@ impl Shell {
             back.draft = None;
         }
         if self.compose.is_none() {
-            self.bring_back(back);
+            self.put_on_screen(back);
             self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
             return;
         }
@@ -2385,7 +2385,7 @@ impl Shell {
         let mut next = self.unsaved.remove(at);
         next.window = self.flight.open();
         self.park_compose();
-        self.bring_back(next);
+        self.put_on_screen(next);
     }
 
     /// Le compte sous lequel écrire, par défaut.

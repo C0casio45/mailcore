@@ -179,11 +179,11 @@ impl Shell {
     pub(super) fn open_compose(&mut self, next: Compose) {
         self.park_compose();
         self.writing.fresh = Some(next.clone());
-        self.bring_back(next);
+        self.put_on_screen(next);
     }
 
     /// Remet à l'écran une rédaction dont le service n'a pas le contenu : la quitter la range.
-    pub(super) fn bring_back(&mut self, next: Compose) {
+    pub(super) fn put_on_screen(&mut self, next: Compose) {
         self.stop_picking();
         self.compose = Some(next);
         self.reader_front = true;
@@ -349,7 +349,7 @@ impl Shell {
         if let Some(at) = self.writing.waiting.iter().position(same) {
             let it = self.writing.waiting.remove(at);
             self.park_compose();
-            self.bring_back(it);
+            self.put_on_screen(it);
             return;
         }
         let mut next = self.reopened(draft);
@@ -390,7 +390,7 @@ impl Shell {
         if let Some(mut back) = self.writing.thrown.take() {
             back.draft = None;
             self.park_compose();
-            self.bring_back(back);
+            self.put_on_screen(back);
         }
     }
 
