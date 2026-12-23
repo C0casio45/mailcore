@@ -1544,8 +1544,10 @@ fn spawn_consent(
                 match mailauth::session::store_tokens(&host, &username, &credentials, &tokens, now)
                 {
                     Ok(()) => Reply::AccountWritten(format!(
-                        "Jeton obtenu pour {username} et rangé dans le trousseau. \
-                         Déclarez le compte : le formulaire le réadoptera sans rien redemander."
+                        "Jeton obtenu et rangé dans le trousseau pour {username}. Si vous avez \
+                         choisi un autre compte dans le navigateur, la connexion sera refusée. \
+                         Déclarez le compte : le formulaire réadoptera le jeton sans rien \
+                         redemander."
                     )),
                     Err(source) => failed(format!("trousseau : {source}")),
                 }
