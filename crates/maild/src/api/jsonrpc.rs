@@ -3449,6 +3449,41 @@ mod tests {
         }
     }
 
+    /// Ce que l'encodage du texte transforme en route revient tel que tapé, et la signature n'est
+    /// jamais prise pour du texte : elle serait doublée au prochain envoi.
+    #[tokio::test]
+    async fn a_cancelled_text_comes_back_as_typed_whatever_its_encoding() {
+        let (_dir, api, _root) = api_that_can_send();
+        let signature = json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []});
+        let params = json!({"account": 1, "signature": signature});
+        call(&api, "accounts.set_signature", params).await;
+        let texts = [
+            "Bonjour,\n\nune ligne ASCII.".to_owned(),
+            "Bonjour,\n\nà l'été, déjà — cœur €.".to_owned(),
+            format!("Début\n{}\nfin", "mot ".repeat(700).trim_end()),
+            format!("Début\n{}\nfin", "é".repeat(2_000)),
+            "total =\nsuite =3D\n=\nfin =".to_owned(),
+            ".\n..\n.début\n\n. fin".to_owned(),
+            format!("été =\n.{}\n.", "=.".repeat(900)),
+            "deux blancs  \nune tabulation\t\nfin".to_owned(),
+        ];
+        for text in &texts {
+            for signed in [true, false] {
+                let sent = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": text,
+                    "signature": signed});
+                let queued = call(&api, "outbox.send", sent).await;
+                let back = call(&api, "outbox.cancel", json!({"id": queued["id"]})).await;
+                let draft = &back["draft"];
+                assert_eq!(draft["body"], Value::from(text.as_str()), "signé : {signed}");
+                assert_eq!(draft["sign"], signed, "{text}");
+                // Rouvrir relit le brouillon rangé, pas la réponse de l'annulation.
+                let listed = call(&api, "drafts.list", Value::Null).await;
+                assert_eq!(listed[0]["body"], Value::from(text.as_str()));
+                call(&api, "drafts.delete", json!({"id": draft["id"]})).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_send_already_taken_is_neither_cancelled_nor_copied_into_the_drafts() {
         let (_dir, api, root) = api_that_can_send();
