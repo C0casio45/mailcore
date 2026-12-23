@@ -2120,32 +2120,34 @@ mod tests {
     }
 
     /// La marge intérieure d'un bouton en ligne se voit, sans écarter les lignes.
+    ///
+    /// Deux boutons se comparent, jamais un bouton et un texte : le fond d'un texte est lissé, il perd
+    /// à ses bords une fraction de pixel qui dépend de la police, là où une boîte est calée dessus.
+    /// L'interligne dépasse celui de toute police ordinaire, et reste sous la hauteur des boutons.
     #[test]
     fn an_inline_button_keeps_its_padding() {
-        let html = |style: &str| {
-            format!(
-                "<p style='line-height:20px'>avant <a style='background-color:#ff0000;{style}'>x</a><br>après"
-            )
+        let button = |style: &str| {
+            page(&format!(
+                "<p style='line-height:40px'>avant<br>ici <a style='background-color:#ff0000;{style}'>x</a><br>après"
+            ))
         };
-        let mut plain = page(&html(""));
-        let mut padded = page(&html("padding:10px 24px"));
+        let mut plain = button("");
+        let mut small = button("padding:2px 4px");
+        let mut large = button("padding:22px 24px");
         let (narrow, wide) = (
-            columns(&mut plain, RED).unwrap(),
-            columns(&mut padded, RED).unwrap(),
+            columns(&mut small, RED).unwrap(),
+            columns(&mut large, RED).unwrap(),
         );
-        assert!(wide.1.abs_diff(narrow.1 + 48) <= 1, "{wide:?} {narrow:?}");
-        // À l'arrondi près.
-        assert!(plain.height.abs_diff(padded.height) <= 1);
-        let high = |it: (usize, usize)| it.1 - it.0 + 1;
-        let (tall, short) = (
-            rows(&mut padded, RED).unwrap(),
-            rows(&mut plain, RED).unwrap(),
+        assert_eq!(wide, (narrow.0, narrow.1 + 40));
+        let (short, tall) = (
+            rows(&mut small, RED).unwrap(),
+            rows(&mut large, RED).unwrap(),
         );
-        // Le fond d'un texte est lissé, celui d'une boîte calé sur les pixels : selon la hauteur de
-        // la police, l'un perd sa première et sa dernière ligne, que l'autre a pleines.
-        assert!(
-            high(tall).abs_diff(high(short) + 20) <= 2,
-            "{tall:?} {short:?}"
+        assert_eq!(tall, (short.0 - 20, short.1 + 20));
+        assert_eq!(
+            [small.height, large.height],
+            [plain.height; 2],
+            "lignes écartées"
         );
     }
 
