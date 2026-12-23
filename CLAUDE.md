@@ -409,16 +409,6 @@ peu long, à chaque passe, sans fin.
 - **« supprimer » est un déplacement vers la corbeille**, et aucun outil MCP ne déplace : la liste
   des outils est close, vérifiée par un test.
 
-**Ranger et annuler, pour une interface** — depuis le 2026-12-22 (`store::filing`, `mailapi::filing`,
-`maild::moves`), et trois règles en sortent, à ne pas défaire :
-
-- **le délai d'annulation est dans la ligne** : `asked_at` veut dire « pas avant ». Porté par qui met la
-  synchronisation en file, une moisson déjà en file pousserait trop tôt ;
-- **c'est le store qui décide ce que devient une annulation**, d'après le reçu du geste et l'état de
-  chaque ligne, jamais l'horloge du client. Une ligne que la poussée tient ne se touche pas ;
-- **une demande nouvelle est une méthode nouvelle** : un service d'avant ignorerait un champ de plus en
-  répondant « fait ».
-
 **Les filtres rangent ce qui arrive depuis le 2026-12-10** (`mailcore::filters`,
 `store::filters`, `SCHEMA_V20`, `filters.*`, l'écran « Filtres » de la coquille ; conception dans
 `docs/design-filtres.md`, confidentialité au §8 quinquies), et cinq règles en sortent, à ne pas
