@@ -627,6 +627,120 @@ fn a_piece_that_failed_is_said_in_the_message_and_holds_the_send() {
     assert!(!draw(click(send.1)).1, "parti sans sa pièce");
 }
 
+/// La fenêtre de rédaction telle que le système la montre : ce qu'on y fait, et ses textes.
+struct Composing {
+    ctx: egui::Context,
+    /// Les gestes de la prochaine image, puis les textes qu'elle a dessinés.
+    events: std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>>,
+    texts: std::rc::Rc<std::cell::RefCell<Vec<(String, egui::Pos2)>>>,
+}
+
+impl Composing {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let it = Self {
+            ctx,
+            events: std::rc::Rc::default(),
+            texts: std::rc::Rc::default(),
+        };
+        let (events, texts) = (it.events.clone(), it.texts.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut asked| {
+            let input = egui::RawInput {
+                viewport_id: asked.ids.this,
+                viewports: [(asked.ids.this, egui::ViewportInfo::default())]
+                    .into_iter()
+                    .collect(),
+                events: events.take(),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620.0, 560.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| (asked.viewport_ui_cb)(ui));
+            texts.replace(crate::settle::tests::texts_of(&output));
+            output.drop_without_applying_deltas();
+        });
+        it
+    }
+
+    /// Une image, avec tout ce que ses gestes déclenchent. Rend ses textes.
+    fn frame(&self, it: &mut Played, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        self.events.replace(events);
+        let output = self.ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            it.shell.compose_window(&ctx);
+        });
+        output.drop_without_applying_deltas();
+        self.texts.take()
+    }
+}
+
+/// Combien d'envois ont été demandés depuis la dernière fois.
+fn sends(it: &Played) -> usize {
+    let asked = it.take();
+    asked
+        .iter()
+        .filter(|it| matches!(it, Request::Send(_)))
+        .count()
+}
+
+#[test]
+fn however_long_the_service_takes_a_message_is_sent_once() {
+    // Un disque saturé a fait attendre la mise en file quarante-quatre secondes. Pendant ce temps,
+    // la fenêtre le dit, et rien de ce qu'on y refait ne redemande l'envoi.
+    let shortcut = || {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]
+    };
+    let mut it = Played::new();
+    it.shell.compose = Some(written("une fois", None, 1));
+    let window = Composing::new();
+    let mut at = egui::Pos2::ZERO;
+    for _ in 0..3 {
+        let texts = window.frame(&mut it, Vec::new());
+        at = texts
+            .iter()
+            .find(|it| it.0.starts_with("Envoyer"))
+            .unwrap()
+            .1;
+    }
+    assert_eq!(sends(&it), 0, "rien n'est cliqué");
+
+    // Le double clic d'abord : les deux dans la même image.
+    window.frame(&mut it, [click(at), click(at)].concat());
+    assert_eq!(sends(&it), 1);
+    for _ in 0..5 {
+        let texts = window.frame(&mut it, click(at));
+        assert!(
+            texts.iter().any(|it| it.0.contains("Mise en file")),
+            "{texts:?}"
+        );
+        window.frame(&mut it, shortcut());
+    }
+    assert_eq!(sends(&it), 0, "l'envoi est redemandé");
+
+    // Fermer, rouvrir ce qui a été rangé et recommencer : l'envoi en vol retient encore.
+    it.shell.compose = Some(written("une fois", Some(7), 2));
+    for _ in 0..3 {
+        window.frame(&mut it, click(at));
+        window.frame(&mut it, shortcut());
+    }
+    assert_eq!(sends(&it), 0, "le brouillon rouvert est parti aussi");
+
+    // Le contrôle : une fois le premier refusé, le même geste envoie.
+    it.say(failed("envoi", false));
+    window.frame(&mut it, Vec::new());
+    window.frame(&mut it, shortcut());
+    assert_eq!(sends(&it), 1);
+}
+
 #[test]
 fn a_signature_that_could_not_be_read_is_not_said_absent() {
     let mut it = Played::new();
