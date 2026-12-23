@@ -1480,7 +1480,7 @@ impl Shell {
                     if self
                         .hello
                         .as_ref()
-                        .is_some_and(|hello| hello.search_opening)
+                        .is_some_and(|hello| hello.search_opening || hello.search_upgrading)
                     {
                         self.worker.ask(Request::Hello);
                     }
@@ -1962,6 +1962,11 @@ impl Shell {
                         ui.weak("La recherche se prépare…");
                     } else if !hello.search_available {
                         ui.weak("Recherche indisponible");
+                    } else if hello.search_upgrading {
+                        ui.weak("Recherche en cours d'amélioration").on_hover_text(
+                            "Elle répond déjà. Les accents oubliés et les pluriels seront reconnus \
+                             à la fin de l'indexation, en tâche de fond.",
+                        );
                     }
                 }
                 if self.searching || self.loading_page || self.opening {
