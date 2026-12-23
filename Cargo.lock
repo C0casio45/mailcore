@@ -5194,6 +5194,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "stylo",
  "sysinfo",
  "thiserror 2.0.20",
  "tracing",

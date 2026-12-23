@@ -26,8 +26,9 @@ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::fontique::Script;
 
+use crate::lengths::LIMIT;
 use crate::wire::{LINKS_CAP, RECTS_CAP, URLS_CAP, acceptable_url, canvas_width};
-use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, legacy, picture};
+use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, legacy, lengths, picture};
 
 /// L'imbrication la plus profonde rendue. Le moteur descend l'arbre par récursion : c'est ce
 /// plafond, avec la pile de l'enfant, qui l'empêche de déborder.
@@ -174,6 +175,7 @@ impl Engine {
         settle_boxes(&mut doc);
         legacy::inline_buttons(&mut doc, &captions);
         relax_cell_heights(&mut doc, self.cells);
+        lengths::settle(&mut doc)?;
         doc.resolve(0.0);
         // La première mise en page mesure ce que chaque colonne demande ; la seconde l'applique.
         if columns::trim_spans(&mut doc) {
@@ -690,7 +692,7 @@ pub(crate) fn declared_pixels(style: &str, name: &str, attribute: Option<&str>) 
         }
         None => attribute.and_then(|value| value.trim().trim_end_matches("px").parse().ok()),
     };
-    pixels.filter(|it: &f32| it.is_finite() && *it >= 0.0)
+    pixels.filter(|it: &f32| (0.0..=LIMIT).contains(it))
 }
 
 /// Réécrit les `bgcolor` que le moteur lit mal : `#fff`, qu'il prend pour `#0f0f0f` — du texte noir

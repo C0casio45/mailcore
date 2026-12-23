@@ -16,6 +16,7 @@ use blitz_dom::node::SpecialElementData;
 use blitz_dom::{BaseDocument, NodeId, QualName, local_name, ns};
 
 use crate::engine::{attribute, declaration};
+use crate::lengths::LIMIT;
 
 /// Le plafond d'un `colspan`, et celui des cases d'un tableau : un message hostile annonce 65 535
 /// colonnes sur chacune de ses cellules. Au-delà, le moteur garde sa propre répartition.
@@ -43,7 +44,8 @@ impl Length {
             .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
             .unwrap_or(raw.len());
         let number: f32 = raw.get(..digits)?.parse().ok()?;
-        if !number.is_finite() {
+        // Démesurée, elle vaut « non dite » : le moteur l'a oubliée aussi.
+        if !(-LIMIT..=LIMIT).contains(&number) {
             return None;
         }
         let ratio = match raw.get(digits..)?.trim().to_ascii_lowercase().as_str() {
@@ -347,7 +349,7 @@ impl Survey<'_> {
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .unwrap_or(raw.len());
         let number: f32 = raw.get(..end)?.parse().ok()?;
-        (number > 0.0).then_some(if raw.get(end..)?.starts_with('%') {
+        (number > 0.0 && number <= LIMIT).then_some(if raw.get(end..)?.starts_with('%') {
             Length::Percent(number)
         } else {
             Length::Pixels(number)
@@ -698,7 +700,7 @@ impl Survey<'_> {
                     let share = share.min(left);
                     left -= share;
                     if share > 0.0 {
-                        max = max.max(it.ideal() * 100.0 / share);
+                        max = max.max((it.ideal() * 100.0 / share).min(LIMIT));
                     }
                 }
                 None => others += it.ideal(),
@@ -706,9 +708,9 @@ impl Survey<'_> {
         }
         if others > 0.0 && left < 100.0 {
             max = max.max(if left > 0.0 {
-                others * 100.0 / left
+                (others * 100.0 / left).min(LIMIT)
             } else {
-                f32::MAX
+                LIMIT
             });
         }
         table.wants = Wants {
@@ -766,7 +768,8 @@ impl Survey<'_> {
         };
         let most = bound("max-width").unwrap_or(f32::MAX);
         let least = bound("min-width").unwrap_or(0.0);
-        let clamp = |it: f32| it.min(most).max(least);
+        // Des tableaux emboîtés à plus de cent pour cent multiplieraient jusqu'à l'infini.
+        let clamp = |it: f32| it.min(most).max(least).min(LIMIT);
         if self.is_table(id) {
             let Some(table) = self.tables.remove(&id) else {
                 return;

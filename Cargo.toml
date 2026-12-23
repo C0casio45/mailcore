@@ -164,6 +164,8 @@ blitz-paint  = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "051ea7cedcd3e4060f09c36f8142732d89e2685c", default-features = false }
 # La version que `blitz-dom` emploie déjà : pour nommer un script quand on complète ses polices de repli.
 parley       = { version = "0.13.0", default-features = false }
+# Pareil : pour lire les longueurs et les couleurs que le moteur a calculées, avant qu'il ne les pose.
+stylo        = "0.25.0"
 anyrender           = "0.15.0"
 anyrender_vello_cpu = "0.19.0"
 # Le décodage des images, jointes ou embarquées, dans le même enfant. Cinq formats, tous écrits en
