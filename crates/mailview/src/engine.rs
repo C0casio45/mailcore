@@ -2028,8 +2028,10 @@ mod tests {
             rows(&mut padded, RED).unwrap(),
             rows(&mut plain, RED).unwrap(),
         );
+        // Le fond d'un texte est lissé, celui d'une boîte calé sur les pixels : selon la hauteur de
+        // la police, l'un perd sa première et sa dernière ligne, que l'autre a pleines.
         assert!(
-            high(tall).abs_diff(high(short) + 20) <= 1,
+            high(tall).abs_diff(high(short) + 20) <= 2,
             "{tall:?} {short:?}"
         );
     }
