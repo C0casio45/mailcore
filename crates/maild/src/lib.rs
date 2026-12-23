@@ -56,6 +56,7 @@ pub mod logging;
 pub mod moves;
 pub mod outbox;
 pub mod panics;
+mod preparing;
 pub mod semantic;
 pub mod vectors;
 pub mod watch;

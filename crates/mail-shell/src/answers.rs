@@ -1588,3 +1588,36 @@ fn a_draft_recreated_by_a_late_save_goes_with_its_message() {
     assert_ne!(it.deleted[1], id);
     assert!(it.bodies().is_empty());
 }
+
+/// Un envoi dont le service écrit encore le contenu : dit, compté, et sans geste qui ne marcherait pas.
+#[test]
+fn a_send_being_prepared_is_shown_without_any_gesture() {
+    let line = |state: &str| -> dto::Outgoing {
+        serde_json::from_value(serde_json::json!({
+            "id": -1, "account": 1, "sender": "", "recipients": ["b@exemple.invalid"],
+            "state": state, "doubtful": false, "attempts": 0, "queued_at": 0,
+            "last_error": "ne le renvoyez pas", "resendable": false,
+        }))
+        .unwrap()
+    };
+    let texts = |state: &str| {
+        let mut it = Played::new();
+        it.shell.outbox = vec![line(state)];
+        assert_eq!(it.shell.waiting(), super::column::Mark::Count(1), "{state}");
+        let mut screen = Screen::new();
+        screen.frame(0.1, Vec::new(), |ui| it.shell.outbox_view(ui));
+        let texts = screen.frame(0.1, Vec::new(), |ui| it.shell.outbox_view(ui));
+        let texts: Vec<String> = texts.into_iter().map(|it| it.0).collect();
+        texts.join("\n")
+    };
+    let preparing = texts(dto::PREPARING);
+    assert!(preparing.contains("EN PRÉPARATION") && preparing.contains("ne le renvoyez pas"));
+    let gestures = ["Annuler l'envoi", "Source"];
+    assert!(
+        !gestures.iter().any(|it| preparing.contains(it)),
+        "{preparing}"
+    );
+    // Le contrôle : en file, la même ligne les a.
+    let queued = texts("queued");
+    assert!(gestures.iter().all(|it| queued.contains(it)), "{queued}");
+}

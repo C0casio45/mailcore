@@ -132,6 +132,8 @@ pub struct Api {
     shepherd: Option<Arc<crate::moves::Shepherd>>,
     /// Tenu, jamais appelé : le lâcher arrêterait la construction de l'index.
     improver: Option<Arc<crate::improve::Improver>>,
+    /// Les envois dont le contenu s'écrit encore.
+    preparing: crate::preparing::Preparing,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -165,7 +167,9 @@ impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
     pub fn new(mailbox: Arc<Mutex<Mailbox>>, jobs: crate::jobs::Jobs) -> Self {
+        let moved = held(&mailbox).outside_changes();
         Self {
+            preparing: crate::preparing::Preparing::new(moved),
             mailbox,
             renders: Arc::new(tokio::sync::Semaphore::new(RENDERS)),
             jobs,
@@ -1166,7 +1170,8 @@ impl Api {
     }
     /// `outbox.list` : la file d'envoi, états compris.
     async fn outbox_list(&self) -> Result<Value, Error> {
-        self.read(|mailbox| {
+        let preparing = self.preparing.clone();
+        self.read(move |mailbox| {
             let outbox = mailbox.store().outbox().map_err(|source| {
                 tracing::warn!(%source, "file d'envoi illisible");
                 Error::new(jsonrpc::INTERNAL_ERROR, "la file d'envoi n'est pas lisible")
@@ -1184,7 +1189,7 @@ impl Api {
             // rafraîchissement : l'écriture qui la termine change la révision du store, et
             // déclenche le suivant.
             let moving = mailbox.store().in_flight_or_none();
-            let out: Vec<mailapi::dto::Outgoing> = outbox
+            let mut out: Vec<mailapi::dto::Outgoing> = outbox
                 .iter()
                 .map(|it| {
                     // La file est rendue du plus ancien au plus récent : les premiers terminés
@@ -1200,6 +1205,9 @@ impl Api {
                     mailapi::dto::Outgoing::with_subject(it, subject, moving)
                 })
                 .collect();
+            // Sous le même verrou que leur ligne : un envoi est ici ou dans la file, jamais ni l'un ni
+            // l'autre.
+            out.extend(preparing.lines());
             encode(&out)
         })
         .await
@@ -1225,9 +1233,13 @@ impl Api {
         let params: mailapi::dispatch::SendParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
         let postman = self.postman.clone();
+        // Montré avant même d'attendre la boîte. La garde part avec le travail, qui va au bout, et non
+        // avec la demande : un client parti est justement celui qui viendra regarder.
+        let shown = self.preparing.begin(&params, unix_now());
 
         let queued = self
             .apart(move |mailbox| {
+                let shown = shown;
                 // 1. Sous le verrou, ce que la base sait : le compte et sa signature.
                 let (mut draft, signature, blobs) = {
                     let guard = held(mailbox);
@@ -1289,6 +1301,8 @@ impl Api {
                     HOLD,
                 )
                 .map_err(refused)?;
+                // Avant de rendre la boîte : sa ligne a pris le relais.
+                drop(shown);
 
                 Ok(mailapi::dto::Queued {
                     id: id.0,

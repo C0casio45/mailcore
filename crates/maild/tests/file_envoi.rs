@@ -220,7 +220,69 @@ fn a_cancel_at_each_step_of_the_delivery() {
     }
 }
 
-/// Le compte est mis en pause pendant que le contenu s'écrit : refusé, et rien en file.
+/// Le client s'en va pendant que le contenu s'écrit : la file le dit, jusqu'à ce que la ligne y soit.
+#[test]
+fn a_send_whose_client_left_is_never_missing_from_the_queue() {
+    let bed = bed();
+    let revision = |bed: &Bed| bed.call("store.revision", Value::Null)["revision"].clone();
+    let moved = |bed: &Bed, since: &Value| {
+        let waited = bed.call(
+            "store.wait",
+            json!({"revision": since, "timeout_ms": 60_000}),
+        );
+        assert_eq!(waited["changed"], true);
+    };
+    let before = revision(&bed);
+    let disk = Stall::new(&bed.root);
+    let api = bed.service.api.clone();
+    let send = bed.runtime.spawn(async move {
+        let params = json!({"account":1,"to":["Jean <jean@ailleurs.invalid>"],
+            "bcc":["cache@ailleurs.invalid"],"subject":"devis","text":"une seule fois"});
+        ask(&api, "outbox.send", params).await
+    });
+    reached(&disk);
+    // Le tunnel tombe : la demande est abandonnée, le travail continue.
+    send.abort();
+    assert!(bed.runtime.block_on(send).unwrap_err().is_cancelled());
+    moved(&bed, &before);
+    let seen = bed.call("outbox.list", Value::Null);
+    assert_eq!(seen.as_array().unwrap().len(), 1, "{seen}");
+    let line = &seen[0];
+    assert_eq!(line["state"], mailapi::dto::PREPARING);
+    assert_eq!(line["subject"], "devis");
+    let people = json!(["jean@ailleurs.invalid", "cache@ailleurs.invalid"]);
+    assert_eq!(line["recipients"], people);
+    assert!(
+        line["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("ne le renvoyez pas")
+    );
+    // Aucun geste ne la prend pour une ligne de la file.
+    let id = line["id"].clone();
+    assert!(id.as_i64().unwrap() < 0);
+    assert_eq!(
+        bed.call("outbox.cancel", json!({"id": id}))["cancelled"],
+        false
+    );
+    assert!(bed.store.outbox().unwrap().is_empty());
+
+    drop(disk);
+    // À chaque lecture, une ligne et une seule.
+    loop {
+        let since = revision(&bed);
+        let seen = bed.call("outbox.list", Value::Null);
+        assert_eq!(seen.as_array().unwrap().len(), 1, "{seen}");
+        if seen[0]["state"] == "queued" {
+            break;
+        }
+        moved(&bed, &since);
+    }
+    assert_eq!(bed.store.outbox().unwrap().len(), 1);
+}
+
+/// Le compte est mis en pause pendant que le contenu s'écrit : refusé, rien en file, et l'écran, réveillé,
+/// ne le montre plus en préparation.
 #[test]
 fn the_account_paused_while_the_content_is_written() {
     let bed = bed();
@@ -236,10 +298,21 @@ fn the_account_paused_while_the_content_is_written() {
         .set_account_enabled(mailcore::AccountId(1), false)
         .unwrap();
     writer.commit().unwrap();
+    assert_eq!(
+        bed.call("outbox.list", Value::Null)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let since = bed.call("store.revision", Value::Null)["revision"].clone();
     drop(disk);
     let answer = bed.runtime.block_on(send).unwrap();
     assert!(answer["error"].is_object());
     assert!(bed.store.outbox().unwrap().is_empty());
+    assert_eq!(bed.call("outbox.list", Value::Null), json!([]));
+    let waited = bed.call("store.wait", json!({"revision": since, "timeout_ms": 0}));
+    assert_eq!(waited["changed"], true);
 }
 
 /// Coupé après le point final : un doute, jamais repris seul. Avant : réessayé.

@@ -2913,7 +2913,8 @@ impl Shell {
                 outgoing_subject(ui, line);
                 ui.weak(format!("→ {}", line.recipients.join(", ")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if source_button(ui).clicked() {
+                    // En préparation, son contenu ne se relit pas encore.
+                    if line.state != dto::PREPARING && source_button(ui).clicked() {
                         show_source = Some((line.id, outgoing_title(line)));
                     }
                     ui.weak(list_date(line.queued_at));
