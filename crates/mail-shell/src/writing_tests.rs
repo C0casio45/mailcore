@@ -493,3 +493,38 @@ fn a_signature_being_written_asks_before_another_message_opens() {
     desk.click("Abandonner");
     assert!(desk.it.shell.editor.is_none());
 }
+
+/// L'envoi a son propre fil : cliqué pendant que la signature s'enregistre, il partait avec l'ancienne.
+#[test]
+fn nothing_is_sent_while_the_signature_is_being_stored() {
+    let sent = |desk: &Desk| {
+        let asked = desk.it.take();
+        asked.iter().any(|it| matches!(it, Request::Send(_)))
+    };
+    let mut desk = Desk::new();
+    desk.it.shell.compose = Some(written("bonjour", None, 5));
+    let mut editor = crate::signature::Editor::new(1, None);
+    editor.type_in_the_middle('é');
+    desk.it.shell.editor = Some(editor);
+    desk.click("Enregistrer");
+    let asked = desk.it.take();
+    assert!(
+        asked
+            .iter()
+            .any(|it| matches!(it, Request::SetSignature { .. }))
+    );
+    // Tout ce qui ramenait à la rédaction.
+    desk.press(egui::Key::Escape);
+    desk.click("Annuler");
+    desk.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(desk.it.shell.editor.is_some() && !sent(&desk));
+
+    // Le contrôle : rangée, le même geste envoie.
+    desk.it.say(Reply::Signature {
+        account: 1,
+        found: None,
+    });
+    desk.play_still();
+    desk.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(sent(&desk));
+}
