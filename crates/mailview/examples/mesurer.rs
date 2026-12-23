@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use blitz_dom::CopyStyleGetters as _;
 use blitz_dom::{BaseDocument, NodeId, local_name};
 use mailview::engine::{Cells, Engine, Page};
 
