@@ -703,6 +703,7 @@ fn without_apostrophes(query: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::{Hit, Order, Searcher, put_under, refuse_lone_star, without_apostrophes};
     use crate::model::MessageId;
