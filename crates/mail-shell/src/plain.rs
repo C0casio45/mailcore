@@ -15,6 +15,11 @@ use crate::worker::Reply;
 const NOT_INSTALLED: &str =
     "La recherche par le sens n'est pas installée. Les résultats viennent des mots.";
 
+/// Ce que `mailapi::client` dit d'un jeton refusé, et ce que l'écran en dit.
+const REFUSED: &str = "le démon refuse le jeton";
+const NO_ACCESS: &str = "Le service mailcore refuse cet ordinateur. La personne qui l'a installé peut \
+                         redonner l'accès.";
+
 /// La phrase, sans la proposition qui cite une commande.
 #[must_use]
 pub fn words(said: &str) -> String {
@@ -47,6 +52,9 @@ pub fn words(said: &str) -> String {
 }
 
 fn soften(said: &mut String) {
+    if said.contains(REFUSED) {
+        NO_ACCESS.clone_into(said);
+    }
     if said.contains("`mail ") {
         *said = words(said);
     }
@@ -162,6 +170,19 @@ mod tests {
         for said in ["Le serveur mail a refusé : boîte pleine.", "Voir `INBOX`."] {
             assert_eq!(words(said), said);
         }
+    }
+
+    #[test]
+    fn a_refused_access_is_said_without_a_terminal() {
+        let shown = |said: &str| {
+            let mut said = said.to_owned();
+            soften(&mut said);
+            said
+        };
+        let refused = "le démon refuse le jeton : `mail daemon login` en dépose un autre";
+        assert_eq!(shown(refused), NO_ACCESS);
+        let other = "le serveur refuse le mot de passe";
+        assert_eq!(shown(other), other);
     }
 
     #[test]

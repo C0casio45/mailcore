@@ -232,8 +232,8 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
         return said(
             State::NeedsPass,
             format!(
-                "Les vecteurs ont été calculés par un autre modèle que celui installé : ils sont à \
-                 refaire avant de chercher par le sens. {WORDS_ONLY}"
+                "La recherche par le sens a été préparée avec un autre modèle que celui installé, \
+                 et mailcore ne la refait pas de lui-même. {WORDS_ONLY}"
             ),
             Some("mail vectors --bert --rebuild"),
         );
@@ -256,19 +256,21 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
             WORDS_ONLY
         };
         let (sentence, gesture) = match reason {
+            // La passe de fond ne rattrape qu'un arriéré : dans ces cas-ci, elle refuse.
             Explicit::Stale | Explicit::Diverged => (
-                "Les vecteurs ne correspondent plus au courrier : une passe complète les refait."
+                "Ce qui a été préparé pour chercher par le sens ne correspond plus au courrier, et \
+                 mailcore ne le refait pas de lui-même."
                     .to_owned(),
                 Some("mail vectors --bert"),
             ),
             Explicit::ModelChanged | Explicit::Legacy => (
-                "Les vecteurs ont été calculés par un autre modèle, ou dans un format ancien : ils \
-                 sont à refaire."
+                "Ce qui a été préparé pour chercher par le sens vient d'un autre modèle, ou d'une \
+                 version ancienne, et mailcore ne le refait pas de lui-même."
                     .to_owned(),
                 Some("mail vectors --bert --rebuild"),
             ),
             Explicit::Newer => (
-                "Les vecteurs ont été écrits par une version plus récente de mailcore : mettez \
+                "La recherche par le sens a été préparée par une version plus récente de mailcore : mettez \
                  l'application à jour."
                     .to_owned(),
                 None,

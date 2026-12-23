@@ -181,12 +181,8 @@ fn open_backend(
     if let Some(host) = &cli.daemon {
         // Le jeton vient du trousseau, jamais de la ligne de commande ni de l'environnement.
         // Son absence est une erreur exploitable : elle nomme la commande qui le dépose.
-        let token = mailapi::token::load(host).with_context(|| {
-            format!(
-                "aucun jeton pour {host} dans le trousseau du système. \
-                 `mail daemon login --daemon {host}` le dépose."
-            )
-        })?;
+        let token =
+            mailapi::token::load(host).with_context(|| failure::NoAccess { host: host.clone() })?;
         tracing::info!(demon = %host, "mode distant");
         return Ok(worker::Backend::Remote {
             host: host.clone(),

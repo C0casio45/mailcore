@@ -21,6 +21,24 @@
 //! dans le journal sur disque (`crate::journal`) — la panique par son seul emplacement, son
 //! message pouvant citer du courrier (`maild::panics`). La page de paramètres dit où il est.
 
+/// Rien, dans le coffre du système, pour se présenter au démon. La phrase est celle du terminal et du
+/// journal ; [`explain`] en a une autre pour la fenêtre.
+#[derive(Debug)]
+pub struct NoAccess {
+    pub host: String,
+}
+
+impl std::fmt::Display for NoAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = &self.host;
+        write!(
+            f,
+            "aucun jeton pour {host} dans le trousseau du système. \
+             `mail daemon login --daemon {host}` le dépose."
+        )
+    }
+}
+
 /// Ce que la fenêtre affiche. Calculé une fois, hors du dessin : c'est la partie qui se teste.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explanation {
@@ -41,9 +59,23 @@ pub struct Explanation {
 pub fn explain(error: &anyhow::Error) -> Explanation {
     let detail = error
         .chain()
-        .map(ToString::to_string)
+        .map(|it| crate::plain::words(&it.to_string()))
+        .filter(|it| !it.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+
+    if let Some(it) = error.downcast_ref::<NoAccess>() {
+        return Explanation {
+            summary: "Cet ordinateur n'a pas, ou n'a plus, l'accès à votre courrier.".to_owned(),
+            remedy: Some(format!(
+                "Votre courrier est rangé par le service mailcore ({}), et rien n'y est perdu. La \
+                 personne qui a installé mailcore peut redonner l'accès à cet ordinateur. Rouvrez \
+                 ensuite l'application.",
+                it.host
+            )),
+            detail,
+        };
+    }
 
     let schema = error
         .chain()
@@ -239,6 +271,27 @@ mod tests {
         let explanation = explain(&error);
         assert_eq!(explanation.remedy, None);
         assert!(explanation.detail.contains("aucun jeton"));
+    }
+
+    /// Le terminal garde sa commande ; la fenêtre dit qui peut quoi, sans rien à taper.
+    #[test]
+    fn a_missing_access_is_explained_without_a_command() {
+        let error = anyhow::anyhow!("introuvable").context(super::NoAccess {
+            host: "127.0.0.1:7000".to_owned(),
+        });
+        assert!(format!("{error:#}").contains("`mail daemon login"));
+        let it = explain(&error);
+        let all = format!(
+            "{} {} {}",
+            it.summary,
+            it.remedy.clone().unwrap(),
+            it.detail
+        );
+        assert!(
+            all.contains("127.0.0.1:7000") && !all.contains("`mail"),
+            "{all}"
+        );
+        assert!(it.detail.contains("introuvable"));
     }
 
     #[test]
