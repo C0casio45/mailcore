@@ -20,6 +20,8 @@ mod drafting;
 mod failure;
 #[path = "../src/fetching.rs"]
 mod fetching;
+#[path = "../src/filing.rs"]
+mod filing;
 #[path = "../src/filters.rs"]
 mod filters;
 #[path = "../src/gesture.rs"]

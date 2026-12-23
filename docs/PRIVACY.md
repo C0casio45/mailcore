@@ -504,6 +504,9 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
   accusé ne part vers l'**expéditeur**. Un déplacement est un geste de l'utilisateur, un clic ou
   une commande — **ou, depuis la version 20, une règle qu'il a écrite** (§8 quinquies) : la règle
   5 est intacte, aucune requête ne part ailleurs que chez son propre fournisseur.
+- **Un geste annulé dans les dix secondes n'est jamais dit au fournisseur** : aucune commande n'est
+  partie (`crates/mailsync/tests/gestes.rs`). Annulé après, il voit le retour. Et ranger dans les
+  indésirables lui apprend ce que vous jugez indésirable : la plupart s'en servent pour leur filtre.
 - **Rien n'est supprimé définitivement.** La corbeille garde le message ; c'est le fournisseur qui
   la vide selon sa propre rétention, pas mailcore.
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des

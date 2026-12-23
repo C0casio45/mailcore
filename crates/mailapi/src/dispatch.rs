@@ -59,6 +59,18 @@ pub mod method {
     pub const MOVES_CANCEL: &str = "moves.cancel";
     /// Relance un déplacement **refusé**. Servie par le transport.
     pub const MOVES_RETRY: &str = "moves.retry";
+    /// Range des messages — archive, corbeille, un dossier — par lots, tous comptes confondus, avec
+    /// un délai pour annuler. **Décision de l'utilisateur**, servie par le transport. Aucun outil MCP
+    /// ne la porte. Les formes sont dans [`crate::filing`].
+    pub const MESSAGES_FILE: &str = "messages.file";
+    /// Annule un `messages.file` d'après son reçu, même après que le fournisseur l'a fait.
+    pub const MOVES_UNDO: &str = "moves.undo";
+    /// Les déplacements refusés, ou qui ne partent pas, avec de quoi reconnaître le message.
+    pub const MOVES_ATTENTION: &str = "moves.attention";
+    /// `moves.cancel` pour un groupe.
+    pub const MOVES_CANCEL_MANY: &str = "moves.cancel_many";
+    /// `moves.retry` pour un groupe.
+    pub const MOVES_RETRY_MANY: &str = "moves.retry_many";
     /// Les filtres d'un compte, ou de tous, dans l'ordre d'application. Servie par le transport,
     /// avec les quatre suivantes : un client qui lit des filtres doit pouvoir les écrire.
     /// `docs/design-filtres.md`.
@@ -193,6 +205,11 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        MESSAGES_FILE,
+        MOVES_UNDO,
+        MOVES_ATTENTION,
+        MOVES_CANCEL_MANY,
+        MOVES_RETRY_MANY,
         FILTERS_LIST,
         FILTERS_SAVE,
         FILTERS_DELETE,
@@ -259,6 +276,11 @@ pub mod method {
         MOVES_LIST,
         MOVES_CANCEL,
         MOVES_RETRY,
+        MESSAGES_FILE,
+        MOVES_UNDO,
+        MOVES_ATTENTION,
+        MOVES_CANCEL_MANY,
+        MOVES_RETRY_MANY,
         // Les filtres s'écrivent, et `filters.apply` met des déplacements et une synchronisation
         // en file : le registre des tâches, comme `messages.move`. La lecture va avec, pour la
         // raison des brouillons.

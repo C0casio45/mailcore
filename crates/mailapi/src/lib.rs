@@ -55,6 +55,7 @@
 pub mod client;
 pub mod dispatch;
 pub mod dto;
+pub mod filing;
 pub mod human;
 pub mod jsonrpc;
 

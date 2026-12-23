@@ -31,6 +31,8 @@ use mailcore::Mailbox;
 use mailsmtp::queue::HOLD;
 use serde_json::{Value, json};
 
+mod filing;
+
 /// Délai d'attente par défaut de `store.wait`, en millisecondes.
 ///
 /// 30 s : assez long pour qu'un client au repos ne réveille pas le démon toutes les
@@ -119,6 +121,8 @@ pub struct Api {
     vectoriser: Option<Arc<crate::vectors::Vectoriser>>,
     /// Les veilleurs `IDLE`, tenus ici pour la même raison que la passe de fond.
     watchers: Option<Arc<crate::watch::Watchers>>,
+    /// Le berger des déplacements, à réveiller après un geste, et tenu ici pour la même raison.
+    shepherd: Option<Arc<crate::moves::Shepherd>>,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
 }
@@ -139,6 +143,7 @@ impl Api {
             postman: None,
             vectoriser: None,
             watchers: None,
+            shepherd: None,
             semantic: None,
         }
     }
@@ -168,6 +173,21 @@ impl Api {
             watchers: Some(watchers),
             ..self
         }
+    }
+
+    /// Attache le berger des déplacements, pour que `messages.file` le réveille.
+    #[must_use]
+    pub fn with_shepherd(self, shepherd: Arc<crate::moves::Shepherd>) -> Self {
+        Self {
+            shepherd: Some(shepherd),
+            ..self
+        }
+    }
+
+    /// Vrai si le berger des déplacements est attaché et tourne.
+    #[must_use]
+    pub fn shepherd_running(&self) -> bool {
+        self.shepherd.as_ref().is_some_and(|it| it.running())
     }
 
     /// Attache la recherche par le sens : `search.query` fusionne alors les deux moteurs.
@@ -309,6 +329,11 @@ impl Api {
             m::MOVES_LIST => self.moves_list().await,
             m::MOVES_CANCEL => self.moves_cancel(params).await,
             m::MOVES_RETRY => self.moves_retry(params).await,
+            m::MESSAGES_FILE => self.messages_file(params).await,
+            m::MOVES_UNDO => self.moves_undo(params).await,
+            m::MOVES_ATTENTION => self.moves_attention().await,
+            m::MOVES_CANCEL_MANY => self.moves_cancel_many(params).await,
+            m::MOVES_RETRY_MANY => self.moves_retry_many(params).await,
             m::FILTERS_LIST => self.filters_list(params).await,
             m::FILTERS_SAVE => self.filters_save(params).await,
             m::FILTERS_DELETE => self.filters_delete(params).await,

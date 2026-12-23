@@ -212,6 +212,9 @@ pub enum Request {
     /// Renoncer à une pièce en route, ou — `None` — à tout ce qu'un message quitté attendait
     /// encore, sauf ses enregistrements.
     CancelPart { id: i64, part: Option<usize> },
+    /// Un geste sur des messages — ranger, annuler — ou les déplacements à montrer.
+    #[allow(dead_code, reason = "construite par l'écran, pas encore écrit")]
+    Moves(crate::filing::Ask),
     /// Les brouillons connus.
     ///
     /// `opening` : celui qu'on veut rouvrir. Il revient avec la réponse, qui est la première à savoir
@@ -548,6 +551,8 @@ pub enum Reply {
         from: AccountWork,
         said: String,
     },
+    /// La réponse à [`Request::Moves`], échec compris.
+    Moves(crate::filing::Answer),
     /// Les brouillons, du plus récemment touché au plus ancien.
     Drafts {
         /// Rendu tel que demandé : voir [`Request::Drafts`].
@@ -848,7 +853,7 @@ fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) {
 /// est une erreur de l'utilisateur, et l'interface doit l'afficher comme telle ; un service
 /// injoignable est un mode dégradé, et l'interface doit le dire et garder ce qu'elle a.
 #[derive(Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// Le service a répondu.
     Done(Value),
     /// Le service a refusé : paramètres invalides, message absent, lecture interrompue.
@@ -1452,7 +1457,10 @@ fn interactive(
             } | Reply::OpenFailed {
                 transport: true,
                 ..
-            }
+            } | Reply::Moves(crate::filing::Answer::Failed {
+                transport: true,
+                ..
+            })
         );
 
         if broken {
@@ -1772,6 +1780,11 @@ fn serve(link: &mut Link, request: Request) -> Reply {
         return reply;
     }
 
+    if let Request::Moves(ask) = request {
+        let (method, params) = ask.call();
+        return Reply::Moves(ask.answer(link.call(method, params)));
+    }
+
     let (what, method, params) = describe(&request);
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
@@ -1943,6 +1956,8 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
         | Request::Consent(_) => ("compte", m::SERVER_HELLO, Value::Null),
+        // Servie par `serve`, qui garde ce que le geste demandait pour rendre son échec.
+        Request::Moves(_) => ("rangement", m::SERVER_HELLO, Value::Null),
         Request::Hello => ("hello", m::SERVER_HELLO, Value::Null),
         Request::Folders => ("dossiers", m::FOLDERS_LIST, Value::Null),
         Request::Page {
@@ -2148,6 +2163,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         | Request::DeclareAccount(_)
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
+        | Request::Moves(_)
         | Request::Consent(_) => {
             return Err("une demande de compte ne se décode pas ici".to_owned());
         }
@@ -2498,6 +2514,192 @@ mod tests {
             matches!(reply, Reply::AttachFailed { window: 9, .. }),
             "{reply:?}"
         );
+    }
+
+    /// Un service d'avant, en HTTP : il répond « méthode inconnue » à tout, et compte les appels.
+    fn old_service() -> (Link, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(it) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = it.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let answer = serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32601, "message": "méthode inconnue"},
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+        let link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        (link, calls)
+    }
+
+    fn archive_one(id: i64) -> crate::filing::Ask {
+        use mailapi::filing::{FileParams, Item, Origin, Role, Target};
+        crate::filing::Ask::File {
+            gesture: 3,
+            params: FileParams {
+                items: vec![Item {
+                    id,
+                    from: Origin::Inboxes,
+                }],
+                to: Target::Role(Role::Archive),
+                hold: true,
+            },
+        }
+    }
+
+    #[test]
+    fn an_old_service_says_it_is_too_old_and_a_dead_one_is_asked_once() {
+        use crate::filing::{Answer, OUTDATED};
+        let (mut link, calls) = old_service();
+        let Reply::Moves(Answer::Failed {
+            message,
+            transport,
+            outdated,
+            ..
+        }) = serve(&mut link, Request::Moves(archive_one(1)))
+        else {
+            panic!("un service trop ancien n'a rien rangé")
+        };
+        assert!(outdated && !transport);
+        assert_eq!(message, OUTDATED);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Une connexion fermée sans réponse : un échec de transport, jamais une seconde demande.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                use std::io::Read as _;
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.unwrap().read(&mut [0; 4096]);
+            }
+        });
+        let mut link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        let reply = serve(&mut link, Request::Moves(archive_one(1)));
+        assert!(
+            matches!(
+                reply,
+                Reply::Moves(Answer::Failed {
+                    transport: true,
+                    ..
+                })
+            ),
+            "{reply:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_gesture_reaches_a_real_service_and_its_receipt_undoes_it() {
+        use crate::filing::{Answer, Ask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let (mut link, account, stopping) = daemon(root);
+        let message = {
+            let store = mailcore::Store::open(root).unwrap();
+            let writer = store.writer().unwrap();
+            let account = mailcore::AccountId(account);
+            let mut folders = Vec::new();
+            for (path, kind) in [
+                ("INBOX", mailcore::FolderKind::Inbox),
+                ("Archives", mailcore::FolderKind::Archive),
+            ] {
+                let folder = writer.upsert_folder(account, path, kind).unwrap();
+                writer
+                    .set_sync_state(
+                        folder,
+                        &mailcore::SyncState {
+                            remote_name: path.as_bytes().to_vec(),
+                            uidvalidity: Some(7),
+                            ..mailcore::SyncState::default()
+                        },
+                    )
+                    .unwrap();
+                folders.push(folder);
+            }
+            let (message, _) = writer
+                .insert_message(&mailcore::store::write::NewMessage {
+                    blob: mailcore::BlobHash::of(b"un"),
+                    rfc822_id: None,
+                    date: 1,
+                    from_addr: "a@b.c",
+                    from_name: None,
+                    subject: "un",
+                    size: 2,
+                    has_attachments: false,
+                })
+                .unwrap();
+            let flags = mailcore::MessageFlags::empty();
+            writer.insert_ref(message, folders[0], 1, flags).unwrap();
+            writer
+                .record_copy(&mailcore::RemoteCopy {
+                    folder: folders[0],
+                    uid: 1,
+                    message,
+                    flags,
+                    modseq: None,
+                })
+                .unwrap();
+            writer.commit().unwrap();
+            message.0
+        };
+        let Reply::Moves(Answer::Filed { gesture: 3, filed }) =
+            serve(&mut link, Request::Moves(archive_one(message)))
+        else {
+            panic!("le geste n'est pas passé")
+        };
+        assert_eq!(filed.receipt.len(), 1);
+        assert!(filed.hold > 0);
+        let reply = serve(
+            &mut link,
+            Request::Moves(Ask::Undo {
+                gesture: 3,
+                receipt: filed.receipt,
+            }),
+        );
+        let Reply::Moves(Answer::Undone { gesture: 3, undone }) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(undone.restored.len(), 1);
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
     }
 
     #[test]

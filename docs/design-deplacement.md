@@ -472,10 +472,28 @@ mail move --retry <n>               # refused → pending
 le même raisonnement qui sépare `messages.mark_read` de `messages.get`. Un test vérifie que la liste
 des outils MCP ne le porte pas.
 
-### Coquille
+### Les gestes d'une interface — 2026-12-22
 
-Plus tard. Le geste passera par `request_moves`, la liste lit déjà la vue, et un refus devra
-s'afficher sur le message réapparu.
+`store::filing`, `mailapi::filing`, `maild::moves`. Le moteur est celui de ce document ; s'y ajoutent :
+
+- **une retenue de dix secondes, dans la ligne.** `asked_at` veut dire « pas avant » : le geste y
+  écrit maintenant + 10. `moves_in`, `has_moves` et `claim_moves` ne prennent pas une ligne `pending`
+  dont l'heure n'est pas venue — donc aucune synchronisation, d'où qu'elle vienne, ne part trop tôt.
+  Au-delà de soixante secondes l'heure vient d'une horloge qui a reculé, et la ligne part. Le berger
+  (`maild::moves::Shepherd`) demande la synchronisation à l'heure dite, une seule par rafale ;
+- **`messages.file`** `{items: [{id, from}], to, hold}` : `from` vaut `{folder}`, `"inboxes"` ou
+  `"anywhere"`, `to` vaut `{role}`, `{folder}` ou `{create: {account, path}}`. Mille messages au plus,
+  tous comptes confondus, en une transaction. Un rôle qui ne désigne pas **un** dossier et un seul
+  n'est pas deviné : `undecided`, et rien ne bouge pour ce compte. Chez Gmail, archiver est refusé au
+  geste. La réponse porte un **reçu** ;
+- **`moves.undo`** `{receipt}` : le store tranche, message par message, dans une transaction
+  immédiate — retirer la ligne, attendre (`busy`, `unseen`), ou demander le déplacement inverse
+  (`returning`). Jamais l'horloge du client. Rejouer un reçu est sans danger ;
+- **`moves.attention`**, `moves.cancel_many`, `moves.retry_many` : ce qui est refusé, ou n'est pas
+  parti depuis deux minutes, et ses gestes de groupe.
+
+Des méthodes neuves, pas des champs de plus : un service d'avant répond « méthode inconnue » et ne
+fait rien, là où il aurait ignoré le champ en répondant « fait ».
 
 ## `mailfake` : ce qu'il faut lui ajouter d'abord
 
