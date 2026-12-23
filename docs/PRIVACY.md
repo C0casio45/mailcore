@@ -346,6 +346,21 @@ Deux conséquences de forme, qui valent d'être écrites :
   et l'écran de configuration dit explicitement quelles données sortent et vers où.
   Les modèles locaux restent la voie par défaut quand ils suffisent.
 
+### Ajouter un compte lit les réglages de Thunderbird — 2026-12-23
+
+« Ajouter un compte… » reprend ce que Thunderbird connaît, pour que seul le mot de passe reste à taper.
+Ce clic, et lui seul, fait lire `prefs.js` dans les profils Thunderbird de cet ordinateur, en lecture
+seule ; une fenêtre branchée sur un démon distant ne le fait pas.
+
+- **Ce qui en est gardé** : les adresses, les identifiants, les serveurs de réception et d'envoi, leur
+  port, leur chiffrement, et si la connexion passe par le navigateur. Le fichier est parcouru en entier,
+  et il peut porter un jeton : rien d'autre n'en sort.
+- **Aucun mot de passe n'est lu.** Ceux de Thunderbird sont dans `logins.json`, que mailcore n'ouvre
+  pas. Notre propre coffre dit seulement s'il en a déjà un pour ce compte.
+- **Rien n'est écrit dans le profil** — un test compare ses fichiers, octets et dates, avant et après.
+- **Rien ne sort de la machine** par cette lecture : elle remplit un formulaire. Les serveurs ne sont
+  joints qu'une fois le compte ajouté.
+
 ## 8. Quand le démon et le client sont sur deux machines
 
 C'est un déploiement pris en charge dès la phase 1, et il déplace une frontière : le

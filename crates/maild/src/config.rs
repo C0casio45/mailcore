@@ -302,6 +302,69 @@ user_pref("mail.server.server1.userName", "dominique@chorale.invalid");
         assert_eq!(found[0].address, "dominique@chorale.invalid");
         assert!(thunderbird_mailboxes(&[]).is_empty());
     }
+
+    type Seen = (Utf8PathBuf, Option<(Vec<u8>, std::time::SystemTime)>);
+
+    /// Ce que contient un répertoire : chaque chemin, et pour un fichier ses octets et sa date.
+    ///
+    /// Pas la date d'un répertoire, que Windows met à jour en retard : ce qui s'y crée se voit à son
+    /// chemin.
+    fn contents(root: &Utf8Path) -> Vec<Seen> {
+        let mut out = Vec::new();
+        for entry in root.read_dir_utf8().unwrap().flatten() {
+            let path = entry.path().to_owned();
+            if path.is_dir() {
+                out.extend(contents(&path));
+                out.push((path, None));
+            } else {
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                out.push((path, Some((bytes, modified))));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `docs/PRIVACY.md` : « Ajouter un compte » n'écrit rien dans le profil Thunderbird, et n'en sort
+    /// ni mot de passe ni jeton.
+    #[test]
+    fn reading_the_profile_writes_nothing_and_brings_back_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Utf8PathBuf::from_path_buf(dir.path().join("profil")).unwrap();
+        std::fs::create_dir_all(profile.join("ImapMail/imap.chorale.invalid")).unwrap();
+        let prefs = r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.chorale.invalid");
+user_pref("mail.server.server1.userName", "dominique@chorale.invalid");
+user_pref("mail.server.server1.password", "Fougere-72");
+user_pref("mail.server.server1.oauth2.refreshToken", "Fougere-73");
+"#;
+        for (name, text) in [
+            ("prefs.js", prefs),
+            ("logins.json", r#"{"logins": "Fougere-74"}"#),
+            ("ImapMail/imap.chorale.invalid/INBOX", "From - \n"),
+        ] {
+            std::fs::write(profile.join(name), text).unwrap();
+        }
+        let before = contents(&profile);
+        assert_eq!(before.len(), 5);
+
+        let found = thunderbird_mailboxes(std::slice::from_ref(&profile));
+        assert_eq!(found.len(), 1, "rien n'a été lu");
+        assert!(!format!("{found:?}").contains("Fougere"), "{found:?}");
+        assert_eq!(contents(&profile), before);
+
+        // Le contrôle : un fichier de plus, ou le même récrit, se verrait.
+        std::fs::write(profile.join("parent.lock"), "").unwrap();
+        assert_ne!(contents(&profile), before);
+        std::fs::remove_file(profile.join("parent.lock")).unwrap();
+        std::fs::write(profile.join("prefs.js"), prefs.replace("72", "75")).unwrap();
+        assert_ne!(contents(&profile), before);
+    }
+
     use std::net::{IpAddr, Ipv4Addr};
 
     fn config(listen: Listen, token: Option<&str>) -> Config {
