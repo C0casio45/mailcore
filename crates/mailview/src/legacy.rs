@@ -147,12 +147,15 @@ pub(crate) fn borders(doc: &mut BaseDocument) {
         }
         let collapsed =
             declaration(style(doc, table), "border-collapse").is_some_and(|it| it == "collapse");
+        // Fusionnée, la grille prend la couleur que dit le tableau.
+        let grid =
+            declaration(style(doc, table), "border-color").unwrap_or_else(|| DARK.to_owned());
         let mut draw = |id: NodeId, width: u32, first: &str, last: &str| {
             let style = style(doc, id);
             let free = !style.to_ascii_lowercase().contains("border");
             for (at, side) in SIDES.iter().enumerate() {
                 let color = match at {
-                    _ if collapsed => DARK,
+                    _ if collapsed => &*grid,
                     0 | 3 => first,
                     _ => last,
                 };
@@ -414,7 +417,7 @@ pub(crate) fn directions(doc: &mut BaseDocument) {
     drop(mutator);
     // Le moteur pose la puce à gauche quel que soit le sens, donc hors de la page : elle entre dans
     // le texte, où elle se range du bon côté.
-    let mut changes = Vec::new();
+    let (mut changes, mut bullets) = (Vec::new(), Vec::new());
     let mut stack = vec![(doc.root_node().id, false)];
     while let Some((id, inherited)) = stack.pop() {
         let Some(node) = doc.get_node(id) else {
@@ -426,11 +429,44 @@ pub(crate) fn directions(doc: &mut BaseDocument) {
         });
         let leftwards = said.map_or(inherited, |it| it == "rtl");
         if leftwards && tag(doc, id) == "li" {
+            // Une puce « dans le texte » se perd quand un bloc suit ce texte, une sous-liste par
+            // exemple : elle est alors écrite.
+            if holds_block(doc, id) && is_bulleted(doc, id) {
+                bullets.extend(node.children.first().map(|&first| (id, first)));
+            }
             changes.push((id, "list-style-position", "inside".to_owned()));
         }
         stack.extend(node.children.iter().map(|&it| (it, leftwards)));
     }
     apply(doc, changes);
+    let mut mutator = doc.mutate();
+    for (item, first) in bullets {
+        let bullet = mutator.create_text_node("• ");
+        mutator.insert_nodes_before(first, &[bullet]);
+        mutator.set_style_property(item, "list-style-type", "none");
+    }
+}
+
+/// Vrai si un élément de liste contient aussi un bloc.
+fn holds_block(doc: &BaseDocument, item: NodeId) -> bool {
+    doc.get_node(item).is_some_and(|it| {
+        it.children.iter().any(|&it| {
+            matches!(
+                tag(doc, it),
+                "ul" | "ol" | "div" | "p" | "table" | "blockquote"
+            )
+        })
+    })
+}
+
+/// Vrai si l'élément appartient à une liste à puces que rien ne retire.
+fn is_bulleted(doc: &BaseDocument, item: NodeId) -> bool {
+    let list = doc.get_node(item).and_then(|it| it.parent);
+    let said = |id| {
+        let style = style(doc, id).to_ascii_lowercase();
+        style.contains("list-style")
+    };
+    list.is_some_and(|list| tag(doc, list) == "ul" && !said(list)) && !said(item)
 }
 
 /// Les numéros d'une liste en lettres ou en chiffres romains : le moteur ignore `type`, et ne
@@ -621,10 +657,11 @@ pub(crate) fn tabs(doc: &mut BaseDocument) {
     }
 }
 
-/// Un tableau aux bordures fusionnées dont une cellule couvre plusieurs lignes ou colonnes. Le
-/// moteur y trace la grille entière, et un trait barrait le texte de cette cellule. Les bordures sont
-/// donc séparées, et chaque cellule n'en garde que ce que sa voisine ne dessine pas.
-pub(crate) fn spanned_grids(doc: &mut BaseDocument) {
+/// Les tableaux aux bordures fusionnées. Le moteur en trace la grille entière, donc un trait barrait
+/// le texte d'une cellule qui couvre plusieurs lignes, et il compte la bordure de chaque cellule en
+/// plus de la grille : deux pixels de trop par ligne. Les bordures sont donc séparées, et chaque
+/// cellule n'en garde que ce que sa voisine ne dessine pas.
+pub(crate) fn merged_grids(doc: &mut BaseDocument) {
     let mut changes = Vec::new();
     for table in elements(doc, |name| name == "table") {
         let own = style(doc, table);
@@ -632,18 +669,12 @@ pub(crate) fn spanned_grids(doc: &mut BaseDocument) {
             continue;
         }
         let cells = cells_of(doc, table);
-        let spans = cells.iter().any(|&id| {
-            [local_name!("colspan"), local_name!("rowspan")]
-                .into_iter()
-                .filter_map(|name| doc.get_node(id)?.attr(name)?.trim().parse::<u32>().ok())
-                .any(|it| it != 1)
-        });
         let ruled = doc
             .get_node(table)
             .and_then(|it| it.attr(local_name!("border")))
             .is_some_and(|it| it.trim() != "0")
             || cells.iter().any(|&id| says(style(doc, id), "border"));
-        if !spans || !ruled || !same_borders(doc, table) {
+        if !ruled || !same_borders(doc, table) {
             continue;
         }
         let mut rows = Vec::new();

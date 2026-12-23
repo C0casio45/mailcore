@@ -168,7 +168,7 @@ impl Engine {
             families.borrow_mut().family_id(name).is_some()
         });
         legacy::borders(&mut doc);
-        legacy::spanned_grids(&mut doc);
+        legacy::merged_grids(&mut doc);
         separate_borders(&mut doc);
         let titles = legacy::captions(&mut doc);
         legacy::inline_backgrounds(&mut doc, &captions);
@@ -2108,6 +2108,46 @@ mod tests {
         };
         assert_eq!(red_rows(40), 2, "le haut et le bas");
         assert_eq!(red_rows(170), 3, "le haut, le milieu et le bas");
+    }
+
+    /// Les bordures fusionnées comptaient deux fois : chaque ligne était trop haute de deux pixels.
+    #[test]
+    fn a_merged_grid_counts_its_lines_once() {
+        let row = format!("<tr><td>{BAR}</td><td>{BAR}</td></tr>");
+        let height = |attributes: &str, rows: usize| {
+            let html = format!(
+                "<table cellspacing=0 cellpadding=0 {attributes}>{}</table>",
+                row.repeat(rows)
+            );
+            page(&html).height
+        };
+        let grid = "border=1 style='border-collapse:collapse'";
+        let line = |attributes| height(attributes, 11) - height(attributes, 1);
+        assert_eq!(line(grid), line("") + 10);
+        let red = "border=1 style='border-collapse:collapse;border-color:#ff0000'";
+        let html = format!("<table cellspacing=0 {red}>{row}</table>");
+        assert!(rows(&mut page(&html), RED).is_some());
+    }
+
+    /// La puce d'un élément qui porte une sous-liste, dans une liste de droite à gauche.
+    #[test]
+    fn a_bullet_before_a_nested_list_is_written() {
+        let html = |dir: &str| format!("<ul dir={dir}><li>أول<li>ثان<ol><li>فرعي</ol></ul>");
+        let bullets = |page: &Page| {
+            let doc = page.document();
+            elements_text(doc).matches('•').count()
+        };
+        assert_eq!(bullets(&page(&html("rtl"))), 1);
+        assert_eq!(bullets(&page(&html("ltr"))), 0);
+        let bare = "<ul dir=rtl style='list-style-type:none'><li>أول<ol><li>x</ol></ul>";
+        assert_eq!(bullets(&page(bare)), 0);
+    }
+
+    fn elements_text(doc: &BaseDocument) -> String {
+        doc.tree()
+            .iter()
+            .filter_map(|(_, it)| Some(it.text_data()?.content.as_str()))
+            .collect()
     }
 
     /// Des attributs d'autrefois hostiles : ni panique, ni page démesurée.
