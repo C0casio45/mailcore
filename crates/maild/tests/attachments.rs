@@ -289,6 +289,10 @@ fn a_single_death_accuses_nothing() {
     );
     let mut extractor = hooked(&root);
     pass(&mut extractor, &store);
+    // Il y a bien eu une mort : sans elle, la pièce serait lue du premier coup, et l'état final serait
+    // le même.
+    assert!(root.join("témoins").join("crashed-once").exists());
+    assert!(store.message_pdfs(id).unwrap().is_empty());
     pass(&mut extractor, &store);
     assert_eq!(store.message_pdfs(id).unwrap(), [(0, PdfState::Text)]);
     assert_eq!(store.unscanned_total().unwrap(), 0);
@@ -520,7 +524,8 @@ fn a_silent_message_is_set_aside_and_the_older_ones_are_read() {
     let slot = std::sync::Arc::new(Mutex::new(maild::attachments::Status::Waiting));
     let mut extractor = hooked(&root)
         .with_limits(Limits {
-            silence: Duration::from_secs(2),
+            // Le démarrage d'un enfant y tient aussi, sur une machine chargée.
+            silence: Duration::from_secs(10),
             backoff: Duration::from_millis(10),
             ..Limits::default()
         })
@@ -637,9 +642,14 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
     let activity = Activity::default();
     let child = Mutex::new(None);
     let holder = activity.clone();
-    // Assez pour que le message lu soit validé — une validation toutes les deux secondes.
+    // La recherche arrive une fois le message lu validé, et pas après une durée : sur une machine
+    // chargée, l'enfant met plus de trois secondes à démarrer.
+    let seen = Store::open(&root).unwrap();
     let search = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(3_500));
+        let patience = std::time::Instant::now() + Duration::from_secs(60);
+        while seen.message_pdfs(read).unwrap().is_empty() && std::time::Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         holder.hold()
     });
     let passed = extractor.pass(
