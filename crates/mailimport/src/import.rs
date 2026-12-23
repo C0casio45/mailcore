@@ -26,26 +26,26 @@
 //! est donc déduit du `Content-Type` — une heuristique, corrigée à l'indexation plein texte,
 //! qui elle lit vraiment les corps.
 
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 
 use mail_parser::MimeHeaders;
-use mailcore::{NewMessage, Progress, Store};
+use mailcore::{BlobHash, FolderId, MessageFlags, NewMessage, Progress, Store};
 
-use crate::Result;
 use crate::mbox::{Mangling, MboxReader};
 use crate::mozilla;
 use crate::tree;
+use crate::{Error, Result};
 
 /// Tampon de lecture par fichier.
 const READ_BUFFER: usize = 1024 * 1024;
 
-/// Messages écrits avant de valider la transaction.
+/// Messages par transaction d'écriture.
 ///
-/// Un compromis entre deux coûts : valider trop souvent impose un `fsync` par lot, valider
-/// trop rarement fait grossir le WAL et retarde le moment où un lecteur voit du contenu.
-/// À 5 000, l'import est dominé par la lecture et le WAL reste de l'ordre de quelques
-/// dizaines de mégaoctets.
-const BATCH: usize = 5_000;
+/// La lecture du mbox, l'analyse et les blobs se font **hors** de la transaction : elle ne porte
+/// que des lignes, donc quelques centièmes de seconde. Un verrou tenu pendant la lecture faisait
+/// attendre tous les autres écrivains du store, et le facteur renonce au bout de cinq secondes
+/// (`busy_timeout`) : un message parti restait alors affiché comme douteux.
+const BATCH: usize = 500;
 
 /// Réglages d'un import.
 #[derive(Debug, Clone)]
@@ -132,6 +132,8 @@ pub struct ImportStats {
     pub undated: u64,
     /// Fichiers abandonnés en cours de lecture sur une erreur du lecteur.
     pub aborted_files: u64,
+    /// Messages au-delà du plafond de taille, sautés. Le reste de leur dossier est lu.
+    pub oversized: u64,
     /// Octets RFC 5322 stockés, avant compression.
     pub raw_bytes: u64,
     /// Octets réellement écrits sur le disque, après compression et dédup.
@@ -149,6 +151,42 @@ impl ImportStats {
             return 0.0;
         }
         (self.duplicates as f64 / considered as f64) * 100.0
+    }
+
+    /// Ce que l'import a laissé de côté, une phrase par motif. Vide quand il n'a rien laissé.
+    ///
+    /// Composé ici, pour que la commande et le démon disent la même chose : une exclusion
+    /// silencieuse serait une perte de données déguisée en fonctionnalité.
+    #[must_use]
+    pub fn reserves(&self) -> Vec<String> {
+        [
+            (
+                self.feed_folders_skipped,
+                "dossier(s) de flux RSS écarté(s)",
+            ),
+            (
+                self.orphan_folders_skipped,
+                "dossier(s) de comptes absents de Thunderbird écarté(s)",
+            ),
+            (self.unreadable_files, "dossier(s) illisible(s)"),
+            (
+                self.aborted_files,
+                "dossier(s) abandonné(s) en cours de lecture",
+            ),
+            (self.oversized, "message(s) trop gros, sauté(s)"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect()
+    }
+
+    /// Vrai si du courrier que l'import devait prendre manque.
+    ///
+    /// Les flux et les comptes retirés n'en sont pas : les écarter est ce qui a été demandé.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        self.unreadable_files + self.aborted_files + self.oversized > 0
     }
 }
 
@@ -173,7 +211,6 @@ pub fn import_profile(
 ) -> Result<ImportStats> {
     let scan = tree::scan_profile(&options.profile)?;
     let mut stats = ImportStats::default();
-    let mut message = Vec::with_capacity(64 * 1024);
 
     // L'unité est l'octet lu, pas le message : le nombre de messages n'est connu qu'une fois
     // tout lu, alors que la taille des mbox l'est dès le parcours. Une barre qui avance
@@ -220,97 +257,20 @@ pub fn import_profile(
         let mut reader = MboxReader::new(BufReader::with_capacity(READ_BUFFER, handle))
             .with_mangling(options.mangling);
 
-        // Un writer par dossier, validé par lots. Le dossier est le grain naturel : si un
-        // fichier explose en cours de route, ce qui précède est déjà validé et n'est pas à
-        // relire au prochain passage.
-        let mut writer = store.writer()?;
-        let account = writer.upsert_account(file.account_kind.as_str(), &file.account)?;
-        let folder = writer.upsert_folder(account, &file.folder, file.kind)?;
-        let mut in_batch = 0usize;
-
-        loop {
-            match reader.read_message_into(&mut message) {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(source) => {
-                    tracing::warn!(
-                        dossier = folder.0,
-                        %source,
-                        "lecture interrompue, le reste du dossier est ignoré"
-                    );
-                    stats.aborted_files += 1;
-                    break;
-                }
-            }
-            stats.messages_read += 1;
-            progress.advance(message.len() as u64);
-
-            // Vérifié par message et non par dossier : `[Gmail]/Tous les messages` fait
-            // 1,4 Gio à lui seul, et une annulation qui attendrait la fin du dossier
-            // n'annulerait rien pendant plusieurs minutes.
-            if progress.is_cancelled() {
-                writer.commit()?;
-                tracing::info!(messages = stats.messages_read, "import interrompu");
-                return Ok(stats);
-            }
-
-            let mozilla = mozilla::strip_in_place(&mut message);
-            if mozilla.is_expunged() {
-                stats.expunged += 1;
-                continue;
-            }
-
-            let headers = extract(&message, &mut stats);
-
-            if options.dry_run {
-                stats.raw_bytes += message.len() as u64;
-                continue;
-            }
-
-            let put = store.blobs().put(&message)?;
-            stats.raw_bytes += message.len() as u64;
-            stats.stored_bytes += put.stored_len;
-            if !put.created {
-                stats.deduplicated_bytes += message.len() as u64;
-            }
-
-            let (id, created) = writer.insert_message(&NewMessage {
-                blob: put.hash,
-                rfc822_id: headers.message_id.as_deref(),
-                date: headers.date,
-                from_addr: &headers.from_addr,
-                from_name: headers.from_name.as_deref(),
-                subject: &headers.subject,
-                size: message.len() as u64,
-                has_attachments: headers.has_attachments,
-            })?;
-
-            if created {
-                stats.blobs_created += 1;
-            } else {
-                stats.duplicates += 1;
-            }
-
-            if writer.insert_ref(id, folder, headers.date, mozilla.to_flags())? {
-                stats.refs_created += 1;
-            } else {
-                stats.refs_existing += 1;
-            }
-
-            in_batch += 1;
-            if in_batch >= BATCH {
-                writer.commit()?;
-                writer = store.writer()?;
-                in_batch = 0;
-            }
+        // Une simulation n'écrit rien, donc ni compte ni dossier.
+        let folder = if options.dry_run {
+            None
+        } else {
+            let writer = store.writer()?;
+            let account = writer.upsert_account(file.account_kind.as_str(), &file.account)?;
+            let folder = writer.upsert_folder(account, &file.folder, file.kind)?;
+            writer.commit()?;
+            Some(folder)
+        };
+        if !import_folder(store, folder, &mut reader, progress, &mut stats)? {
+            tracing::info!(messages = stats.messages_read, "import interrompu");
+            return Ok(stats);
         }
-
-        writer.commit()?;
-        tracing::debug!(
-            dossier = folder.0,
-            messages = stats.messages_read,
-            "dossier importé"
-        );
     }
 
     tracing::info!(
@@ -320,6 +280,140 @@ pub fn import_profile(
         "import terminé"
     );
     Ok(stats)
+}
+
+/// Un message dont le contenu est déjà rangé, et dont les lignes restent à écrire.
+struct Prepared {
+    blob: BlobHash,
+    headers: Headers,
+    size: u64,
+    flags: MessageFlags,
+}
+
+/// Importe un dossier dans `folder`, ou le lit seulement si `folder` est absent. Rend faux si
+/// l'import a été interrompu ; ce qui était lu est écrit.
+fn import_folder<R: BufRead>(
+    store: &Store,
+    folder: Option<FolderId>,
+    reader: &mut MboxReader<R>,
+    progress: &Progress,
+    stats: &mut ImportStats,
+) -> Result<bool> {
+    let mut message = Vec::with_capacity(64 * 1024);
+    let mut batch: Vec<Prepared> = Vec::new();
+    let mut whole = true;
+
+    loop {
+        match reader.read_message_into(&mut message) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            // Le lecteur reprend au message suivant.
+            Err(source @ Error::MessageTooLarge { .. }) => {
+                tracing::warn!(dossier = folder.map(|it| it.0), %source, "message sauté");
+                stats.oversized += 1;
+                if progress.is_cancelled() {
+                    whole = false;
+                    break;
+                }
+                continue;
+            }
+            Err(source) => {
+                tracing::warn!(
+                    dossier = folder.map(|it| it.0),
+                    %source,
+                    "lecture interrompue, le reste du dossier est ignoré"
+                );
+                stats.aborted_files += 1;
+                break;
+            }
+        }
+        stats.messages_read += 1;
+        progress.advance(message.len() as u64);
+
+        // Vérifié par message et non par dossier : `[Gmail]/Tous les messages` fait
+        // 1,4 Gio à lui seul, et une annulation qui attendrait la fin du dossier
+        // n'annulerait rien pendant plusieurs minutes.
+        if progress.is_cancelled() {
+            whole = false;
+            break;
+        }
+
+        let mozilla = mozilla::strip_in_place(&mut message);
+        if mozilla.is_expunged() {
+            stats.expunged += 1;
+            continue;
+        }
+
+        let headers = extract(&message, stats);
+        let size = message.len() as u64;
+        stats.raw_bytes += size;
+        let Some(folder) = folder else {
+            continue;
+        };
+
+        let put = store.blobs().put(&message)?;
+        stats.stored_bytes += put.stored_len;
+        if !put.created {
+            stats.deduplicated_bytes += size;
+        }
+        batch.push(Prepared {
+            blob: put.hash,
+            headers,
+            size,
+            flags: mozilla.to_flags(),
+        });
+        if batch.len() >= BATCH {
+            write(store, folder, &batch, stats)?;
+            batch.clear();
+        }
+    }
+
+    if let Some(folder) = folder {
+        write(store, folder, &batch, stats)?;
+        tracing::debug!(
+            dossier = folder.0,
+            messages = stats.messages_read,
+            "dossier importé"
+        );
+    }
+    Ok(whole)
+}
+
+/// Écrit les lignes d'un lot, en une transaction.
+fn write(
+    store: &Store,
+    folder: FolderId,
+    batch: &[Prepared],
+    stats: &mut ImportStats,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let writer = store.writer()?;
+    for it in batch {
+        let (id, created) = writer.insert_message(&NewMessage {
+            blob: it.blob,
+            rfc822_id: it.headers.message_id.as_deref(),
+            date: it.headers.date,
+            from_addr: &it.headers.from_addr,
+            from_name: it.headers.from_name.as_deref(),
+            subject: &it.headers.subject,
+            size: it.size,
+            has_attachments: it.headers.has_attachments,
+        })?;
+        if created {
+            stats.blobs_created += 1;
+        } else {
+            stats.duplicates += 1;
+        }
+        if writer.insert_ref(id, folder, it.headers.date, it.flags)? {
+            stats.refs_created += 1;
+        } else {
+            stats.refs_existing += 1;
+        }
+    }
+    writer.commit()?;
+    Ok(())
 }
 
 /// Les métadonnées qu'on tire des en-têtes d'un message.
@@ -434,9 +528,7 @@ fn declares_attachments(parsed: &mail_parser::Message<'_>) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::Error;
     use camino::Utf8Path;
-    use mailcore::MessageFlags;
     use std::path::Path;
 
     /// Un profil synthétique : un compte IMAP, deux dossiers, le même message dans les deux.
@@ -477,6 +569,90 @@ mod tests {
         let root = Utf8Path::from_path(dir.path()).unwrap().to_owned();
         let store = Store::open(&root).unwrap();
         (dir, store)
+    }
+
+    /// Un flux qui écrit dans le store par une autre connexion pendant qu'on le lit, comme le
+    /// facteur pendant un import.
+    struct Alongside<'a> {
+        input: &'a [u8],
+        other: &'a Store,
+        slowest: &'a std::cell::Cell<std::time::Duration>,
+        refused: &'a std::cell::Cell<u32>,
+    }
+
+    impl std::io::Read for Alongside<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let started = std::time::Instant::now();
+            let written = self.other.writer().and_then(|writer| {
+                writer.upsert_account("local", "facteur")?;
+                writer.commit()
+            });
+            if written.is_err() {
+                self.refused.set(self.refused.get() + 1);
+                // Un refus suffit à conclure, et chacun coûte cinq secondes.
+                return Ok(0);
+            }
+            self.slowest.set(self.slowest.get().max(started.elapsed()));
+            self.input.read(buffer)
+        }
+    }
+
+    #[test]
+    fn another_writer_is_not_kept_waiting_while_a_folder_is_read() {
+        let (dir, store) = store();
+        let other = Store::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("local", "compte").unwrap();
+        let folder = writer
+            .upsert_folder(account, "INBOX", mailcore::FolderKind::Inbox)
+            .unwrap();
+        writer.commit().unwrap();
+
+        let mbox: String = (0..40)
+            .map(|it| format!("From - d\r\nSubject: n{it}\r\n\r\ncorps {it}\r\n\r\n"))
+            .collect();
+        let (slowest, refused) = (std::cell::Cell::default(), std::cell::Cell::default());
+        let input = Alongside {
+            input: mbox.as_bytes(),
+            other: &other,
+            slowest: &slowest,
+            refused: &refused,
+        };
+        let mut reader = MboxReader::new(BufReader::with_capacity(256, input));
+        let mut stats = ImportStats::default();
+        let progress = Progress::new();
+        assert!(import_folder(&store, Some(folder), &mut reader, &progress, &mut stats).unwrap());
+
+        assert_eq!(refused.get(), 0, "un écrivain a renoncé");
+        assert!(slowest.get().as_secs() < 1, "{:?}", slowest.get());
+        assert_eq!(stats.refs_created, 40);
+    }
+
+    #[test]
+    fn a_message_too_big_costs_only_itself_and_is_said() {
+        let (_dir, store) = store();
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("local", "compte").unwrap();
+        let folder = writer
+            .upsert_folder(account, "INBOX", mailcore::FolderKind::Inbox)
+            .unwrap();
+        writer.commit().unwrap();
+        let mbox = format!(
+            "From - d\nSubject: un\n\na\n\nFrom - d\nSubject: gros\n\n{}\n\
+             From - d\nSubject: deux\n\nb\n",
+            "gros\n".repeat(1_000)
+        );
+        let mut reader = MboxReader::new(mbox.as_bytes()).with_limit(1024);
+        let mut stats = ImportStats::default();
+        let progress = Progress::new();
+        assert!(import_folder(&store, Some(folder), &mut reader, &progress, &mut stats).unwrap());
+
+        assert_eq!(stats.blobs_created, 2);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.aborted_files, 0);
+        assert!(stats.is_incomplete());
+        assert_eq!(stats.reserves(), ["1 message(s) trop gros, sauté(s)"]);
+        assert!(ImportStats::default().reserves().is_empty());
     }
 
     fn import(store: &Store, profile: &Path) -> ImportStats {
@@ -619,6 +795,8 @@ mod tests {
             0,
             "le dry-run a écrit dans le store"
         );
+        assert!(store.accounts().unwrap().is_empty(), "un compte a été créé");
+        assert!(store.folders().unwrap().is_empty(), "un dossier a été créé");
     }
 
     #[test]

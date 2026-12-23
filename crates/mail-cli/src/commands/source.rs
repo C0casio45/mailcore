@@ -52,7 +52,7 @@ impl Target {
 /// Si le store est introuvable ou illisible, ou si l'identifiant ne désigne rien.
 pub fn run(store_root: Option<&Utf8PathBuf>, target: Target, headers_only: bool) -> Result<()> {
     let root = crate::store_root(store_root)?;
-    let mailbox = Mailbox::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let mailbox = Mailbox::open_reader(&root).map_err(|it| super::explain_reader(it, &root))?;
 
     let found = match target {
         Target::Message(id) => mailbox.source(MessageId(id)),

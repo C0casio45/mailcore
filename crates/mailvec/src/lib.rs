@@ -58,6 +58,19 @@ pub enum Error {
     #[error("encodage impossible : {0}")]
     Encode(String),
 
+    /// Le magasin a été écrit par une version plus récente. On n'y touche pas, ni pour le
+    /// continuer ni pour le refaire : seule une reconstruction demandée l'efface.
+    #[error(
+        "les vecteurs de ce store ont été écrits par une version plus récente (composition \
+         {found}, celle-ci connaît {known}) : mettez ce programme à jour"
+    )]
+    Newer {
+        /// La révision lue dans le magasin.
+        found: u32,
+        /// Celle de ce binaire.
+        known: u32,
+    },
+
     /// Une erreur venue du cœur : store illisible, blob absent, magasin refusé.
     #[error(transparent)]
     Core(#[from] mailcore::Error),

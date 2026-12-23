@@ -21,7 +21,7 @@
 //! démon, pas une commande qui ne rend jamais la main. Celle-ci fait un passage et s'arrête —
 //! c'est ce qui la rend utilisable dans un planificateur, et vérifiable.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use camino::Utf8PathBuf;
 use mailcore::{Account, AccountKind, Store};
 
@@ -49,8 +49,7 @@ struct Tally {
 /// Si le store est illisible. Un compte qui échoue n'est **pas** une erreur rendue : il est
 /// compté, affiché, et la fonction rend `Ok(false)` pour que l'appelant sorte en échec.
 pub fn run(root: Option<&Utf8PathBuf>, only: Option<i64>) -> Result<bool> {
-    let root = crate::store_root(root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(root)?;
 
     let accounts = store.full_accounts()?;
     let wanted: Vec<&Account> = accounts
@@ -79,7 +78,9 @@ pub fn run(root: Option<&Utf8PathBuf>, only: Option<i64>) -> Result<bool> {
             Some(id) => println!("Aucun compte IMAP actif portant le numéro {id}."),
             None => println!("Aucun compte IMAP actif. Voir `mail account list`."),
         }
-        return Ok(true);
+        // Un compte **nommé** et pas relevé n'est pas un succès : un planificateur n'a que le code
+        // de sortie pour savoir que le courrier n'arrive plus.
+        return Ok(only.is_none());
     }
 
     let mut all_fine = true;
@@ -208,7 +209,46 @@ fn report(account: &Account, tally: &Tally) {
     } else {
         println!("  Verdict         {} échec(s) :", tally.failures.len());
         for failure in &tally.failures {
-            println!("    - {failure}");
+            println!("    - {}", mailapi::human::line(failure));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Un planificateur n'a que le code de sortie : un compte nommé et pas servi n'est pas un
+    /// succès, ici comme dans `mail account probe`.
+    #[test]
+    fn a_named_account_that_is_not_served_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let store = Store::open(&root).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer
+            .upsert_imap_account(
+                "compte",
+                &mailcore::Server {
+                    host: "imap.exemple.invalid".to_owned(),
+                    port: 993,
+                    username: "compte@exemple.invalid".to_owned(),
+                    auth: mailcore::AuthKind::Password,
+                    security: mailcore::Security::Tls,
+                },
+            )
+            .unwrap();
+        writer.set_account_enabled(account, false).unwrap();
+        writer.commit().unwrap();
+
+        for named in [account.0, 999] {
+            assert!(!run(Some(&root), Some(named)).unwrap(), "sync {named}");
+            let probed = super::super::probe::run(Some(&root), Some(named), false);
+            assert!(!probed.unwrap(), "probe {named}");
+        }
+        // Sans compte nommé, n'avoir rien à relever est un état ordinaire.
+        assert!(run(Some(&root), None).unwrap());
+        assert!(super::super::probe::run(Some(&root), None, false).unwrap());
     }
 }
