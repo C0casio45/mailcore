@@ -726,10 +726,7 @@ mod tests {
     #[test]
     fn a_zero_budget_takes_no_attachment_either() {
         let found = composed(&with_invitation(), Budget::of(0));
-        assert!(
-            !found.contains("notaire") || found.contains("Le notaire"),
-            "{found}"
-        );
+        assert!(!found.contains("Signature chez le notaire"), "{found}");
         assert!(!found.contains("rue des Lilas"), "{found}");
     }
 }

@@ -188,6 +188,9 @@ pub struct Stats {
     /// lignes reviennent dans l'ordre des identifiants, le même message en tête de chaque passe
     /// l'aurait arrêtée pour toujours. Une passe de fond ne doit pas s'enrayer sur un message.
     pub unreadable: u64,
+    /// Contenus que le système n'a pas voulu rendre cette fois. **Pas marqués** : la prochaine passe
+    /// les reprend.
+    pub postponed: u64,
 }
 
 /// Vectorise ce qui ne l'est pas encore, et s'arrête là.
@@ -840,6 +843,19 @@ fn compose_with(
     Ok((composed, revision))
 }
 
+/// Vrai si le contenu lui-même est en cause, donc le restera. Une erreur du système — fichier tenu
+/// par un autre programme, disque absent — ou de la base peut passer : marquer le message le
+/// laisserait sans vecteur pour toujours.
+fn is_lasting(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Core(mailcore::Error::Io { source, .. }) if source.raw_os_error().is_none()
+    )
+}
+
+/// Combien de contenus une passe remet à plus tard avant de conclure que c'est le disque.
+const POSTPONED_AT_MOST: usize = 64;
+
 /// La boucle partagée par [`update`] et [`rebuild`].
 ///
 /// Partagée et non recopiée : c'est la leçon du carnet, où deux boucles auraient divergé et où
@@ -862,9 +878,15 @@ fn advance(
     let pending = cap.map_or(total, |cap| total.min(cap));
     progress.set_total(pending);
     let mut remaining = pending;
+    // Remis à plus tard, donc rendus de nouveau par chaque requête : demandés en plus, puis écartés.
+    let mut postponed = std::collections::HashSet::new();
+    let mut last_error = None;
 
-    while remaining > 0 {
-        let rows = store.unvectorised(batch.min(usize::try_from(remaining).unwrap_or(batch)))?;
+    while remaining > 0 && postponed.len() < POSTPONED_AT_MOST {
+        let wanted = batch.min(usize::try_from(remaining).unwrap_or(batch));
+        let mut rows = store.unvectorised(wanted + postponed.len())?;
+        rows.retain(|row| !postponed.contains(&row.id));
+        rows.truncate(wanted);
         if rows.is_empty() {
             break;
         }
@@ -885,10 +907,20 @@ fn advance(
                 cancelled = true;
                 break;
             }
-            let (composed, revision) = compose_with(store, row, budget).unwrap_or_else(|error| {
-                tracing::warn!(%error, id = row.id.0, "blob illisible, message non vectorisé");
-                (Composed::Unreadable, row.attach_rev)
-            });
+            let (composed, revision) = match compose_with(store, row, budget) {
+                Ok(read) => read,
+                Err(error) if is_lasting(&error) => {
+                    tracing::warn!(%error, id = row.id.0, "blob illisible, message non vectorisé");
+                    (Composed::Unreadable, row.attach_rev)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, id = row.id.0, "lecture refusée, message remis à plus tard");
+                    stats.postponed += 1;
+                    postponed.insert(row.id);
+                    last_error = Some(error);
+                    continue;
+                }
+            };
             match composed {
                 Composed::Unreadable => {
                     stats.unreadable += 1;
@@ -934,6 +966,14 @@ fn advance(
         if cancelled {
             break;
         }
+    }
+
+    // Une passe qui n'a rien pu lire a échoué : le démon recule alors, au lieu de recharger le
+    // modèle à chaque tour pour un disque qui ne répond pas.
+    if stats.vectorised + stats.unreadable + stats.missing_blobs == 0
+        && let Some(error) = last_error
+    {
+        return Err(error);
     }
 
     tracing::info!(
@@ -1442,6 +1482,33 @@ mod tests {
         assert_eq!(stats.unreadable, 1);
         assert_eq!(stats.vectorised, 3);
         // Marqué, pour ne pas revenir en tête de chaque passe.
+        assert_eq!(store.unvectorised_total().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_read_the_system_refused_is_tried_again() {
+        let (_dir, store) = corpus(4);
+        // Un répertoire à la place du blob : le système refuse la lecture, sans que le contenu y
+        // soit pour rien.
+        let first = store.unvectorised(1).unwrap().remove(0);
+        let path = store.root().join("blobs").join(first.blob.shard_path());
+        let bytes = std::fs::read(path.as_std_path()).unwrap();
+        std::fs::remove_file(path.as_std_path()).unwrap();
+        std::fs::create_dir(path.as_std_path()).unwrap();
+
+        let pass = || update_with(&store, &Fake::new(8), budget(), &Progress::new());
+        let stats = pass().unwrap();
+        assert_eq!(
+            (stats.vectorised, stats.postponed, stats.unreadable),
+            (3, 1, 0)
+        );
+        assert_eq!(store.unvectorised_total().unwrap(), 1);
+        // Seul en attente, il fait échouer la passe au lieu de la faire tourner à vide.
+        assert!(pass().is_err());
+
+        std::fs::remove_dir(path.as_std_path()).unwrap();
+        std::fs::write(path.as_std_path(), bytes).unwrap();
+        assert_eq!(pass().unwrap().vectorised, 1);
         assert_eq!(store.unvectorised_total().unwrap(), 0);
     }
 

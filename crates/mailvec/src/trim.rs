@@ -233,8 +233,8 @@ fn images(
 
 /// Taille un modèle transformeur de `source` vers `target`.
 ///
-/// `target` doit être vide de ces fichiers et de ceux de [`CARRIED`] : une taille n'écrase jamais
-/// un modèle installé.
+/// `target` ne doit pas porter de `config.json` : une taille n'écrase jamais un modèle installé. Sans
+/// lui, ce qui s'y trouve est le reste d'une taille tuée, et il est remplacé.
 ///
 /// ## Tout ou rien
 ///
@@ -301,20 +301,14 @@ pub fn trim_declaring(
         if !source.join(name).is_file() {
             return Err(model_error(source, format!("{name} absent")));
         }
-        if target.join(name).exists() {
-            return Err(model_error(
-                target,
-                format!("{name} existe déjà : une taille n'écrase pas un modèle"),
-            ));
-        }
     }
-    for name in CARRIED {
-        if target.join(name).exists() {
-            return Err(model_error(
-                target,
-                format!("{name} existe déjà : une taille n'écrase pas un modèle"),
-            ));
-        }
+    // `config.json` est renommé en dernier : sans lui, il n'y a pas de modèle, seulement ce qu'une
+    // taille tuée entre deux renommages a laissé. Les renommages suivants l'écrasent.
+    if target.join("config.json").exists() {
+        return Err(model_error(
+            target,
+            "config.json existe déjà : une taille n'écrase pas un modèle".to_owned(),
+        ));
     }
 
     let tokenizer = std::fs::read_to_string(source.join("tokenizer.json").as_std_path())
@@ -364,6 +358,14 @@ pub fn trim_declaring(
         Some(target.join("config.json").as_path()),
         "config.json doit être renommé en dernier"
     );
+    // Un réglage resté d'une taille tuée, que cette source ne porte pas, changerait chaque vecteur.
+    for name in CARRIED {
+        let left = target.join(name);
+        if !carried.iter().any(|(kept, _)| *kept == name) && left.exists() {
+            std::fs::remove_file(left.as_std_path())
+                .map_err(|e| model_error(&left, format!("reste non retiré : {e}")))?;
+        }
+    }
     staged.commit()?;
 
     Ok(Report {
@@ -1237,6 +1239,28 @@ mod tests {
         let error = trim(&models.full, &refused).unwrap_err().to_string();
         assert!(error.contains("pad_token_id"), "{error}");
         assert!(!refused.join("model.safetensors").exists());
+    }
+
+    #[test]
+    fn what_a_killed_trim_left_does_not_block_the_next_one() {
+        let (models, _) = trimmed();
+        let target = models.full.parent().unwrap().join("coupe");
+        std::fs::create_dir_all(target.as_std_path()).unwrap();
+        for name in ["model.safetensors", "tokenizer.json", "config.json.partial"] {
+            std::fs::write(target.join(name).as_std_path(), b"reste").unwrap();
+        }
+        let setting = target.join("1_Pooling/config.json");
+        std::fs::create_dir(target.join("1_Pooling").as_std_path()).unwrap();
+        std::fs::write(setting.as_std_path(), b"reste").unwrap();
+        trim(&models.full, &target).unwrap();
+        assert!(
+            !setting.exists(),
+            "un réglage de l'ancienne taille est resté"
+        );
+        Bert::load(&target).unwrap();
+        // Entier, il ne s'écrase plus.
+        let error = trim(&models.full, &target).unwrap_err().to_string();
+        assert!(error.contains("existe déjà"), "{error}");
     }
 
     #[test]
