@@ -88,7 +88,13 @@ impl Store {
             .truncate(false)
             .write(true)
             .open(root.join(PRESENCE_LOCK).as_std_path())
-            .and_then(|file| file.lock_shared().map(|()| file))
+            .and_then(|file| {
+                if file.try_lock_shared().is_err() {
+                    tracing::info!("ouverture en attente : une purge tient le store seule");
+                    file.lock_shared()?;
+                }
+                Ok(file)
+            })
             .inspect_err(|source| tracing::warn!(%source, "store ouvert sans verrou de présence"))
             .ok()
     }
@@ -258,6 +264,11 @@ impl Store {
     #[must_use]
     pub fn blobs(&self) -> &dyn BlobStore {
         &self.blobs
+    }
+
+    /// Le magasin de contenus, à garder sans tenir le store.
+    pub(crate) fn blob_store(&self) -> FsBlobStore {
+        self.blobs.clone()
     }
 
     /// La connexion à l'index.

@@ -17,6 +17,7 @@ use crate::blobread::header_block;
 use crate::error::{Error, Result};
 use crate::model::{AccountId, BlobHash, MessageId};
 use crate::store::Store;
+use crate::store::blobs::BlobStore;
 use crate::store::filters::{
     Candidate, Field, Filter, FilterId, FilterOutcome, FilterSpec, Operator,
 };
@@ -129,7 +130,7 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
                     continue;
                 }
                 let recipients = if needs_recipients {
-                    recipients_of(store, candidate.blob)
+                    recipients_of(store.blobs(), candidate.blob)
                 } else {
                     None
                 };
@@ -315,7 +316,7 @@ fn matching(
         cursor = last.uid;
         for candidate in &batch {
             let recipients = if needs_recipients {
-                recipients_of(store, candidate.blob)
+                recipients_of(store.blobs(), candidate.blob)
             } else {
                 None
             };
@@ -438,8 +439,8 @@ fn condition_holds(
 
 /// Les destinataires d'un message, lus dans les en-têtes de son blob — au plus
 /// [`HEADER_LIMIT`] octets. `None` si le blob ne se lit pas ou n'a pas d'en-têtes.
-pub(crate) fn recipients_of(store: &Store, blob: BlobHash) -> Option<Recipients> {
-    let reader = store.blobs().open(blob).ok()?;
+pub(crate) fn recipients_of(blobs: &dyn BlobStore, blob: BlobHash) -> Option<Recipients> {
+    let reader = blobs.open(blob).ok()?;
     let head = header_block(reader, HEADER_LIMIT).ok()?;
     recipients_in(&head)
 }

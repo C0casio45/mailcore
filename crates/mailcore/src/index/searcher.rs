@@ -139,17 +139,10 @@ impl Searcher {
     }
 
     /// Les messages qui répondent à une requête, du plus récent au plus ancien.
-    pub(crate) fn recent(
-        &self,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Vec<MessageId>> {
+    pub(crate) fn recent(&self, query: &str, limit: usize) -> Result<Vec<MessageId>> {
         let parsed = self.parser.parse_query(query)?;
         let searcher = self.reader.searcher();
-        let collector = TopDocs::with_limit(limit)
-            .and_offset(offset)
-            .order_by_fast_field::<i64>("date", Order::Desc);
+        let collector = TopDocs::with_limit(limit).order_by_fast_field::<i64>("date", Order::Desc);
         let mut ids = Vec::new();
         for (_, address) in searcher.search(&parsed, &collector)? {
             let segment = searcher.segment_reader(address.segment_ord);

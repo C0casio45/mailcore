@@ -1227,65 +1227,131 @@ impl Mailbox {
     /// en-têtes du message.
     ///
     /// Les candidats sont lus par date, et la recherche s'arrête à `limit` messages trouvés ou à
-    /// [`MAX_CANDIDATES`] examinés : un homonyme très bavard ne fait pas lire toute la boîte.
+    /// [`MAX_CANDIDATES`] examinés : un homonyme très bavard ne fait pas lire toute la boîte. Ce qui
+    /// n'a pas d'arobase n'est pas une adresse, donc n'a pas d'historique.
     ///
     /// Le score rendu vaut toujours 1 : la correspondance est exacte, elle ne se classe pas.
+    ///
+    /// Celui qui partage la boîte derrière un verrou passe par [`Mailbox::contact_search`].
     ///
     /// # Errors
     ///
     /// [`crate::Error::Tantivy`] ou [`crate::Error::Sqlite`] si l'index ou le store est illisible.
     pub fn contact_history(&self, address: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        let mut search = self.contact_search(address, limit)?;
+        while search.load(self)? {
+            search.check();
+        }
+        Ok(search.finish())
+    }
+
+    /// Commence l'historique d'un contact, à dérouler en laissant la boîte aux autres entre deux
+    /// paquets. Voir [`ContactSearch`].
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::contact_history`].
+    pub fn contact_search(&self, address: &str, limit: usize) -> Result<ContactSearch> {
         /// La RFC 5321 en permet 254 ; au-delà, ce n'est pas une adresse.
         const LONGEST_ADDRESS: usize = 320;
-        const STEP: usize = 200;
 
         let address = address.trim().to_lowercase();
-        let limit = limit.min(MAX_RESULTS);
         // Ce que l'index a découpé devient une espace, jamais rien : `o'brien` y est « o, brien ».
         let words: String = address
             .chars()
             .map(|c| if c.is_alphanumeric() { c } else { ' ' })
             .collect();
-        let Some(searcher) = self.searcher() else {
-            return Ok(Vec::new());
+        let limit = limit.min(MAX_RESULTS);
+        let hopeless = !address.contains('@')
+            || words.trim().is_empty()
+            || address.len() > LONGEST_ADDRESS
+            || limit == 0;
+        // Tous les candidats d'un coup : du courrier qui arrive entre deux paquets décalerait les
+        // rangs, et rendrait un message deux fois.
+        let candidates = match self.searcher().filter(|_| !hopeless) {
+            Some(searcher) => {
+                let query = format!("from:\"{words}\" OR to:\"{words}\"");
+                searcher.recent(&query, MAX_CANDIDATES)?
+            }
+            None => Vec::new(),
         };
-        if words.trim().is_empty() || address.len() > LONGEST_ADDRESS || limit == 0 {
-            return Ok(Vec::new());
+        if candidates.len() == MAX_CANDIDATES {
+            tracing::debug!(
+                examines = MAX_CANDIDATES,
+                "historique d'un contact arrêté au plafond"
+            );
         }
-
-        let query = format!("from:\"{words}\" OR to:\"{words}\"");
-        let mut results = Vec::new();
-        for offset in (0..MAX_CANDIDATES).step_by(STEP) {
-            let candidates = searcher.recent(&query, offset, STEP)?;
-            let last = candidates.len() < STEP;
-            for id in candidates {
-                let Some(item) = self.store.message(id)? else {
-                    continue;
-                };
-                let concerned = item.from_addr.trim().to_lowercase() == address
-                    || crate::filters::recipients_of(&self.store, item.blob)
-                        .is_some_and(|list| list.iter().any(|(to, _)| *to == address));
-                if concerned {
-                    results.push(SearchResult { item, score: 1.0 });
-                    if results.len() == limit {
-                        return Ok(results);
-                    }
-                }
-            }
-            if last {
-                return Ok(results);
-            }
-        }
-        tracing::debug!(
-            examines = MAX_CANDIDATES,
-            "historique d'un contact arrêté au plafond"
-        );
-        Ok(results)
+        Ok(ContactSearch {
+            address,
+            limit,
+            blobs: self.store.blob_store(),
+            candidates: candidates.into_iter(),
+            batch: Vec::new(),
+            found: Vec::new(),
+        })
     }
 }
 
 /// Combien de messages [`Mailbox::contact_history`] examine au plus.
 const MAX_CANDIDATES: usize = 5_000;
+
+/// L'historique d'un contact, en cours de lecture.
+///
+/// Vérifier un candidat lit ses en-têtes sur le disque, et il peut y en avoir des milliers : cette
+/// moitié-là, [`Self::check`], ne demande pas la boîte. Celui qui la partage derrière un verrou ne le
+/// prend que pour [`Mailbox::contact_search`] et [`Self::load`].
+#[derive(Debug)]
+pub struct ContactSearch {
+    address: String,
+    limit: usize,
+    blobs: crate::store::blobs::FsBlobStore,
+    candidates: std::vec::IntoIter<MessageId>,
+    batch: Vec<ListItem>,
+    found: Vec<SearchResult>,
+}
+
+impl ContactSearch {
+    /// Prend un paquet de candidats dans la boîte. Faux quand la recherche est finie.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn load(&mut self, mailbox: &Mailbox) -> Result<bool> {
+        const STEP: usize = 200;
+
+        if self.found.len() >= self.limit {
+            return Ok(false);
+        }
+        self.batch.clear();
+        let mut asked = false;
+        for id in self.candidates.by_ref().take(STEP) {
+            asked = true;
+            self.batch.extend(mailbox.store.message(id)?);
+        }
+        Ok(asked)
+    }
+
+    /// Garde du paquet les messages échangés avec l'adresse. Lit le disque, jamais la boîte.
+    pub fn check(&mut self) {
+        for item in self.batch.drain(..) {
+            if self.found.len() == self.limit {
+                break;
+            }
+            let concerned = item.from_addr.trim().to_lowercase() == self.address
+                || crate::filters::recipients_of(&self.blobs, item.blob)
+                    .is_some_and(|list| list.iter().any(|(to, _)| *to == self.address));
+            if concerned {
+                self.found.push(SearchResult { item, score: 1.0 });
+            }
+        }
+    }
+
+    /// Les messages trouvés, du plus récent au plus ancien.
+    #[must_use]
+    pub fn finish(self) -> Vec<SearchResult> {
+        self.found
+    }
+}
 
 /// Un objet prêt à tenir sur une ligne : les caractères de contrôle — retours à la ligne d'un
 /// en-tête replié mal décodé compris — deviennent des espaces, et les bords sont rognés.

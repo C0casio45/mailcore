@@ -452,6 +452,67 @@ fn a_contact_history_holds_only_that_contact() {
     assert!(history(&store, "brien@exemple.fr", 20).is_empty());
 }
 
+/// La vérification d'un paquet lit le disque, et rien d'autre : la boîte peut être fermée.
+#[test]
+fn a_contact_history_checks_its_candidates_without_the_mailbox() {
+    let (_dir, store) = store();
+    let inbox = folder(&store, "INBOX", FolderKind::Inbox);
+    let to_paul = add(&store, inbox, "moi@x.fr", "paul@exemple.fr", "un", 1);
+    add(&store, inbox, "moi@x.fr", "m.paul@exemple.fr", "deux", 2);
+    index::update(&store, &Progress::new()).unwrap();
+
+    let mailbox = Mailbox::open(store.root()).unwrap();
+    let mut search = mailbox.contact_search("paul@exemple.fr", 20).unwrap();
+    assert!(search.load(&mailbox).unwrap());
+    drop(mailbox);
+    search.check();
+    let found: Vec<MessageId> = search.finish().iter().map(|hit| hit.item.id).collect();
+    assert_eq!(found, [to_paul]);
+}
+
+/// Un nom ou un domaine seul n'est pas une adresse : aucun en-tête n'est lu pour lui.
+#[test]
+fn what_is_not_an_address_has_no_history_and_reads_nothing() {
+    let (_dir, store) = store();
+    let inbox = folder(&store, "INBOX", FolderKind::Inbox);
+    add(&store, inbox, "paul@exemple.fr", "moi@x.fr", "un", 1);
+    index::update(&store, &Progress::new()).unwrap();
+    let mailbox = Mailbox::open(store.root()).unwrap();
+    for (asked, candidates) in [
+        ("exemple.fr", false),
+        ("paul", false),
+        ("@exemple.fr", true),
+    ] {
+        let mut search = mailbox.contact_search(asked, 20).unwrap();
+        assert_eq!(search.load(&mailbox).unwrap(), candidates, "{asked}");
+        search.check();
+        assert!(search.finish().is_empty(), "{asked}");
+    }
+}
+
+/// Plusieurs paquets : aucun message perdu ni rendu deux fois à la couture, l'ordre gardé.
+#[test]
+fn a_contact_history_goes_through_several_batches() {
+    let (_dir, store) = store();
+    let inbox = folder(&store, "INBOX", FolderKind::Inbox);
+    let mut mine = Vec::new();
+    for date in 0..450 {
+        let to = if date % 3 == 0 {
+            "paul@exemple.fr"
+        } else {
+            "m.paul@exemple.fr"
+        };
+        let id = add(&store, inbox, "moi@x.fr", to, "un", date);
+        if date % 3 == 0 {
+            mine.push(id);
+        }
+    }
+    index::update(&store, &Progress::new()).unwrap();
+    mine.reverse();
+    assert_eq!(history(&store, "paul@exemple.fr", 500), mine);
+    assert_eq!(history(&store, "paul@exemple.fr", 90), mine[..90]);
+}
+
 #[test]
 fn a_contact_history_keeps_the_latest_exchanges() {
     let (_dir, store) = store();
