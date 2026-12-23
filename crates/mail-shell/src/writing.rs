@@ -115,8 +115,9 @@ fn line<T>(
 }
 
 /// Un champ d'une ligne sans cadre : celui de la rédaction entoure tout.
-fn plain(text: &mut String) -> egui::TextEdit<'_> {
+fn plain(text: &mut String, ink: egui::Color32) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
+        .text_color(ink)
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO)
         .vertical_align(egui::Align::Center)
@@ -438,7 +439,12 @@ impl Shell {
         egui::Frame::NONE
             .fill(ui.visuals().extreme_bg_color)
             .stroke(egui::Stroke::new(1.0, edge))
-            .inner_margin(14)
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 7,
+                bottom: 14,
+            })
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.compose_form(ui, &mut draft, &mut pending);
@@ -680,6 +686,7 @@ impl Shell {
             ui.disable();
         }
         ui.spacing_mut().item_spacing.y = 0.0;
+        let ink = ui.visuals().strong_text_color();
         // Ctrl+Entrée envoie. **Consommé avant le corps** : il y verrait sinon une Entrée.
         let shortcut =
             ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -739,7 +746,7 @@ impl Shell {
                 }
                 self.add_the_others(ui, draft);
                 copies |= !draft.cc.is_empty();
-                ui.add(plain(&mut draft.to).hint_text("adresse, ou un nom du carnet"))
+                ui.add(plain(&mut draft.to, ink).hint_text("adresse, ou un nom du carnet"))
             })
             .inner
         });
@@ -748,15 +755,19 @@ impl Shell {
         }
         watch(Field::To, &draft.to, to);
         if copies {
-            let cc = line(ui, label, "Copie", |ui| ui.add(plain(&mut draft.cc)));
+            let cc = line(ui, label, "Copie", |ui| ui.add(plain(&mut draft.cc, ink)));
             watch(Field::Cc, &draft.cc, cc);
             let bcc = line(ui, label, "Copie cachée", |ui| {
-                ui.add(plain(&mut draft.bcc).hint_text("invisible pour les autres destinataires"))
+                ui.add(
+                    plain(&mut draft.bcc, ink).hint_text("invisible pour les autres destinataires"),
+                )
             });
             watch(Field::Bcc, &draft.bcc, bcc);
         }
         if subject {
-            line(ui, label, "Objet", |ui| ui.add(plain(&mut draft.subject)));
+            line(ui, label, "Objet", |ui| {
+                ui.add(plain(&mut draft.subject, ink))
+            });
         }
         ui.data_mut(|it| {
             it.insert_temp(copies_id, copies);
@@ -799,6 +810,7 @@ impl Shell {
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut draft.text)
+                        .text_color(ink)
                         .id(body_id)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
@@ -1003,4 +1015,4 @@ impl Shell {
 
 #[cfg(test)]
 #[path = "writing_tests.rs"]
-mod tests;
+pub(super) mod tests;

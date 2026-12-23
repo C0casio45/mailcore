@@ -172,10 +172,14 @@ impl Shell {
     /// leur fenêtre, dont la croix posait la question ; la croix est maintenant celle-ci.
     fn typed(&self) -> Vec<&'static str> {
         let signature = self.editor.as_ref();
-        [(
-            signature.is_some_and(|it| !it.saving && it.unsaved()),
-            "une signature",
-        )]
+        let signature = signature.is_some_and(|it| !it.saving && it.unsaved());
+        let filter = self.filters.as_ref().is_some_and(|it| it.unsaved());
+        let account = self.settings.as_ref().is_some_and(|it| it.unsaved());
+        [
+            (signature, "une signature"),
+            (filter, "un filtre"),
+            (account, "un compte"),
+        ]
         .into_iter()
         .filter_map(|(typed, name)| typed.then_some(name))
         .collect()
@@ -651,6 +655,26 @@ mod tests {
         assert!(window.shell.editor.is_some());
         window.close();
         assert!(window.press("Fermer quand même").closed);
+    }
+
+    #[test]
+    fn a_half_typed_account_holds_the_window_too() {
+        let page = |name: &str| {
+            let mut form = crate::settings::AccountForm::new();
+            form.host = name.to_owned();
+            crate::settings::Page {
+                declaring: Some(form),
+                ..crate::settings::Page::default()
+            }
+        };
+        let mut window = Window::new(super::super::tests::reading());
+        window.shell.settings = Some(page(""));
+        assert!(!window.close().cancelled, "le contrôle : rien n'est tapé");
+        let mut window = Window::new(super::super::tests::reading());
+        window.shell.settings = Some(page("atelier"));
+        assert!(window.close().cancelled);
+        window.wait();
+        assert!(window.wait().says("un compte"));
     }
 
     /// Le contrôle : une fenêtre d'écriture vide ne retient personne.

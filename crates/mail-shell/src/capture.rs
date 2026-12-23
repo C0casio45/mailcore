@@ -479,8 +479,8 @@ impl Shell {
                 self.query.clone_from(query);
                 self.run_search();
             }
-            Screen::Settings => self.open_settings(),
-            Screen::Filters => self.open_filters(),
+            Screen::Settings => self.show_page(super::pages::Tab::Accounts),
+            Screen::Filters => self.show_page(super::pages::Tab::Filters),
             // Construite ici et non par `start_compose`, qui refuse sans compte d'envoi : la
             // boîte jetable n'en a aucun, et rien ne part.
             Screen::Compose => {
@@ -498,7 +498,7 @@ impl Shell {
             }
             Screen::Drafts => self.show_view(super::View::Drafts),
             Screen::Outbox => self.show_view(super::View::Outbox),
-            Screen::Activity => self.show_view(super::View::Activity),
+            Screen::Activity => self.show_page(super::pages::Tab::Upkeep),
         }
         Step::Wait
     }
@@ -534,7 +534,7 @@ impl Shell {
                 }
             }
             Staged::Column => egui::Popup::open_id(ctx, super::column::floating()),
-            Staged::Menu => egui::Popup::open_id(ctx, super::column::settings_menu()),
+            Staged::Menu => self.show_page(super::pages::Tab::General),
             Staged::Sent => {
                 self.say(
                     crate::theme::Tone::Done,

@@ -51,6 +51,10 @@ mod list;
 #[path = "moving.rs"]
 mod moving;
 
+/// « Paramètres », dans la fenêtre. Voir [`pages`].
+#[path = "pages.rs"]
+mod pages;
+
 /// Écrire, dans la fenêtre. Voir [`writing`].
 #[path = "writing.rs"]
 mod writing;
@@ -186,9 +190,6 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
-const SETTINGS_WINDOW: &str = "mailcore-settings";
-const FILTERS_WINDOW: &str = "mailcore-filters";
-
 /// Les touches, telles que le menu les montre.
 const SHORTCUTS: [(&str, &str); 19] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
@@ -229,8 +230,6 @@ enum View {
     Outbox,
     /// Les brouillons.
     Drafts,
-    /// Les imports, l'index, le cache et les tâches de fond.
-    Activity,
 }
 
 /// Ce que le formulaire de rédaction relève pendant le dessin.
@@ -441,6 +440,8 @@ pub struct Shell {
     compose: Option<Compose>,
     /// Ce qui l'entoure : ce qu'on a quitté, jeté, ou choisi de joindre.
     writing: writing::Writing,
+    /// La page « Paramètres », quand elle prend la place du courrier.
+    pages: pages::Pages,
     /// Un envoi est en vol. Le bouton est désactivé pendant ce temps.
     ///
     /// Sans lui, deux clics rapides mettent **deux** messages en file — et le destinataire en
@@ -822,6 +823,7 @@ impl Shell {
             outbox: Vec::new(),
             compose: None,
             writing: writing::Writing::default(),
+            pages: pages::Pages::default(),
             flight: crate::drafting::InFlight::default(),
             sending: None,
             last_sent: None,
@@ -1422,7 +1424,7 @@ impl Shell {
                         self.say(
                             theme::Tone::Attention,
                             "L'index plein texte est absent ou illisible : « Reconstruire \
-                             l'index », dans Activité, le refait.",
+                             l'index », dans Entretien, le refait.",
                         );
                     }
                 }
@@ -2066,7 +2068,7 @@ impl Shell {
             .jobs
             .iter()
             .any(|job| job.state == "running" || job.state == "queued");
-        if !active && !self.catching_up() && self.view != View::Activity {
+        if !active && !self.catching_up() && !self.pages.shows_upkeep() {
             return;
         }
         let due = self
@@ -2082,17 +2084,6 @@ impl Shell {
             }
         }
         ctx.request_repaint_after(JOBS_POLL);
-    }
-
-    /// Le mot de l'insigne « Activité » pendant un rattrapage : ce qui travaille, PDF d'abord —
-    /// c'est la lecture des PDF qui passe avant chaque passage des vecteurs.
-    fn background_label(&self) -> &'static str {
-        let reading = self
-            .background
-            .as_ref()
-            .and_then(|said| said.attachments.as_ref())
-            .is_some_and(|pdf| pdf.state == dto::AttachmentsState::Working);
-        if reading { "PDF" } else { "sens" }
     }
 
     /// Vrai pendant que la passe de fond rattrape du courrier : la relève continue jusqu'à ce
@@ -2144,8 +2135,6 @@ impl eframe::App for Shell {
             // Après les panneaux : une fenêtre egui se dessine au-dessus, et l'ordre d'appel
             // décide de qui reçoit le clic.
             self.source_window(&ctx);
-            self.settings_window(&ctx);
-            self.filters_window(&ctx);
             self.keyboard(&ctx);
             // Après le clavier : la confirmation vient de prendre la touche qui la ferme.
             self.link_window(&ctx);
@@ -2217,7 +2206,7 @@ impl Shell {
     /// Le message ouvert est à l'écran : à côté de la liste, ou à sa place dans une petite
     /// fenêtre.
     fn reader_visible(&self) -> bool {
-        (!self.narrow || self.reader_front) && !self.covers_the_reader()
+        (!self.narrow || self.reader_front) && !self.covers_the_reader() && !self.pages.is_open()
     }
 
     /// Change la vue centrale, et relit ce qu'elle montre.
@@ -2230,11 +2219,6 @@ impl Shell {
             View::Messages => {}
             View::Outbox => self.worker.ask(Request::Outbox),
             View::Drafts => self.worker.ask(Request::Drafts { opening: None }),
-            View::Activity => {
-                self.worker.ask(Request::Sources);
-                self.jobs_polled = None;
-                self.worker.ask(Request::Jobs);
-            }
         }
     }
 
@@ -2635,128 +2619,6 @@ impl Shell {
         self.open_compose(next);
     }
 
-    /// La fenêtre de paramètres : les comptes, et par où ils lisent et envoient.
-    ///
-    /// ## Elle ne parle pas à l'API, et c'est tout le point
-    ///
-    /// Déclarer un compte écrit un secret. La demande part donc vers `Link`, qui l'exécute
-    /// localement — voir `crate::settings` pour le raisonnement complet, et `Link::stage` pour
-    /// le précédent.
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        let Some(mut page) = self.settings.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut outcome = crate::settings::Outcome::Idle;
-
-        crate::window::show(
-            ctx,
-            SETTINGS_WINDOW,
-            "Paramètres",
-            [720.0, 620.0],
-            [460.0, 360.0],
-            |window| {
-                let closing = window.input(|it| it.viewport().close_requested());
-                egui::CentralPanel::default().show(window, |ui| {
-                    let unsaved = page.unsaved();
-                    if page.leaving.settle(ui, closing, unsaved) {
-                        open = false;
-                    }
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            outcome = page.show(ui);
-                        });
-                });
-            },
-        );
-
-        match outcome {
-            crate::settings::Outcome::Declare(form) => {
-                self.worker.ask(Request::DeclareAccount(form));
-            }
-            crate::settings::Outcome::Submission(form) => {
-                self.worker.ask(Request::SetSubmission(form));
-            }
-            crate::settings::Outcome::Forget(id) => {
-                self.worker.ask(Request::ForgetAccount { id });
-            }
-            crate::settings::Outcome::Consent(form) => {
-                self.worker.ask(Request::Consent(form));
-            }
-            crate::settings::Outcome::Sync(account) => {
-                self.worker.ask(Request::StartSync { account });
-                self.worker.ask(Request::Jobs);
-                // L'activité s'ouvre toute seule : une moisson lancée sans rien à regarder
-                // ressemble à un bouton qui n'a rien fait, et l'utilisateur reclique.
-                self.show_view(View::Activity);
-                page.message = Some(format!(
-                    "Synchronisation du compte #{account} lancée. Sa progression s'affiche \
-                     dans « Activité », à gauche de la fenêtre principale."
-                ));
-                page.failed = false;
-            }
-            crate::settings::Outcome::Idle => {}
-        }
-
-        self.settings = if open { Some(page) } else { None };
-    }
-
-    /// La fenêtre des filtres. Elle passe par l'API, contrairement aux paramètres : une règle ne
-    /// porte aucun secret, et c'est le démon — distant ou non — qui l'applique.
-    fn filters_window(&mut self, ctx: &egui::Context) {
-        let Some(mut page) = self.filters.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut outcome = crate::filters::Outcome::Idle;
-        crate::window::show(
-            ctx,
-            FILTERS_WINDOW,
-            "Filtres",
-            [760.0, 620.0],
-            [480.0, 360.0],
-            |window| {
-                let closing = window.input(|it| it.viewport().close_requested());
-                egui::CentralPanel::default().show(window, |ui| {
-                    let unsaved = page.unsaved();
-                    if page.leaving.settle(ui, closing, unsaved) {
-                        open = false;
-                    }
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            outcome = page.show(ui, &self.accounts, &self.folders);
-                        });
-                });
-            },
-        );
-        match outcome {
-            crate::filters::Outcome::Idle => {}
-            crate::filters::Outcome::Load(account) => {
-                self.worker.ask(Request::Filters { account });
-            }
-            crate::filters::Outcome::Save(form) => {
-                self.worker.ask(Request::SaveFilter(form));
-            }
-            crate::filters::Outcome::Delete(id) => {
-                if let Some(account) = page.account {
-                    self.worker.ask(Request::DeleteFilter { account, id });
-                }
-            }
-            crate::filters::Outcome::Reorder { account, ids } => {
-                self.worker.ask(Request::ReorderFilters { account, ids });
-            }
-            crate::filters::Outcome::Try(id) => {
-                self.worker.ask(Request::ApplyFilter { id, dry_run: true });
-            }
-            crate::filters::Outcome::Apply(id) => {
-                self.worker.ask(Request::ApplyFilter { id, dry_run: false });
-            }
-        }
-        self.filters = if open { Some(page) } else { None };
-    }
-
     /// Ouvre l'écran des filtres sur le premier compte, et demande sa liste.
     fn open_filters(&mut self) {
         let account = self.accounts.first().map(|it| it.id);
@@ -2770,16 +2632,6 @@ impl Shell {
         // Les dossiers cibles viennent de la liste des dossiers ; relue, pour qu'un dossier créé
         // depuis le démarrage soit proposé.
         self.worker.ask(Request::Folders);
-    }
-
-    /// Montre les paramètres. Déjà ouverte, la fenêtre revient devant : la refaire effacerait ce
-    /// qu'on y a tapé.
-    fn show_settings(&mut self, ctx: &egui::Context) {
-        if self.settings.is_some() {
-            crate::window::raise(ctx, SETTINGS_WINDOW);
-        } else {
-            self.open_settings();
-        }
     }
 
     /// Ouvre la page de paramètres et demande l'état des comptes.
@@ -3089,35 +2941,8 @@ impl Shell {
     }
     /// L'activité : les tâches de fond, les sources à importer, l'index et le cache.
     ///
-    /// C'était le panneau « Importer… », qui portait en réalité quatre choses — imports, index,
-    /// purge du cache, synchronisations — sous le nom d'une seule. Le nom suit maintenant ce
-    /// qu'il y a dedans.
-    ///
     /// **Un rang, jamais un chemin** : la coquille choisit dans la liste que le service rend,
     /// exactement comme un client distant (`mailapi`, documentation de `jobs.start`).
-    fn activity_view(&mut self, ui: &mut egui::Ui) {
-        let running = self
-            .jobs
-            .iter()
-            .filter(|job| job.state == "running")
-            .count();
-        view_header(
-            ui,
-            "Activité",
-            &match running {
-                0 => String::new(),
-                1 => "1 tâche en cours".to_owned(),
-                n => format!("{n} tâches en cours"),
-            },
-        );
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("activite")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.activity_body(ui));
-    }
-
-    /// Le contenu de l'activité, section par section.
     fn activity_body(&mut self, ui: &mut egui::Ui) {
         self.attention_body(ui);
         section(ui, "Tâches");
@@ -3169,7 +2994,7 @@ impl Shell {
             });
         }
         if repair {
-            self.show_settings(ui.ctx());
+            self.show_page(pages::Tab::Accounts);
         }
 
         // La passe de fond n'est pas une tâche — on ne l'annule pas, elle cède d'elle-même à
@@ -3630,6 +3455,13 @@ impl Shell {
                     - f32::from(i8::from(input.key_pressed(egui::Key::PageUp))),
             )
         });
+        // La page « Paramètres » cache le courrier : rien de ce qui s'y tape ne le vise.
+        if self.pages.is_open() {
+            if escape {
+                self.leave_page();
+            }
+            return;
+        }
         // On écrit : seul Échap répond. Une lettre tapée à côté du texte ne range ni n'ouvre rien.
         if self.compose.is_some() || self.editor.is_some() {
             self.focus_search |= search;

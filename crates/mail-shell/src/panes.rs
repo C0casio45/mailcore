@@ -12,6 +12,7 @@
 use super::column::drop_button;
 use super::dates::list_date;
 use super::moving::{Goal, MOVE_KEY, Offer, TRASH_KEY};
+use super::pages::Tab;
 use super::{
     Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
     fill_panel, job_label, kept_panel, keyed, primary, with_key,
@@ -21,7 +22,7 @@ use crate::theme;
 use crate::worker::Request;
 
 /// La barre du haut.
-const BAR: f32 = 48.0;
+pub(super) const BAR: f32 = 48.0;
 /// Un bouton de la barre, un champ : la même hauteur partout.
 pub(super) const CONTROL: f32 = 30.0;
 /// La largeur des gestes d'un message, la même pour tous : ils ne bougent pas d'un message à
@@ -159,6 +160,18 @@ impl Shell {
         }
         self.narrow = zones.narrow;
         let none = egui::Frame::NONE;
+        if self.pages.is_open() {
+            self.fade_status(root.ctx());
+            if self.has_status() {
+                egui::Panel::bottom("etat")
+                    .frame(none)
+                    .resizable(false)
+                    .exact_size(40.0)
+                    .show(root, |ui| self.status_bar(ui));
+            }
+            self.page(root);
+            return;
+        }
         egui::Panel::top("barre")
             .frame(none)
             .exact_size(BAR)
@@ -332,7 +345,6 @@ impl Shell {
                     View::Messages => {}
                     View::Outbox => self.outbox_view(ui),
                     View::Drafts => self.drafts_view(ui),
-                    View::Activity => self.activity_view(ui),
                 });
         });
     }
@@ -654,8 +666,8 @@ impl Shell {
         match fix {
             // Une réponse, quelle qu'elle soit, dit que le service est revenu.
             Fix::Retry => self.worker.ask(Request::Hello),
-            Fix::Accounts => self.show_settings(ui.ctx()),
-            Fix::Activity => self.show_view(View::Activity),
+            Fix::Accounts => self.show_page(Tab::Accounts),
+            Fix::Activity => self.show_page(Tab::Upkeep),
         }
     }
 
@@ -731,7 +743,7 @@ impl Shell {
             });
         });
         if to_activity {
-            self.show_view(View::Activity);
+            self.show_page(Tab::Upkeep);
         }
     }
 
@@ -830,7 +842,7 @@ impl Shell {
             Some(Offer::Attention) if ui.button("Voir").clicked() => {
                 self.offer = None;
                 self.status = None;
-                self.show_view(View::Activity);
+                self.show_page(Tab::Upkeep);
             }
             Some(Offer::Draft { id, under }) if ui.button("Reprendre").clicked() => {
                 self.resume(id, under);
@@ -1032,9 +1044,10 @@ mod tests {
         let texts = window(&mut shell, &ctx, SMALL, click(at));
         let menu = place(&texts, "Paramètres");
         let texts = window(&mut shell, &ctx, SMALL, click(menu));
-        // Le sien s'ouvre à côté, sans fermer la colonne.
-        assert!(says(&texts, "Taille du texte") && says(&texts, "Paramètres"));
-        assert!(shell.settings.is_none());
+        // La page prend toute la fenêtre, la colonne s'est refermée.
+        assert!(!says(&texts, "Sujet 2") && shell.settings.is_none());
+        let texts = window(&mut shell, &ctx, SMALL, Vec::new());
+        assert!(says(&texts, "Taille du texte") && !says(&texts, "Envoyés"));
         let at = place(&texts, "Comptes");
         window(&mut shell, &ctx, SMALL, click(at));
         assert!(shell.settings.is_some());

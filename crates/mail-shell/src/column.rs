@@ -5,7 +5,6 @@
 
 use super::rows::{SELECTION_BAR, cut, put};
 use super::{HOME, Shell, View};
-use crate::look::{Colours, Text};
 use crate::theme;
 
 /// Une ligne de compte, et une ligne de dossier sous un compte.
@@ -22,7 +21,7 @@ const FLOATING: f32 = 260.0;
 
 /// Ce qui s'écrit au bout d'une ligne.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Mark {
+pub(super) enum Mark {
     None,
     Count(u64),
     /// Quelque chose attend un geste : ce qui se lit au survol, et combien.
@@ -30,7 +29,7 @@ enum Mark {
 }
 
 /// Une ligne à dessiner.
-struct Entry<'a> {
+pub(super) struct Entry<'a> {
     label: &'a str,
     /// Le nom entier, au survol.
     full: Option<&'a str>,
@@ -42,7 +41,7 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    const fn plain(label: &'a str, mark: Mark, here: bool) -> Self {
+    pub(super) const fn plain(label: &'a str, mark: Mark, here: bool) -> Self {
         Self {
             label,
             full: None,
@@ -55,13 +54,13 @@ impl<'a> Entry<'a> {
 }
 
 /// Ce qu'une ligne a reçu.
-struct Done {
-    response: egui::Response,
+pub(super) struct Done {
+    pub(super) response: egui::Response,
     fold: bool,
 }
 
 /// Une ligne : toute sa largeur se clique, sa flèche la déplie.
-fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
+pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
     let height = if it.depth == 0 {
         ACCOUNT_ROW
     } else {
@@ -249,17 +248,9 @@ impl Shell {
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| {
             let done = line(ui, &Entry::plain("Paramètres", Mark::None, false));
-            // Dans la colonne flottante, c'est un sous-menu : egui n'a qu'un menu ouvert à la
-            // fois, et en ouvrir un second fermerait celui qui le porte.
-            if egui::containers::menu::is_in_menu(ui) {
-                let menu = egui::containers::menu::SubMenu::new();
-                menu.show(ui, &done.response, |ui| self.main_menu(ui));
-                return;
+            if done.response.clicked() {
+                self.show_page(super::pages::Tab::General);
             }
-            egui::Popup::menu(&done.response)
-                .id(settings_menu())
-                .align(egui::RectAlign::TOP_START)
-                .show(|ui| self.main_menu(ui));
         });
     }
 
@@ -300,7 +291,7 @@ impl Shell {
     fn floating_pane(&mut self, ui: &mut egui::Ui) -> bool {
         let before = (self.current, self.view, self.results.is_some());
         self.folders_pane(ui);
-        before != (self.current, self.view, self.results.is_some())
+        self.pages.is_open() || before != (self.current, self.view, self.results.is_some())
     }
 
     /// Où l'on est, tel que la barre d'une petite fenêtre le dit, et ce qui n'y est pas lu.
@@ -308,7 +299,6 @@ impl Shell {
         match self.view {
             View::Outbox => return ("Boîte d'envoi".to_owned(), 0),
             View::Drafts => return ("Brouillons".to_owned(), 0),
-            View::Activity => return ("Activité".to_owned(), 0),
             View::Messages => {}
         }
         let Some(folder) = self.folder() else {
@@ -455,82 +445,6 @@ impl Shell {
             n => Mark::Count(n as u64),
         }
     }
-
-    /// Ce qu'on règle ou qu'on consulte rarement, sous « Paramètres ».
-    fn main_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(230.0);
-        ui.spacing_mut().interact_size.y = 30.0;
-        if ui.button("Comptes").clicked() {
-            self.show_settings(ui.ctx());
-            ui.close();
-        }
-        if ui
-            .button("Filtres")
-            .on_hover_text("Ranger le courrier qui arrive dans des dossiers")
-            .clicked()
-        {
-            if self.filters.is_some() {
-                crate::window::raise(ui.ctx(), super::FILTERS_WINDOW);
-            } else {
-                self.open_filters();
-            }
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("Taille du texte", |ui| {
-            for text in Text::ALL {
-                if ui
-                    .selectable_label(self.look.text() == text, text.label())
-                    .clicked()
-                {
-                    self.look.choose_text(text, ui.ctx());
-                    ui.close();
-                }
-            }
-        });
-        ui.menu_button("Couleurs", |ui| {
-            for colours in Colours::ALL {
-                if ui
-                    .selectable_label(self.look.colours() == colours, colours.label())
-                    .clicked()
-                {
-                    self.look.choose_colours(colours, ui.ctx());
-                    ui.close();
-                }
-            }
-        });
-        ui.separator();
-        // Du travail de fond n'est pas une tâche — rien à annuler —, mais il doit pouvoir se voir.
-        let activity = if self.catching_up() {
-            format!("Activité ({} en cours)", self.background_label())
-        } else {
-            "Activité".to_owned()
-        };
-        for (view, name) in [
-            (View::Outbox, "Boîte d'envoi"),
-            (View::Drafts, "Brouillons de cet ordinateur"),
-            (View::Activity, activity.as_str()),
-        ] {
-            if ui.button(name).clicked() {
-                self.show_view(view);
-                ui.close();
-            }
-        }
-        ui.menu_button("Raccourcis clavier", |ui| {
-            egui::Grid::new("raccourcis").num_columns(2).show(ui, |ui| {
-                for (key, what) in super::SHORTCUTS {
-                    ui.label(super::key_hint(key));
-                    ui.label(what);
-                    ui.end_row();
-                }
-            });
-        });
-    }
-}
-
-/// Le menu « Paramètres ». Fixe pour la même raison que [`floating`].
-pub(super) fn settings_menu() -> egui::Id {
-    egui::Id::new("menu-parametres")
 }
 
 /// La colonne flottante. Son nom est fixe : la capture l'ouvre sans clic.

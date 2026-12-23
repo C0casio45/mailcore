@@ -9,14 +9,14 @@ use crate::settle::tests::{click, key, place, texts_of};
 use crate::worker::Reply;
 
 /// La fenêtre entière, un service joué derrière.
-struct Desk {
-    it: Played,
+pub(in super::super) struct Desk {
+    pub(in super::super) it: Played,
     ctx: egui::Context,
     size: egui::Vec2,
 }
 
 impl Desk {
-    fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         Self {
             it: Played::new(),
             ctx: egui::Context::default(),
@@ -47,11 +47,11 @@ impl Desk {
         texts
     }
 
-    fn press(&mut self, it: egui::Key) -> Vec<(String, egui::Pos2)> {
+    pub(in super::super) fn press(&mut self, it: egui::Key) -> Vec<(String, egui::Pos2)> {
         self.play(vec![key(it, true), key(it, false)])
     }
 
-    fn click(&mut self, label: &str) -> Vec<(String, egui::Pos2)> {
+    pub(in super::super) fn click(&mut self, label: &str) -> Vec<(String, egui::Pos2)> {
         let at = place(&self.play(Vec::new()), label);
         self.play(click(at))
     }
@@ -77,7 +77,7 @@ impl Desk {
     }
 }
 
-fn says(texts: &[(String, egui::Pos2)], label: &str) -> bool {
+pub(in super::super) fn says(texts: &[(String, egui::Pos2)], label: &str) -> bool {
     texts.iter().any(|it| it.0 == label)
 }
 

@@ -579,7 +579,7 @@ impl Page {
                     "Rien pour ouvrir la boîte : la connexion échouerait."
                 })
                 .on_hover_text(
-                    "Relève le courrier maintenant. La progression s'affiche dans « Activité ».",
+                    "Relève le courrier maintenant. La progression s'affiche dans « Entretien ».",
                 )
                 .clicked()
             {

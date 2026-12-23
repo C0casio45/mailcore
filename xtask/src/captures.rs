@@ -169,7 +169,7 @@ fn accounts_series() -> Vec<Shot> {
         shot("92-envoi-annulable", "list").staged("sent"),
         shot("93-recherche", "search:facture"),
         shot("94-dossiers", "list").staged("unfolded"),
-        shot("95-reglages", "list").staged("menu"),
+        shot("95-parametres", "list").staged("menu"),
         shot("96-probleme", "list").staged("secret"),
         shot("97-hors-ligne", "message:1").staged("offline"),
         shot("98-sombre-accueil", "list").dark(),
@@ -187,6 +187,13 @@ fn accounts_series() -> Vec<Shot> {
         shot("a6-large", "message:1").sized("1920x1000"),
         shot("a7-large-accueil", "list").sized("1920x1000"),
         shot("a8-boite-d-envoi", "outbox"),
+        shot("d0-comptes", "settings"),
+        shot("d1-filtres", "filters"),
+        shot("d2-entretien", "activity"),
+        shot("d3-sombre-comptes", "settings").dark(),
+        shot("d4-petite-parametres", "list")
+            .sized("800x500")
+            .staged("menu"),
         shot("c0-reponse", "message:1/reply"),
         shot("c1-sombre-nouveau-message", "compose").dark(),
         shot("c2-petite-reponse", "message:1/reply").sized("800x500"),
