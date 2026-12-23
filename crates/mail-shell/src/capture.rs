@@ -123,6 +123,8 @@ pub enum Act {
     Preview(usize),
     /// `danger:P` : la confirmation d'une pièce dangereuse.
     Danger(usize),
+    /// `reply` : une réponse commencée sous le message.
+    Reply,
     /// `link` : la confirmation du premier lien.
     Link,
 }
@@ -133,6 +135,7 @@ impl Act {
         match raw {
             "text" => Some(Self::Text),
             "link" => Some(Self::Link),
+            "reply" => Some(Self::Reply),
             _ => rank("preview:")
                 .map(Self::Preview)
                 .or_else(|| rank("danger:").map(Self::Danger)),
@@ -481,8 +484,10 @@ impl Shell {
             // Construite ici et non par `start_compose`, qui refuse sans compte d'envoi : la
             // boîte jetable n'en a aucun, et rien ne part.
             Screen::Compose => {
-                self.compose = Some(Compose {
-                    window: self.flight.open(),
+                let window = self.flight.open();
+                self.open_compose(Compose {
+                    account: self.accounts.first().map_or(0, |it| it.id),
+                    window,
                     to: "camille.martin@exemple.invalid".to_owned(),
                     subject: "Réunion de jeudi".to_owned(),
                     text: "Bonjour Camille,\n\nJe confirme la réunion de jeudi à 14 h. \
@@ -589,6 +594,7 @@ mod tests {
             ("message:3/preview:0", Act::Preview(0)),
             ("message:3/danger:2", Act::Danger(2)),
             ("message:3/link", Act::Link),
+            ("message:3/reply", Act::Reply),
         ] {
             assert_eq!(Screen::parse(raw), Some(Screen::Message(3, Some(act))));
         }

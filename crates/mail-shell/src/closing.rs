@@ -91,7 +91,11 @@ impl Shell {
         self.absorb();
         self.absorb_reading(ctx);
         if !self.closing.waiting {
-            if self.parts.saving() == 0 && self.unsaved.is_empty() && self.unfinished().is_empty() {
+            if self.parts.saving() == 0
+                && self.unsaved.is_empty()
+                && self.unfinished().is_empty()
+                && self.typed().is_empty()
+            {
                 return;
             }
             self.closing.waiting = true;
@@ -107,7 +111,8 @@ impl Shell {
         self.save_the_open_message();
         self.closing.lost.extend(self.parts.take_lost());
         let silent = self.closing.lost.is_empty() && self.closing.failures.is_empty();
-        if self.parts.saving() == 0 && silent && self.unfinished().is_empty() {
+        let settled = self.unfinished().is_empty() && self.typed().is_empty();
+        if self.parts.saving() == 0 && silent && settled {
             self.leave(ctx);
             return;
         }
@@ -127,6 +132,7 @@ impl Shell {
         self.compose
             .as_ref()
             .filter(|it| !self.closing.refused && !it.is_untouched() && !known(it))
+            .filter(|it| !self.is_as_opened(it))
     }
 
     /// Range le message ouvert, une demande à la fois. Un envoi ou une pièce en route passent
@@ -146,7 +152,8 @@ impl Shell {
 
     /// Ce que le service n'a pas encore confirmé, hors des pièces qu'on enregistre.
     fn unfinished(&self) -> Vec<&'static str> {
-        let messages = self.flight.saving() > 0 || self.unwritten().is_some();
+        let messages =
+            self.flight.saving() > 0 || self.unwritten().is_some() || self.writing.is_waiting();
         [
             (self.flight.is_sending(), "l'envoi d'un message"),
             (self.flight.is_cancelling(), "l'annulation d'un envoi"),
@@ -158,6 +165,19 @@ impl Shell {
         ]
         .into_iter()
         .filter_map(|(waits, name)| waits.then_some(name))
+        .collect()
+    }
+
+    /// Ce qui est à moitié saisi dans une page, et que personne d'autre ne garde. Ces pages avaient
+    /// leur fenêtre, dont la croix posait la question ; la croix est maintenant celle-ci.
+    fn typed(&self) -> Vec<&'static str> {
+        let signature = self.editor.as_ref();
+        [(
+            signature.is_some_and(|it| !it.saving && it.unsaved()),
+            "une signature",
+        )]
+        .into_iter()
+        .filter_map(|(typed, name)| typed.then_some(name))
         .collect()
     }
 
@@ -178,6 +198,7 @@ impl Shell {
         }
         let pending = self.parts.saving_names();
         let unfinished = self.unfinished();
+        let typed = self.typed();
         let frame = egui::Frame::popup(&ctx.global_style())
             .corner_radius(0)
             .inner_margin(16);
@@ -185,7 +206,7 @@ impl Shell {
             .backdrop_color(egui::Color32::from_black_alpha(60))
             .frame(frame)
             .show(ctx, |ui| {
-                closing_body(ui, &pending, &unfinished, &self.closing)
+                closing_body(ui, &pending, &unfinished, &typed, &self.closing)
             });
         let (stay, leave) = shown.inner;
         if leave {
@@ -201,6 +222,7 @@ fn closing_body(
     ui: &mut egui::Ui,
     pending: &[String],
     unfinished: &[&str],
+    typed: &[&str],
     closing: &Closing,
 ) -> (bool, bool) {
     let lost = &closing.lost;
@@ -225,6 +247,16 @@ fn closing_body(
         names(ui, pending);
         ui.add_space(8.0);
     }
+    if !typed.is_empty() {
+        ui.colored_label(
+            crate::theme::warn(ui.ctx()),
+            "Ce que vous avez saisi n'est pas enregistré :",
+        );
+        for name in typed {
+            ui.label(format!("• {name}"));
+        }
+        ui.add_space(8.0);
+    }
     for failure in &closing.failures {
         let text = egui::RichText::new(failure).color(crate::theme::warn(ui.ctx()));
         ui.add(egui::Label::new(text).wrap());
@@ -239,7 +271,7 @@ fn closing_body(
     ui.horizontal(|ui| {
         let stay = ui.button("Annuler").clicked();
         // La question peut changer sous le pointeur : elle se relit.
-        let label = if waits || !closing.failures.is_empty() {
+        let label = if waits || !typed.is_empty() || !closing.failures.is_empty() {
             "Fermer quand même"
         } else {
             "Fermer"
@@ -594,6 +626,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// La signature avait sa fenêtre, dont la croix posait la question. La croix est maintenant celle
+    /// de l'application.
+    #[test]
+    fn what_is_half_typed_in_a_page_holds_the_window() {
+        let mut window = Window::new(super::super::tests::reading());
+        let mut editor = crate::signature::Editor::new(1, None);
+        window.shell.editor = Some(crate::signature::Editor::new(1, None));
+        assert!(!window.close().cancelled, "le contrôle : rien n'est tapé");
+        window = Window::new(super::super::tests::reading());
+        editor.type_in_the_middle('é');
+        window.shell.editor = Some(editor);
+        assert!(window.close().cancelled);
+        window.wait();
+        let drawn = window.wait();
+        assert!(
+            !drawn.closed && drawn.says("une signature"),
+            "{:?}",
+            drawn.texts
+        );
+        assert!(!window.press("Annuler").closed);
+        assert!(window.shell.editor.is_some());
+        window.close();
+        assert!(window.press("Fermer quand même").closed);
     }
 
     /// Le contrôle : une fenêtre d'écriture vide ne retient personne.

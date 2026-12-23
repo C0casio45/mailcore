@@ -348,6 +348,8 @@ pub struct Compose {
     /// Les pièces demandées et jamais arrivées, avec leur raison. **Tant qu'il y en a, il ne part
     /// pas** : c'est à l'utilisateur de dire qu'il s'en passe.
     pub missing: Vec<String>,
+    /// Le message sous lequel il s'écrit, pour une réponse. Ne quitte pas la coquille.
+    pub under: Option<i64>,
 }
 
 impl Default for Compose {
@@ -373,6 +375,7 @@ impl Default for Compose {
             window: 0,
             notice: None,
             missing: Vec::new(),
+            under: None,
         }
     }
 }

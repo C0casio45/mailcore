@@ -1,0 +1,387 @@
+//! La rédaction dans la fenêtre : ce qui s'y voit, et ce qui ne s'y perd pas.
+
+#![allow(clippy::unwrap_used)]
+
+use super::super::answers::{Played, written};
+use super::super::moving;
+use super::*;
+use crate::settle::tests::{click, key, place, texts_of};
+use crate::worker::Reply;
+
+/// La fenêtre entière, un service joué derrière.
+struct Desk {
+    it: Played,
+    ctx: egui::Context,
+    size: egui::Vec2,
+}
+
+impl Desk {
+    fn new() -> Self {
+        Self {
+            it: Played::new(),
+            ctx: egui::Context::default(),
+            size: egui::vec2(1_280.0, 800.0),
+        }
+    }
+
+    /// Une image avec ces évènements, puis deux pour que tout se pose.
+    fn play(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        let mut texts = Vec::new();
+        let mut events = Some(events);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                events: events.take().unwrap_or_default(),
+                ..egui::RawInput::default()
+            };
+            let shell = &mut self.it.shell;
+            let output = self.ctx.run_ui(input, |ui| {
+                shell.panes(ui);
+                shell.keyboard(ui.ctx());
+            });
+            texts = texts_of(&output);
+            output.drop_without_applying_deltas();
+        }
+        let clash = texts.iter().find(|it| it.0.contains(" use of "));
+        assert!(clash.is_none(), "identifiant en double : {clash:?}");
+        texts
+    }
+
+    fn press(&mut self, it: egui::Key) -> Vec<(String, egui::Pos2)> {
+        self.play(vec![key(it, true), key(it, false)])
+    }
+
+    fn click(&mut self, label: &str) -> Vec<(String, egui::Pos2)> {
+        let at = place(&self.play(Vec::new()), label);
+        self.play(click(at))
+    }
+
+    fn compose(&mut self) -> &mut Compose {
+        self.it.shell.compose.as_mut().unwrap()
+    }
+
+    /// Ce qui a été confié au service pour être rangé.
+    fn kept(&self) -> Vec<Compose> {
+        self.it
+            .take()
+            .into_iter()
+            .filter_map(|it| match it {
+                Request::SaveDraft(draft) => Some(*draft),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn status(&self) -> &str {
+        self.it.shell.status.as_ref().map_or("", |it| &it.1)
+    }
+}
+
+fn says(texts: &[(String, egui::Pos2)], label: &str) -> bool {
+    texts.iter().any(|it| it.0 == label)
+}
+
+fn piece(name: &str) -> Box<dto::Attached> {
+    Box::new(
+        serde_json::from_value(serde_json::json!({
+            "blob": "00", "filename": name, "mime": "application/pdf",
+            "content_type": "application/pdf", "size": 3
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn an_answer_is_written_under_its_message_and_a_new_message_takes_the_pane() {
+    let mut desk = Desk::new();
+    let texts = desk.click("Répondre à a@exemple.fr…");
+    assert!(desk.compose().under == Some(1));
+    for label in [
+        "corps",
+        "Envoyer",
+        "Joindre un fichier",
+        "Jeter le brouillon",
+    ] {
+        assert!(says(&texts, label), "{label} : {texts:?}");
+    }
+    assert!(place(&texts, "corps").y < place(&texts, "Envoyer").y);
+    assert!(!says(&texts, "Archiver"), "un geste pendant qu'on écrit");
+    // L'objet est celui du message au-dessus ; il se montre au clic.
+    let texts = desk.click("Objet");
+    assert!(says(&texts, "Re: Le sujet"), "{texts:?}");
+
+    let mut desk = Desk::new();
+    let texts = desk.click("Écrire");
+    assert!(
+        says(&texts, "Envoyer") && says(&texts, "Objet"),
+        "{texts:?}"
+    );
+    assert!(!says(&texts, "corps"), "le message est resté dessous");
+    // Quittée, le message revient.
+    let texts = desk.press(egui::Key::Escape);
+    assert!(says(&texts, "corps") && says(&texts, "Archiver"));
+
+    // Dans une petite fenêtre, il n'y a pas la place pour deux ; « Retour » rend le message.
+    let mut desk = Desk::new();
+    desk.size = egui::vec2(800.0, 500.0);
+    desk.it.shell.reader_front = true;
+    desk.play(Vec::new());
+    let texts = desk.click("Répondre à a@exemple.fr…");
+    assert!(
+        says(&texts, "Envoyer") && !says(&texts, "corps"),
+        "{texts:?}"
+    );
+    let texts = desk.click("‹ Retour");
+    assert!(says(&texts, "corps"), "{texts:?}");
+}
+
+#[test]
+fn the_others_are_one_click_away() {
+    let mut desk = Desk::new();
+    let texts = desk.click("Répondre à a@exemple.fr…");
+    assert!(says(&texts, "Ajouter b@exemple.fr"), "{texts:?}");
+    let texts = desk.click("Ajouter b@exemple.fr");
+    assert_eq!(desk.compose().cc, "b@exemple.fr");
+    assert!(says(&texts, "Copie cachée") && !says(&texts, "Ajouter b@exemple.fr"));
+}
+
+#[test]
+fn escape_keeps_what_was_typed_says_it_once_stored_and_gives_it_back() {
+    let mut desk = Desk::new();
+    desk.click("Répondre à a@exemple.fr…");
+    // Le curseur est dans le corps, au-dessus de la citation.
+    desk.play(vec![egui::Event::Text("D'accord.".to_owned())]);
+    assert!(
+        desk.compose().text.starts_with("D'accord."),
+        "{:?}",
+        desk.compose().text
+    );
+    let text = desk.compose().text.clone();
+    desk.it.take();
+    desk.press(egui::Key::Escape);
+    assert!(desk.it.shell.compose.is_none());
+    let kept = desk.kept();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, text);
+    assert_eq!(desk.status(), "", "dit avant que le service l'ait");
+    let (window, id) = (kept[0].window, Some(9));
+    desk.it.say(Reply::Saved { window, id });
+    assert_eq!(desk.status(), "Brouillon gardé.");
+
+    let mut stored: dto::Draft = serde_json::from_value(serde_json::json!({
+        "id": 9, "account": 1, "to": "a@exemple.fr", "cc": "", "bcc": "", "subject": "",
+        "body": text, "in_reply_to": null, "references": [], "sign": true, "attachments": [],
+        "updated_at": 1, "label": "x"
+    }))
+    .unwrap();
+    stored.body.clone_from(&text);
+    desk.it.answer_drafts(std::slice::from_ref(&stored));
+    desk.click("Reprendre");
+    desk.it.answer_drafts(&[stored]);
+    assert_eq!(desk.compose().text, text);
+    assert_eq!(desk.compose().draft, id);
+    assert!(
+        desk.it.shell.writes_under(),
+        "revenu ailleurs que sous son message"
+    );
+    // Relu sans y toucher, il est déjà rangé.
+    desk.play(Vec::new());
+    desk.press(egui::Key::Escape);
+    assert!(desk.it.shell.compose.is_none() && desk.kept().is_empty());
+}
+
+#[test]
+fn an_answer_nobody_wrote_leaves_nothing() {
+    let mut desk = Desk::new();
+    desk.press(super::super::REPLY_KEY);
+    assert!(desk.it.shell.compose.is_some());
+    desk.it.take();
+    desk.press(egui::Key::Escape);
+    assert!(desk.it.shell.compose.is_none() && desk.kept().is_empty());
+}
+
+#[test]
+fn opening_another_message_keeps_the_one_being_written() {
+    let mut desk = Desk::new();
+    desk.it.shell.start_reply(false);
+    desk.compose().text = "trois paragraphes".to_owned();
+    // Le même message : rien ne bouge.
+    desk.it.shell.open_message(1, false);
+    assert!(desk.it.shell.writes_under() && desk.kept().is_empty());
+    desk.it.shell.open_message(2, false);
+    assert!(desk.it.shell.compose.is_none());
+    assert_eq!(desk.kept()[0].text, "trois paragraphes");
+    // Son message disparaît de la liste : la réponse reste à l'écran.
+    let mut desk = Desk::new();
+    desk.it.shell.start_reply(false);
+    desk.it.shell.close_message();
+    desk.it.shell.reader_front = true;
+    assert!(says(&desk.play(Vec::new()), "Envoyer"));
+}
+
+/// Quitter est devenu un clic : la pièce qui arrivait encore ne doit pas y rester.
+#[test]
+fn a_piece_on_its_way_joins_the_message_left_meanwhile() {
+    for arrives in [true, false] {
+        let mut desk = Desk::new();
+        desk.it.shell.compose = Some(written("avec sa pièce", None, 5));
+        desk.it.shell.flight.attach(5);
+        desk.it.shell.open_message(2, false);
+        assert!(desk.kept().is_empty(), "rangé sans sa pièce");
+        assert!(desk.it.shell.writing.is_waiting());
+        // Une autre rédaction est ouverte : la pièce n'y va pas.
+        desk.it.shell.compose = Some(written("autre", None, 6));
+        desk.it.say(if arrives {
+            Reply::Attached {
+                window: 5,
+                attached: piece("devis.pdf"),
+            }
+        } else {
+            Reply::AttachFailed {
+                window: 5,
+                message: "devis.pdf : lecture refusée".to_owned(),
+                transport: false,
+            }
+        });
+        let kept = desk.kept();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "avec sa pièce");
+        assert_eq!(kept[0].attachments.len(), usize::from(arrives));
+        assert!(desk.compose().attachments.is_empty() && desk.compose().missing.is_empty());
+        assert_eq!(desk.status().contains("devis.pdf"), !arrives);
+    }
+}
+
+#[test]
+fn chosen_files_go_to_the_message_that_asked_for_them() {
+    let asks = |open: u64| {
+        let mut desk = Desk::new();
+        desk.it.shell.compose = Some(written("bonjour", None, open));
+        let (tell, told) = channel();
+        desk.it.shell.writing.picking = Some((5, told));
+        desk.it.shell.take_picked();
+        assert!(
+            desk.it.shell.writing.picking.is_some(),
+            "le choix est abandonné"
+        );
+        tell.send(vec![std::path::PathBuf::from("devis.pdf")])
+            .unwrap();
+        desk.it.shell.take_picked();
+        let asked = desk.it.take();
+        let joined = asked
+            .iter()
+            .any(|it| matches!(it, Request::Attach { window: 5, .. }));
+        (joined, desk.status().contains("pas joints"))
+    };
+    assert_eq!(asks(5), (true, false));
+    assert_eq!(asks(6), (false, true));
+}
+
+#[test]
+fn a_thrown_message_comes_back_and_leaves_no_draft_behind() {
+    let mut desk = Desk::new();
+    desk.it.shell.compose = Some(written("à jeter", Some(7), 5));
+    desk.click("Jeter le brouillon");
+    assert!(desk.it.shell.compose.is_none());
+    let deleted = |desk: &Desk, id: i64| {
+        let mut asked = desk.it.take().into_iter();
+        asked.any(|it| matches!(it, Request::DeleteDraft { id: it } if it == id))
+    };
+    assert!(deleted(&desk, 7));
+    // Un enregistrement voyageait encore : sa ligne s'en va aussi.
+    let id = Some(8);
+    desk.it.say(Reply::Saved { window: 5, id });
+    assert!(deleted(&desk, 8));
+    desk.click("Annuler");
+    assert_eq!(desk.compose().text, "à jeter");
+    assert_eq!(
+        desk.compose().draft,
+        None,
+        "il écraserait une ligne effacée"
+    );
+    desk.press(egui::Key::Escape);
+    assert_eq!(desk.kept()[0].text, "à jeter");
+}
+
+#[test]
+fn a_letter_beside_the_text_files_nothing() {
+    let mut desk = Desk::new();
+    desk.it.shell.start_reply(false);
+    desk.play(Vec::new());
+    // Le focus a quitté le texte.
+    for it in [moving::ARCHIVE_KEY, moving::TRASH_KEY, egui::Key::J] {
+        desk.ctx.memory_mut(|it| it.stop_text_input());
+        desk.it.take();
+        desk.press(it);
+        assert!(desk.it.shell.compose.is_some(), "{it:?}");
+        let asked = desk.it.take();
+        let acts = asked
+            .iter()
+            .any(|it| matches!(it, Request::Moves(_) | Request::Open { .. }));
+        assert!(!acts, "{it:?} : {asked:?}");
+    }
+}
+
+/// Le curseur posé à l'ouverture ne déroule pas le carnet ; un clic dans le champ, si.
+#[test]
+fn the_address_book_waits_for_a_click_or_a_letter() {
+    let asked = |desk: &Desk| {
+        let mut asked = desk.it.take().into_iter();
+        asked.find_map(|it| match it {
+            Request::Complete { prefix, .. } => Some(prefix),
+            _ => None,
+        })
+    };
+    let mut desk = Desk::new();
+    let texts = desk.click("Écrire");
+    assert_eq!(asked(&desk), None);
+    // Le curseur y est pourtant.
+    desk.play(vec![egui::Event::Text("mar".to_owned())]);
+    assert_eq!(desk.compose().to, "mar");
+    assert_eq!(asked(&desk), Some("mar".to_owned()));
+
+    let mut desk = Desk::new();
+    desk.click("Écrire");
+    let at = place(&texts, "À") + egui::vec2(120.0, 0.0);
+    desk.play(click(at));
+    assert_eq!(asked(&desk), Some(String::new()));
+}
+
+#[test]
+fn a_cancelled_answer_comes_back_under_its_message() {
+    let mut desk = Desk::new();
+    desk.it.shell.start_reply(false);
+    let window = desk.compose().window;
+    desk.it.shell.flight.send(window, None);
+    desk.it.shell.sending = desk.it.shell.compose.clone();
+    desk.it.say(Reply::Queued(Box::new(dto::Queued {
+        id: 3,
+        size: 1,
+        recipients: Vec::new(),
+        hold: 10,
+    })));
+    assert!(desk.it.shell.compose.is_none());
+    desk.it.say(Reply::Cancelled {
+        id: 3,
+        cancelled: true,
+        draft: None,
+    });
+    assert!(desk.it.shell.writes_under());
+}
+
+#[test]
+fn a_signature_being_written_asks_before_another_message_opens() {
+    let mut desk = Desk::new();
+    let mut editor = crate::signature::Editor::new(1, None);
+    desk.it.shell.editor = Some(crate::signature::Editor::new(1, None));
+    // Le contrôle : intacte, elle laisse la place.
+    desk.it.shell.open_message(2, false);
+    assert!(desk.it.shell.editor.is_none() && desk.it.shell.selected == Some(2));
+    editor.type_in_the_middle('é');
+    desk.it.shell.editor = Some(editor);
+    desk.it.shell.open_message(1, false);
+    assert_eq!(desk.it.shell.selected, Some(2));
+    assert!(says(&desk.play(Vec::new()), "Abandonner"));
+    desk.click("Abandonner");
+    assert!(desk.it.shell.editor.is_none());
+}

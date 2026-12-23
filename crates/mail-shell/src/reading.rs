@@ -166,6 +166,16 @@ impl Shell {
             Act::Danger(part) => {
                 self.parts.ask_first(part);
             }
+            Act::Reply => {
+                self.start_reply(false);
+                if let Some(it) = &mut self.compose {
+                    let quoted = std::mem::take(&mut it.text);
+                    it.text = format!(
+                        "Bonjour Claire,\n\nC'est noté pour la semaine du 12 janvier, avec la \
+                         cinquième étagère. Je vous envoie le devis corrigé demain.\n\nDominique{quoted}"
+                    );
+                }
+            }
             Act::Link => {
                 let body = std::mem::take(&mut self.body);
                 let mut runs = body.iter().flat_map(|it| &it.runs);

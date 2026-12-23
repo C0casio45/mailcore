@@ -51,6 +51,10 @@ mod list;
 #[path = "moving.rs"]
 mod moving;
 
+/// Écrire, dans la fenêtre. Voir [`writing`].
+#[path = "writing.rs"]
+mod writing;
+
 /// La colonne de gauche.
 #[path = "column.rs"]
 mod column;
@@ -182,7 +186,6 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
-const COMPOSE_WINDOW: &str = "mailcore-compose";
 const SETTINGS_WINDOW: &str = "mailcore-settings";
 const FILTERS_WINDOW: &str = "mailcore-filters";
 
@@ -253,6 +256,12 @@ struct Pending {
     send: bool,
     /// L'utilisateur veut modifier sa signature.
     edit_signature: bool,
+    /// Un champ d'adresses vient d'être cliqué.
+    clicked: bool,
+    /// « Joindre un fichier ».
+    pick: bool,
+    /// « Jeter le brouillon ».
+    throw: bool,
 }
 
 /// L'état de l'application.
@@ -430,6 +439,8 @@ pub struct Shell {
     /// Fermer sa fenêtre, ou l'application, le range dans les brouillons du service. Il n'est
     /// écrit nulle part avant.
     compose: Option<Compose>,
+    /// Ce qui l'entoure : ce qu'on a quitté, jeté, ou choisi de joindre.
+    writing: writing::Writing,
     /// Un envoi est en vol. Le bouton est désactivé pendant ce temps.
     ///
     /// Sans lui, deux clics rapides mettent **deux** messages en file — et le destinataire en
@@ -810,6 +821,7 @@ impl Shell {
             accounts: Vec::new(),
             outbox: Vec::new(),
             compose: None,
+            writing: writing::Writing::default(),
             flight: crate::drafting::InFlight::default(),
             sending: None,
             last_sent: None,
@@ -1090,6 +1102,9 @@ impl Shell {
 
     /// Ouvre un message.
     fn open_message(&mut self, id: i64, with_images: bool) {
+        if !self.makes_room_for(id) {
+            return;
+        }
         self.moving.no_longer_quiet();
         self.show_message(id, with_images);
         self.mark_opened(id);
@@ -1480,12 +1495,14 @@ impl Shell {
                     // fichier n'est joint à rien, et c'est dit : un brouillon rangé sans sa pièce
                     // ne doit pas passer pour complet. Reste un blob orphelin, que `mail doctor`
                     // compte.
-                    match crate::drafting::addressed(&mut self.compose, window) {
+                    let dropped = self.was_dropped(window);
+                    match self.written_by(window) {
                         Some(draft) => {
                             // Déposée de nouveau après un échec : elle ne manque plus.
                             draft.missing.retain(|it| !it.contains(&attached.filename));
                             draft.attachments.push(*attached);
                         }
+                        None if dropped => {}
                         None => self.say(
                             theme::Tone::Attention,
                             format!(
@@ -1495,6 +1512,7 @@ impl Shell {
                             ),
                         ),
                     }
+                    self.save_what_waited();
                 }
                 Reply::AttachFailed {
                     window,
@@ -1508,8 +1526,12 @@ impl Shell {
                     // Dans la fenêtre du message, qui est celle qu'on regarde ; et ici, même si le
                     // service est injoignable : le bandeau disparaît à son retour, la pièce manque
                     // toujours.
-                    if let Some(open) = crate::drafting::addressed(&mut self.compose, window) {
+                    if let Some(open) = self.written_by(window) {
                         open.missing.push(message.clone());
+                    }
+                    self.save_what_waited();
+                    if self.was_dropped(window) {
+                        continue;
                     }
                     self.say(theme::Tone::Failed, format!("Pièce non jointe — {message}"));
                 }
@@ -1548,13 +1570,8 @@ impl Shell {
                         if let Some(id) = id {
                             self.worker.ask(Request::DeleteDraft { id });
                         }
-                    } else if let Some(compose) =
-                        crate::drafting::addressed(&mut self.compose, window)
-                    {
-                        // L'identifiant revient dans **son** brouillon, s'il est encore ouvert :
-                        // sans lui, l'enregistrement suivant créerait une deuxième ligne. Donné à
-                        // une autre fenêtre, il lui ferait écraser celui-ci.
-                        compose.draft = id;
+                    } else {
+                        self.draft_stored(window, id);
                     }
                     self.worker.ask(Request::Drafts { opening: None });
                 }
@@ -1568,7 +1585,7 @@ impl Shell {
                     if transport {
                         self.offline = Some(message.clone());
                     }
-                    if crate::drafting::addressed(&mut self.compose, draft.window).is_some() {
+                    if (self.compose.as_ref()).is_some_and(|it| it.window == draft.window) {
                         // Il est encore à l'écran : c'est lui, le message, pas cette copie.
                         self.say(
                             theme::Tone::Failed,
@@ -1584,7 +1601,7 @@ impl Shell {
                         // Un refus ne se répare pas en réessayant : la fenêtre revient, si la place
                         // est libre.
                         if self.compose.is_none() {
-                            self.compose = Some(*draft);
+                            self.bring_back(*draft);
                         } else {
                             self.unsaved.push(*draft);
                         }
@@ -1851,6 +1868,7 @@ impl Shell {
             return;
         }
         let known = draft.is_some();
+        let under = kept.as_ref().and_then(|(_, it)| it.under);
         let back = draft
             .map(|it| self.reopened(it))
             .or_else(|| kept.map(|(_, it)| it));
@@ -1862,13 +1880,14 @@ impl Shell {
             return;
         };
         self.worker.ask(Request::Drafts { opening: None });
+        back.under = under;
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
         back.window = self.flight.open();
         if !known {
             back.draft = None;
         }
         if self.compose.is_none() {
-            self.compose = Some(back);
+            self.bring_back(back);
             self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
             return;
         }
@@ -1898,6 +1917,7 @@ impl Shell {
             window: self.flight.open(),
             notice: None,
             missing: Vec::new(),
+            under: None,
         }
     }
 
@@ -2115,6 +2135,7 @@ impl eframe::App for Shell {
         self.retry_semantic(&ctx);
         self.ask_details_once();
         self.follow_moves(&ctx);
+        self.take_picked();
 
         if let Some(message) = self.fatal.clone() {
             fatal(root, &message);
@@ -2122,8 +2143,6 @@ impl eframe::App for Shell {
             self.panes(root);
             // Après les panneaux : une fenêtre egui se dessine au-dessus, et l'ordre d'appel
             // décide de qui reçoit le clic.
-            self.compose_window(&ctx);
-            self.signature_window(&ctx);
             self.source_window(&ctx);
             self.settings_window(&ctx);
             self.filters_window(&ctx);
@@ -2198,7 +2217,7 @@ impl Shell {
     /// Le message ouvert est à l'écran : à côté de la liste, ou à sa place dans une petite
     /// fenêtre.
     fn reader_visible(&self) -> bool {
-        !self.narrow || self.reader_front
+        (!self.narrow || self.reader_front) && !self.covers_the_reader()
     }
 
     /// Change la vue centrale, et relit ce qu'elle montre.
@@ -2253,9 +2272,7 @@ impl Shell {
                 n => format!("{n} brouillons"),
             },
         );
-        ui.weak(
-            "Enregistrés à la fermeture de la fenêtre de rédaction, et jamais envoyés d'eux-mêmes.",
-        );
+        ui.weak("Ce qu'on quitte sans l'envoyer. Rien ne part d'ici tout seul.");
         ui.separator();
 
         // Ce que le service n'a pas pris n'existe qu'ici : sans cette liste, un brouillon refusé
@@ -2330,7 +2347,7 @@ impl Shell {
         if let Some(draft) = to_open {
             if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
                 // Déjà ouvert : ce qu'on y a tapé est plus récent que cette liste.
-                crate::window::raise(ui.ctx(), COMPOSE_WINDOW);
+                self.reader_front = true;
             } else {
                 // La liste date peut-être d'avant le dernier enregistrement : on ouvre ce que le
                 // service rendra, jamais cette copie — la refermer l'écrirait par-dessus.
@@ -2346,20 +2363,11 @@ impl Shell {
                 && compose.draft == Some(id)
             {
                 compose.draft = None;
+                self.writing.forget_fresh();
             }
             self.worker.ask(Request::DeleteDraft { id });
             self.worker.ask(Request::Drafts { opening: None });
         }
-    }
-
-    /// Ouvre ce brouillon, et range ce qui était en cours d'écriture.
-    fn replace_compose(&mut self, draft: dto::Draft) {
-        if self.compose.as_ref().is_some_and(|it| it.draft == draft.id) {
-            return;
-        }
-        let next = self.reopened(draft);
-        self.park_compose();
-        self.compose = Some(next);
     }
 
     /// Rouvre un brouillon que le service n'a pas pris.
@@ -2370,7 +2378,7 @@ impl Shell {
         let mut next = self.unsaved.remove(at);
         next.window = self.flight.open();
         self.park_compose();
-        self.compose = Some(next);
+        self.bring_back(next);
     }
 
     /// Le compte sous lequel écrire, par défaut.
@@ -2449,30 +2457,12 @@ impl Shell {
             );
             return;
         };
-        self.park_compose();
-        self.compose = Some(Compose {
+        let window = self.flight.open();
+        self.open_compose(Compose {
             account,
-            window: self.flight.open(),
+            window,
             ..Compose::default()
         });
-    }
-
-    /// Range le message en cours d'écriture parmi les brouillons, avant de le remplacer.
-    ///
-    /// « Écrire », « Répondre » et « Transférer » remplaçaient la fenêtre ouverte **sans rien
-    /// garder** : un clic de trop perdait un message à moitié écrit. Les raccourcis d'une
-    /// touche rendaient la chose bien plus facile — « R » tapé dans la fenêtre principale —, d'où
-    /// la règle, au seul endroit qui remplace. Un brouillon vide n'écrit rien : le service le
-    /// sait.
-    ///
-    /// Le transfert demande ses pièces jointes **avant** d'appeler cette fonction : elles
-    /// arrivent par `Reply::Attached`, qui n'est lu qu'au début d'une image suivante — quand la
-    /// nouvelle fenêtre est déjà en place.
-    fn park_compose(&mut self) {
-        self.signatures_asked.clear();
-        if let Some(current) = self.compose.take() {
-            self.save_draft(current);
-        }
     }
 
     /// Demande au service de ranger ce message. **Le seul endroit qui le demande** : la fermeture de
@@ -2537,9 +2527,6 @@ impl Shell {
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
-        //
-        // On compare des **adresses entières** : `anne@x.fr` n'est pas `marianne@x.fr`. Et chaque
-        // ligne de `to` est une boîte, quoi que dise le nom que l'expéditeur y a mis.
         let elsewhere = answers_elsewhere(message);
         let to = if elsewhere {
             message.reply_to.clone()
@@ -2547,18 +2534,10 @@ impl Shell {
             vec![message.row.from.clone()]
         };
         let cc = if everyone {
-            let known: Vec<String> = to
+            let others: Vec<String> = self
+                .everyone_else(message, &to)
                 .iter()
-                .map(|it| addresses::one(it).1.to_lowercase())
-                .chain(self.accounts.iter().filter_map(own_address))
-                .chain([message.row.from.to_lowercase()])
-                .collect();
-            let others: Vec<String> = message
-                .to
-                .iter()
-                .map(|it| addresses::one(it))
-                .filter(|(_, address)| !known.contains(&address.to_lowercase()))
-                .map(|(name, address)| addresses::write(name.as_deref(), &address))
+                .map(|(name, address)| addresses::write(name.as_deref(), address))
                 .collect();
             others.join(", ")
         } else {
@@ -2580,12 +2559,12 @@ impl Shell {
             text: quoted(message),
             in_reply_to: threading.in_reply_to,
             references: threading.references,
+            under: Some(message.row.id),
             window: self.flight.open(),
             ..Compose::default()
         };
         self.read_now();
-        self.park_compose();
-        self.compose = Some(next);
+        self.open_compose(next);
     }
 
     /// Ouvre un transfert du message ouvert.
@@ -2653,90 +2632,7 @@ impl Shell {
         }
 
         self.read_now();
-        self.park_compose();
-        self.compose = Some(next);
-    }
-    /// La fenêtre de rédaction.
-    ///
-    /// ## Une fenêtre, pas un panneau
-    ///
-    /// Elle se déplace et se redimensionne, et surtout elle **ne remplace pas la liste** : on
-    /// écrit en regardant le message auquel on répond. C'est la première chose qui manque dans
-    /// les clients qui ouvrent la rédaction en plein écran.
-    ///
-    /// ## Ce qu'elle ne valide pas
-    ///
-    /// Les adresses. La validation est chez le démon, qui écrit la commande SMTP ; une copie
-    /// ici serait une deuxième règle à tenir d'accord avec la première. Ce que la fenêtre fait
-    /// est **montrer** le refus, et ne pas jeter le brouillon quand il arrive.
-    /// La fenêtre de l'éditeur de signature.
-    ///
-    /// ## Une fenêtre du système, pour la même raison que la rédaction
-    ///
-    /// Elle s'ouvre **depuis** la fenêtre de rédaction, qui est déjà un viewport du système :
-    /// un `egui::Window` vivrait dans la fenêtre principale, donc derrière celle de rédaction,
-    /// et le bouton qui l'ouvre semblerait ne rien faire.
-    ///
-    /// ## Elle n'attend rien du réseau
-    ///
-    /// Enregistrer écrit une ligne dans le store par le service, et la fenêtre ne se ferme
-    /// qu'à la réponse — quelques millisecondes sur une écriture locale. Rien ici ne parle à un
-    /// serveur : une signature ne quitte la machine qu'à l'intérieur d'un message.
-    fn signature_window(&mut self, ctx: &egui::Context) {
-        // Sortie de l'état pendant le dessin : le layouter emprunte le document, donc `self`
-        // ne peut pas être emprunté en écriture au même moment. Le même motif que le brouillon.
-        let Some(mut editor) = self.editor.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut outcome = crate::signature::Outcome::Idle;
-
-        crate::window::show(
-            ctx,
-            "mailcore-signature",
-            "Signature",
-            [560.0, 420.0],
-            [420.0, 320.0],
-            |window| {
-                let closing = window.input(|it| it.viewport().close_requested());
-                egui::CentralPanel::default().show(window, |ui| {
-                    let unsaved = editor.unsaved();
-                    if editor.leaving.settle(ui, closing, unsaved) {
-                        open = false;
-                    }
-                    let account = self
-                        .accounts
-                        .iter()
-                        .find(|it| it.id == editor.account)
-                        .and_then(|it| it.address.clone().or_else(|| Some(it.name.clone())))
-                        .unwrap_or_else(|| "—".to_owned());
-                    ui.horizontal(|ui| {
-                        ui.weak("Signature de");
-                        ui.label(&account);
-                    });
-                    ui.separator();
-                    outcome = editor.show(ui);
-                });
-            },
-        );
-
-        match outcome {
-            crate::signature::Outcome::Save => {
-                let document = editor.document().clone();
-                editor.saving = true;
-                self.worker.ask(Request::SetSignature {
-                    account: editor.account,
-                    signature: Some(document),
-                });
-                self.editor = Some(editor);
-            }
-            // Annuler jette ce qui a été tapé sans rien écrire : la signature rangée n'a pas
-            // bougé, et c'est ce que la fenêtre de rédaction affichera toujours.
-            crate::signature::Outcome::Cancel => {}
-            crate::signature::Outcome::Idle => {
-                self.editor = if open { Some(editor) } else { None };
-            }
-        }
+        self.open_compose(next);
     }
 
     /// La fenêtre de paramètres : les comptes, et par où ils lisent et envoient.
@@ -2953,563 +2849,6 @@ impl Shell {
 
         if !open {
             self.source = None;
-        }
-    }
-
-    /// Demande la signature de ce compte, une seule fois — puis de nouveau à la fenêtre suivante, ou
-    /// au retour du service, si elle n'a pas pu être lue.
-    fn know_signature(&mut self, account: i64) {
-        if !self.signatures.contains_key(&account) && self.signatures_asked.insert(account) {
-            self.worker.ask(Request::Signature { account });
-        }
-    }
-
-    fn compose_window(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.compose.clone() else {
-            return;
-        };
-        self.know_signature(draft.account);
-        let mut open = true;
-        // Ce que le formulaire relève pendant le dessin, et que cette fonction consomme après.
-        let mut pending = Pending::default();
-        // Les fichiers déposés sur la fenêtre, à ranger dans le magasin.
-        let mut dropped: Vec<camino::Utf8PathBuf> = Vec::new();
-        // Vrai pendant qu'un fichier survole la fenêtre.
-        let mut hovering = false;
-
-        let title = if draft.in_reply_to.is_some() {
-            "Répondre"
-        } else {
-            "Nouveau message"
-        };
-
-        // **Une vraie fenêtre du système, pas un panneau flottant.** C'était un
-        // `egui::Window`, qui vit *à l'intérieur* de la fenêtre principale : impossible de le
-        // déplacer sur un autre écran, absent de la barre des tâches et d'Alt-Tab, et coupé par
-        // les bords de la fenêtre parente. Écrire un message en regardant le message auquel on
-        // répond était l'intention, et elle n'était pas tenable.
-        //
-        // Un viewport **immédiat** et non différé : le rappel d'un viewport différé doit être
-        // `Send + Sync + 'static`, donc il ne peut pas toucher le brouillon local — il faudrait
-        // mettre tout l'état de la rédaction derrière un `Arc<Mutex<…>>`. L'immédiat s'exécute
-        // dans l'image courante et emprunte ce qu'il veut.
-        //
-        // Le prix de l'immédiat : la fenêtre parente redessine quand l'enfant redessine. Pour
-        // une fenêtre de rédaction ouverte quelques minutes, c'est sans conséquence.
-        //
-        // Sur un système sans multi-fenêtre, `egui` retombe sur un panneau intégré
-        // (`ViewportClass::Embedded`) : dégradé, pas cassé.
-        crate::window::show(
-            ctx,
-            COMPOSE_WINDOW,
-            title,
-            [620.0, 560.0],
-            // Le minimum est posé sur la **fenêtre du système** : c'est lui qui empêche de la
-            // réduire jusqu'à ce que les étiquettes ne tiennent plus à côté de leurs champs.
-            [COMPOSE_MIN_WIDTH, COMPOSE_MIN_HEIGHT],
-            |window| {
-                // La croix de la fenêtre : c'est le système qui la demande, et sans ce relevé
-                // elle ne fermerait rien.
-                if window.input(|it| it.viewport().close_requested()) {
-                    open = false;
-                }
-                // **Le glisser-déposer, et pas un sélecteur de fichiers.** Un sélecteur
-                // demanderait une dépendance de plus — `egui` n'en a pas — et le geste naturel
-                // pour joindre un fichier est de le déposer sur la fenêtre. Ce que la
-                // plate-forme donne ici est un **chemin**, qui ne quitte pas ce processus :
-                // voir `worker::Link::stage`.
-                //
-                // Les chemins sont relevés dans la fermeture et consommés après : demander le
-                // rangement d'ici demanderait `&mut self` alors que le dessin le tient.
-                dropped.extend(
-                    window
-                        .input(|it| it.raw.dropped_files.clone())
-                        .iter()
-                        .map(|file| file.path().to_path_buf())
-                        .filter_map(|path| camino::Utf8PathBuf::from_path_buf(path).ok()),
-                );
-                hovering = window.input(|it| !it.raw.hovered_files.is_empty());
-
-                egui::CentralPanel::default().show(window, |ui| {
-                    self.compose_form(ui, &mut draft, &mut pending);
-                    if hovering {
-                        // Un retour pendant le survol : sans lui, l'utilisateur ne sait pas
-                        // que la fenêtre accepte ce qu'il tient.
-                        ui.separator();
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "Déposer pour joindre le fichier.",
-                        );
-                    }
-                });
-            },
-        );
-
-        if let Some(index) = pending.detach
-            && index < draft.attachments.len()
-        {
-            // Retirée du brouillon seulement : son blob reste dans le magasin et devient
-            // orphelin, ce que `mail doctor` compte. Le supprimer ici demanderait de savoir
-            // qu'aucun autre brouillon ne l'utilise.
-            draft.attachments.remove(index);
-        }
-        // Un fichier déposé dans l'image même du clic : le bouton ne le savait pas encore en route.
-        let sending = pending.send && dropped.is_empty();
-        for path in dropped {
-            // Le rangement est un aller-retour par le fil du service : il lit le fichier et
-            // le compresse, ce qui pour 25 Mo prend le temps qu'il prend. L'interface ne
-            // l'attend pas — règle 3 — et la pièce apparaîtra à la réponse.
-            self.say(
-                theme::Tone::Info,
-                format!("{} : rangement en cours…", path.as_str()),
-            );
-            self.flight.attach(draft.window);
-            self.worker.ask(Request::Attach {
-                path,
-                window: draft.window,
-            });
-        }
-        if pending.edit_signature && self.editor.is_none() {
-            self.editor = Some(crate::signature::Editor::new(
-                draft.account,
-                self.signatures.get(&draft.account).cloned().flatten(),
-            ));
-        }
-        if sending {
-            self.flight.send(draft.window, draft.draft);
-            self.sending = Some(draft.clone());
-            // **La coquille demande la signature, elle ne la compose pas.** Le brouillon porte
-            // `sign`, et c'est le démon qui l'ajoute par `Draft::sign_with` — la même fonction
-            // que `mail send --signature`. Une deuxième implémentation ici enverrait un jour à
-            // quelqu'un une signature en double.
-            self.worker.ask(Request::Send(Box::new(draft.clone())));
-        }
-        self.settle_completion(&mut draft, pending.active, pending.insert);
-        // Le brouillon modifié est **toujours** réécrit en mémoire, y compris quand on ferme :
-        // c'est ce qui fait qu'une frappe n'est pas perdue à l'image suivante.
-        if open {
-            self.compose = Some(draft);
-        } else {
-            // **Fermer enregistre.** C'était la seule chose qui jetait le brouillon, et
-            // fermer la fenêtre par mégarde perdait tout ce qui n'était pas parti. Un
-            // brouillon vide n'écrit rien — le service le sait — donc ouvrir puis refermer
-            // sans rien taper ne laisse pas de trace.
-            //
-            // Rien n'est attendu : la fenêtre se ferme tout de suite, et l'écriture arrive
-            // par `Reply::Saved`. Règle 3 du `CLAUDE.md`.
-            //
-            // Même dans l'image du clic « Envoyer » : si l'envoi est refusé, c'est ce brouillon qui
-            // reste ; s'il passe, `Reply::Saved` l'efface.
-            self.save_draft(draft);
-            self.compose = None;
-        }
-    }
-
-    /// Le formulaire de rédaction, dans le `Ui` qu'on lui donne.
-    ///
-    /// Séparé de [`Shell::compose_window`] parce que le premier décide **où** dessiner — une
-    /// fenêtre du système — et celui-ci **quoi**. La séparation n'est pas cosmétique : elle est
-    /// ce qui a permis de changer de contenant sans toucher au formulaire.
-    fn compose_form(&self, ui: &mut egui::Ui, draft: &mut Compose, pending: &mut Pending) {
-        // Il part tel qu'il est : ce qu'on y ajouterait maintenant serait jeté avec la fenêtre.
-        if self.flight.sends(draft.window) {
-            ui.disable();
-        }
-        // Ctrl+Entrée envoie, comme dans tous les clients. **Consommé avant le corps** : le
-        // champ multiligne dessiné plus bas y verrait sinon une Entrée, et le message partirait
-        // avec un saut de ligne de plus. Même porte que le bouton, donc même garde, appliquée
-        // au pied du formulaire : rien sans destinataire, rien pendant qu'un envoi voyage.
-        let shortcut =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        // Le champ de destinataires qui a le focus, pour y ancrer la liste des propositions.
-        // Relevé dans la grille et consommé après : la liste doit flotter **au-dessus** du
-        // formulaire, donc elle se dessine hors de la cellule qui l'a produite.
-        let mut focused: Option<egui::Response> = None;
-        // Les copies ne se montrent qu'au clic, ou dès qu'elles portent quelqu'un. Une fois là,
-        // elles restent : vider le champ ne doit pas le retirer sous le curseur. Retenu par
-        // fenêtre, et dans la mémoire d'egui : le brouillon part au service, pas ceci.
-        let remembered = egui::Id::new(("compose-copies", draft.window));
-        let mut copies = !draft.cc.is_empty()
-            || !draft.bcc.is_empty()
-            || ui.data(|data| data.get_temp(remembered)).unwrap_or(false);
-
-        egui::Grid::new("compose-entetes")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                // Un seul compte, et c'est lui : rien à choisir, donc rien à montrer.
-                let alone = matches!(&self.accounts[..], [it] if it.id == draft.account);
-                if !alone {
-                    ui.label("De");
-                    // **La liste montre tous les comptes, pas seulement ceux qui peuvent envoyer.**
-                    //
-                    // Elle ne montrait que les seconds, et disparaissait quand il n'y en avait
-                    // qu'un : sur un profil où un seul compte a un serveur de soumission, il n'y
-                    // avait donc *rien* à cliquer et rien qui explique pourquoi. « On ne peut pas
-                    // choisir l'adresse d'envoi ? » était la question, et la réponse était dans un
-                    // fichier de configuration.
-                    //
-                    // Les comptes sans serveur d'envoi apparaissent maintenant, **grisés**, avec au
-                    // survol le geste qui les rend utilisables. Un choix absent qu'on explique
-                    // vaut mieux qu'un choix absent.
-                    let current = self
-                        .accounts
-                        .iter()
-                        .find(|it| it.id == draft.account)
-                        .map_or("—", |it| it.address.as_deref().unwrap_or(&it.name));
-                    if self.accounts.len() <= 1 {
-                        ui.label(current);
-                    } else {
-                        egui::ComboBox::from_id_salt("compose-de")
-                            .selected_text(current)
-                            .show_ui(ui, |ui| {
-                                for account in &self.accounts {
-                                    let label = account.address.as_deref().unwrap_or(&account.name);
-                                    if account.can_send && account.enabled {
-                                        ui.selectable_value(&mut draft.account, account.id, label);
-                                    } else {
-                                        // Grisé, et jamais sélectionnable : le choisir mettrait en
-                                        // file un message que personne ne peut remettre, et le
-                                        // démon le refuserait de toute façon. Un compte en pause
-                                        // — « Oublier… » — passait : il garde son serveur d'envoi.
-                                        let why = if account.enabled {
-                                            format!(
-                                                "Pas de serveur d'envoi. {}",
-                                                self.where_to_set("Serveur d'envoi…")
-                                            )
-                                        } else if self.worker.is_remote() {
-                                            format!("Compte en pause. {}", self.where_to_set(""))
-                                        } else {
-                                            "Compte en pause : reconnectez-le dans Paramètres pour                                              envoyer avec lui."
-                                                .to_owned()
-                                        };
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::selectable(false, label),
-                                        )
-                                        .on_disabled_hover_text(why);
-                                    }
-                                }
-                            });
-                    }
-                    ui.end_row();
-                }
-
-                ui.label("À");
-                // Une hauteur donnée : sans elle, la ligne prendrait toute celle de la fenêtre.
-                let line = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                let to = ui
-                    .allocate_ui_with_layout(
-                        line,
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if !copies
-                                && ui
-                                    .small_button("Copie")
-                                    .on_hover_text("Mettre quelqu'un en copie, visible ou cachée")
-                                    .clicked()
-                            {
-                                copies = true;
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.to)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("jean@exemple.fr, marie@exemple.fr"),
-                            )
-                        },
-                    )
-                    .inner;
-                if to.has_focus() {
-                    pending.active = Some((Field::To, draft.to.clone()));
-                    focused = Some(to);
-                }
-                ui.end_row();
-
-                if copies {
-                    ui.label("Copie");
-                    let cc = ui.add(
-                        egui::TextEdit::singleline(&mut draft.cc).desired_width(f32::INFINITY),
-                    );
-                    if cc.has_focus() {
-                        pending.active = Some((Field::Cc, draft.cc.clone()));
-                        focused = Some(cc);
-                    }
-                    ui.end_row();
-
-                    ui.label("Copie cachée");
-                    let bcc = ui.add(
-                        egui::TextEdit::singleline(&mut draft.bcc)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("invisible pour les autres destinataires"),
-                    );
-                    if bcc.has_focus() {
-                        pending.active = Some((Field::Bcc, draft.bcc.clone()));
-                        focused = Some(bcc);
-                    }
-                    ui.end_row();
-                }
-
-                ui.label("Sujet");
-                ui.add(egui::TextEdit::singleline(&mut draft.subject).desired_width(f32::INFINITY));
-                ui.end_row();
-            });
-        ui.data_mut(|data| data.insert_temp(remembered, copies));
-
-        if let Some(notice) = &draft.notice {
-            ui.colored_label(theme::warn(ui.ctx()), notice);
-        }
-
-        // **Les propositions sont une liste déroulante sous le champ**, et non plus une rangée
-        // de pastilles sous le formulaire.
-        //
-        // La rangée avait deux défauts, et le second était le vrai : elle était laide, et elle
-        // ne disait pas à quel champ elle appartenait. Une liste ancrée **sous le champ qui a
-        // le focus** répond aux deux — c'est ce que fait n'importe quel champ d'adresses — et
-        // elle flotte, donc elle ne pousse plus rien à chaque frappe.
-        if let Some((field, _)) = pending.active.as_ref()
-            && self.suggesting == Some(*field)
-            && !self.suggestions.is_empty()
-            && let Some(anchor) = focused.as_ref()
-        {
-            egui::Popup::from_response(anchor)
-                // Ouverte tant qu'il y a des propositions : ce n'est pas un menu qu'on
-                // déplie, c'est le retour d'une frappe.
-                .open(true)
-                // Aussi large que le champ : une liste d'adresses plus étroite que son champ
-                // tronque les longues, et c'est la fin qui distingue deux adresses proches.
-                .width(anchor.rect.width())
-                .gap(2.0)
-                .layout(egui::Layout::top_down_justified(egui::Align::Min))
-                // La fermeture est décidée par les propositions elles-mêmes : elles
-                // disparaissent quand le champ change ou quand le focus s'en va. Un clic
-                // dehors ne doit pas la fermer « pour de bon », sinon la frappe suivante ne la
-                // ramènerait pas.
-                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-                .show(|ui| {
-                    for suggestion in &self.suggestions {
-                        // Le nom **et** l'adresse quand les deux existent : une liste de noms
-                        // seuls ne permet pas de choisir entre deux homonymes, et c'est
-                        // exactement ce que le carnet dérivé du corpus produit.
-                        let response = ui.selectable_label(false, &suggestion.label);
-                        // Le nombre d'échanges au survol, pas dans la ligne : c'est ce qui
-                        // explique l'ordre sans encombrer la liste.
-                        let response = response.on_hover_text(format!(
-                            "{} envoyé(s), {} reçu(s)",
-                            suggestion.seen_to, suggestion.seen_from
-                        ));
-                        if response.clicked() {
-                            pending.insert = Some((*field, insertable(suggestion)));
-                        }
-                    }
-                });
-        }
-
-        // **Les pièces jointes, avec leur taille encodée.** Le tiers de plus que fait le base64
-        // est ce qui décide si un message passe la limite du serveur, et le cacher ferait
-        // découvrir le refus après le transfert.
-        if !draft.attachments.is_empty() {
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Pièces jointes :");
-                for (index, attachment) in draft.attachments.iter().enumerate() {
-                    // Quatre caractères pour trois octets, arrondi au supérieur. Les sauts de
-                    // ligne du repliage sont négligés ici : c'est un ordre de grandeur affiché,
-                    // pas la valeur annoncée au serveur — celle-là est calculée par
-                    // `Attachment::encoded_len`, côté service.
-                    let encoded = attachment.size.saturating_mul(4).div_ceil(3);
-                    if ui
-                        .small_button(format!(
-                            "{} ({}) ×",
-                            attachment.filename,
-                            human::bytes(attachment.size)
-                        ))
-                        .on_hover_text(format!(
-                            "{} une fois encodée — cliquer pour retirer",
-                            human::bytes(encoded)
-                        ))
-                        .clicked()
-                    {
-                        pending.detach = Some(index);
-                    }
-                }
-            });
-        }
-        if !draft.missing.is_empty() {
-            ui.separator();
-            for missing in &draft.missing {
-                let text = format!("Pièce non jointe : {missing}");
-                let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
-                ui.add(egui::Label::new(text).wrap());
-            }
-            if ui.button("Continuer sans").clicked() {
-                draft.missing.clear();
-            }
-        }
-        ui.separator();
-        // **Le corps prend la place qui reste, pour de bon.** Il avait une hauteur figée de
-        // 320 px, et le commentaire d'à côté prétendait le contraire : agrandir la fenêtre
-        // verticalement n'agrandissait donc rien, ce qui est la seule direction de
-        // redimensionnement qui serve.
-        //
-        // Ce qui suit est réservé : un séparateur et la ligne du bouton. Sans cette
-        // soustraction, le corps prendrait tout et pousserait le bouton hors de la fenêtre.
-        // Ce que la signature occupe est réservé **avec** le pied : sa case quand le compte en a
-        // une, et son aperçu quand elle est jointe. Sans cette réserve, la signature repousse
-        // « Envoyer » hors de la fenêtre, c'est-à-dire exactement le défaut que `COMPOSE_FOOTER`
-        // a été écrit pour corriger.
-        let known = self.signatures.get(&draft.account);
-        let signature = known.and_then(Option::as_ref);
-        let reserved = COMPOSE_FOOTER
-            + ATTACH_LINE
-            + match known {
-                Some(Some(_)) if draft.sign => SIGNATURE_LINE + SIGNATURE_PREVIEW,
-                Some(Some(_)) | None => SIGNATURE_LINE,
-                Some(None) => 0.0,
-            };
-        let body_height = (ui.available_height() - reserved).max(COMPOSE_MIN_BODY);
-        egui::ScrollArea::vertical()
-            .max_height(body_height)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .desired_width(f32::INFINITY)
-                        // Assez de lignes pour remplir la place disponible : en dessous,
-                        // `TextEdit` laisserait du vide sous le curseur et le clic dans ce
-                        // vide ne placerait pas le curseur.
-                        .desired_rows(rows_for(body_height))
-                        .hint_text("Votre message"),
-                );
-            });
-
-        // Il n'y a pas de bouton pour joindre : le geste se dit, toujours.
-        ui.weak(ATTACH_HINT);
-
-        // **La signature est montrée, pas seulement ajoutée.** `docs/PHASE-3.md` : « rien de ce
-        // qu'on ajoute au message n'est invisible à l'utilisateur ». Elle n'est pas collée dans
-        // le champ du corps — un champ de texte brut perdrait ses styles — donc elle s'affiche
-        // ici, telle qu'elle partira, avec ses puces et ses liens.
-        //
-        // **La case est ce qui rend l'ajout refusable.** La montrer ne suffit pas s'il n'y a aucun
-        // moyen de dire non pour ce message-ci. L'écrire ou la changer est rare : c'est dans
-        // « Plus ». Un compte dont on **sait** qu'il n'en a pas n'a rien à montrer ; tant qu'on ne sait
-        // pas, le service en joindra peut-être une, et l'écran le dit.
-        if signature.is_some() {
-            ui.checkbox(&mut draft.sign, "Signature");
-        } else if known.is_none() {
-            ui.checkbox(
-                &mut draft.sign,
-                "Signature pas encore lue : jointe si ce compte en a une.",
-            );
-        }
-        if let Some(signature) = signature.filter(|_| draft.sign) {
-            // Elle est bornée en hauteur : une signature de deux cents lignes ne doit pas
-            // pousser le bouton « Envoyer » hors de la fenêtre.
-            egui::ScrollArea::vertical()
-                .id_salt("compose-signature")
-                .max_height(SIGNATURE_PREVIEW)
-                .show(ui, |ui| signature_preview(ui, signature));
-        }
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            // **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et
-            // personne ne le verrait avant le destinataire.
-            let awaited = self.flight.awaited(draft.window);
-            let ready = draft.is_sendable()
-                && !self.flight.is_sending()
-                && awaited == 0
-                && draft.missing.is_empty();
-            if ui
-                .add_enabled(ready, primary(ui, "Envoyer", ""))
-                .on_hover_text(format!(
-                    "Le message partira {} — {SEND_KEY}",
-                    self.sent_while()
-                ))
-                .clicked()
-                || (ready && shortcut)
-            {
-                pending.send = true;
-            }
-            ui.menu_button("Plus", |ui| {
-                ui.set_min_width(180.0);
-                let label = match known {
-                    Some(None) => "Ajouter une signature…",
-                    Some(Some(_)) => "Modifier la signature…",
-                    None => "Signature…",
-                };
-                if ui
-                    .add_enabled(known.is_some(), egui::Button::new(label))
-                    .on_disabled_hover_text(
-                        "La signature de ce compte n'a pas encore pu être lue : en écrire une \
-                         remplacerait la vraie.",
-                    )
-                    .clicked()
-                {
-                    pending.edit_signature = true;
-                    ui.close();
-                }
-            });
-            if self.flight.is_sending() {
-                ui.spinner();
-                ui.weak("Préparation de l'envoi…");
-            } else if awaited > 0 {
-                ui.spinner();
-                ui.weak(format!(
-                    "{awaited} pièce(s) jointe(s) en route : l'envoi les attend."
-                ));
-            } else if !draft.missing.is_empty() {
-                ui.weak("Une pièce manque : la déposer de nouveau, ou continuer sans.");
-            } else if !draft.is_sendable() {
-                ui.weak("Au moins un destinataire.");
-            }
-        });
-    }
-
-    /// Consomme ce que le formulaire a relevé : une proposition cliquée, ou un champ actif.
-    ///
-    /// ## Pourquoi ce n'est pas dans le formulaire
-    ///
-    /// Le formulaire prend `&self` — il dessine, il ne décide pas — et ces trois branches
-    /// écrivent dans l'état. La séparation n'est donc pas un rangement : c'est ce qui rend
-    /// impossible de demander une complétion depuis une fermeture qui tient déjà `ui`.
-    fn settle_completion(
-        &mut self,
-        draft: &mut Compose,
-        active: Option<(Field, String)>,
-        insert: Option<(Field, String)>,
-    ) {
-        if let Some((field, text)) = insert {
-            // **Remplacer le dernier fragment, pas tout le champ.** L'utilisateur a peut-être
-            // déjà trois destinataires ; insérer par-dessus les effacerait.
-            let target = match field {
-                Field::To => &mut draft.to,
-                Field::Cc => &mut draft.cc,
-                Field::Bcc => &mut draft.bcc,
-            };
-            *target = replace_last(target, &text);
-            // Les propositions disparaissent après l'insertion : elles portaient sur le
-            // fragment qu'on vient de remplacer.
-            self.suggestions.clear();
-            self.suggesting = None;
-            self.suggest_for.clear();
-        } else if let Some((field, text)) = active {
-            let fragment = last_fragment(&text);
-            // **Ne redemander que si le fragment a changé.** `egui` redessine soixante fois par
-            // seconde ; une demande par image serait soixante appels par seconde pour un texte
-            // immobile, et le fil du service est sériel.
-            if self.suggesting != Some(field) || self.suggest_for != fragment {
-                self.suggesting = Some(field);
-                self.suggest_for = fragment.clone();
-                self.suggest_token = self.suggest_token.wrapping_add(1);
-                self.worker.ask(Request::Complete {
-                    prefix: fragment,
-                    token: self.suggest_token,
-                });
-            }
-        } else {
-            // Aucun champ de destinataire n'a le focus : la liste n'a plus de sens.
-            self.suggestions.clear();
-            self.suggesting = None;
         }
     }
 
@@ -4291,6 +3630,14 @@ impl Shell {
                     - f32::from(i8::from(input.key_pressed(egui::Key::PageUp))),
             )
         });
+        // On écrit : seul Échap répond. Une lettre tapée à côté du texte ne range ni n'ouvre rien.
+        if self.compose.is_some() || self.editor.is_some() {
+            self.focus_search |= search;
+            if escape {
+                self.step_back();
+            }
+            return;
+        }
         // Les gestes d'écriture, sans modificateur : une seule touche, comme `j` et `k`. Un
         // modificateur enfoncé les désactive — Ctrl+C copie, il n'écrit pas un message.
         let (write, reply, everyone, forward, toggle_read) = ctx.input(|input| {
@@ -6791,28 +6138,6 @@ const UNREAD_KEY: egui::Key = egui::Key::U;
 /// Écrit en français : `Context::format_shortcut` rendrait « Ctrl+Enter ».
 const SEND_KEY: &str = "Ctrl+Entrée";
 
-/// Largeur minimale de la fenêtre de rédaction.
-///
-/// 420 px : de quoi garder « Copie cachée » et une adresse complète sur la même ligne. En
-/// dessous, l'étiquette et son champ se chevauchent et le formulaire cesse d'être lisible.
-const COMPOSE_MIN_WIDTH: f32 = 420.0;
-
-/// Hauteur minimale de la fenêtre de rédaction.
-///
-/// 300 px : les quatre en-têtes, quelques lignes de corps et le bouton visibles en même temps.
-/// Une fenêtre où il faut défiler pour trouver « Envoyer » n'est pas une fenêtre plus petite,
-/// c'est une fenêtre cassée.
-const COMPOSE_MIN_HEIGHT: f32 = 300.0;
-
-/// Ce que la rédaction réserve sous le corps : un séparateur et la ligne du bouton.
-///
-/// Sans cette réserve, le corps prend toute la place restante et pousse « Envoyer » hors de la
-/// fenêtre — le seul bouton qui compte, et celui qu'on ne verrait plus.
-const COMPOSE_FOOTER: f32 = 48.0;
-
-/// Hauteur minimale du corps, quand la fenêtre est à sa taille minimale.
-const COMPOSE_MIN_BODY: f32 = 96.0;
-
 /// Combien de participants une invitation affiche avant de dire « et N autres ».
 ///
 /// Douze : de quoi voir une réunion d'équipe en entier. Le corpus réel porte 8 150
@@ -6820,31 +6145,11 @@ const COMPOSE_MIN_BODY: f32 = 96.0;
 /// les dérouler toutes pousserait le corps du message hors de l'écran.
 const ATTENDEES_SHOWN: usize = 12;
 
-/// Comment joindre un fichier. Toujours visible pendant la rédaction.
-const ATTACH_HINT: &str = "Déposez un fichier dans cette fenêtre pour le joindre.";
-
-/// La ligne de [`ATTACH_HINT`].
-const ATTACH_LINE: f32 = 22.0;
-
-/// La case « Signature », quand le compte en a une.
-const SIGNATURE_LINE: f32 = 24.0;
-
 /// Ce que l'aperçu de la signature occupe au plus, quand il y en a une.
 ///
 /// Un plafond et pas une hauteur : une signature de deux lignes en prend deux. Au-delà, l'aperçu
 /// défile — une signature de deux cents lignes ne doit pas manger la fenêtre de rédaction.
 const SIGNATURE_PREVIEW: f32 = 96.0;
-
-/// La cohérence des quatre constantes ci-dessus, vérifiée **à la compilation**.
-///
-/// Si la réserve du bas dépassait la hauteur minimale, le corps serait à son plancher dans
-/// toutes les tailles et le calcul de [`rows_for`] ne servirait à rien. Un test l'aurait dit
-/// aussi ; un `const` le dit avant qu'il existe un binaire pour le tester.
-const _: () = assert!(
-    COMPOSE_MIN_HEIGHT - COMPOSE_FOOTER - ATTACH_LINE - SIGNATURE_LINE - SIGNATURE_PREVIEW
-        > COMPOSE_MIN_BODY,
-    "la fenêtre de rédaction minimale ne laisse pas la place d'un corps utilisable"
-);
 
 /// Combien de lignes demander à un `TextEdit` pour remplir une hauteur donnée.
 ///
@@ -7079,9 +6384,12 @@ mod compose_form_tests {
         for hidden in ["De", "Copie cachée", SEND_KEY, "Signature"] {
             assert!(!has(&texts, hidden), "« {hidden} » : {texts:?}");
         }
-        assert!(has(&texts, ATTACH_HINT), "joindre ne se devine pas");
+        assert!(
+            has(&texts, "Joindre un fichier"),
+            "joindre ne se devine pas"
+        );
         // La ligne « À » ne prend que sa hauteur, et « Envoyer » reste dans la fenêtre.
-        let gap = place(&texts, "Sujet").y - place(&texts, "À").y;
+        let gap = place(&texts, "Objet").y - place(&texts, "À").y;
         assert!((10.0..40.0).contains(&gap), "{gap}");
         assert!(place(&texts, "Envoyer").y < 700.0);
         // Le champ garde la largeur : le bouton est au bout de la ligne.
@@ -7127,7 +6435,7 @@ mod compose_form_tests {
         second.address = Some("autre@exemple.fr".to_owned());
         shell.accounts.push(second);
         let mut draft = a_draft();
-        let path = ["moi@exemple.fr", "autre@exemple.fr"];
+        let path = ["compte-a moi@exemple.fr", "compte-a autre@exemple.fr"];
         after(&shell, &mut Screen::new(), &mut draft, &path);
         assert_eq!(draft.account, 2);
     }

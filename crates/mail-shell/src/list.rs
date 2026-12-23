@@ -240,7 +240,7 @@ impl Shell {
         let follow = std::mem::take(&mut self.follow_focus);
         let to_top = std::mem::take(&mut self.to_top);
         // Sans message à côté, une ligne n'a pas à traverser un grand écran.
-        let widest = if self.narrow || self.is_reading() {
+        let widest = if self.narrow || self.has_a_pane() {
             f32::INFINITY
         } else {
             WIDEST

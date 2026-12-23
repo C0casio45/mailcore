@@ -140,6 +140,11 @@ impl Shell {
         self.view == View::Messages && self.selected.is_some()
     }
 
+    /// Le volet de droite est pris : on lit, ou on écrit.
+    pub(super) fn has_a_pane(&self) -> bool {
+        self.is_reading() || self.compose.is_some() || self.editor.is_some()
+    }
+
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
@@ -149,7 +154,7 @@ impl Shell {
             .rect_filled(root.max_rect(), egui::CornerRadius::ZERO, fill);
         let zones = self.zones(root.available_width());
         // La fenêtre rétrécit pendant qu'on lit : c'est le message qu'on garde.
-        if zones.narrow && !self.narrow && self.is_reading() {
+        if zones.narrow && !self.narrow && self.has_a_pane() {
             self.reader_front = true;
         }
         self.narrow = zones.narrow;
@@ -169,7 +174,7 @@ impl Shell {
                 .show(root, |ui| self.status_bar(ui));
         }
         if zones.narrow {
-            let reading = self.is_reading() && self.reader_front;
+            let reading = self.has_a_pane() && self.reader_front;
             egui::CentralPanel::default().frame(none).show(root, |ui| {
                 if reading {
                     self.reading_zone(ui);
@@ -194,7 +199,7 @@ impl Shell {
         ) {
             self.side_width = side;
         }
-        if self.is_reading() {
+        if self.has_a_pane() {
             let mut list = zones.list;
             let most = (root.available_width() - READER_MIN).max(LIST_MIN);
             if kept_panel(
@@ -221,7 +226,28 @@ impl Shell {
     }
 
     pub(super) fn reading_zone(&mut self, ui: &mut egui::Ui) {
-        self.foot(ui);
+        if self.editor.is_some() {
+            Self::writing_frame().show(ui, |ui| self.signature_zone(ui));
+            return;
+        }
+        let room = ui.available_height();
+        let height = Self::answer_height(room);
+        // Pas la place pour deux : la réponse la prend, et « Retour » rend le message.
+        if self.covers_the_reader() || (self.compose.is_some() && height >= room) {
+            Self::writing_frame().show(ui, |ui| self.compose_zone(ui));
+            return;
+        }
+        if self.compose.is_some() {
+            egui::Panel::bottom("réponse")
+                .frame(egui::Frame::NONE)
+                .resizable(false)
+                .exact_size(height)
+                .show(ui, |ui| {
+                    Self::writing_frame().show(ui, |ui| self.compose_zone(ui));
+                });
+        } else {
+            self.foot(ui);
+        }
         egui::Frame::NONE
             .inner_margin(egui::Margin {
                 left: 20,
@@ -324,10 +350,19 @@ impl Shell {
         let zones = self.zones(bar.width());
         if zones.narrow {
             // L'aperçu d'une pièce a son propre retour, et Échap le prend d'abord.
-            let front = self.is_reading() && self.reader_front && !self.parts.is_previewing();
+            let writing = self.compose.is_some() || self.editor.is_some();
+            let front =
+                self.has_a_pane() && self.reader_front && (writing || !self.parts.is_previewing());
             let edge = if front { READER_EDGE } else { EDGE };
             strip(ui, part(bar.left() + edge, bar.right() - EDGE), |ui| {
                 if front {
+                    if writing {
+                        let hint = "Ce qui est écrit est gardé dans les brouillons";
+                        if ui.add(bare(ui, "‹ Retour")).on_hover_text(hint).clicked() {
+                            self.step_back();
+                        }
+                        return;
+                    }
                     if ui.add(bare(ui, "‹ Retour à la liste")).clicked() {
                         self.reader_front = false;
                     }
@@ -348,7 +383,8 @@ impl Shell {
         strip(ui, part(bar.left() + EDGE, list - EDGE), |ui| {
             self.write_button(ui, ui.available_width());
         });
-        let beside = self.is_reading();
+        // Les gestes du message s'en vont pendant qu'on écrit.
+        let beside = self.is_reading() && self.compose.is_none() && self.editor.is_none();
         let end = list + zones.list;
         let room = zones.list - 2.0 * EDGE;
         strip(ui, part(list + EDGE, end - EDGE), |ui| {
@@ -647,7 +683,11 @@ impl Shell {
             self.status,
             Some((theme::Tone::Done | theme::Tone::Info, _))
         );
-        let waited = self.cancellable.is_some() || self.offer.is_some() || self.moving.is_undoing();
+        // Un brouillon gardé est aussi dans sa liste : sa phrase s'efface comme les autres.
+        let offered = self
+            .offer
+            .is_some_and(|it| !matches!(it, Offer::Draft { .. }));
+        let waited = self.cancellable.is_some() || offered || self.moving.is_undoing();
         if !passing || waited {
             return;
         }
@@ -656,7 +696,10 @@ impl Shell {
         };
         match FADE.checked_sub(said.elapsed()) {
             Some(left) => ctx.request_repaint_after(left),
-            None => self.status = None,
+            None => {
+                self.status = None;
+                self.offer = None;
+            }
         }
     }
 
@@ -789,7 +832,11 @@ impl Shell {
                 self.status = None;
                 self.show_view(View::Activity);
             }
-            Some(Offer::Attention) | None => {}
+            Some(Offer::Draft { id, under }) if ui.button("Reprendre").clicked() => {
+                self.resume(id, under);
+            }
+            Some(Offer::Thrown) if ui.button("Annuler").clicked() => self.take_back(),
+            Some(Offer::Attention | Offer::Draft { .. } | Offer::Thrown) | None => {}
         }
         if ui
             .add(egui::Button::new("×").frame(false))

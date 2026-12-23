@@ -171,6 +171,10 @@ pub(super) enum Offer {
     Undo { gesture: u64, hold: i64 },
     /// Aller voir ce qui n'a pas pu être rangé.
     Attention,
+    /// Reprendre ce brouillon, sous ce message.
+    Draft { id: i64, under: Option<i64> },
+    /// Reprendre celui qu'on vient de jeter.
+    Thrown,
 }
 
 /// Les gestes en cours et ce qu'il en reste.

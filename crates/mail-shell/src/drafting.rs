@@ -15,9 +15,12 @@
 
 use crate::worker::Compose;
 
-/// La fenêtre ouverte, **si c'est elle que la réponse désigne**.
-pub fn addressed(open: &mut Option<Compose>, window: u64) -> Option<&mut Compose> {
-    open.as_mut().filter(|it| it.window == window)
+/// Parmi ces rédactions, **celle que la réponse désigne**, et aucune autre.
+pub fn addressed<'a>(
+    all: impl IntoIterator<Item = &'a mut Compose>,
+    window: u64,
+) -> Option<&'a mut Compose> {
+    all.into_iter().find(|it| it.window == window)
 }
 
 /// L'état, sans rien qui dessine : il se teste sans fenêtre.
@@ -145,9 +148,9 @@ mod tests {
             window: second,
             ..Compose::default()
         });
-        assert!(addressed(&mut open, first).is_none());
-        assert!(addressed(&mut open, second).is_some());
-        assert!(addressed(&mut None, first).is_none());
+        assert!(addressed(open.as_mut(), first).is_none());
+        assert!(addressed(open.as_mut(), second).is_some());
+        assert!(addressed(None, first).is_none());
     }
 
     #[test]

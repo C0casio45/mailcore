@@ -83,6 +83,12 @@ url = "2.5"
 
 serde.workspace              = true
 
+# « Joindre un fichier » ouvre le sélecteur du système. Windows seul : ailleurs, la bibliothèque
+# demande un bus ou le fil principal, et on dépose le fichier dans la fenêtre. Il ne parle à aucun
+# réseau.
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15.4", default-features = false }
+
 [lints]
 workspace = true
 
