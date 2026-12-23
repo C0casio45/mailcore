@@ -2486,6 +2486,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_what_the_server_said_is_listed_on_a_doubtful_line() {
+        use mailcore::SendState::{Committing, Failed};
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let said = format!("{}554 non", mailcore::SERVER_SAID);
+        for (state, text, shown) in [
+            (Committing, said.as_str(), Value::from("554 non")),
+            // Une ligne d'avant : sa phrase conseille de renvoyer, elle ne sort pas par ce champ.
+            (
+                Committing,
+                "Corrigez, puis renvoyez le message.",
+                Value::Null,
+            ),
+            (Failed, said.as_str(), Value::Null),
+        ] {
+            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "bonjour"});
+            let id = call(&api, "outbox.send", send).await["id"]
+                .as_i64()
+                .unwrap();
+            store
+                .record_attempt(mailcore::OutboxId(id), state, 1, Some(text), None, false)
+                .unwrap();
+            let listed = call(&api, "outbox.list", Value::Null).await;
+            let lines = listed.as_array().unwrap();
+            let line = lines.iter().find(|it| it["id"] == id).unwrap();
+            assert_eq!(line["server_reply"], shown, "{text}");
+            assert_eq!(line["resendable"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn a_line_whose_body_is_being_sent_is_listed_in_flight_and_cannot_be_decided() {
         // **Le défaut du 2026-10-19** : `committing` pendant tout le transfert du corps, la
         // ligne était listée douteuse, et l'interface offrait de trancher un envoi en cours.

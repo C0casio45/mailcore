@@ -726,6 +726,12 @@ pub struct Outgoing {
     /// démon ancien. Une étiquette, jamais une décision : rien ne s'y lit pour choisir un geste.
     #[serde(default)]
     pub subject: Option<String>,
+    /// Ce que le serveur a répondu après la fin du message, sur une ligne [`Self::doubtful`].
+    ///
+    /// Montré à côté du doute, sans rien y changer : ni l'état, ni les gestes. Neutralisé et borné
+    /// par le service. Absent si le serveur n'a rien dit, ou si le service est antérieur au champ.
+    #[serde(default)]
+    pub server_reply: Option<String>,
 }
 
 impl Outgoing {
@@ -746,6 +752,7 @@ impl Outgoing {
         let in_flight = in_flight == Some(it.id);
         Self {
             subject,
+            server_reply: it.server_reply().filter(|_| !in_flight).map(str::to_owned),
             id: it.id.0,
             account: it.account.0,
             sender: it.sender.clone(),
