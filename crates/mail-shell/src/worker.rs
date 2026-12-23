@@ -1033,11 +1033,27 @@ impl Link {
         let guard = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let accounts = guard
-            .store()
-            .full_accounts()
-            .map_err(|source| format!("comptes illisibles : {source}"))?;
+        let unreadable = |source| format!("comptes illisibles : {source}");
+        let accounts = guard.store().usable_accounts().map_err(unreadable)?;
+        let named = guard.store().accounts().map_err(unreadable)?;
         drop(guard);
+
+        // Un compte sans serveur lisible — repris des fichiers de Thunderbird, il n'en a pas — se
+        // montre avec son courrier : il ne cache pas les autres.
+        let mute = named
+            .into_iter()
+            .filter(|(id, ..)| accounts.iter().all(|it| it.id != *id))
+            .map(|(id, _, name)| crate::settings::AccountDetail {
+                id: id.0,
+                name,
+                server: String::new(),
+                username: String::new(),
+                security: String::new(),
+                auth: String::new(),
+                secret: false,
+                submission: None,
+                enabled: true,
+            });
 
         Ok(accounts
             .iter()
@@ -1064,6 +1080,7 @@ impl Link {
                     enabled: account.enabled,
                 }
             })
+            .chain(mute)
             .collect())
     }
 
@@ -2404,6 +2421,29 @@ mod tests {
         for (security, port) in [("", ""), ("none", ""), ("tls", "abc")] {
             assert!(written(security, port).is_err(), "{security} {port}");
         }
+    }
+
+    /// Un compte repris des fichiers de Thunderbird n'a pas de serveur : la page le montre, avec les
+    /// autres.
+    #[test]
+    fn an_account_without_a_server_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        {
+            let store = mailcore::Store::open(root).unwrap();
+            let writer = store.writer().unwrap();
+            writer.upsert_account("imap", "Atelier").unwrap();
+            writer.upsert_account("local", "Archives").unwrap();
+            writer.commit().unwrap();
+        }
+        let service =
+            maild::Service::open(root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        let (mut link, _) = Link::pair(super::Backend::Embedded(service.into()));
+        let shown = link.accounts_detail().unwrap();
+        let mut names: Vec<_> = shown.iter().map(|it| it.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Archives", "Atelier"]);
+        assert!(shown.iter().all(|it| it.auth.is_empty()));
     }
 
     /// À distance, rien ne se déclare d'ici : le Thunderbird de cet ordinateur n'est pas lu.

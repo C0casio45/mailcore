@@ -561,36 +561,6 @@ impl Shell {
                 );
                 self.cancellable = Some(0);
             }
-            Staged::NewFilter => {
-                let account = self.filters.as_ref().and_then(|it| it.account);
-                let place =
-                    |it: &&mailapi::dto::Folder| it.kind == "other" && it.account_id == account;
-                let target = self.folders.iter().find(place).map(|it| it.id);
-                if let Some((page, account)) = self.filters.as_mut().zip(account) {
-                    let mut form = crate::filters::Form::new(account);
-                    form.conditions[0].value = "Gazette du quartier".to_owned();
-                    form.sender_changed("");
-                    form.target = target;
-                    page.editing = Some(form);
-                }
-            }
-            Staged::NewAccount | Staged::Password => {
-                if let Some(page) = &mut self.settings {
-                    let end = |host: &str, security| maild::config::Endpoint {
-                        host: host.to_owned(),
-                        port: None,
-                        security: Some(security),
-                    };
-                    let known = maild::config::Mailbox {
-                        address: "dominique@chorale.invalid".to_owned(),
-                        username: "dominique@chorale.invalid".to_owned(),
-                        oauth: false,
-                        reading: end("imap.chorale.invalid", "tls"),
-                        sending: Some(end("smtp.chorale.invalid", "starttls")),
-                    };
-                    page.stage_new(known.into(), staged == Staged::Password);
-                }
-            }
             Staged::Refused => {
                 self.rows.clear();
                 self.page_refused = Some("la base est occupée".to_owned());
@@ -607,13 +577,18 @@ impl Shell {
                     self.move_aimed(ctx);
                 }
             }
-            // Une fois le message ouvert : voir `stage_opened`.
-            Staged::Filed | Staged::Choosing | Staged::Outdated => {}
+            // Une fois l'écran là : voir `stage_opened`.
+            Staged::Filed
+            | Staged::Choosing
+            | Staged::Outdated
+            | Staged::NewFilter
+            | Staged::NewAccount
+            | Staged::Password => {}
         }
     }
 
-    /// Les états qui portent sur le message ouvert. La boîte jetable n'est chez aucun fournisseur :
-    /// un vrai geste y serait refusé.
+    /// Les états qui portent sur le message ou la page ouverte. La boîte jetable n'est chez aucun
+    /// fournisseur : un vrai geste y serait refusé.
     fn stage_opened(&mut self, staged: Option<Staged>, ctx: &egui::Context) {
         match staged {
             Some(Staged::Filed) => {
@@ -628,6 +603,36 @@ impl Shell {
             }
             Some(Staged::Choosing) => self.move_aimed(ctx),
             Some(Staged::Outdated) => self.pretend_outdated(),
+            Some(Staged::NewFilter) => {
+                let account = self.filters.as_ref().and_then(|it| it.account);
+                let place =
+                    |it: &&mailapi::dto::Folder| it.kind == "other" && it.account_id == account;
+                let target = self.folders.iter().find(place).map(|it| it.id);
+                if let Some((page, account)) = self.filters.as_mut().zip(account) {
+                    let mut form = crate::filters::Form::new(account);
+                    form.conditions[0].value = "Gazette du quartier".to_owned();
+                    form.sender_changed("");
+                    form.target = target;
+                    page.editing = Some(form);
+                }
+            }
+            Some(staged @ (Staged::NewAccount | Staged::Password)) => {
+                if let Some(page) = &mut self.settings {
+                    let end = |host: &str, security| maild::config::Endpoint {
+                        host: host.to_owned(),
+                        port: None,
+                        security: Some(security),
+                    };
+                    let known = maild::config::Mailbox {
+                        address: "dominique@chorale.invalid".to_owned(),
+                        username: "dominique@chorale.invalid".to_owned(),
+                        oauth: false,
+                        reading: end("imap.chorale.invalid", "tls"),
+                        sending: Some(end("smtp.chorale.invalid", "starttls")),
+                    };
+                    page.stage_new(known.into(), staged == Staged::Password);
+                }
+            }
             _ => {}
         }
     }
