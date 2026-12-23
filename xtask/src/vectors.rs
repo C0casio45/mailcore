@@ -366,11 +366,16 @@ fn measure_resume(store: &Store, encoder: &impl Encoder) -> Result<()> {
         "Seconde passe     {} vecteurs, {elapsed:.2?}",
         again.vectorised
     );
-    if again.vectorised == 0 {
-        println!("Verdict           rien à refaire — la reprise ne recalcule pas");
-    } else {
-        println!("Verdict           ANOMALIE : la seconde passe a refait du travail");
-    }
+    anyhow::ensure!(
+        first.vectorised > 0,
+        "reprise non mesurée : la première passe n'a rien vectorisé"
+    );
+    anyhow::ensure!(
+        again.vectorised == 0,
+        "ANOMALIE : la seconde passe a refait {} vecteur(s)",
+        again.vectorised
+    );
+    println!("Verdict           rien à refaire — la reprise ne recalcule pas");
     Ok(())
 }
 

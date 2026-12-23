@@ -63,5 +63,9 @@ mailauth.workspace   = true
 memchr.workspace     = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+# `migrations::apply_up_to` : un store d'avant se fabrique, il ne s'invente pas.
+mailcore = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

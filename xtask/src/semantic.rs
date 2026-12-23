@@ -382,23 +382,20 @@ pub fn measure_search(sources: &Sources, queries: &Utf8PathBuf, rounds: usize) -
             ms(percentile(&kept_w, quantile)),
         );
     }
-    let p95 = percentile(&kept_h, 0.95);
-    println!(
-        "\n{} critère 2 — recherche hybride p95, chaude, de bout en bout : {} (seuil < {})",
-        if p95 < SEARCH_BUDGET {
-            "OK   "
-        } else {
-            "ÉCHEC"
-        },
-        ms(p95),
-        ms(SEARCH_BUDGET)
-    );
+    let p95 = crate::measure::within("critère 2, recherche hybride", &kept_h, SEARCH_BUDGET);
+    if let Ok(p95) = &p95 {
+        println!(
+            "\nOK    critère 2 — recherche hybride p95, chaude, de bout en bout : {} (seuil < {})",
+            ms(*p95),
+            ms(SEARCH_BUDGET)
+        );
+    }
     println!(
         "Ce que ça ne dit pas : la première recherche après cinq minutes sans requête n'a pas le \
          sens — elle le réveille, et la coquille la refait une fois l'enfant prêt."
     );
     drop(engine);
-    Ok(())
+    p95.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -652,6 +649,10 @@ pub fn measure_arrival(sources: &Sources, arrivals: usize) -> Result<()> {
         );
     }
     let kept: Vec<Duration> = rounds.iter().skip(1).map(|round| round.to_exit).collect();
+    anyhow::ensure!(
+        !kept.is_empty() && warm.len() > 1,
+        "critère 4 non mesuré : le premier tour est jeté, il en faut au moins deux"
+    );
     let median = percentile(&kept, 0.5);
     println!("\nDont chargement du modèle, mesuré seul : {}", ms(load));
     let verdict = |value: Duration| {
@@ -691,6 +692,12 @@ pub fn measure_arrival(sources: &Sources, arrivals: usize) -> Result<()> {
         "Ce que ça ne dit pas : plusieurs messages arrivés ensemble partagent un passage, donc un \
          chargement du modèle ; et l'enfant chaud tourne en priorité normale, la passe de fond en \
          priorité minimale."
+    );
+    anyhow::ensure!(
+        median < ARRIVAL_BUDGET && warm_median < ARRIVAL_BUDGET,
+        "critère 4 en échec : {} à froid, {} à chaud",
+        ms(median),
+        ms(warm_median)
     );
     Ok(())
 }

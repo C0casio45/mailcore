@@ -215,9 +215,6 @@ pub fn check(
         exact.identical,
         exact.max_gap
     );
-    if exact.identical != same_texts.len() {
-        println!("ANOMALIE          des pièces égales ont donné des vecteurs différents");
-    }
     if !differ_texts.is_empty() {
         let lost = compare(&full, &small, &differ_texts)?;
         println!(
@@ -228,8 +225,22 @@ pub fn check(
         );
     }
 
-    against_store(&store, &full, &same_ids, &same_texts)?;
-    Ok(())
+    // Jugé après le dernier étage : une anomalie ne doit pas priver des relevés suivants.
+    let stored = against_store(&store, &full, &same_ids, &same_texts);
+    anyhow::ensure!(
+        !same_texts.is_empty(),
+        "taille non vérifiée : aucun message comparé"
+    );
+    anyhow::ensure!(
+        cross.kept_differ == 0,
+        "ANOMALIE : {} message(s) au texte gardé n'ont plus les mêmes pièces",
+        cross.kept_differ
+    );
+    anyhow::ensure!(
+        exact.identical == same_texts.len(),
+        "ANOMALIE : des pièces égales ont donné des vecteurs différents"
+    );
+    stored
 }
 
 /// L'étage 3 : ce que le code d'aujourd'hui calcule, contre ce que le magasin du corpus porte.
@@ -295,9 +306,10 @@ fn against_store(
         ids.len(),
         cosines.first().copied().unwrap_or(f32::NAN)
     );
-    if close != ids.len() {
-        println!("ANOMALIE          le code d'aujourd'hui ne rend pas les vecteurs du magasin");
-    }
+    anyhow::ensure!(
+        close == ids.len(),
+        "ANOMALIE : le code d'aujourd'hui ne rend pas les vecteurs du magasin"
+    );
     Ok(())
 }
 
