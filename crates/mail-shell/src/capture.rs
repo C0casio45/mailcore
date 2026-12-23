@@ -443,6 +443,10 @@ impl Shell {
                 enabled: true,
             })
             .collect();
+        // Et ses messages sont chez leur fournisseur : la boîte jetable n'en a pas.
+        if let Some(message) = &mut self.message {
+            message.local_only = false;
+        }
         self.lay_the_column();
     }
 

@@ -349,6 +349,9 @@ fn every_refusal_says_why_in_plain_words_and_moves_nothing() {
     let imported = w.message("importé", &[]);
     let m = w.message("un", &[(ia, 1)]);
     let binned = w.message("jeté", &[(trash, 1)]);
+    // La question posée avant le geste a la même réponse que lui.
+    assert!(!w.store.has_server_copy(imported).unwrap());
+    assert!(w.store.has_server_copy(m).unwrap());
     let cases = [
         (imported, Origin::Folder(ia), RefusalCode::LocalOnly),
         (imported, Origin::Anywhere, RefusalCode::LocalOnly),

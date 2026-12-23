@@ -152,8 +152,7 @@ impl Shell {
             top: 6,
             bottom: 8,
         });
-        let remote = self.cache_host.is_some();
-        let say = |ui: &mut egui::Ui| semantic_banner(ui, semantic, self.local.as_ref(), remote);
+        let say = |ui: &mut egui::Ui| semantic_banner(ui, semantic);
         if below {
             egui::Panel::bottom("sens")
                 .frame(frame)

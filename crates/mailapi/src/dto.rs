@@ -425,6 +425,10 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Les dossiers qui contiennent ce message.
     pub folders: Vec<Location>,
+    /// Vrai si le message n'existe que dans mailcore : archiver ou mettre à la corbeille serait
+    /// refusé. Absent d'un démon qui ne sait pas le dire ; le refus vient alors au geste.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     /// Le fil, si la passe de threading est passée.
     pub thread: Option<i64>,
     /// Le rendez-vous que le message porte, quand il porte une pièce `text/calendar`.

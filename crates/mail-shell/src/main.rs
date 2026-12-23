@@ -59,7 +59,6 @@ mod failure;
 mod fetching;
 mod filing;
 mod filters;
-mod gesture;
 mod journal;
 mod leaving;
 mod links;
@@ -68,6 +67,7 @@ mod names;
 mod page;
 mod parts;
 mod pieces;
+mod plain;
 mod problem;
 mod settings;
 mod settle;
@@ -312,15 +312,11 @@ fn main() -> Result<()> {
     // deuxième copie des mêmes octets.
     let cache_host = cli.daemon.clone();
     let seed = cache_host.as_deref().and_then(cache::load);
-    // Le store et l.outil de cette machine, en embarqué seulement : de quoi compléter les gestes
-    // que la bannière de recherche propose. Un `current_exe` et un `stat`, avant la fenêtre.
-    let local = if cli.daemon.is_none() {
-        store_root(cli.store.clone())
-            .ok()
-            .map(gesture::Local::beside_this_executable)
-    } else {
-        None
-    };
+    let store = cli
+        .daemon
+        .is_none()
+        .then(|| store_root(cli.store.clone()).ok())
+        .flatten();
     if let Some(seed) = &seed {
         tracing::info!(
             "{MARK} coquille etape=cache ms={:.1} dossiers={} lignes={}",
@@ -438,7 +434,7 @@ fn main() -> Result<()> {
                 bench,
                 cache_host,
                 seed,
-                local,
+                store,
                 journal: journal.filter(|_| !capturing),
                 capture,
             });

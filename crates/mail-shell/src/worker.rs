@@ -1002,7 +1002,7 @@ impl Link {
     /// ranger. Un texte partagé, parce que quatre refus rédigés séparément finiraient par dire
     /// quatre choses.
     const REMOTE_REFUSAL: &'static str = "les comptes se déclarent sur la machine du démon : c'est son trousseau qui porte le \
-         secret. Lancer la coquille sans --daemon, ou `mail account …` là-bas.";
+         secret. Ouvrez les Paramètres de mailcore sur cette machine-là.";
 
     /// Le store local, ou le refus qui explique pourquoi il n'y en a pas.
     fn local(&mut self) -> Result<&std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>, String> {
@@ -1122,9 +1122,8 @@ impl Link {
                 // de bouclage et un identifiant client. Prétendre ici que ça a marché ferait
                 // échouer la première moisson sans dire pourquoi.
                 return Err(
-                    "aucun jeton OAuth2 dans le trousseau pour ce compte. Le consentement \
-                     n'est pas encore dans cette page : `mail account add --auth oauth2 \
-                     --client-id …` l'obtient, puis ce formulaire le réadoptera."
+                    "aucune autorisation enregistrée sur cet ordinateur pour ce compte. mailcore \
+                     ne sait pas encore demander la toute première depuis cette page."
                         .to_owned(),
                 );
             }

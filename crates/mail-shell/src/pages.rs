@@ -63,9 +63,8 @@ impl Pages {
         self.tab.is_some()
     }
 
-    /// L'entretien est à l'écran : ce qu'il montre se relit.
-    pub(super) fn shows_upkeep(&self) -> bool {
-        self.tab == Some(Tab::Upkeep)
+    pub(super) fn shows(&self, tab: Tab) -> bool {
+        self.tab == Some(tab)
     }
 }
 
@@ -78,14 +77,16 @@ fn choice<T: Copy + PartialEq>(
 ) -> Option<T> {
     let mut chosen = None;
     ui.label(super::bold(ui, title));
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.spacing_mut().interact_size.y = CONTROL;
         ui.spacing_mut().button_padding.x = 14.0;
         for (value, label) in all {
             let here = *value == current;
-            let mut button = egui::Button::new(*label).selected(here);
+            let ink = ui.visuals().strong_text_color();
+            let text = egui::RichText::new(*label).color(ink);
+            let mut button = egui::Button::new(text).selected(here);
             if here {
                 let edge = crate::theme::accent(ui.ctx());
                 button = button.stroke(egui::Stroke::new(1.0, edge));
@@ -156,6 +157,7 @@ impl Shell {
         let mut wanted = None;
         if narrow {
             egui::Panel::top("rubriques").frame(none).show(root, |ui| {
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(edge);
                     for it in Tab::ALL {
@@ -197,6 +199,10 @@ impl Shell {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(WIDEST.min(ui.available_width()));
+                        // La taille des boutons du reste de la fenêtre.
+                        ui.spacing_mut().interact_size.y = CONTROL;
+                        ui.spacing_mut().button_padding.x = 14.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         match tab {
                             Tab::General => self.general(ui),
                             Tab::Accounts => self.accounts_page(ui),
@@ -393,6 +399,24 @@ mod tests {
         desk.press(egui::Key::Escape);
         let texts = desk.click("Abandonner");
         assert!(says(&texts, "corps") && desk.it.shell.settings.is_none());
+    }
+
+    /// Un refus se lit une fois : dans la page quand elle est là, en bas sinon.
+    #[test]
+    fn a_refusal_is_said_once() {
+        for (tab, below) in [(Tab::Accounts, false), (Tab::General, true)] {
+            let mut desk = Desk::new();
+            desk.it.shell.settings = Some(typing());
+            desk.it.shell.show_page(tab);
+            desk.it.say(crate::worker::Reply::Failed {
+                what: "compte",
+                message: "le trousseau refuse".to_owned(),
+                transport: false,
+            });
+            let page = desk.it.shell.settings.as_ref().unwrap();
+            assert_eq!(page.message.as_deref(), Some("le trousseau refuse"));
+            assert_eq!(desk.it.shell.status.is_some(), below, "{tab:?}");
+        }
     }
 
     #[test]

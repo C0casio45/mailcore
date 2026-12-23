@@ -250,6 +250,8 @@ pub struct MessageDetail {
     pub attachments: Vec<Attachment>,
     /// Les dossiers qui référencent ce message, avec leurs drapeaux.
     pub folders: Vec<(String, MessageFlags)>,
+    /// Vrai si aucun serveur n'a de copie connue de ce message : il ne se range pas.
+    pub local_only: bool,
     /// Le fil, si la passe de threading est passée.
     pub thread: Option<ThreadId>,
     /// L'invitation que le message porte, lue ou refusée en nommant ce qui manque.
@@ -955,6 +957,7 @@ impl Mailbox {
             body_truncated,
             attachments,
             folders: self.store.folders_of(id)?,
+            local_only: !self.store.has_server_copy(id)?,
             thread: self.store.thread_of(id)?,
             item,
         }))

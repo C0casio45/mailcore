@@ -211,7 +211,7 @@ impl Window {
             bench: Bench::None,
             cache_host: None,
             seed: None,
-            local: None,
+            store: None,
             journal: None,
             capture: None,
         });

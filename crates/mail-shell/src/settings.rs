@@ -764,8 +764,8 @@ impl Page {
             // trousseau a le jeton, mais elle sait qu'elle ne saura pas en obtenir un.
             ui.weak(
                 "Par le navigateur : ce formulaire reprend une autorisation déjà enregistrée sur \
-                 cet ordinateur. La toute première s'obtient par `mail account add --auth oauth2 \
-                 --client-id …`.",
+                 cet ordinateur. mailcore ne sait pas encore demander la toute première depuis \
+                 cette page.",
             );
         }
 
@@ -1406,7 +1406,8 @@ mod tests {
             ("starttls", "oauth2")
         );
         // L'avertissement d'OAuth2, hors de la section.
-        assert!(said.contains("mail account add --auth oauth2"), "{said}");
+        assert!(said.contains("la toute première"), "{said}");
+        assert!(!said.contains("mail account"), "{said}");
 
         // Le chiffrement de l'envoi, lui, n'est jamais replié.
         let mut page = Page {
@@ -1450,7 +1451,7 @@ mod tests {
 
     #[test]
     fn a_remote_page_says_its_refusal_once_and_keeps_every_other_one() {
-        let refusal = format!("{REMOTE_REFUSAL} : `mail account …` là-bas");
+        let refusal = format!("{REMOTE_REFUSAL} : c'est son trousseau");
         let mut page = Page {
             remote: true,
             message: Some(refusal.clone()),

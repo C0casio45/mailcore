@@ -1172,6 +1172,7 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
                 unread: !flags.contains(mailcore::MessageFlags::SEEN),
             })
             .collect(),
+        local_only: detail.local_only,
         thread: detail.thread.map(|thread| thread.0),
     }
 }

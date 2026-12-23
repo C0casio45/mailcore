@@ -885,6 +885,19 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Vrai si un serveur a une copie connue de ce message. Sans elle, rien ne se range : c'est la
+    /// question de `store::filing`, posée avant le geste.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn has_server_copy(&self, message: MessageId) -> Result<bool> {
+        Ok(self
+            .connection()
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM remote_uids WHERE message_id = ?1)")?
+            .query_row([message.0], |row| row.get(0))?)
+    }
+
     /// Les comptes connus : identifiant, type, nom affiché.
     ///
     /// # Errors

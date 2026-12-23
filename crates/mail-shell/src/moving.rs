@@ -226,6 +226,10 @@ impl Moving {
     }
 }
 
+/// La phrase du service, avant qu'il ait à la dire (`mailcore::store::filing`).
+const LOCAL_ONLY: &str =
+    "Ce message n'existe que dans mailcore : il n'est pas chez le fournisseur.";
+
 /// La phrase d'un refus, sans ce qui s'adresse à un terminal : une option de `mail move` ne se tape
 /// nulle part ici.
 fn plain(reason: &str) -> &str {
@@ -333,6 +337,10 @@ impl Shell {
         }
         if self.offline.is_some() {
             return Some("Le service mailcore ne répond pas.".to_owned());
+        }
+        let open = self.message.as_ref().filter(|it| it.row.id == id);
+        if open.is_some_and(|it| it.local_only) {
+            return Some(LOCAL_ONLY.to_owned());
         }
         let here = self.home_folder_of(id);
         let gmail = here.is_some_and(|here| {
@@ -1469,6 +1477,30 @@ mod tests {
         it.shell.open_message(1, false);
         it.shell.file_aimed(Goal::Trash);
         assert!(it.shell.selected.is_none() && ids(&it).is_empty());
+    }
+
+    /// Grisé avec sa raison, au lieu de refuser après le clic.
+    #[test]
+    fn a_message_only_here_is_refused_before_the_click() {
+        for local_only in [false, true] {
+            let mut it = played();
+            it.shell.open_message(2, false);
+            let mut message = super::super::tests::reading().message.unwrap();
+            message.row.id = 2;
+            message.local_only = local_only;
+            it.shell.message = Some(message);
+            for goal in [Goal::Archive, Goal::Trash] {
+                let why = it.shell.refuses(Some(&goal), 2);
+                assert_eq!(why.as_deref() == Some(LOCAL_ONLY), local_only, "{goal:?}");
+            }
+            // Un autre message de la liste, dont on ne sait rien, n'est pas accusé.
+            assert_eq!(it.shell.refuses(Some(&Goal::Trash), 3), None);
+            it.take();
+            it.shell.file_aimed(Goal::Trash);
+            let asked = it.take();
+            let filed = asked.iter().any(|it| matches!(it, Request::Moves(_)));
+            assert_eq!(filed, !local_only);
+        }
     }
 
     /// Seul le reçu fait foi : tout le reste rend la ligne, à sa place, et le message.

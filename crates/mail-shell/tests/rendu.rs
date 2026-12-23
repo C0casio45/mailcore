@@ -24,8 +24,6 @@ mod fetching;
 mod filing;
 #[path = "../src/filters.rs"]
 mod filters;
-#[path = "../src/gesture.rs"]
-mod gesture;
 #[path = "../src/journal.rs"]
 mod journal;
 #[path = "../src/leaving.rs"]
@@ -42,6 +40,8 @@ mod page;
 mod parts;
 #[path = "../src/pieces.rs"]
 mod pieces;
+#[path = "../src/plain.rs"]
+mod plain;
 #[path = "../src/problem.rs"]
 mod problem;
 #[path = "../src/settings.rs"]

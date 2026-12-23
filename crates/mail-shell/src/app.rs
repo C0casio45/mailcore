@@ -404,9 +404,6 @@ pub struct Shell {
 
     /// L'hôte du démon, en mode distant : la clé du cache de lecture. `None` en embarqué.
     cache_host: Option<String>,
-    /// Le store et l.outil de cette machine, en mode embarqué : ce qui rend exécutable un geste
-    /// proposé par le service. Voir [`crate::gesture`].
-    local: Option<crate::gesture::Local>,
     /// Le répertoire du journal, quand ce lancement a pu y ouvrir son fichier. Voir
     /// [`crate::journal`].
     journal: Option<camino::Utf8PathBuf>,
@@ -673,8 +670,8 @@ pub struct Setup {
     pub cache_host: Option<String>,
     /// Ce que le cache de lecture avait gardé, s'il y en avait.
     pub seed: Option<crate::cache::Snapshot>,
-    /// Le store de cette machine, en mode embarqué — voir [`crate::gesture`].
-    pub local: Option<crate::gesture::Local>,
+    /// Le store de cette machine, en embarqué : ce que la colonne retient est propre à une boîte.
+    pub store: Option<camino::Utf8PathBuf>,
     /// Le répertoire du journal de ce lancement — voir [`crate::journal`].
     pub journal: Option<camino::Utf8PathBuf>,
     /// La capture demandée — voir [`capture`].
@@ -690,7 +687,7 @@ impl Shell {
             bench,
             cache_host,
             seed,
-            local,
+            store,
             journal,
             capture,
         } = setup;
@@ -710,14 +707,14 @@ impl Shell {
         let folds = crate::side::Folds::load(
             cache_host
                 .as_deref()
-                .or_else(|| local.as_ref().map(|it| it.store.as_str()))
+                .or_else(|| store.as_ref().map(|it| it.as_str()))
                 .filter(|_| capture.is_none() && bench == Bench::None)
                 .and_then(crate::cache::folds),
         );
 
         // Une par machine : la taille du texte ne dépend pas de la boîte.
         // Sans boîte — un test —, rien ne se lit ni ne s'écrit.
-        let remembers = cache_host.is_some() || local.is_some();
+        let remembers = cache_host.is_some() || store.is_some();
         let look = crate::look::Look::load(
             (remembers && capture.is_none() && bench == Bench::None)
                 .then(crate::cache::look)
@@ -749,7 +746,6 @@ impl Shell {
             started,
             bench,
             cache_host,
-            local,
             journal,
             cache_saved: None,
             cache_disabled: false,
@@ -1174,6 +1170,7 @@ impl Shell {
         // s'accumulent, et passeraient tous devant le prochain clic.
         let mut changed = false;
         for reply in self.worker.drain() {
+            let reply = crate::plain::reply(reply);
             match reply {
                 Reply::Bootstrap {
                     folders,
@@ -1829,7 +1826,16 @@ impl Shell {
                     // « Service injoignable » la dit déjà, et il disparaît au retour du service.
                     // La barre, elle, gardait « abonnement : … » en rouge après la reprise —
                     // un échec affiché pour une situation déjà réparée.
-                    if !transport {
+                    // Et ce que la page « Paramètres » vient d'écrire en rouge ne se répète pas
+                    // quarante lignes plus bas.
+                    let told = if what == "filtres" {
+                        self.filters.is_some() && self.pages.shows(pages::Tab::Filters)
+                    } else {
+                        (what == "compte" || what == "comptes" || what == crate::worker::CONSENT)
+                            && self.settings.is_some()
+                            && self.pages.shows(pages::Tab::Accounts)
+                    };
+                    if !transport && !told {
                         self.say(
                             theme::Tone::Failed,
                             format!("{} : {message}", capitalized(what)),
@@ -2068,7 +2074,7 @@ impl Shell {
             .jobs
             .iter()
             .any(|job| job.state == "running" || job.state == "queued");
-        if !active && !self.catching_up() && !self.pages.shows_upkeep() {
+        if !active && !self.catching_up() && !self.pages.shows(pages::Tab::Upkeep) {
             return;
         }
         let due = self
@@ -3008,7 +3014,7 @@ impl Shell {
                 dto::SemanticState::Ready | dto::SemanticState::Disabled => {
                     ui.weak(&said.sentence);
                 }
-                _ => semantic_banner(ui, said, self.local.as_ref(), self.cache_host.is_some()),
+                _ => semantic_banner(ui, said),
             }
             // La lecture des PDF joints, faite par la même passe : la phrase du démon, telle
             // quelle, et un indicateur pendant qu'elle lit.
@@ -4073,14 +4079,8 @@ fn percentile(series: &[f64], fraction: f64) -> f64 {
 /// serait du bruit, et le bruit apprend à ne plus lire la ligne le jour où elle compte. La phrase
 /// et le geste viennent du démon ; cette fonction ne les compose pas, elle les montre.
 ///
-/// Le geste est complété pour cette machine en mode embarqué — chemin de l'outil, `--store` —, et
-/// dit où se lancer en mode distant. Voir [`crate::gesture`].
-fn semantic_banner(
-    ui: &mut egui::Ui,
-    semantic: &dto::Semantic,
-    local: Option<&crate::gesture::Local>,
-    remote: bool,
-) {
+/// Aucune commande ne s'y affiche : voir [`crate::plain`].
+fn semantic_banner(ui: &mut egui::Ui, semantic: &dto::Semantic) {
     use dto::SemanticState as State;
     match semantic.state {
         State::Ready | State::Disabled => {}
@@ -4088,22 +4088,8 @@ fn semantic_banner(
             ui.weak(&semantic.sentence);
         }
         State::ModelAbsent | State::NeedsPass | State::Unavailable => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(&semantic.sentence).color(ui.visuals().warn_fg_color));
-                if let Some(gesture) = &semantic.gesture {
-                    let gesture = crate::gesture::runnable(gesture, local);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&gesture).monospace())
-                            .selectable(true),
-                    );
-                    if ui.small_button("Copier").clicked() {
-                        ui.ctx().copy_text(gesture);
-                    }
-                    if remote {
-                        ui.weak("— sur la machine du démon.");
-                    }
-                }
-            });
+            let text = egui::RichText::new(&semantic.sentence).color(ui.visuals().warn_fg_color);
+            ui.add(egui::Label::new(text).wrap());
         }
     }
 }
@@ -5131,6 +5117,7 @@ mod tests {
             html: None,
             attachments: Vec::new(),
             folders: Vec::new(),
+            local_only: false,
             thread: None,
             invitation: None,
         }
@@ -5301,7 +5288,7 @@ mod tests {
             bench: Bench::None,
             cache_host: None,
             seed: None,
-            local: None,
+            store: None,
             journal: None,
             capture: None,
         });
@@ -5834,13 +5821,7 @@ mod tests {
                     gesture,
                     attachments: None,
                 };
-                let here = crate::gesture::Local {
-                    store: camino::Utf8PathBuf::from(r"F:\store"),
-                    mail: None,
-                };
-                for (local, remote) in [(Some(&here), false), (None, true)] {
-                    egui::__run_test_ui(|ui| semantic_banner(ui, &semantic, local, remote));
-                }
+                egui::__run_test_ui(|ui| semantic_banner(ui, &semantic));
             }
         }
         let mut row = dto::Row {
