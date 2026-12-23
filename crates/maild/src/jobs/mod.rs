@@ -1476,13 +1476,23 @@ fn pushed(left: mailcore::store::filters::Leftovers) -> String {
 /// journal d'un client. Le nom d'hôte et l'identifiant restent donc côté démon
 /// (`docs/PRIVACY.md` §8), et le client reçoit de quoi agir sans recevoir de quoi profiler.
 ///
-/// Un compte joint dont **tous** les dossiers à lire ont échoué — disque plein, le cas ordinaire —
-/// n'a rien reçu non plus : [`Synced::barren`], et le job finit en échec.
+/// Quand **tous** les dossiers à lire de **tous** les comptes joints ont échoué — disque plein, le cas
+/// ordinaire —, rien n'a été reçu non plus : [`Synced::barren`], et le job finit en échec.
 fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
+    let mut fates = Vec::new();
+    let said = sync_each(store, only, progress, &mut |account, how| {
+        fates.push((account, how));
+    });
+    weigh(said, &fates)
+}
+
+/// Le bilan d'une synchronisation, d'après le sort de chaque compte.
+fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
     let mut again = Vec::new();
     let mut sound = Vec::new();
-    let mut barren = false;
-    let said = sync_each(store, only, progress, &mut |account, how| {
+    // Un seul compte relevé suffit : « rien n'a pu être relevé » serait faux.
+    let (mut fruitless, mut fruitful) = (false, false);
+    for &(account, how) in fates {
         let account = Some(account);
         match how {
             How::Retryable => again.push((account, Missed::Account)),
@@ -1493,17 +1503,21 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
                     sound.push((account, Missed::Folders));
                 } else {
                     again.push((account, Missed::Folders));
-                    barren |= failed >= tried;
+                }
+                if failed > 0 && failed >= tried {
+                    fruitless = true;
+                } else {
+                    fruitful = true;
                 }
             }
         }
-    });
+    }
     if said.is_ok() {
         sound.push((None, Missed::Account));
     }
     Synced {
         said,
-        barren,
+        barren: fruitless && !fruitful,
         again,
         sound,
     }
@@ -1849,6 +1863,23 @@ mod tests {
         retries.note(&reached(), at);
         retries.note(&missed(), at);
         assert_eq!(retries.next(), Some(at + RETRY[0]));
+    }
+
+    #[test]
+    fn one_account_whose_folders_all_failed_does_not_hide_what_another_received() {
+        let reached = |tried, failed| How::Reached { tried, failed };
+        let barren = |fates: &[(i64, How)]| weigh(Ok(String::new()), fates).barren;
+        assert!(barren(&[(1, reached(3, 3))]));
+        assert!(barren(&[(1, reached(3, 3)), (2, reached(1, 1))]));
+        assert!(barren(&[(1, How::Retryable), (2, reached(1, 1))]));
+        // Le contrôle inverse : un compte relevé, dans les deux ordres, et rien à lire du tout.
+        assert!(!barren(&[(1, reached(5, 0)), (2, reached(1, 1))]));
+        assert!(!barren(&[(1, reached(1, 1)), (2, reached(5, 0))]));
+        assert!(!barren(&[(1, reached(3, 2))]));
+        assert!(!barren(&[(1, reached(0, 0))]));
+        // Celui qui a échoué est repris quand même, et lui seul.
+        let synced = weigh(Ok(String::new()), &[(1, reached(5, 0)), (2, reached(1, 1))]);
+        assert_eq!(synced.again, [(Some(2), Missed::Folders)]);
     }
 
     #[test]
