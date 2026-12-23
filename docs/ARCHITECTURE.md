@@ -285,6 +285,14 @@ authentification que sur une interface qu'il est seul à pouvoir atteindre.**
 un tunnel, ou un conteneur dont le port n'est publié que sur le bouclage. Le démon ne peut pas le
 vérifier. Sans cette option, une écoute en clair hors bouclage refuse de démarrer.
 
+Un certificat sans sa clé, ou l'inverse, refuse aussi de démarrer (`Config::validate`) : quelle que soit
+l'adresse, et même avec `--insecure-no-tls`. Quelqu'un a voulu chiffrer, et servir en clair à la place
+ne se verrait pas.
+
+**Une connexion est bornée avant d'avoir montré son jeton** (`api::gate`) : trente secondes pour envoyer
+ses premiers en-têtes, une heure de repos entre deux requêtes, deux cent cinquante-six connexions à la
+fois. Au-delà, une nouvelle est refermée aussitôt.
+
 En TCP, les deux protocoles cohabitent sur le même port — `/mcp` et `/api`, plus `/attachments`
 pour les octets d'un fichier à joindre — derrière la **même** couche de jeton. Un seul port ouvert est un seul port à protéger, et une seule
 surface d'authentification est une surface qui ne peut pas divergrer. En stdio il faut
