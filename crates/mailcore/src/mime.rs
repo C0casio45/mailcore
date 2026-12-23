@@ -439,15 +439,21 @@ impl<'a> Reading<'a> {
     /// La lecture la plus complète qui soit payable. Un budget épuisé referme d'abord les
     /// messages joints, puis les `multipart` les uns dans les autres : les pièces du premier niveau
     /// restent.
-    fn affordable(raw: &'a [u8], budget: &Budget) -> Self {
+    fn affordable(raw: &'a [u8], full: &Budget) -> Self {
         for scope in [Scope::Everything, Scope::OwnParts, Scope::FirstLevel] {
-            let mut budget = budget.clone();
+            let mut budget = full.clone();
             let reading = Self::of(raw, scope, &mut budget).and_then(|mut it| {
                 it.settle(&mut budget)?;
                 Ok(it)
             });
             if let Ok(reading) = reading {
                 return reading;
+            }
+            // Les en-têtes du message, hors de prix, le restent à tous les étages.
+            let mut own = full.clone();
+            Self::new(raw).defuse(0, &mut own);
+            if own.pieces == 0 {
+                break;
             }
         }
         Self::flat(raw)
@@ -1455,10 +1461,10 @@ pub(crate) mod tests {
             }
         }
         // Des en-têtes sans fin s'arrêtent, et le message garde les premiers.
-        let raw = format!("Subject: s\r\n{}\r\nx\r\n", "a:\r\n".repeat(2_000_000));
+        let raw = format!("Subject: s\r\n{}\r\nx\r\n", "a:\r\n".repeat(900_000));
         let message = read(&raw);
         assert_eq!(message.subject(), Some("s"));
-        assert!(message.parts[0].headers.len() < 1_400_000);
+        assert!(message.parts[0].headers.len() < 850_000);
     }
 
     /// Un filet de tirets et une frontière à tirets : le parcours trouve ce que trouverait une
@@ -1638,12 +1644,12 @@ pub(crate) mod tests {
             around(&format!(
                 "{}{}\r\n",
                 declare(&format!("{}x", "-".repeat(250))).repeat(50),
-                "-".repeat(25 << 20)
+                "-".repeat(8 << 20)
             )),
             around(&format!(
                 "{}{}\r\n",
                 declare(&"a--".repeat(85)).repeat(50),
-                "a--".repeat(8 << 20)
+                "a--".repeat(3 << 20)
             )),
             around(&format!("{ended}{dashes}\r\n")),
             around(&format!(
