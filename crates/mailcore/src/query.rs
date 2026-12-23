@@ -24,7 +24,7 @@
 use std::sync::{Arc, OnceLock};
 
 use camino::Utf8Path;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MimeHeaders;
 
 use crate::error::Result;
 use crate::index::{self, Searcher};
@@ -236,11 +236,12 @@ impl BodySource {
     /// Assainit le corps. Voir [`Mailbox::render`].
     #[must_use]
     pub fn render(&self, policy: mailhtml::Policy) -> Rendered {
-        let parser = MessageParser::default();
-        let Some(parsed) = parser.parse(&self.0) else {
-            // Un message que le parseur refuse n'a pas de corps HTML : ce n'est pas une
-            // erreur, c'est un message vide de ce point de vue.
-            return Rendered::default();
+        let Some(parsed) = crate::mime::parse(&self.0) else {
+            // Ce n'est pas une erreur, mais une page blanche passerait pour un message vide.
+            return Rendered {
+                html: format!("<p><strong>{}</strong></p>", crate::mime::UNREADABLE),
+                ..Rendered::default()
+            };
         };
 
         // Les parties HTML dans l'ordre du message. Plusieurs parties arrivent sur les
@@ -975,8 +976,10 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
 
-        let parser = MessageParser::default();
-        let parsed = parser.parse(&raw);
+        let whole = crate::mime::parse(&raw);
+        let readable = whole.is_some();
+        // Un message illisible garde ses en-têtes : de quoi le reconnaître, et y répondre.
+        let parsed = whole.or_else(|| crate::mime::headers(&raw));
 
         let mut body = String::new();
         let mut attachments = Vec::new();
@@ -1005,6 +1008,10 @@ impl Mailbox {
                     content_id: content_id(part),
                 });
             }
+        }
+
+        if !readable {
+            crate::mime::UNREADABLE.clone_into(&mut body);
         }
 
         let body_truncated = body.len() > MAX_BODY_TEXT;
@@ -1173,8 +1180,7 @@ impl Mailbox {
         if !head.is_empty() && !head.ends_with(b"\n") {
             head.extend_from_slice(b"\r\n");
         }
-        Ok(MessageParser::default()
-            .parse_headers(&head)
+        Ok(crate::mime::headers(&head)
             .and_then(|parsed| parsed.subject().map(visible_subject))
             .filter(|it| !it.is_empty()))
     }
@@ -1359,7 +1365,7 @@ fn flatten_body(parsed: &mail_parser::Message<'_>, out: &mut String) {
 /// appelant qui mesure une couverture doit pouvoir compter ce qu'il n'a pas pu lire.
 #[must_use]
 pub fn calendar_parts(raw: &[u8]) -> Vec<String> {
-    let Some(parsed) = MessageParser::default().parse(raw) else {
+    let Some(parsed) = crate::mime::parse(raw) else {
         return Vec::new();
     };
     parts_of(&parsed)
@@ -1413,7 +1419,7 @@ fn parts_of(parsed: &mail_parser::Message<'_>) -> Vec<String> {
 /// l'appelant de toute façon.
 #[must_use]
 pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
-    let parsed = MessageParser::default().parse(raw)?;
+    let parsed = crate::mime::parse(raw)?;
     let part = parsed.attachments().nth(rank)?;
     Some((attachment_name(part, rank), decoded(raw, part)))
 }
@@ -1425,7 +1431,7 @@ pub fn attachment_bytes(raw: &[u8], rank: usize) -> Option<(String, Vec<u8>)> {
 /// essayées.
 #[must_use]
 pub fn attachments_bytes(raw: &[u8], ranks: &[usize], budget: usize) -> Vec<Option<Vec<u8>>> {
-    let Some(parsed) = MessageParser::default().parse(raw) else {
+    let Some(parsed) = crate::mime::parse(raw) else {
         return vec![None; ranks.len()];
     };
     let mut left = budget;
@@ -1494,7 +1500,7 @@ fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitatio
 /// travers rend ses manques nommés, et ne doit surtout pas empêcher d'afficher le message.
 #[must_use]
 pub fn invitation_of(raw: &[u8]) -> Option<mailcal::Invitation> {
-    let parsed = MessageParser::default().parse(raw)?;
+    let parsed = crate::mime::parse(raw)?;
     invitation_in(&parsed)
 }
 

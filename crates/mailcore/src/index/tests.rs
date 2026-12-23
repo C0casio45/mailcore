@@ -173,6 +173,82 @@ fn a_rebuild_drops_the_documents_the_store_no_longer_has() {
     assert_eq!(found(&store, "banane"), [second]);
 }
 
+// ------------------------------------------------------------- messages coûteux à analyser
+
+/// Un en-tête qui coûte cher à analyser ne ralentit ni l'index, ni les fils, ni le carnet, ni la
+/// lecture des pièces — et ce que ses autres en-têtes disent sert quand même.
+#[test]
+fn a_header_too_costly_to_parse_slows_no_pass_down() {
+    let (_dir, store) = store();
+    let inbox = folder(&store, "INBOX", FolderKind::Inbox);
+    let pieces: String = (0..60_000).map(|i| format!(" a{i}*1=b;\r\n")).collect();
+    let costly = format!(
+        "From: marie@x.fr\r\nCc: paul@x.fr\r\nIn-Reply-To: <parent@x.fr>\r\n\
+         Content-Type: text/plain;\r\n{pieces} x=y\r\nSubject: devis\r\n\r\ncorps\r\n"
+    );
+    let parent = "From: luc@x.fr\r\nMessage-ID: <parent@x.fr>\r\nSubject: autre\r\n\r\nx\r\n";
+    let mut ids = Vec::new();
+    for (raw, id, subject) in [
+        (parent, Some("parent@x.fr"), "autre"),
+        (costly.as_str(), None, "devis"),
+    ] {
+        let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
+        let writer = store.writer().unwrap();
+        let (id, _) = writer
+            .insert_message(&NewMessage {
+                blob,
+                rfc822_id: id,
+                date: 1,
+                from_addr: "marie@x.fr",
+                from_name: None,
+                subject,
+                size: raw.len() as u64,
+                has_attachments: false,
+            })
+            .unwrap();
+        writer
+            .insert_ref(id, inbox, 1, MessageFlags::empty())
+            .unwrap();
+        writer.commit().unwrap();
+        ids.push(id);
+    }
+
+    let quick = |what: &str, work: &dyn Fn()| {
+        let started = std::time::Instant::now();
+        work();
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "{what} : {:?}",
+            started.elapsed()
+        );
+    };
+    let progress = Progress::new();
+    // Deux fois l'index : une reconstruction ne passe pas par la même boucle qu'une mise à jour.
+    for _ in 0..2 {
+        quick("index", &|| {
+            index::rebuild(&store, &progress).unwrap();
+        });
+    }
+    quick("fils", &|| {
+        crate::thread::rebuild(&store, &progress).unwrap();
+    });
+    quick("carnet", &|| {
+        crate::contacts::rebuild(&store, &progress).unwrap();
+    });
+    quick("pièces", &|| {
+        let read = crate::query::attachments_bytes(costly.as_bytes(), &[0], 1_000);
+        assert_eq!(read, [None]);
+    });
+
+    assert_eq!(found(&store, "devis"), [ids[1]]);
+    assert_eq!(
+        store.thread_of(ids[0]).unwrap(),
+        store.thread_of(ids[1]).unwrap(),
+        "la réponse n'a pas rejoint son fil"
+    );
+    assert_eq!(store.complete("paul", 5).unwrap().len(), 1);
+}
+
 // ------------------------------------------------------------------------- apostrophes
 
 #[test]

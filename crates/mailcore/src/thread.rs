@@ -58,8 +58,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mail_parser::MessageParser;
-
 use crate::blobread::{self, Content};
 use crate::error::Result;
 use crate::model::{MessageId, ThreadId};
@@ -326,7 +324,6 @@ pub fn rebuild(store: &Store, progress: &Progress) -> Result<ThreadStats> {
     };
 
     progress.set_total(rows.len() as u64);
-    let parser = MessageParser::default();
     let mut nodes = Vec::with_capacity(rows.len());
     for row in &rows {
         if progress.is_cancelled() {
@@ -334,7 +331,7 @@ pub fn rebuild(store: &Store, progress: &Progress) -> Result<ThreadStats> {
             return Ok(stats);
         }
         progress.advance(1);
-        nodes.push(read_facts(store, &parser, row, &mut stats));
+        nodes.push(read_facts(store, row, &mut stats));
     }
 
     let partition = partition(&nodes, &HashSet::new());
@@ -403,7 +400,6 @@ pub fn update(store: &Store, progress: &Progress) -> Result<ThreadStats> {
     progress.set_total(pending);
     let mut remaining = pending;
     let mut stats = ThreadStats::default();
-    let parser = MessageParser::default();
 
     while remaining > 0 {
         let rows = store.unthreaded(BATCH.min(remaining as usize))?;
@@ -417,7 +413,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<ThreadStats> {
         }
         progress.advance(rows.len() as u64);
 
-        if !advance(store, &parser, &rows, &mut stats)? {
+        if !advance(store, &rows, &mut stats)? {
             // Le voisinage a débordé. La reconstruction rend son propre bilan : le reprendre
             // tel quel plutôt que d'additionner deux relevés qui ne comptent pas la même chose.
             tracing::info!(
@@ -442,12 +438,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<ThreadStats> {
 }
 
 /// Traite un paquet de messages neufs. Rend faux si le voisinage a débordé.
-fn advance(
-    store: &Store,
-    parser: &MessageParser,
-    rows: &[ThreadRow],
-    stats: &mut ThreadStats,
-) -> Result<bool> {
+fn advance(store: &Store, rows: &[ThreadRow], stats: &mut ThreadStats) -> Result<bool> {
     // Les faits d'abord, et validés : le voisinage se lit ensuite **en SQL**, y compris pour les
     // messages neufs. Une seule source de vérité pendant tout le reste de la passe.
     //
@@ -455,7 +446,7 @@ fn advance(
     // ne tient alors pas le verrou d'écriture.
     let facts: Vec<Node> = rows
         .iter()
-        .map(|row| read_facts(store, parser, row, stats))
+        .map(|row| read_facts(store, row, stats))
         .collect();
     let writer = store.writer()?;
     let mut seeds = Vec::with_capacity(rows.len());
@@ -702,12 +693,7 @@ fn sorted(known: &HashMap<MessageId, ThreadNode>) -> Vec<ThreadNode> {
 /// Un blob absent ou illisible est **compté**, pas propagé : le message garde son sujet — donc son
 /// repli — et n'a simplement aucune référence. C'est le même choix que dans le carnet d'adresses : un
 /// résultat incomplet vaut mieux qu'une passe qui s'arrête.
-fn read_facts(
-    store: &Store,
-    parser: &MessageParser,
-    row: &ThreadRow,
-    stats: &mut ThreadStats,
-) -> Node {
+fn read_facts(store: &Store, row: &ThreadRow, stats: &mut ThreadStats) -> Node {
     let mut node = Node {
         id: row.id,
         date: row.date,
@@ -727,7 +713,7 @@ fn read_facts(
             return node;
         }
     };
-    let Some(parsed) = parser.parse_headers(&raw) else {
+    let Some(parsed) = crate::mime::headers(&raw) else {
         return node;
     };
 

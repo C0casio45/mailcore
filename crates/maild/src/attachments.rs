@@ -510,7 +510,7 @@ pub(crate) mod child {
     /// sont lâchés avant la première extraction, et la mémoire que celle-ci trouve est celle de la
     /// pièce, pas du message entier.
     fn pieces_of(rfc822: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let Some(parsed) = mail_parser::MessageParser::default().parse(rfc822) else {
+        let Some(parsed) = mailcore::mime::parse(rfc822) else {
             return Vec::new();
         };
         mailcore::attachtext::pieces(&parsed)

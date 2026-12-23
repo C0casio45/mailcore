@@ -13,7 +13,6 @@
 
 use crate::progress::Progress;
 
-use mail_parser::MessageParser;
 use tantivy::directory::error::OpenReadError;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexSettings, IndexWriter, ReloadPolicy, TantivyError, doc};
@@ -114,7 +113,6 @@ fn replace(
     progress: &Progress,
 ) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
-    let parser = MessageParser::default();
     let mut text = String::with_capacity(64 * 1024);
     let rows = store.all_for_indexing()?;
     progress.set_total(rows.len() as u64);
@@ -132,7 +130,7 @@ fn replace(
             }
             return Ok(IndexStats::default());
         }
-        let revision = index_one(store, &writer, fields, &parser, row, &mut text, &mut stats)?;
+        let revision = index_one(store, &writer, fields, row, &mut text, &mut stats)?;
         done.push((row.id, revision));
         progress.advance(1);
     }
@@ -271,7 +269,6 @@ fn advance(
     progress: &Progress,
 ) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
-    let parser = MessageParser::default();
     let mut text = String::with_capacity(64 * 1024);
 
     // Bornée par ce qui était en attente au départ, pour la même raison que le carnet : sans
@@ -302,7 +299,7 @@ fn advance(
                 cancelled = true;
                 break;
             }
-            let revision = index_one(store, writer, fields, &parser, row, &mut text, &mut stats)?;
+            let revision = index_one(store, writer, fields, row, &mut text, &mut stats)?;
             done.push((row.id, revision));
             progress.advance(1);
 
@@ -406,7 +403,6 @@ fn index_one(
     store: &Store,
     writer: &IndexWriter,
     fields: Fields,
-    parser: &MessageParser,
     row: &crate::store::read::IndexRow,
     text: &mut String,
     stats: &mut IndexStats,
@@ -440,7 +436,7 @@ fn index_one(
         let Some(raw) = raw.as_deref() else {
             return true;
         };
-        let Some(parsed) = parser.parse(raw) else {
+        let Some(parsed) = crate::mime::parse(raw) else {
             return false;
         };
         body_text(&parsed, &stored, text);
@@ -624,6 +620,56 @@ mod tests {
             assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
         }
         assert_eq!(stats.degraded, 0);
+    }
+
+    /// Un message trop coûteux à lire se trouve par son objet, s'ouvre avec ses en-têtes et une
+    /// phrase, et n'arrête pas la passe.
+    #[test]
+    fn a_message_too_costly_to_read_is_found_by_its_subject_and_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        let costly = crate::mime::tests::without_boundaries(12_000);
+        let next = "From: b@exemple.invalid\r\nSubject: suite\r\n\r\nLe pamplemousse.\r\n";
+
+        let writer = store.writer().unwrap();
+        let mut ids = Vec::new();
+        for (raw, subject) in [(costly.as_str(), "devis"), (next, "suite")] {
+            let put = store.blobs().put(raw.as_bytes()).unwrap();
+            let (id, _) = writer
+                .insert_message(&NewMessage {
+                    blob: put.hash,
+                    rfc822_id: None,
+                    date: 1_700_000_000,
+                    from_addr: "marie@exemple.invalid",
+                    from_name: None,
+                    subject,
+                    size: raw.len() as u64,
+                    has_attachments: false,
+                })
+                .unwrap();
+            ids.push(id);
+        }
+        writer.commit().unwrap();
+
+        let started = std::time::Instant::now();
+        let stats = super::update(&store, &Progress::default()).unwrap();
+        assert_eq!((stats.indexed, stats.degraded), (2, 1));
+        assert_eq!(store.unindexed_total().unwrap(), 0);
+        drop(store);
+
+        let mailbox = crate::Mailbox::open(root).unwrap();
+        for word in ["devis", "pamplemousse"] {
+            assert_eq!(mailbox.search(word, 10).unwrap().len(), 1, "{word}");
+        }
+        let opened = mailbox.message(ids[0]).unwrap().unwrap();
+        assert_eq!(opened.body, crate::mime::UNREADABLE);
+        assert!(opened.attachments.is_empty());
+        let shown = mailbox.render(ids[0], mailhtml::Policy::default()).unwrap();
+        assert!(shown.unwrap().html.contains(crate::mime::UNREADABLE));
+        let opened = mailbox.message(ids[1]).unwrap().unwrap();
+        assert!(opened.body.contains("pamplemousse"));
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 
     #[test]

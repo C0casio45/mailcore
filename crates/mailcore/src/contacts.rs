@@ -619,7 +619,6 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
     let own = own_addresses(store)?;
 
     let mut stats = ContactStats::default();
-    let parser = mail_parser::MessageParser::default();
 
     // **Une passe traite ce qui était en attente quand elle a commencé, et pas davantage.**
     //
@@ -662,7 +661,7 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
             }
             progress.advance(1);
             stats.scanned += 1;
-            let seen = learn(store, &parser, &own, &row, latest, &mut stats);
+            let seen = learn(store, &own, &row, latest, &mut stats);
             batch.push((row.id, seen));
             if batch.len() >= BATCH {
                 flush(store, &mut batch)?;
@@ -680,7 +679,6 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
 /// Ce qu'un message apprend sur des adresses. La règle est écrite à [`rebuild`].
 fn learn(
     store: &Store,
-    parser: &mail_parser::MessageParser,
     own: &std::collections::HashSet<String>,
     row: &ContactRow,
     latest: i64,
@@ -703,7 +701,7 @@ fn learn(
             return Vec::new();
         }
     };
-    let parsed = parser.parse_headers(&raw);
+    let parsed = crate::mime::headers(&raw);
     let from = parsed
         .as_ref()
         .and_then(|it| it.from())

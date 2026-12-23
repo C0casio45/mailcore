@@ -56,12 +56,14 @@ pub fn parse(rfc822: &[u8]) -> Result<NewMessage<'static>> {
 ///
 /// Comme [`parse`] : aucune en pratique.
 pub fn parse_with_pdf(rfc822: &[u8]) -> Result<(NewMessage<'static>, bool)> {
-    let parsed = mail_parser::MessageParser::default().parse(rfc822);
+    let parsed = mailcore::mime::parse(rfc822);
     let carries_pdf = parsed.as_ref().is_none_or(|it| {
         mailcore::attachtext::pieces(it)
             .iter()
             .any(|piece| piece.verdict.accepted())
     });
+    // Un message trop coûteux à lire garde son expéditeur et son objet.
+    let parsed = parsed.or_else(|| mailcore::mime::headers(rfc822));
     let message = describe(rfc822, parsed.as_ref());
     Ok((message, carries_pdf))
 }
@@ -128,8 +130,8 @@ fn describe(rfc822: &[u8], parsed: Option<&mail_parser::Message<'_>>) -> NewMess
 /// La date d'un message, en secondes Unix, ou [`NO_DATE`].
 #[must_use]
 pub fn date(rfc822: &[u8]) -> i64 {
-    mail_parser::MessageParser::default()
-        .parse(rfc822)
+    // Les en-têtes suffisent, et la moisson vient déjà de lire le reste.
+    mailcore::mime::headers(rfc822)
         .as_ref()
         .and_then(|it| it.date())
         .map_or(NO_DATE, |it| it.to_timestamp())
@@ -282,6 +284,22 @@ mod tests {
         let at = std::time::Instant::now();
         assert_eq!(parse(&message).unwrap().from_addr, "a@b.c");
         assert!(at.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_message_too_costly_to_read_keeps_its_sender_and_its_subject() {
+        // Chaque pièce annonce une frontière qui n'arrive jamais : voir `mailcore::mime`.
+        let message = format!(
+            "From: Marie <marie@exemple.fr>\r\nSubject: devis\r\n\
+             Date: Tue, 1 Sep 2026 10:00:00 +0200\r\n\
+             Content-Type: multipart/mixed; boundary=A\r\n\r\n{}--A--\r\n",
+            "--A\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\nx\r\n".repeat(12_000)
+        );
+        let described = parse(message.as_bytes()).unwrap();
+        assert_eq!(described.from_addr, "marie@exemple.fr");
+        assert_eq!(described.subject, "devis");
+        assert!(described.date > 0);
+        assert!(!described.has_attachments);
     }
 
     #[test]

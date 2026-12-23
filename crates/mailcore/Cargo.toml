@@ -16,6 +16,8 @@ zstd.workspace        = true
 rusqlite.workspace    = true
 tantivy.workspace     = true
 mail-parser.workspace = true
+# La recherche de frontières de `mime`, à la vitesse de l'analyseur qu'elle borne.
+memchr.workspace      = true
 mailhtml.workspace    = true
 # La lecture d'une invitation `text/calendar`. Le parcours MIME est ici — c'est mailcore qui a
 # `mail-parser` — et la lecture du fichier est là-bas.

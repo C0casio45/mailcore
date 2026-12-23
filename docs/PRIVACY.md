@@ -133,6 +133,11 @@ avec l'analyseur d'`ammonia` lui-même et sans construire l'arbre (`mailhtml::bo
 512 niveaux, 100 000 éléments, 500 000 morceaux de texte, 16 Mio recopiés, un plafond de comparaisons,
 et cinq secondes pour le compte lui-même. Au-delà, le message s'affiche en texte et le dit.
 
+**Un message trop coûteux à analyser est illisible — 2026-12-22.** L'analyse MIME a les siennes, et
+elle sert à tout : moisson, index, ouverture. `mailcore::mime` compte avant elle ce qu'elle relirait,
+2 Gio au plus, et refuse 64 messages joints les uns dans les autres. Un message refusé garde son
+expéditeur, son objet et sa source ; son contenu n'est ni affiché ni cherché, et l'ouvrir le dit.
+
 ### La coquille native change la nature de la garantie — 2026-09-02
 
 Tout ce qui précède décrit un moteur de rendu **configuré pour ne pas aller chercher une

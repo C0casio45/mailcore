@@ -448,7 +448,7 @@ pub(crate) fn recipients_of(store: &Store, blob: BlobHash) -> Option<Recipients>
 /// arobase — garde son texte comme nom : la leçon de `From:`, une valeur malformée n'est pas une
 /// adresse.
 fn recipients_in(head: &[u8]) -> Option<Recipients> {
-    let parsed = mail_parser::MessageParser::default().parse_headers(head)?;
+    let parsed = crate::mime::headers(head)?;
     let mut out = Vec::new();
     for list in [parsed.to(), parsed.cc()].into_iter().flatten() {
         for addr in list.iter() {

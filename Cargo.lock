@@ -5007,6 +5007,7 @@ dependencies = [
  "mail-parser",
  "mailcal",
  "mailhtml",
+ "memchr",
  "rusqlite",
  "serde",
  "serde_json",

@@ -747,8 +747,7 @@ pub fn compose(
     row: &mailcore::store::read::VectorRow,
     budget: crate::text::Budget,
 ) -> Result<Composed> {
-    compose_with(store, row, &mail_parser::MessageParser::default(), budget)
-        .map(|(composed, _)| composed)
+    compose_with(store, row, budget).map(|(composed, _)| composed)
 }
 
 /// [`compose`] avec un analyseur déjà construit, pour la boucle — et la révision des pièces jointes
@@ -756,7 +755,6 @@ pub fn compose(
 fn compose_with(
     store: &Store,
     row: &mailcore::store::read::VectorRow,
-    parser: &mail_parser::MessageParser,
     budget: crate::text::Budget,
 ) -> Result<(Composed, i64)> {
     // Les premiers [`crate::text::MESSAGE_CAP`] octets, lus en flux : `mail-parser` décode tout ce
@@ -782,7 +780,7 @@ fn compose_with(
     // que l'index plein texte, `Store::attachment_texts`. Le plafond est la part qui revient aux
     // pièces dans le budget : décompresser 256 Kio pour en garder mille octets ne servirait à rien.
     let (revision, stored) = store.attachment_texts(row.id, budget.body / 2)?;
-    let composed = Composed::Text(match parser.parse(&raw) {
+    let composed = Composed::Text(match mailcore::mime::parse(&raw) {
         Some(parsed) => crate::text::from_message(
             &parsed,
             &stored,
@@ -810,7 +808,6 @@ fn advance(
     cap: Option<u64>,
 ) -> Result<Stats> {
     let mut stats = Stats::default();
-    let parser = mail_parser::MessageParser::default();
     let batch = model.batch().max(1);
     let provenance = provenance_of(model, budget);
     let mut writer = VectorWriter::open(store.vectors_path(), model.dim(), &provenance)?;
@@ -843,11 +840,10 @@ fn advance(
                 cancelled = true;
                 break;
             }
-            let (composed, revision) =
-                compose_with(store, row, &parser, budget).unwrap_or_else(|error| {
-                    tracing::warn!(%error, id = row.id.0, "blob illisible, message non vectorisé");
-                    (Composed::Unreadable, row.attach_rev)
-                });
+            let (composed, revision) = compose_with(store, row, budget).unwrap_or_else(|error| {
+                tracing::warn!(%error, id = row.id.0, "blob illisible, message non vectorisé");
+                (Composed::Unreadable, row.attach_rev)
+            });
             match composed {
                 Composed::Unreadable => {
                     stats.unreadable += 1;
