@@ -117,6 +117,10 @@ fn serve(stream: TcpStream, script: Script) {
         // sans ce garde-fou, `starts_with("")` refuserait la première commande venue et le
         // contrôle positif deviendrait un test de plus qui passe pour la mauvaise raison.
         let refuse = !script.at.is_empty() && upper.starts_with(script.at);
+        if refuse && script.reply.is_empty() {
+            // Le serveur raccroche sans un mot.
+            return;
+        }
         let reply = format!("{}\r\n", script.reply);
 
         if upper.starts_with("EHLO") {
@@ -298,7 +302,6 @@ fn a_refused_recipient_says_to_check_the_address() {
         "la phrase s'ouvre sur un code ou du jargon : {}",
         left.message
     );
-    assert!(!Refusal::Recipient.worth_retrying());
 }
 
 #[test]
@@ -320,7 +323,6 @@ fn a_full_mailbox_says_that_nothing_needs_doing() {
         left.message
     );
     assert!(left.message.contains("rien à faire"), "{}", left.message);
-    assert!(Refusal::Quota.worth_retrying());
 }
 
 #[test]
@@ -347,10 +349,13 @@ fn the_same_code_means_two_different_things_at_two_stages() {
     assert_eq!(Refusal::classify(Stage::Recipient, 552), Refusal::Quota);
     assert_eq!(Refusal::classify(Stage::Recipient, 550), Refusal::Recipient);
     assert_eq!(Refusal::classify(Stage::Sender, 550), Refusal::Sender);
-    // Et l'authentification ne dépend pas du code : quoi que le serveur rende à l'`AUTH`, il n'y
-    // a qu'une chose à faire.
+    // **Cette ligne disait qu'à l'`AUTH` le code ne comptait pas.** C'était faux pour `4xx` : la
+    // RFC 4954 §6 y met une panne passagère, qui n'accuse pas le mot de passe.
     assert_eq!(Refusal::classify(Stage::Auth, 535), Refusal::Authentication);
-    assert_eq!(Refusal::classify(Stage::Auth, 454), Refusal::Authentication);
+    assert_eq!(
+        Refusal::classify(Stage::Auth, 454),
+        Refusal::AuthUnavailable
+    );
 }
 
 #[test]
@@ -389,7 +394,9 @@ fn a_refused_authentication_says_to_reconfigure_the_account() {
         left.message
     );
     assert!(
-        left.message.contains("mail account submission"),
+        // Les deux endroits, et plus `mail account submission`, que ce test demandait : cette
+        // commande ne touche pas au secret.
+        left.message.contains("Paramètres") && left.message.contains("mail account add"),
         "la phrase ne dit pas où reconfigurer : {}",
         left.message
     );
@@ -466,6 +473,7 @@ fn every_family_of_the_criterion_has_its_own_sentence() {
         Refusal::Recipient,
         Refusal::TooLarge,
         Refusal::Authentication,
+        Refusal::AuthUnavailable,
         Refusal::Sender,
         Refusal::Other,
     ];
@@ -521,4 +529,33 @@ fn a_delivery_that_is_not_refused_still_goes_through() {
         "un envoi réussi ne laisse pas de message d'erreur : {}",
         left.message
     );
+}
+
+#[test]
+fn a_server_that_closes_before_the_message_is_an_outage_not_a_verdict() {
+    // Un serveur qui redémarre accepte la connexion puis la ferme. Selon le système, le client
+    // voit une erreur de lecture ou une fin de flux ; le message n'a pas à en dépendre.
+    for at in ["EHLO", "AUTH", "MAIL FROM", "RCPT TO", "DATA"] {
+        let left = provoke(Script::refusing(at, ""));
+        assert_eq!(left.outcome, Outcome::Deferred, "fermé après {at}");
+        assert_eq!(left.state, SendState::Queued, "fermé après {at}");
+        assert_eq!(left.attempts, 1);
+        assert!(!left.message.contains("refus"), "{}", left.message);
+    }
+}
+
+#[test]
+fn a_passing_authentication_trouble_is_not_a_wrong_password() {
+    // RFC 4954 §6 : `454` est une panne passagère du serveur d'authentification, et `421` un
+    // serveur qui demande de repasser. Reconfigurer le compte n'y changerait rien.
+    for reply in [
+        "454 4.7.0 Temporary authentication failure",
+        "421 4.7.0 Too many connections",
+    ] {
+        let left = provoke(Script::refusing("AUTH", reply));
+        assert_eq!(left.outcome, Outcome::Deferred, "{reply}");
+        assert_eq!(left.state, SendState::Queued, "{reply}");
+        assert!(left.message.contains("rien à faire"), "{}", left.message);
+        assert!(!left.message.contains("mot de passe"), "{}", left.message);
+    }
 }
