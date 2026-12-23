@@ -2307,7 +2307,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::{Compose, Link, Reply, Request, Worker, serve};
     use crate::fetching::{Fetched, Fetcher, Order, Origin, Outcome, Reason};
     use crate::settings::{AccountForm, SubmissionForm};
@@ -2361,7 +2361,7 @@ mod tests {
     const TOKEN: &str = "jeton-de-test-suffisamment-long-pour-etre-realiste";
 
     /// Un store neuf dont le compte sait envoyer.
-    fn sending_account(root: &camino::Utf8Path) -> i64 {
+    pub(crate) fn sending_account(root: &camino::Utf8Path) -> i64 {
         let store = mailcore::Store::open(root).unwrap();
         let server = |host: &str, port| mailcore::Server {
             host: host.to_owned(),
@@ -2843,7 +2843,7 @@ mod tests {
     /// Ne borne qu'un blocage. Vingt secondes ne suffisaient pas : sous une forte charge de fichiers,
     /// Windows retient l'écriture de la marque du Web (`pieces::save`) — vingt et une secondes
     /// relevées, contre deux au pire pour la lecture par le démon.
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+    pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// Le même scénario sur une origine : lire, enregistrer deux fois, demander l'absent.
     fn a_part_comes_back(origin: Origin, id: i64) {

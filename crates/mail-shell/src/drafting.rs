@@ -102,6 +102,13 @@ impl InFlight {
         std::mem::take(&mut self.kept)
     }
 
+    /// Vrai si ce brouillon est celui du message qui part : il disparaîtra avec lui.
+    #[must_use]
+    pub fn holds(&self, draft: i64) -> bool {
+        let sent = self.sending.is_some_and(|(_, it)| it == Some(draft));
+        sent || self.kept.contains(&draft)
+    }
+
     /// L'envoi en vol n'a pas abouti : ses brouillons sont ce qui sauve la frappe.
     pub fn refused(&mut self) {
         self.sending = None;
