@@ -2531,9 +2531,11 @@ impl Shell {
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
         let elsewhere = answers_elsewhere(message);
         let to = if elsewhere {
-            message.reply_to.clone()
+            // Sans le nom que le message y met : l'écran doit montrer où part la réponse.
+            Compose::recipients(&message.reply_to.join(", "))
         } else {
-            vec![message.row.from.clone()]
+            let name = message.row.from_name.as_deref();
+            vec![addresses::write(name, &message.row.from)]
         };
         let cc = if everyone {
             let others: Vec<String> = self

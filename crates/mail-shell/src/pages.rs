@@ -278,7 +278,7 @@ impl Shell {
             self.leave_page();
             return;
         }
-        match page.show(ui, &self.accounts, &self.folders) {
+        match page.show(ui, &self.accounts, &self.folders, &self.names) {
             Outcome::Idle => {}
             Outcome::Load(account) => self.worker.ask(Request::Filters { account }),
             Outcome::Save(form) => self.worker.ask(Request::SaveFilter(form)),

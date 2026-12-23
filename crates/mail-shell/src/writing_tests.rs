@@ -139,6 +139,32 @@ fn piece(name: &str) -> Box<dto::Attached> {
     )
 }
 
+/// « À » montre le nom ; l'adresse est au survol, et le texte entier revient au clic comme à Tab.
+#[test]
+fn a_recipient_reads_as_a_name_and_a_click_gives_the_address_back() {
+    let mut desk = Desk::new();
+    let entire = "Claire Fontaine <claire@exemple.fr>, marc@exemple.fr";
+    let mut draft = written("bonjour", None, 5);
+    draft.to = entire.to_owned();
+    desk.it.shell.compose = Some(draft);
+    let shown = "Claire Fontaine, marc@exemple.fr";
+    let texts = desk.play_still();
+    assert!(says(&texts, shown) && !says(&texts, entire), "{texts:?}");
+    let texts = desk.click(shown);
+    assert!(says(&texts, entire), "{texts:?}");
+    assert_eq!(desk.it.shell.compose.as_ref().unwrap().to, entire);
+    // Le contrôle : un nom qui se fait passer pour une adresse laisse voir la vraie.
+    let mut desk = Desk::new();
+    let mut draft = written("bonjour", None, 5);
+    draft.to = "\"banque@exemple.fr\" <voleur@ailleurs.fr>".to_owned();
+    desk.it.shell.compose = Some(draft);
+    let texts = desk.play_still();
+    assert!(
+        texts.iter().any(|it| it.0.contains("voleur@ailleurs.fr")),
+        "{texts:?}"
+    );
+}
+
 #[test]
 fn an_answer_is_written_under_its_message_and_a_new_message_takes_the_pane() {
     let mut desk = Desk::new();

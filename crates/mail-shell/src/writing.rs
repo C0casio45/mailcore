@@ -124,6 +124,52 @@ fn plain(text: &mut String, ink: egui::Color32) -> egui::TextEdit<'_> {
         .desired_width(f32::INFINITY)
 }
 
+/// Qui se lit dans un champ d'adresses : le nom, ou l'adresse quand il n'y en a pas. Un nom qui
+/// ressemble à une adresse s'efface devant la vraie.
+fn person(mailbox: &str) -> (bool, String) {
+    let (name, address) = addresses::one(mailbox);
+    let honest = |it: &String| !it.contains('@') && !it.contains(char::is_control);
+    match name.filter(honest) {
+        Some(name) => (true, name),
+        None => (false, address),
+    }
+}
+
+/// Un champ d'adresses. Hors de la main, il montre les noms, et les adresses au survol ; un clic ou
+/// Tab rend le texte entier à corriger.
+fn people(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    ink: egui::Color32,
+    hint: &str,
+) -> egui::Response {
+    let boxes = addresses::split(text);
+    let shown: Vec<(bool, String)> = boxes.iter().map(|it| person(it)).collect();
+    if ui.memory(|it| it.has_focus(id)) || !shown.iter().any(|it| it.0) {
+        return ui.add(plain(text, ink).id(id).hint_text(hint.to_owned()));
+    }
+    let size = egui::vec2(ui.available_width(), CONTROL);
+    let rect = ui.allocate_exact_size(size, egui::Sense::hover()).0;
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let names: Vec<String> = shown.into_iter().map(|it| it.1).collect();
+    let names = names.join(", ");
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, text.as_str())
+    });
+    let font = egui::FontId::proportional(theme::BODY_SIZE);
+    let names = super::rows::cut(ui, &names, font, ink, rect.width());
+    super::rows::put(ui, rect, rect.left(), names, ink);
+    if response.clicked() {
+        response.request_focus();
+    }
+    let boxes: Vec<&str> = boxes.iter().map(|it| it.trim()).collect();
+    response
+        .on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text(boxes.join("\n"))
+}
+
 impl Shell {
     /// Ouvre cette rédaction à la place de celle qui l'est. Celle-là se range.
     pub(super) fn open_compose(&mut self, next: Compose) {
@@ -736,6 +782,11 @@ impl Shell {
         if !alone {
             line(ui, label, "De", |ui| self.sender_line(ui, draft));
         }
+        let (to_id, cc_id, bcc_id) = (
+            ui.id().with("à"),
+            ui.id().with("copie"),
+            ui.id().with("copie cachée"),
+        );
         let to = line(ui, label, "À", |ui| {
             // Les liens au bout de la ligne, et le champ dans la place qui reste.
             let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -751,7 +802,13 @@ impl Shell {
                 }
                 self.add_the_others(ui, draft);
                 copies |= !draft.cc.is_empty();
-                ui.add(plain(&mut draft.to, ink).hint_text("adresse, ou un nom du carnet"))
+                people(
+                    ui,
+                    to_id,
+                    &mut draft.to,
+                    ink,
+                    "adresse, ou un nom du carnet",
+                )
             })
             .inner
         });
@@ -760,12 +817,13 @@ impl Shell {
         }
         watch(Field::To, &draft.to, to);
         if copies {
-            let cc = line(ui, label, "Copie", |ui| ui.add(plain(&mut draft.cc, ink)));
+            let cc = line(ui, label, "Copie", |ui| {
+                people(ui, cc_id, &mut draft.cc, ink, "")
+            });
             watch(Field::Cc, &draft.cc, cc);
             let bcc = line(ui, label, "Copie cachée", |ui| {
-                ui.add(
-                    plain(&mut draft.bcc, ink).hint_text("invisible pour les autres destinataires"),
-                )
+                let hint = "invisible pour les autres destinataires";
+                people(ui, bcc_id, &mut draft.bcc, ink, hint)
             });
             watch(Field::Bcc, &draft.bcc, bcc);
         }

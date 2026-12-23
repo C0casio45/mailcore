@@ -18,6 +18,7 @@
 //! la règle divergerait, et du mauvais côté — le démon sert aussi d'autres clients. Le seul
 //! bouton grisé est celui qu'on ne saurait pas même envoyer : un filtre sans dossier cible.
 
+use crate::names::Names;
 use mailapi::dto;
 use mailcore::store::filters::{Field, Operator};
 
@@ -225,6 +226,7 @@ impl Page {
         ui: &mut egui::Ui,
         accounts: &[dto::Account],
         folders: &[dto::Folder],
+        names: &Names,
     ) -> Outcome {
         let mut outcome = Outcome::Idle;
 
@@ -238,7 +240,7 @@ impl Page {
 
         // Pas pendant qu'on écrit un filtre : en choisir un autre l'effacerait.
         if self.editing.is_none() {
-            self.account_choice(ui, accounts, &mut outcome);
+            self.account_choice(ui, accounts, names, &mut outcome);
         }
 
         if let Some(message) = &self.message {
@@ -299,27 +301,29 @@ impl Page {
         &mut self,
         ui: &mut egui::Ui,
         accounts: &[dto::Account],
+        names: &Names,
         outcome: &mut Outcome,
     ) {
         // Un seul compte, et c'est celui qu'on montre : rien à choisir.
         if accounts.is_empty() || (accounts.len() == 1 && self.account == Some(accounts[0].id)) {
             return;
         }
+        let named = |it: &dto::Account| names.short(Some(it.id), &it.name).to_owned();
         let shown = self
             .account
             .and_then(|id| accounts.iter().find(|it| it.id == id))
-            .map_or_else(|| "—".to_owned(), account_label);
+            .map_or_else(|| "—".to_owned(), named);
         ui.horizontal(|ui| {
             ui.label("Compte");
             egui::ComboBox::from_id_salt("filtres-compte")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for it in accounts {
-                        if ui
-                            .selectable_label(self.account == Some(it.id), account_label(it))
-                            .clicked()
-                            && self.account != Some(it.id)
-                        {
+                        let mut line = ui.selectable_label(self.account == Some(it.id), named(it));
+                        if let Some(address) = names.full(Some(it.id), &it.name) {
+                            line = line.on_hover_text(address);
+                        }
+                        if line.clicked() && self.account != Some(it.id) {
                             self.account = Some(it.id);
                             self.filters = None;
                             self.editing = None;
@@ -879,14 +883,6 @@ fn is_target(folder: &dto::Folder) -> bool {
     !matches!(folder.kind.as_str(), "inbox" | "trash" | "junk")
 }
 
-/// Le nom d'un compte dans le menu : son adresse, à défaut son nom.
-fn account_label(account: &dto::Account) -> String {
-    account
-        .address
-        .clone()
-        .unwrap_or_else(|| account.name.clone())
-}
-
 /// Ce dossier est-il de ce compte ? Par numéro ; à défaut — un démon d'avant les filtres —, par
 /// nom, ce qui ne sert qu'à afficher puisqu'un tel démon ne sert pas `filters.*`.
 fn belongs(folder: &dto::Folder, account: i64, accounts: &[dto::Account]) -> bool {
@@ -950,7 +946,7 @@ mod tests {
     fn folder(id: i64, path: &str, kind: &str, account: Option<i64>) -> dto::Folder {
         dto::Folder {
             id,
-            account: "Perso".to_owned(),
+            account: if account == Some(2) { "Travail" } else { "Perso" }.to_owned(),
             account_id: account,
             path: path.to_owned(),
             kind: kind.to_owned(),
@@ -993,7 +989,7 @@ mod tests {
     fn draw(page: &mut Page) -> Outcome {
         let mut outcome = Outcome::Idle;
         egui::__run_test_ui(|ui| {
-            outcome = page.show(ui, &[account()], &folders());
+            outcome = page.show(ui, &[account()], &folders(), &Names::default());
         });
         outcome
     }
@@ -1246,7 +1242,12 @@ mod tests {
     fn after_with(page: &mut Page, path: &[&str], accounts: &[dto::Account]) -> (Outcome, String) {
         let mut screen = Screen::new();
         let mut asked = Outcome::Idle;
-        let mut draw = |ui: &mut egui::Ui| match page.show(ui, accounts, &folders()) {
+        let mut draw = |ui: &mut egui::Ui| match page.show(
+            ui,
+            accounts,
+            &folders(),
+            &Names::of(&folders(), accounts),
+        ) {
             Outcome::Idle => {}
             other => asked = other,
         };
@@ -1367,11 +1368,12 @@ mod tests {
     fn the_account_choice_appears_with_a_second_account_and_the_help_unfolds() {
         let mut second = account();
         second.id = 2;
+        second.name = "Travail".to_owned();
         second.address = Some("paul@exemple.fr".to_owned());
         let mut page = listing(Vec::new());
         assert!(!after(&mut page, &[]).1.contains("Compte"));
         let both = [account(), second];
-        let path = ["marie@exemple.fr", "paul@exemple.fr"];
+        let path = ["Perso", "Travail"];
         assert_eq!(after_with(&mut page, &path, &both).0, Outcome::Load(2));
 
         let mut page = listing(Vec::new());
