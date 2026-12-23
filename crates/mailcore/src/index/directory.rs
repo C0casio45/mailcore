@@ -311,6 +311,42 @@ mod tests {
 
     const NO_WAIT: [Duration; 3] = [Duration::ZERO; 3];
 
+    /// Tente une opération pendant qu'un autre fil relâche ce qui la bloque, au bout de `delay`.
+    ///
+    /// Vingt manches au plus : la patience tient en 635 ms, et une machine pleine peut ne pas rendre
+    /// la main au fil qui relâche pendant ce temps-là. Une opération qui n'attend pas échoue à toutes ;
+    /// une manche où le blocage a cessé avant l'essai ne compte pas, elle réussirait sans attendre.
+    fn while_released<H: Send + 'static, T, E: std::fmt::Debug>(
+        delay: Duration,
+        hold: impl Fn() -> H,
+        attempt: impl Fn() -> Result<T, E>,
+    ) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut last = None;
+        for _ in 0..20 {
+            let held = hold();
+            let released = std::sync::Arc::new(AtomicBool::new(false));
+            let releaser = std::thread::spawn({
+                let released = std::sync::Arc::clone(&released);
+                move || {
+                    std::thread::sleep(delay);
+                    released.store(true, Ordering::SeqCst);
+                    drop(held);
+                }
+            });
+            let too_late = released.load(Ordering::SeqCst);
+            let outcome = attempt();
+            releaser.join().unwrap();
+            match outcome {
+                Ok(done) if !too_late => return done,
+                Ok(_) => {}
+                Err(error) => last = Some(error),
+            }
+        }
+        panic!("l'opération n'a jamais attendu : {last:?}");
+    }
+
     #[test]
     fn a_passing_failure_is_tried_again_then_given_up() {
         let tries = Cell::new(0);
@@ -515,20 +551,21 @@ mod tests {
         let meta = std::path::Path::new("meta.json");
         patient.atomic_write(meta, b"un").unwrap();
 
-        let held = hold(&dir.path().join(meta), false);
+        let path = dir.path().join(meta);
+        let held = hold(&path, false);
         // Le contrôle négatif : le répertoire de tantivy, sans patience, refuse.
         let refused = tantivy::directory::MmapDirectory::open(dir.path())
             .unwrap()
             .atomic_write(meta, b"refus")
             .unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
+        drop(held);
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
-        patient.atomic_write(meta, b"deux").unwrap();
-        releaser.join().unwrap();
+        while_released(
+            Duration::from_millis(300),
+            || hold(&path, false),
+            || patient.atomic_write(meta, b"deux"),
+        );
         assert_eq!(patient.atomic_read(meta).unwrap(), b"deux");
     }
 
@@ -585,12 +622,13 @@ mod tests {
             Err(LockError::LockBusy)
         ));
 
-        let releasing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            drop(held);
-        });
-        drop(patient.acquire_lock(&INDEX_WRITER_LOCK).unwrap());
-        releasing.join().unwrap();
+        drop(held);
+
+        drop(while_released(
+            Duration::from_millis(30),
+            || tantivy.acquire_lock(&INDEX_WRITER_LOCK).unwrap(),
+            || patient.acquire_lock(&INDEX_WRITER_LOCK),
+        ));
     }
 
     /// Le cas trouvé en relecture : un verrou qu'on ne peut pas écrire — store protégé en écriture.
@@ -640,18 +678,20 @@ mod tests {
         let meta = std::path::Path::new("meta.json");
         patient.atomic_write(meta, b"un").unwrap();
 
-        let held = hold(&dir.path().join(meta), true);
+        let path = dir.path().join(meta);
+        let held = hold(&path, true);
         let refused = tantivy::directory::MmapDirectory::open(dir.path())
             .unwrap()
             .atomic_read(meta)
             .unwrap_err();
         assert!(super::read_held_elsewhere(&refused), "{refused}");
+        drop(held);
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
-        assert_eq!(patient.atomic_read(meta).unwrap(), b"un");
-        releaser.join().unwrap();
+        let read = while_released(
+            Duration::from_millis(300),
+            || hold(&path, true),
+            || patient.atomic_read(meta),
+        );
+        assert_eq!(read, b"un");
     }
 }

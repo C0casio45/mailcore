@@ -606,14 +606,14 @@ mod loop_tests {
         (dir, Jobs::start(mailbox, root, Sources::default()))
     }
 
-    /// Un client connecté, authentifié, avec un délai de lecture court.
+    /// Un client connecté, authentifié, avec un délai de lecture large.
     ///
-    /// Le délai court est ce qui rend les tranches d'attente observables : sans lui, un tour de
-    /// boucle sur une boîte tranquille durerait le délai par défaut du serveur de test.
+    /// Il ne borne que les échanges ordinaires : `idle_wait` pose la tranche à sa place le temps de
+    /// l'attente. À 200 ms, le salut même du serveur le dépassait sur une machine chargée.
     fn connect(server: &Server) -> mailsync::Client<TcpStream> {
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -824,7 +824,7 @@ mod courtesy_tests {
 
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
