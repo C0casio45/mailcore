@@ -19,12 +19,15 @@
 //! synchronisation périodique.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use camino::Utf8Path;
 use mailcore::{AccountId, Store};
+
+use crate::outbox::sleep_unless_woken;
 
 /// Le filet, pour les lignes qu'un autre processus a écrites sans pouvoir réveiller ce fil.
 const TICK: Duration = Duration::from_secs(30);
@@ -123,11 +126,21 @@ fn run(
     wake: &(Mutex<bool>, Condvar),
     on_due: &dyn Fn(AccountId),
 ) {
-    let store = match Store::open(root) {
-        Ok(store) => store,
-        Err(source) => {
-            tracing::error!(%source, "store illisible : les gestes attendront la synchronisation périodique");
+    // **Redemandé tant qu'il ne s'ouvre pas**, comme le facteur : une panne d'une seconde ici faisait
+    // attendre tous les gestes, jusqu'au redémarrage.
+    let mut said = false;
+    let store = loop {
+        if stop.load(Ordering::Relaxed) {
             return;
+        }
+        match Store::open(root) {
+            Ok(store) => break store,
+            Err(source) => {
+                if !std::mem::replace(&mut said, true) {
+                    tracing::error!(%source, "store illisible : le berger réessaie à chaque tic");
+                }
+                sleep_unless_woken(stop, wake, TICK);
+            }
         }
     };
     let mut armed = Armed::new();
@@ -139,15 +152,27 @@ fn run(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let now = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
-        match store.move_deadlines() {
+        // Une panique n'emporte pas le fil : plus aucun geste ne partirait à son heure.
+        let read = catch_unwind(AssertUnwindSafe(|| match store.move_deadlines() {
             Ok(found) => {
                 arm(&mut armed, &found, looked, now);
                 looked = now;
             }
             Err(source) => tracing::warn!(%source, "file des déplacements illisible"),
+        }));
+        if read.is_err() {
+            tracing::error!("panique du berger : il reprend au prochain tic");
+            sleep_unless_woken(stop, wake, TICK);
+            continue;
         }
         for account in fire(&mut armed, now) {
-            on_due(AccountId(account));
+            // Compte par compte : celui qui panique ne prive pas les autres de leur synchronisation.
+            if catch_unwind(AssertUnwindSafe(|| on_due(AccountId(account)))).is_err() {
+                tracing::error!(
+                    compte = account,
+                    "panique en demandant la synchronisation : la périodique prendra les gestes"
+                );
+            }
         }
         let pause = next(&armed).map_or(TICK, |at| {
             Duration::from_secs(u64::try_from(at).unwrap_or(0))
@@ -155,13 +180,7 @@ fn run(
                 .saturating_add(AFTER_DUE)
                 .min(TICK)
         });
-        let (posted, condvar) = wake;
-        if let Ok(posted) = posted.lock()
-            && let Ok((mut posted, _)) =
-                condvar.wait_timeout_while(posted, pause, |posted| !*posted)
-        {
-            *posted = false;
-        }
+        sleep_unless_woken(stop, wake, pause);
     }
 }
 
@@ -322,6 +341,66 @@ mod tests {
         assert!(shepherd.running());
         shepherd.stop();
         assert!(!shepherd.running());
+    }
+
+    /// Il renonçait au premier refus : les gestes attendaient alors la synchronisation périodique
+    /// jusqu'au redémarrage.
+    #[test]
+    fn a_store_that_does_not_open_at_first_is_asked_again() {
+        use mailcore::store::filing::{Origin, Role, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap().join("store");
+        std::fs::write(&root, b"").unwrap();
+        let (told, asked) = std::sync::mpsc::channel();
+        let shepherd = Shepherd::start(&root, move |account| told.send(account).unwrap());
+
+        // Un réveil **consommé** dit que l'ouverture a échoué et que le fil attend : réparer plus tôt
+        // laisserait la première ouverture réussir, et le test ne montrerait rien.
+        shepherd.nudge();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while *shepherd.wake.0.lock().unwrap() {
+            assert!(std::time::Instant::now() < deadline, "le berger a renoncé");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        std::fs::remove_file(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let (account, message) = world(&store);
+        let items = [(message, Origin::Inboxes)];
+        let to = Target::Role(Role::Trash);
+        store.file_messages(&items, &to, 1_000, 0).unwrap();
+        shepherd.nudge();
+        assert_eq!(asked.recv_timeout(Duration::from_secs(60)), Ok(account));
+        shepherd.stop();
+    }
+
+    #[test]
+    fn a_panic_does_not_take_the_thread_away() {
+        use mailcore::store::filing::{Origin, Role, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let store = Store::open(&root).unwrap();
+        let (_, message) = world(&store);
+        let items = [(message, Origin::Inboxes)];
+        let to = Target::Role(Role::Trash);
+        let filed = store.file_messages(&items, &to, 1_000, 0).unwrap();
+        let (told, asked) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        let shepherd = Shepherd::start(&root, move |account| {
+            told.send(account).unwrap();
+            assert!(!first.swap(false, Ordering::Relaxed), "panique voulue");
+        });
+        let patience = Duration::from_secs(60);
+        asked.recv_timeout(patience).unwrap();
+
+        // Le geste suivant est demandé quand même.
+        store.undo_moves(&filed.receipt, 1_001).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_secs()).unwrap();
+        store.file_messages(&items, &to, now, 2).unwrap();
+        shepherd.nudge();
+        assert!(asked.recv_timeout(patience).is_ok(), "le berger est mort");
+        shepherd.stop();
     }
 
     /// Une boîte de réception, une corbeille, un message.

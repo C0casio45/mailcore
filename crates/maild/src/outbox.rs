@@ -595,7 +595,11 @@ fn unauthenticated(error: &mailauth::Error) -> &'static str {
 /// Le booléen est **consommé** au réveil. Sans ça, un `nudge` posé pendant un passage ferait
 /// tourner la boucle en continu : le passage suivant trouverait le drapeau encore levé, ne
 /// dormirait pas, et recommencerait.
-fn sleep_unless_woken(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar), pause: Duration) {
+pub(crate) fn sleep_unless_woken(
+    stop: &AtomicBool,
+    wake: &(Mutex<bool>, Condvar),
+    pause: Duration,
+) {
     let (posted, condvar) = wake;
     let Ok(mut held) = posted.lock() else {
         // Le mutex est empoisonné : un autre fil a paniqué en le tenant. Dormir sans lui plutôt
