@@ -759,7 +759,7 @@ mod tests {
         let (current, _) = crate::index::open_or_create_in(&path.join("neuf")).unwrap();
         let before = path.join("avant");
         crate::index::upgrade::create_former_in(&before).unwrap();
-        let (former, _) = crate::index::open_existing_in(&before).unwrap();
+        let (former, _) = crate::index::open_or_create_in(&before).unwrap();
         let both = [&current, &former].map(|it| Searcher::open(it).unwrap());
         assert!(both[0].tolerance.is_some() && both[1].tolerance.is_none());
 
