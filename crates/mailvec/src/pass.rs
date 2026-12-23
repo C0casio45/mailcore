@@ -244,6 +244,7 @@ fn update_locked(
     _lock: &VectorLock,
 ) -> Result<Stats> {
     let path = store.vectors_path();
+    refuse_newer(&path)?;
     let found = pending(store, budget)?;
 
     // **Le critère 9 : les deux magasins ne doivent pas se contredire.** Le drapeau est dans
@@ -282,6 +283,25 @@ fn update_locked(
     }
 
     advance(store, model, budget, progress, None)
+}
+
+/// Refuse un magasin écrit par une version plus récente. « Autre composition » le ferait effacer
+/// pour réécrire l'ancienne, que la version récente refuserait à son tour.
+///
+/// # Errors
+///
+/// [`Error::Newer`], ou [`Error::Core`] si l'en-tête du magasin est illisible.
+pub fn refuse_newer(path: &camino::Utf8Path) -> Result<()> {
+    let found = mailcore::vectors::summary_of(path)?
+        .and_then(|summary| summary.provenance)
+        .map_or(0, |provenance| provenance.revision);
+    if found > crate::text::REVISION {
+        return Err(Error::Newer {
+            found,
+            known: crate::text::REVISION,
+        });
+    }
+    Ok(())
 }
 
 /// Retire le magasin, s'il existe.
@@ -1284,6 +1304,30 @@ mod tests {
                 "{expected:?} : la passe de fond a encodé"
             );
         }
+    }
+
+    #[test]
+    fn an_explicit_pass_refuses_a_store_written_by_a_newer_version() {
+        let (_dir, store) = corpus(4);
+        let ahead = mailcore::vectors::Provenance {
+            revision: crate::text::REVISION + 1,
+            ..provenance_of(&Fake::new(8), budget())
+        };
+        drop(VectorWriter::open(store.vectors_path(), 8, &ahead).unwrap());
+
+        let fake = Fake::new(8);
+        let before = snapshot(&store);
+        let outcome = update_with(&store, &fake, budget(), &Progress::new());
+        assert!(
+            matches!(outcome, Err(crate::Error::Newer { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(snapshot(&store), before, "le magasin a été touché");
+        assert_eq!(fake.encoded.get(), 0);
+
+        // Le geste demandé, lui, l'efface.
+        rebuild_with(&store, &fake, budget(), &Progress::new()).unwrap();
+        assert_eq!(fake.encoded.get(), 4);
     }
 
     #[test]
