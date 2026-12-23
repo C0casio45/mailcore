@@ -2434,7 +2434,17 @@ mod tests {
             let writer = store.writer().unwrap();
             writer.upsert_account("imap", "Atelier").unwrap();
             writer.upsert_account("local", "Archives").unwrap();
+            let server = mailcore::Server {
+                host: "imap.exemple.invalid".to_owned(),
+                port: 993,
+                username: "paul@exemple.invalid".to_owned(),
+                auth: mailcore::AuthKind::Password,
+                security: mailcore::Security::Tls,
+            };
+            writer.upsert_imap_account("Paul", &server).unwrap();
             writer.commit().unwrap();
+            // Le contrôle : c'est bien le store qui vidait la page, la lecture stricte le refuse.
+            assert!(store.full_accounts().is_err());
         }
         let service =
             maild::Service::open(root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
@@ -2442,8 +2452,12 @@ mod tests {
         let shown = link.accounts_detail().unwrap();
         let mut names: Vec<_> = shown.iter().map(|it| it.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["Archives", "Atelier"]);
-        assert!(shown.iter().all(|it| it.auth.is_empty()));
+        assert_eq!(names, ["Archives", "Atelier", "Paul"]);
+        for it in &shown {
+            // Et le compte sain garde ses réglages : il n'est pas montré comme importé.
+            let expected = if it.name == "Paul" { "password" } else { "" };
+            assert_eq!(it.auth, expected, "{}", it.name);
+        }
     }
 
     /// À distance, rien ne se déclare d'ici : le Thunderbird de cet ordinateur n'est pas lu.
