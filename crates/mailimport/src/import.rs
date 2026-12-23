@@ -20,7 +20,7 @@
 //!
 //! ## Le compromis sur `has_attachments`
 //!
-//! L'import n'analyse que les **en-têtes** (`parse_headers`). Décoder l'arbre MIME de 10 Gio
+//! L'import n'analyse que les **en-têtes** (`mime::headers_and_type`). Décoder l'arbre MIME de 10 Gio
 //! pour compter des pièces jointes coûterait plusieurs fois le prix de l'import et ferait
 //! peser sur le critère 3 des corps décodés dont personne n'a besoin ici. `has_attachments`
 //! est donc déduit du `Content-Type` — une heuristique, corrigée à l'indexation plein texte,
@@ -28,7 +28,7 @@
 
 use std::io::BufReader;
 
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MimeHeaders;
 use mailcore::{NewMessage, Progress, Store};
 
 use crate::Result;
@@ -125,6 +125,9 @@ pub struct ImportStats {
     pub refs_existing: u64,
     /// Messages dont les en-têtes n'ont pas pu être analysés. Stockés quand même.
     pub degraded: u64,
+    /// Messages dont la description du contenu coûtait trop cher à analyser. Importés sur leurs
+    /// autres en-têtes.
+    pub costly: u64,
     /// Messages sans en-tête `Date` exploitable.
     pub undated: u64,
     /// Fichiers abandonnés en cours de lecture sur une erreur du lecteur.
@@ -170,7 +173,6 @@ pub fn import_profile(
 ) -> Result<ImportStats> {
     let scan = tree::scan_profile(&options.profile)?;
     let mut stats = ImportStats::default();
-    let parser = MessageParser::default();
     let mut message = Vec::with_capacity(64 * 1024);
 
     // L'unité est l'octet lu, pas le message : le nombre de messages n'est connu qu'une fois
@@ -258,7 +260,7 @@ pub fn import_profile(
                 continue;
             }
 
-            let headers = extract(&parser, &message, &mut stats);
+            let headers = extract(&message, &mut stats);
 
             if options.dry_run {
                 stats.raw_bytes += message.len() as u64;
@@ -336,8 +338,10 @@ struct Headers {
 /// Un message dont les en-têtes sont illisibles est stocké quand même : les octets sont la
 /// source de vérité, les métadonnées ne sont qu'un index reconstructible. Perdre un message
 /// parce que son `From:` est cassé serait échanger une donnée contre une colonne.
-fn extract(parser: &MessageParser, raw: &[u8], stats: &mut ImportStats) -> Headers {
-    let Some(parsed) = parser.parse_headers(raw) else {
+fn extract(raw: &[u8], stats: &mut ImportStats) -> Headers {
+    let (parsed, costly) = mailcore::mime::headers_and_type(raw);
+    stats.costly += u64::from(costly);
+    let Some(parsed) = parsed else {
         stats.degraded += 1;
         stats.undated += 1;
         return Headers {
@@ -673,13 +677,112 @@ mod tests {
     fn attachment_detection_does_not_flag_alternative_parts() {
         // `multipart/alternative` est du texte et du HTML pour le même contenu. Le compter
         // comme pièce jointe mettrait un trombone sur la moitié du corpus.
-        let parser = MessageParser::default();
+        let read = |raw| mailcore::mime::headers_and_type(raw).0.unwrap();
         let alternative = b"Content-Type: multipart/alternative; boundary=x\r\n\r\ncorps\r\n";
         let mixed = b"Content-Type: multipart/mixed; boundary=x\r\n\r\ncorps\r\n";
 
-        assert!(!declares_attachments(
-            &parser.parse_headers(alternative).unwrap()
-        ));
-        assert!(declares_attachments(&parser.parse_headers(mixed).unwrap()));
+        assert!(!declares_attachments(&read(alternative)));
+        assert!(declares_attachments(&read(mixed)));
+    }
+
+    /// Un `Content-Type` en soixante mille morceaux ne retient pas l'import, et le message garde
+    /// tout ce que l'import en sait — son trombone compris. Celui d'après arrive aussi.
+    #[test]
+    fn a_content_type_too_costly_to_parse_is_imported_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("ImapMail").join("imap.exemple.fr");
+        std::fs::create_dir_all(&account).unwrap();
+        let pieces: String = (0..60_000).map(|i| format!(" a{i}*1=b;\r\n")).collect();
+        let costly = format!(
+            "From: Marie <Marie@Exemple.FR>\r\n\
+             Content-Type: multipart/mixed; boundary=z;\r\n{pieces} x=y\r\n\
+             Subject: devis\r\n\
+             Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n\
+             Message-ID: <devis@exemple.fr>\r\n\r\n--z--\r\n"
+        );
+        let next = "From: luc@exemple.fr\r\nSubject: suite\r\n\
+                    Date: Tue, 14 Nov 2023 22:14:20 +0000\r\n\r\nx\r\n";
+        let from = "From - Tue Nov 14 22:13:20 2023\r\n";
+        std::fs::write(
+            account.join("INBOX"),
+            format!("{from}{costly}\r\n{from}{next}"),
+        )
+        .unwrap();
+
+        let (_dir, store) = store();
+        let started = std::time::Instant::now();
+        let stats = import(&store, dir.path());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!((stats.messages_read, stats.blobs_created), (2, 2));
+        assert_eq!((stats.costly, stats.degraded, stats.undated), (1, 0, 0));
+
+        let rows = store.all_for_indexing().unwrap();
+        let row = rows.iter().find(|it| it.subject == "devis").unwrap();
+        let message = store.message(row.id).unwrap().unwrap();
+        assert_eq!(message.from_addr, "marie@exemple.fr");
+        assert_eq!(message.from_name.as_deref(), Some("Marie"));
+        assert_eq!(message.date, 1_700_000_000);
+        let read = extract(costly.as_bytes(), &mut ImportStats::default());
+        assert_eq!(read.message_id.as_deref(), Some("devis@exemple.fr"));
+        assert!(message.has_attachments);
+        assert!(rows.iter().any(|it| it.subject == "suite"));
+    }
+
+    /// Le témoin : sur des messages ordinaires ou seulement mal écrits, l'import lit ce que
+    /// l'analyseur seul lisait avant la borne.
+    #[test]
+    fn ordinary_messages_are_read_as_before_the_bound() {
+        let same = |raw: &[u8]| {
+            let mut stats = ImportStats::default();
+            let read = extract(raw, &mut stats);
+            assert_eq!(stats.costly, 0);
+            let text = String::from_utf8_lossy(raw);
+            let Some(alone) = mail_parser::MessageParser::default().parse_headers(raw) else {
+                assert_eq!(stats.degraded, 1, "{text}");
+                return false;
+            };
+            assert_eq!(read.message_id.as_deref(), alone.message_id(), "{text}");
+            let date = alone.date().map_or(0, |it| it.to_timestamp());
+            assert_eq!(read.date, date, "{text}");
+            assert_eq!((read.from_addr, read.from_name), sender(&alone), "{text}");
+            assert_eq!(read.subject, alone.subject().unwrap_or_default(), "{text}");
+            assert_eq!(read.has_attachments, declares_attachments(&alone), "{text}");
+            read.has_attachments
+        };
+
+        let head = "From: =?utf-8?q?=C3=89lo=C3=AFse?= <Eloise@Exemple.FR>\r\n\
+                    Subject: =?utf-8?b?w6l0w6k=?=\r\n suite\r\n\
+                    Date: Tue, 14 Nov 2023 22:13:20 +0100\r\nMessage-ID: <un@exemple.fr>\r\n";
+        let mut with = 0;
+        for kind in [
+            "",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Type: multipart/mixed;\r\n\tboundary=\"a;b\"\r\n",
+            "content-type : MULTIPART/Mixed (oui); boundary=z\r\n",
+            "Content-Type: multipart/alternative; boundary=z\r\n",
+            "Content-Type: multipart/related; boundary=z\r\n",
+            "Content-Type: application/pdf; name*0=a; name*1=b.pdf\r\n",
+            "Content-Type: multipart/mixed; boundary=\"jamais fermé\r\n",
+            "Content-Type:\r\nContent-Type: multipart/mixed; boundary=z\r\n",
+        ] {
+            // Un corps qui parle comme un en-tête ne change rien.
+            let raw = format!("{head}{kind}\r\nContent-Type: multipart/mixed\r\n\r\nx\r\n");
+            with += u32::from(same(raw.as_bytes()));
+            with += u32::from(same(raw.replace("\r\n", "\n").as_bytes()));
+            // Le type avant les autres champs, et un message sans corps.
+            same(format!("{kind}{head}\r\n").as_bytes());
+            same(format!("{head}{kind}").as_bytes());
+        }
+        assert!(with >= 6, "les trombones attendus manquent : {with}");
+        for odd in [
+            "",
+            "\r\n",
+            "\n\nSubject: x\n\n",
+            " \r\nx",
+            "pas un en-tête",
+            "a\r\rb: c",
+        ] {
+            same(odd.as_bytes());
+        }
     }
 }
