@@ -158,3 +158,20 @@ Deux cas à part :
 - **un schéma SQLite plus récent.** Cette procédure tient parce que rien d'autre ne change. Une image
   qui porte une migration ne se défait pas ainsi : l'ancien programme refuse le store, et il faut la
   sauvegarde d'avant.
+
+### Relevé du 2026-12-23
+
+`mail` et la bibliothèque de `bcb4fd3`, compilés à part, sur des boîtes inventées et sans compte. Le
+démon d'avant n'a pas été lancé : il appelle la même bibliothèque.
+
+| Ce qui a été joué | Ce qui a été trouvé |
+|---|---|
+| 28 001 messages indexés par l'ancien, puis la passe | 8 s ; `search-2/` en service |
+| retour après la mise en service | `search/` à jour, 0 message à réindexer, `search-2/` intact ; « factures » ne trouve pas « facture » : c'est bien l'ancien |
+| 3 messages reçus par l'ancien, puis repassage au nouveau | trouvés aussitôt, rattrapés en 0,3 s |
+| passe tuée net au bout de 3 s, puis retour | l'ancien répond et reçoit ; la passe se refait ensuite |
+| 73 007 messages, passe tuée net au bout de 13 s | reprise ; finie à la seconde fois, en 12,5 s |
+| store né avec le programme d'aujourd'hui, ouvert par l'ancien | index vide au premier abord, puis tout réindexé par lui à la première arrivée |
+
+Ces messages sont courts, un essai réel sera plus lent, et la machine était chargée : les durées ne
+sont que des ordres de grandeur.
