@@ -13,6 +13,15 @@ Le numéro au journal suffit pour chercher un message à la main. Il ne suffit p
   donné. Leurs drapeaux disent « fait », et une version corrigée ne reprend donc rien ;
 - l'écran montre le message sans dire qu'il en manque une partie.
 
+## Une limite gardée exprès
+
+`mail-parser` ne reçoit jamais des octets que le parcours n'a pas acceptés tels quels. Rendre à une copie
+les octets d'un champ coupé, pour la relire quand la coupure ne touchait qu'un texte, redonnait au message
+piégé tout son coût : l'analyseur jette sans le dire des en-têtes qui n'ont pas de fin, et rien ne les
+distingue alors d'un texte. Une coupure reste donc faite. Le cas perdu est une pièce qui cite une frontière
+connue suivie d'un champ de plus d'un mébioctet : trois octets y sont faux, et la source est intacte. Une
+version corrigée ne relirait pas ce message autrement.
+
 ## Ce que la version 22 ajouterait
 
 Une colonne sur `messages` :

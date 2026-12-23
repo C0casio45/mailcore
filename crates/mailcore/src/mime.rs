@@ -17,6 +17,17 @@
 //! coûterait trop cher est désamorcé ([`Reading`]). Un champ démesuré y est coupé, un message joint y
 //! reste un fichier. Tout est à la même place, donc le reste se lit comme dans l'original.
 //!
+//! ## Ce qui ne doit jamais arriver
+//!
+//! **`mail-parser` ne reçoit jamais des octets que le parcours n'a pas acceptés tels quels.** Rien de ce
+//! que le parcours a coupé ou refermé n'est rendu à la copie pour la relire : une analyse qui jette des
+//! en-têtes sans fin n'en dit rien, et les croire inoffensifs relancerait tout leur coût. Refermer une
+//! pièce de plus est permis : l'analyseur en lit moins. Toute analyse passe par [`analyse`] ou
+//! [`analyse_headers`], que les tests écoutent.
+//!
+//! Le prix : un champ coupé le reste, même quand ce n'était que la citation d'un champ dans un texte.
+//! Trois octets y sont faux. Les types changés, eux, se rendent au texte **déjà lu** ([`restore`]).
+//!
 //! ## Une seule façon de se tromper
 //!
 //! Le parcours ne regarde que les endroits où `mail-parser` peut lire des en-têtes : le début, ce qui
@@ -25,12 +36,12 @@
 //! dit un bloc est lu par `mail-parser` lui-même.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, Range};
 
 use mail_parser::{
-    ContentType, Encoding, Header, HeaderName, HeaderValue, Message, MessageParser, MimeHeaders,
-    PartType,
+    ContentType, Encoding, Header, HeaderName, HeaderValue, Message, MessageParser, MessagePart,
+    MimeHeaders, PartType,
 };
 use memchr::memmem;
 
@@ -117,16 +128,26 @@ pub fn parse_stored(id: MessageId, raw: &[u8]) -> Option<Message<'_>> {
     parse_within(raw, &Budget::new(raw.len()), Some(id))
 }
 
+/// La seule porte vers l'analyse d'un message : `accepted` sort du parcours.
+fn analyse(accepted: &[u8]) -> Option<Message<'_>> {
+    #[cfg(test)]
+    tests::note(accepted);
+    MessageParser::default().parse(accepted)
+}
+
+/// La seule porte vers l'analyse d'un bloc d'en-têtes, aux mêmes conditions.
+fn analyse_headers<'a>(parser: &MessageParser, accepted: &'a [u8]) -> Option<Message<'a>> {
+    #[cfg(test)]
+    tests::note(accepted);
+    parser.parse_headers(accepted)
+}
+
 fn parse_within<'a>(raw: &'a [u8], budget: &Budget, id: Option<MessageId>) -> Option<Message<'a>> {
-    let mut reading = Reading::affordable(raw, budget);
+    let reading = Reading::affordable(raw, budget);
     if !reading.changed {
-        return MessageParser::default().parse(raw);
+        return analyse(raw);
     }
-    let mut parsed = MessageParser::default().parse(&*reading.raw)?;
-    // Le parcours voit plus de blocs que l'analyseur : ce qu'il a changé dans un texte y serait lu.
-    let (mut edits, mut cuts) = (reading.edits.clone(), reading.cuts.clone());
-    forget_read(&parsed, &mut edits, &mut cuts);
-    if reading.is_partial(&edits, &cuts) {
+    if reading.is_partial() {
         tracing::warn!(
             octets = raw.len(),
             id = id.map(|it| it.0),
@@ -134,23 +155,8 @@ fn parse_within<'a>(raw: &'a [u8], budget: &Budget, id: Option<MessageId>) -> Op
             "message trop coûteux à lire en entier : lu en partie"
         );
     }
-    let mut quoted: Vec<_> = edits
-        .values()
-        .map(|it| it.at..it.at + it.kind.words().0.len())
-        .chain(cuts.iter().map(|at| *at..at + CUT.len()))
-        .collect();
-    let mut spare = Budget::new(raw.len());
-    quoted.retain(|it| !reading.is_on_a_boundary(raw, it, &mut spare));
-    if !quoted.is_empty() {
-        drop(parsed);
-        let copy = reading.raw.to_mut();
-        for place in quoted {
-            copy[place.clone()].copy_from_slice(&raw[place]);
-        }
-        parsed = MessageParser::default().parse(&*reading.raw)?;
-    }
-    let mut message = detached(parsed);
-    restore(&mut message, raw, &reading.edits);
+    let mut message = detached(analyse(&reading.raw)?);
+    restore(&mut message, raw, &reading);
     Some(message)
 }
 
@@ -162,7 +168,7 @@ pub fn headers(raw: &[u8]) -> Option<Message<'_>> {
         .with_address_headers()
         .with_message_ids()
         .header_text(HeaderName::Subject);
-    headers_by(&parser, raw).0
+    headers_by(&parser, raw, &mut Budget::new(0)).0
 }
 
 /// Tous les en-têtes d'un message, `Content-Type` compris, sans lire son contenu.
@@ -170,16 +176,20 @@ pub fn headers(raw: &[u8]) -> Option<Message<'_>> {
 /// Le second terme est vrai s'il a fallu en couper un, trop cher à lire.
 #[must_use]
 pub fn headers_and_type(raw: &[u8]) -> (Option<Message<'_>>, bool) {
-    headers_by(&MessageParser::default(), raw)
+    headers_by(&MessageParser::default(), raw, &mut Budget::new(0))
 }
 
-fn headers_by<'a>(parser: &MessageParser, raw: &'a [u8]) -> (Option<Message<'a>>, bool) {
+fn headers_by<'a>(
+    parser: &MessageParser,
+    raw: &'a [u8],
+    budget: &mut Budget,
+) -> (Option<Message<'a>>, bool) {
     let mut reading = Reading::new(raw);
-    let body = reading.defuse(0, &mut Budget::new(0));
+    let body = reading.defuse(0, budget);
     if !reading.changed {
-        return (parser.parse_headers(raw), false);
+        return (analyse_headers(parser, &raw[..body]), false);
     }
-    let parsed = parser.parse_headers(&reading.raw[..body]);
+    let parsed = analyse_headers(parser, &reading.raw[..body]);
     (parsed.map(Message::into_owned), true)
 }
 
@@ -408,10 +418,9 @@ struct Reading<'a> {
     changed: bool,
     /// Les types changés, par le début de leur champ.
     edits: HashMap<usize, Edit>,
-    /// Les places où un champ a été coupé.
-    cuts: HashSet<usize>,
+    /// Un champ a été coupé.
+    cut: bool,
     scope: Scope,
-    known: Boundaries,
     /// Les messages joints que `mail-parser` ouvrirait, au plus.
     openings: usize,
     /// Les champs qui en déclarent un en clair, et ceux qui en déclarent un encodé.
@@ -426,9 +435,8 @@ impl<'a> Reading<'a> {
             raw: Cow::Borrowed(raw),
             changed: false,
             edits: HashMap::new(),
-            cuts: HashSet::new(),
+            cut: false,
             scope: Scope::Everything,
-            known: Boundaries::default(),
             openings: 0,
             plain: Vec::new(),
             encoded: Vec::new(),
@@ -456,17 +464,21 @@ impl<'a> Reading<'a> {
                 break;
             }
         }
-        Self::flat(raw)
+        Self::flat(raw, full.fields)
     }
 
     /// Le dernier recours : les en-têtes, et tout le reste en un seul texte. Il ne reste que pour un
     /// premier niveau de centaines de milliers de pièces ou de champs, pour une frontière du message
     /// faite de tirets devant des mégaoctets de tirets, ou pour un type que
     /// [`Reading::retype`] ne sait pas changer.
-    fn flat(raw: &'a [u8]) -> Self {
+    fn flat(raw: &'a [u8], fields: usize) -> Self {
         let mut reading = Self::new(raw);
         reading.scope = Scope::Closed;
-        let body = reading.defuse(0, &mut Budget::new(0));
+        let mut own = Budget {
+            fields,
+            ..Budget::new(0)
+        };
+        let body = reading.defuse(0, &mut own);
         let done = match reading.block(0, body).0 {
             Block::Multipart { field, .. } => reading.retype(field, Retype::Whole),
             Block::Message { field } => reading.retype(field, Retype::Closed),
@@ -532,7 +544,6 @@ impl<'a> Reading<'a> {
             .collect();
         // Une relecture coûte ce qu'elle compare : bien plus que sa longueur devant un texte de tirets.
         let restarts = known.restarts;
-        reading.known = known;
         let cost = missing.iter().fold(0usize, |sum, it| {
             sum.saturating_add((raw.len() - it.body.min(raw.len())).saturating_mul(restarts))
         });
@@ -547,43 +558,11 @@ impl<'a> Reading<'a> {
         Ok(reading)
     }
 
-    /// Vrai s'il manque quelque chose à cette lecture. `edits` et `cuts` sont ce qui n'a touché qu'un
-    /// texte ; et un `multipart` sans frontière se lit comme `mail-parser` le lirait.
-    fn is_partial(&self, edits: &HashMap<usize, Edit>, cuts: &HashSet<usize>) -> bool {
-        self.scope == Scope::Closed
-            || self.cuts.len() > cuts.len()
-            || self
-                .edits
-                .iter()
-                .any(|(at, it)| it.kind != Retype::Unbounded && !edits.contains_key(at))
-    }
-
-    /// Vrai si une frontière passe par cet endroit, dans l'original ou dans la copie. Rendre ses octets
-    /// au texte ouvrirait alors des pièces que le parcours n'a pas vues.
-    fn is_on_a_boundary(&self, raw: &[u8], place: &Range<usize>, budget: &mut Budget) -> bool {
-        // Ce qui suit une frontière dit si c'est la dernière, et où commencent les en-têtes.
-        const MARGIN: usize = 4;
-        [raw, &*self.raw].into_iter().any(|text| {
-            let reach = MAX_BOUNDARY + 2 + MARGIN;
-            let text = &text[..text.len().min(place.end + 2 * reach)];
-            let mut from = place.start.saturating_sub(reach);
-            while let Some(found) = memmem::find(&text[from..], b"--")
-                && from + found < place.end
-            {
-                let start = from + found;
-                from = start + leading_dashes(&text[start..]);
-                let Ok(all) = self.known.within(text, start, from, budget) else {
-                    return true;
-                };
-                let crosses = |it: &Written| {
-                    it.dashes < place.end && it.dashes + 2 + it.len + MARGIN > place.start
-                };
-                if all.iter().any(crosses) {
-                    return true;
-                }
-            }
-            false
-        })
+    /// Vrai s'il peut manquer quelque chose à cette lecture. Un `multipart` sans frontière n'y compte
+    /// pas : il se lit comme `mail-parser` le lirait.
+    fn is_partial(&self) -> bool {
+        let closes = |it: &Edit| it.kind != Retype::Unbounded;
+        self.cut || self.scope == Scope::Closed || self.edits.values().any(closes)
     }
 
     /// Lit le bloc d'en-têtes qui commence ici, et ceux des messages joints en clair qu'il ouvre.
@@ -649,7 +628,7 @@ impl<'a> Reading<'a> {
     /// Ce que dit le bloc `at..body`, par les règles de `mail-parser` : le dernier champ gagne. Le
     /// second terme est vrai si son contenu est encodé.
     fn block(&self, at: usize, body: usize) -> (Block, bool) {
-        let Some(parsed) = MessageParser::default().parse_headers(&self.raw[at..body]) else {
+        let Some(parsed) = analyse_headers(&MessageParser::default(), &self.raw[at..body]) else {
             return (Block::Untyped, false);
         };
         let last = |name: &HeaderName<'_>| {
@@ -753,7 +732,7 @@ impl<'a> Reading<'a> {
         if let Some(cut) = cut
             && cut + CUT.len() < text.len()
         {
-            self.cuts.insert(start + cut);
+            self.cut = true;
             self.write(start + cut, CUT);
         }
     }
@@ -780,8 +759,7 @@ impl<'a> Reading<'a> {
             let mut alone = [b"Content-Type:", &text[..], b"\r\n"].concat();
             let from = b"Content-Type:".len() + at;
             alone[from..from + word.len()].copy_from_slice(written);
-            let done = MessageParser::default()
-                .parse_headers(&alone)
+            let done = analyse_headers(&MessageParser::default(), &alone)
                 .is_some_and(|it| it.content_type().is_some_and(|it| kind.is_done(it)));
             if done {
                 let at = field.start + at;
@@ -816,9 +794,7 @@ impl<'a> Reading<'a> {
     /// Décide quels messages joints s'ouvrent.
     fn settle(&mut self, budget: &mut Budget) -> Result<(), Spent> {
         if self.openings > MAX_NESTED {
-            let deep = MessageParser::default()
-                .parse(&*self.closed()?)
-                .is_some_and(is_deep);
+            let deep = analyse(&self.closed()?).is_some_and(is_deep);
             if deep {
                 self.close_plain()?;
             }
@@ -848,7 +824,7 @@ impl<'a> Reading<'a> {
             return Ok(Vec::new());
         }
         let closed = self.closed()?;
-        let Some(parsed) = MessageParser::default().parse(&*closed) else {
+        let Some(parsed) = analyse(&closed) else {
             return Ok(Vec::new());
         };
         let fields: HashMap<usize, Field> = self.encoded.iter().map(|it| (it.start, *it)).collect();
@@ -932,31 +908,52 @@ fn detached(mut message: Message<'_>) -> Message<'static> {
     message.into_owned()
 }
 
-/// Retire ce que l'analyseur a lu dans un en-tête. Il reste ce qui a été changé dans un texte.
-fn forget_read(message: &Message<'_>, edits: &mut HashMap<usize, Edit>, cuts: &mut HashSet<usize>) {
-    for part in &message.parts {
-        for header in &part.headers {
-            let start = header.offset_start as usize;
-            if header.name == HeaderName::ContentType {
-                edits.remove(&start);
-            }
-            if let Some(at) = start.checked_sub(CUT.len()) {
-                cuts.remove(&at);
-            }
-        }
-        if let PartType::Message(inner) = &part.body
-            && part.encoding == Encoding::None
-        {
-            forget_read(inner, edits, cuts);
-        }
-    }
-}
-
-/// Rend au message ses octets d'origine, et à ses pièces le type qu'il leur donnait.
+/// Rend au message ses octets d'origine, et à ses pièces le type qu'il leur donnait, sans rien relire.
 ///
 /// La récursion est bornée par [`MAX_NESTED`]. Un message joint encodé a ses propres places, et rien
 /// n'y a été changé.
-fn restore<'a>(message: &mut Message<'a>, raw: &'a [u8], edits: &HashMap<usize, Edit>) {
+fn restore<'a>(message: &mut Message<'a>, raw: &'a [u8], reading: &Reading<'_>) {
+    let mut words: Vec<Range<usize>> = reading
+        .edits
+        .values()
+        .map(|it| it.at..it.at + it.kind.words().0.len())
+        .collect();
+    words.sort_unstable_by_key(|it| it.start);
+    restore_within(message, raw, reading, &words);
+}
+
+/// Rend à un contenu les types changés en lui : il les citait, ou c'est un fichier. Un contenu décodé
+/// n'a plus les places du message, et les garde changés.
+fn restore_words(part: &mut MessagePart<'_>, raw: &[u8], copy: &[u8], words: &[Range<usize>]) {
+    let start = part.offset_body as usize;
+    let end = start + part.contents().len();
+    let first = words.partition_point(|it| it.start < start);
+    let last = words.partition_point(|it| it.end <= end);
+    let (Some(words), Some(read)) = (words.get(first..last), copy.get(start..end)) else {
+        return;
+    };
+    if words.is_empty() || part.contents() != read {
+        return;
+    }
+    let mut content = read.to_vec();
+    for word in words {
+        content[word.start - start..word.end - start].copy_from_slice(&raw[word.clone()]);
+    }
+    match &mut part.body {
+        PartType::Text(text) | PartType::Html(text) => {
+            *text = String::from_utf8_lossy(&content).into_owned().into();
+        }
+        PartType::Binary(bytes) | PartType::InlineBinary(bytes) => *bytes = content.into(),
+        PartType::Message(_) | PartType::Multipart(_) => {}
+    }
+}
+
+fn restore_within<'a>(
+    message: &mut Message<'a>,
+    raw: &'a [u8],
+    reading: &Reading<'_>,
+    words: &[Range<usize>],
+) {
     message.raw_message = Cow::Borrowed(raw);
     let (mut listed, mut whole) = (Vec::new(), Vec::new());
     for (rank, part) in (0..).zip(&mut message.parts) {
@@ -965,7 +962,7 @@ fn restore<'a>(message: &mut Message<'a>, raw: &'a [u8], edits: &HashMap<usize, 
                 continue;
             }
             let (Some(edit), HeaderValue::ContentType(kind)) = (
-                edits.get(&(header.offset_start as usize)),
+                reading.edits.get(&(header.offset_start as usize)),
                 &mut header.value,
             ) else {
                 continue;
@@ -988,7 +985,9 @@ fn restore<'a>(message: &mut Message<'a>, raw: &'a [u8], edits: &HashMap<usize, 
         if let PartType::Message(inner) = &mut part.body
             && part.encoding == Encoding::None
         {
-            restore(inner, raw, edits);
+            restore_within(inner, raw, reading, words);
+        } else {
+            restore_words(part, raw, &reading.raw, words);
         }
     }
     if !whole.is_empty() {
@@ -1104,6 +1103,7 @@ fn over_marks(text: &[u8], left: &mut usize) -> Option<usize> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::time::Instant;
 
     use super::*;
@@ -1157,6 +1157,69 @@ pub(crate) mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % count as u64).unwrap()
         }
+    }
+
+    thread_local!(static GIVEN: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) });
+
+    /// Ce que `mail-parser` reçoit, quand un test l'écoute.
+    pub(super) fn note(given: &[u8]) {
+        GIVEN.with_borrow_mut(|it| {
+            if let Some(all) = it {
+                all.push(given.to_vec());
+            }
+        });
+    }
+
+    fn given_during(run: impl FnOnce()) -> Vec<Vec<u8>> {
+        GIVEN.set(Some(Vec::new()));
+        run();
+        GIVEN.take().unwrap()
+    }
+
+    /// Le travail que `mail-parser` ferait sur ces octets : ce qu'il relit et ce qu'il recopie. Compté
+    /// ici d'après ce qu'il a lu, pas d'après le parcours. Une fin est ajoutée : sans elle, il lirait
+    /// des en-têtes sans fin, et les jetterait sans le dire.
+    fn work_on(given: &[u8]) -> usize {
+        fn within(message: &Message<'_>, source: &[u8]) -> usize {
+            let mut work = 0;
+            for part in &message.parts {
+                for header in &part.headers {
+                    let place = header.offset_start as usize..header.offset_end as usize;
+                    let text = &source[place];
+                    if !matches!(header.name, HeaderName::Other(_)) {
+                        for at in memmem::find_iter(text, b"=?") {
+                            let rest = &text[at + 2..];
+                            work += memmem::find(rest, b"?=").unwrap_or(rest.len());
+                        }
+                    }
+                    if matches!(
+                        header.name,
+                        HeaderName::ContentType | HeaderName::ContentDisposition
+                    ) {
+                        work += text.len() * memchr::memchr2_iter(b'*', b'\'', text).count();
+                    }
+                }
+                match &part.body {
+                    PartType::Message(inner) if part.encoding == Encoding::None => {
+                        work += within(inner, source);
+                    }
+                    PartType::Message(inner) => {
+                        let copy = &inner.raw_message;
+                        let joined = |it: &&MessagePart<'_>| it.message().is_some();
+                        work += copy.len() * (1 + inner.parts.iter().filter(joined).count());
+                        work += within(inner, copy);
+                    }
+                    PartType::Text(_) if part.is_content_type("multipart", "mixed") => {
+                        work += source.len() - part.offset_body as usize;
+                    }
+                    _ => {}
+                }
+            }
+            work
+        }
+        let source = [given, b"\r\n\r\nx\r\n"].concat();
+        let read = MessageParser::default().parse(&source[..]);
+        read.map_or(0, |it| within(&it, &source))
     }
 
     /// Lit sans que cela dure.
@@ -1772,26 +1835,171 @@ pub(crate) mod tests {
         assert_eq!((message.parts.len(), message.subject()), (1, Some("envoi")));
     }
 
-    /// Une coupure dans un texte est défaite, sauf si elle cachait une frontière : les pièces qu'elle
-    /// ouvrirait n'ont pas été parcourues.
+    /// Un champ coupé dans un texte qui le citait le reste : trois octets, et rien d'autre.
     #[test]
-    fn a_cut_in_a_text_is_undone_unless_it_hides_a_boundary() {
-        let text = |long: &str| {
-            format!(
-                "Subject: s\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
-                 --O\r\nContent-Type: multipart/mixed; boundary=P\r\n\r\n--P\r\n\r\nx\r\n--P--\r\n\
-                 --O\r\nContent-Type: text/plain\r\n\r\nvoici : --P\r\ncle: {long}\r\n--O--\r\n"
-            )
-        };
-        let raw = text(&"abc;".repeat(400_000));
-        assert!(!is_untouched(&raw));
-        assert!(read(&raw) == alone(&raw));
-        let costly = " =?aa?q?".repeat(100_000);
-        for before in 0..10 {
-            let filler = "a".repeat(MAX_FIELD + 2 - before);
-            let raw = text(&format!("{filler}--O\r\nKeywords:{costly}\r\n\r\ny"));
-            assert_eq!(read(&raw).subject(), Some("s"));
+    fn a_cut_in_a_text_stays_and_costs_three_bytes() {
+        let raw = format!(
+            "Subject: s\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
+             --O\r\nContent-Type: multipart/mixed; boundary=P\r\n\r\n--P\r\n\r\nx\r\n--P--\r\n\
+             --O\r\nContent-Type: text/plain\r\n\r\nvoici : --P\r\ncle: {}\r\n--O--\r\n",
+            "abc;".repeat(400_000)
+        );
+        let (message, expected) = (read(&raw), alone(&raw));
+        assert_eq!(message.raw_message, raw.as_bytes());
+        assert_eq!(message.parts.len(), expected.parts.len());
+        let last = message.parts.len() - 1;
+        for (rank, (part, whole)) in message.parts.iter().zip(&expected.parts).enumerate() {
+            let changed = part.contents().iter().zip(whole.contents());
+            let changed = changed.filter(|(a, b)| a != b).count();
+            assert_eq!(part.contents().len(), whole.contents().len());
+            assert_eq!(changed, if rank == last { 3 } else { 0 });
         }
+    }
+
+    /// Ce que l'analyseur relirait sans fin, à toutes les places d'un message, sous toutes les fins :
+    /// quoi qu'il reçoive, son travail reste sous le compte. C'est un compte, pas une durée.
+    #[test]
+    fn the_parser_never_gets_bytes_the_reading_did_not_accept() {
+        let words = format!("Keywords:{}", " =?aa?q?".repeat(1_500));
+        let deep = format!(
+            "Subject: x\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\n{words}"
+        );
+        let encoded = |inner: &str| format!("{ENCODED}\r\n\r\n{}", quoted(inner));
+        let hostile = [
+            words.clone(),
+            words.replace("Keywords", "Subject"),
+            format!("Content-Type: text/plain; a={}", "'*b".repeat(3_000)),
+            format!("Content-Disposition: attachment; a={}", "'*b".repeat(3_000)),
+            "--A\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\nx\r\n".repeat(300),
+            "Content-Type: message/rfc822\r\n\r\n".repeat(80),
+            encoded(&deep),
+            encoded(&format!("{deep}\r\n \r\n")),
+            encoded(&format!("Subject: x\r\n{words}\r\n\r\ny")),
+        ];
+        let base = "Subject: s\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n\
+                    --A\r\nContent-Type: text/plain\r\n\r\nun texte, --B\r\nsuite\r\n\
+                    --A\r\nContent-Type: message/rfc822\r\n\r\nSubject: joint\r\n\
+                    Content-Type: message/rfc822\r\n\r\nSubject: joint dans un joint\r\n\r\ny\r\n\
+                    --A\r\nContent-Type: multipart/digest; boundary=D\r\n\r\n\
+                    --D\r\n\r\nSubject: lettre\r\n\r\nz\r\n--D\r\n\r\n--D--\r\n\
+                    --A\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+                    --B\r\n\r\nt\r\n--B\r\nContent-Type: text/html\r\n\r\nh\r\n--B--\r\n\
+                    --A\r\n\r\nfin\r\n--A--\r\n";
+        let lines: Vec<&str> = base.split_inclusive('\n').collect();
+        let ends = [
+            "",
+            "\r\n",
+            "\r\n\r\n",
+            "\r\n \r\n",
+            "\r\n\t\r\n",
+            "\n",
+            "\r",
+            "\r\n\r\nx",
+            "\r\n \r\nx",
+            "\r\n--A--\r\n",
+            "\r\n\r\nx\r\n--A--\r\n",
+            "\r\n \r\nx\r\n--A--\r\n",
+        ];
+        let small = Budget {
+            fields: 4_096,
+            rescans: 4_096,
+            copies: 4_096,
+            ..Budget::new(1 << 16)
+        };
+        let (mut read, mut refused) = (0, 0);
+        let mut check = |raw: &str| {
+            let given = given_during(|| {
+                headers_by(
+                    &MessageParser::default(),
+                    raw.as_bytes(),
+                    &mut small.clone(),
+                );
+                // De rares tirages atteignent un `debug_assert!` de `mail-parser`, sans effet dans le
+                // programme livré. Ce qu'il a reçu compte quand même.
+                let whole = || parse_within(raw.as_bytes(), &small, None).is_some();
+                refused += usize::from(std::panic::catch_unwind(whole).is_err());
+                read += 1;
+            });
+            assert!(!given.is_empty());
+            for one in given {
+                let Ok(work) = std::panic::catch_unwind(|| work_on(&one)) else {
+                    continue;
+                };
+                // Chaque champ peut coûter quelques lectures ordinaires de lui-même.
+                assert!(work < 60_000 + 40 * one.len(), "{work} pour {}", one.len());
+            }
+        };
+        for chunk in &hostile {
+            // Le compte voit ce morceau, sauf l'empilement, qui ne coûte que de la profondeur.
+            let bare = format!("{}{chunk}\r\n--A--\r\n", lines[..4].concat());
+            let stacked = chunk.starts_with("Content-Type: message");
+            assert!(stacked || work_on(bare.as_bytes()) > 0, "{:.60}", chunk);
+            for at in 0..=lines.len() {
+                let before = lines[..at].concat();
+                // Au bout du message, sous toutes les fins ; puis avec la suite du message.
+                for end in ends {
+                    check(&format!("{before}{chunk}{end}"));
+                }
+                check(&format!("{before}{chunk}\r\n{}", lines[at..].concat()));
+            }
+        }
+        // Plusieurs à la fois, au hasard.
+        let mut pick = dice(0x5851_F42D_4C95_7F2D);
+        for _ in 0..1_500 {
+            let mut raw = String::new();
+            for _ in 0..3 + pick(25) {
+                match pick(6) {
+                    0 => raw.push_str(&hostile[pick(hostile.len())]),
+                    _ => raw.push_str(lines[pick(lines.len())]),
+                }
+                raw.push_str(["", "", "\r\n", " "][pick(4)]);
+            }
+            raw.push_str(ends[pick(ends.len())]);
+            check(&raw);
+        }
+        assert!(refused * 20 < read, "{refused} sur {read}");
+        // Le témoin : les mêmes octets, sans le parcours, passent bien au-dessus.
+        let worst = |it: &String| work_on(format!("Subject: s\r\n{it}").as_bytes());
+        assert!(worst(&hostile[0]) > 5_000_000);
+        assert!(worst(&hostile[2]) > 5_000_000);
+    }
+
+    /// Le message qui coûtait des dizaines de secondes : des en-têtes sans fin, que l'analyseur lit puis
+    /// jette sans le dire.
+    #[test]
+    fn headers_that_never_end_are_not_read_again() {
+        let words = format!("Keywords:{}", " =?aa?q?".repeat(100_000));
+        let top = |kind: &str| {
+            format!("Subject: s\r\nContent-Type: multipart/{kind}; boundary=A\r\n\r\n--A\r\n")
+        };
+        let joined = "Content-Type: message/rfc822\r\n\r\n";
+        for before in [
+            top("mixed"),
+            top("mixed") + joined,
+            top("mixed") + joined + joined,
+            top("digest"),
+            top("digest") + "\r\n",
+            top("mixed") + "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n",
+        ] {
+            for end in [
+                "",
+                "\r\n",
+                "\r\n \r\n",
+                "\r\n\r\n",
+                "\r\n \r\nx\r\n--A--\r\n",
+            ] {
+                read(&format!("{before}{words}{end}"));
+            }
+        }
+    }
+
+    /// Rien n'atteint `mail-parser` autrement que par les deux portes.
+    #[test]
+    fn only_two_doors_lead_to_the_parser() {
+        let code = include_str!("mime.rs");
+        let code = code.split("mod tests {").next().unwrap();
+        assert_eq!(code.matches(".parse(").count(), 1);
+        assert_eq!(code.matches(".parse_headers(").count(), 1);
     }
 
     /// Un pied de liste sans type mais encodé, juste après la fin du condensé, ne le referme pas.
@@ -1813,7 +2021,6 @@ pub(crate) mod tests {
     /// s'ouvre. Jamais un mot de lui.
     #[test]
     fn a_partial_reading_is_logged_with_the_number_of_the_message_alone() {
-        use std::cell::RefCell;
         use std::fmt::Write as _;
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
@@ -1856,6 +2063,22 @@ pub(crate) mod tests {
         // Une frontière qui ne vient jamais se lit comme `mail-parser` la lirait : rien ne manque.
         assert_eq!(logged(&without_boundaries(12_000)), "");
         assert_eq!(logged(&letter(0, 100)), "");
+    }
+
+    /// Le message sans ses contenus décodés : un type qu'ils citent y reste changé.
+    fn without_decoded(mut message: Message<'_>) -> Message<'_> {
+        for part in &mut message.parts {
+            match &mut part.body {
+                PartType::Text(text) | PartType::Html(text) if part.encoding != Encoding::None => {
+                    *text = "".into();
+                }
+                PartType::Message(inner) => {
+                    *inner = without_decoded(std::mem::take(inner));
+                }
+                _ => {}
+            }
+        }
+        message
     }
 
     /// Sur des messages de toutes les formes, le parcours voit chaque message joint et chaque frontière
@@ -1951,7 +2174,10 @@ pub(crate) mod tests {
                 changed += 1;
                 budget.rescans = 0;
                 let read = parse_within(raw.as_bytes(), &budget, None).unwrap();
-                assert!(read == expected, "{raw:?}");
+                assert!(
+                    without_decoded(read) == without_decoded(expected.clone()),
+                    "{raw:?}"
+                );
             }
         }
         // Le tirage fabrique bien ce qu'on vérifie.

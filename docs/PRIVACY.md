@@ -147,6 +147,12 @@ il se lit comme `mail-parser` seul le lirait. Quand une lecture est partielle, l
 interne du message, sa taille et ce qui s'est ouvert, et rien d'autre. Le relire avec une version corrigée
 demandera une colonne : `docs/design-lecture-partielle.md`.
 
+**L'analyseur ne reçoit jamais des octets que le parcours n'a pas acceptés tels quels.** Une coupure n'est
+donc jamais défaite, même là où elle n'était pas nécessaire. Limite connue : une pièce qui contient une
+frontière déjà employée dans le message, puis un champ coupé — plus d'un mébioctet —, est rendue avec
+**trois octets faux**, à l'écran comme dans le fichier enregistré. Un texte encodé qui cite un type refermé
+le montre changé. C'est très rare, et la source est intacte.
+
 La source du message reste entière. Ce que cela ne promet pas : les bornes visent les coûts trouvés dans
 `mail-parser` 0.11.8, un par un. Elles ne sont ni une limite de temps ni une limite de mémoire, et un
 coût qu'on n'aurait pas vu ne serait pas borné. L'analyse a lieu dans le processus qui sert le courrier,
