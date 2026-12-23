@@ -91,5 +91,7 @@ name    = "rendu"
 harness = false
 
 [dev-dependencies]
+# Un disque lent : `mailcore::store::blobs::slow`.
+mailcore = { workspace = true, features = ["test-support"] }
 base64.workspace   = true
 tempfile.workspace = true

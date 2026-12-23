@@ -275,6 +275,14 @@ impl Store {
         &self.blobs
     }
 
+    /// Le même magasin, à garder **sans tenir le store** : écrire un blob peut prendre des minutes
+    /// sur un disque saturé, et la boîte ne se verrouille pas pour ça. Le store reste ouvert
+    /// pendant ce temps — c'est sa présence qui empêche une purge ([`Store::alone`]).
+    #[must_use]
+    pub fn blobs_apart(&self) -> FsBlobStore {
+        self.blobs.clone()
+    }
+
     /// Le magasin de contenus, à garder sans tenir le store.
     pub(crate) fn blob_store(&self) -> FsBlobStore {
         self.blobs.clone()

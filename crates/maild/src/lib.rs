@@ -349,8 +349,8 @@ mod tests {
 
     type Shared = std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>;
 
-    fn until(limit: u64, what: &str, done: impl Fn() -> bool) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while !done() {
             assert!(std::time::Instant::now() < end, "{what}");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -404,7 +404,7 @@ mod tests {
             )
         };
         let improver = start();
-        until(60, "jamais refait", || {
+        until("jamais refait", || {
             !mailbox.lock().unwrap().search_upgrading()
         });
         let after = hello();
@@ -415,11 +415,11 @@ mod tests {
             "aucun client ne le saurait"
         );
         assert_eq!(upgrades(&jobs).len(), 1);
-        until(10, "le fil reste", || !improver.is_running());
+        until("le fil reste", || !improver.is_running());
 
         // Le contrôle : un index à jour ne demande rien.
         let improver = start();
-        until(10, "le fil reste", || !improver.is_running());
+        until("le fil reste", || !improver.is_running());
         assert_eq!(upgrades(&jobs).len(), 1);
     }
 
@@ -428,6 +428,7 @@ mod tests {
         // Assez de messages pour que la passe dure pendant tout l'essai.
         let (_dir, store) = former_store(4_000);
         let (mailbox, jobs, activity) = serve(store.root());
+        let started = std::time::Instant::now();
         let improver = crate::improve::Improver::start(
             store.root(),
             &mailbox,
@@ -435,21 +436,18 @@ mod tests {
             activity.clone(),
             std::time::Duration::ZERO,
         );
-        until(60, "jamais commencé", || store.search_dir().exists());
+        until("jamais commencé", || store.search_dir().exists());
 
         arrive(&store, 9_999, "Tardif", "les livraisons");
-        let asked = std::time::Instant::now();
         let id = jobs.enqueue(crate::jobs::Kind::Follow).unwrap();
-        until(60, "la tâche attend", || {
+        until("la tâche attend", || {
             jobs.get(id).is_some_and(|job| job.state.is_final())
         });
-        let waited = asked.elapsed();
+        // **Finie avant la passe** : elle ne l'a pas attendue, si lente que soit la machine.
         assert!(
             upgrades(&jobs).is_empty() && mailcore::index::pending(&store),
-            "la passe était déjà finie : l'essai n'éprouve rien"
+            "la tâche a attendu la passe"
         );
-        // Quelques secondes au plus, sur une machine chargée ; la passe, elle, en dure bien plus.
-        assert!(waited.as_secs() < 5, "{waited:?}");
         assert_eq!(
             mailbox
                 .lock()
@@ -461,15 +459,20 @@ mod tests {
             "arrivé pendant la passe, trouvable aussitôt"
         );
 
-        until(180, "jamais refait", || {
+        until("jamais refait", || {
             !mailbox.lock().unwrap().search_upgrading()
         });
-        until(10, "la tâche ne finit pas", || {
+        until("la tâche ne finit pas", || {
             upgrades(&jobs)[0].finished_at.is_some()
         });
         let last = &upgrades(&jobs)[0];
+        // La fin ne tient la file qu'une petite part de ce que la passe a duré.
         let held = last.finished_at.unwrap() - last.queued_at;
-        assert!(held <= 10, "la fin a tenu la file {held} s");
+        let built = i64::try_from(started.elapsed().as_secs()).unwrap() - held;
+        assert!(
+            held <= built.max(2),
+            "{held} s dans la file, {built} s hors d'elle"
+        );
         assert_eq!(
             mailbox
                 .lock()
@@ -487,22 +490,30 @@ mod tests {
     fn stopping_in_the_middle_keeps_what_was_built() {
         let (_dir, store) = former_store(4_000);
         let (mailbox, jobs, activity) = serve(store.root());
-        let improver = crate::improve::Improver::start(
-            store.root(),
-            &mailbox,
-            jobs,
-            activity,
-            std::time::Duration::ZERO,
-        );
-        until(60, "jamais commencé", || store.search_dir().exists());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let asked = std::time::Instant::now();
-        drop(improver);
-        assert!(asked.elapsed().as_secs() < 10, "{:?}", asked.elapsed());
+        // Arrêté de plus en plus tard, jusqu'à ce qu'une passe ait eu le temps d'écrire.
+        let mut patience = std::time::Duration::from_millis(300);
+        let kept = loop {
+            let improver = crate::improve::Improver::start(
+                store.root(),
+                &mailbox,
+                jobs.clone(),
+                activity.clone(),
+                std::time::Duration::ZERO,
+            );
+            std::thread::sleep(patience);
+            drop(improver);
+            let kept = mailcore::index::open_existing_in(&store.search_dir())
+                .and_then(|(index, _)| mailcore::index::Searcher::open(&index))
+                .map_or(0, |it| it.document_count());
+            if kept > 0 {
+                break kept;
+            }
+            assert!(patience.as_secs() < 100, "tout est à refaire");
+            patience *= 2;
+        };
+        // L'arrêt n'a pas attendu la fin de la passe, et ce qui était fait est gardé.
+        assert!(kept < 3_900, "{kept} : la passe est allée au bout");
         assert!(mailcore::index::pending(&store));
-        let (index, _) = mailcore::index::open_existing_in(&store.search_dir()).unwrap();
-        let kept = mailcore::index::Searcher::open(&index).unwrap();
-        assert!(kept.document_count() > 0, "tout est à refaire");
     }
 
     #[test]

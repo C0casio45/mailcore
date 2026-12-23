@@ -28,6 +28,9 @@ pub struct InFlight {
     attaching: Vec<u64>,
     /// L'envoi en vol : sa fenêtre, et le brouillon qu'elle avait alors.
     sending: Option<(u64, Option<i64>)>,
+    /// Les brouillons de ce message rangés **pendant** son envoi, qui a son propre fil : la réponse
+    /// de l'enregistrement peut arriver la première.
+    kept: Vec<i64>,
     /// Les fenêtres dont le message est en file.
     queued: Vec<u64>,
     /// Les annulations d'envoi demandées et pas encore tranchées.
@@ -64,6 +67,7 @@ impl InFlight {
     /// Un envoi part de cette fenêtre.
     pub fn send(&mut self, window: u64, draft: Option<i64>) {
         self.sending = Some((window, draft));
+        self.kept.clear();
     }
 
     /// Vrai pendant qu'un envoi est en vol, d'où qu'il parte.
@@ -85,9 +89,23 @@ impl InFlight {
         sent
     }
 
-    /// L'envoi en vol n'a pas abouti.
+    /// Un brouillon est rangé pour cette fenêtre. Retenu si son message part : il devra disparaître
+    /// avec lui.
+    pub fn keep(&mut self, window: u64, draft: Option<i64>) {
+        if self.sends(window) {
+            self.kept.extend(draft);
+        }
+    }
+
+    /// Les brouillons retenus par [`InFlight::keep`], une fois l'envoi en file.
+    pub fn take_kept(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// L'envoi en vol n'a pas abouti : ses brouillons sont ce qui sauve la frappe.
     pub fn refused(&mut self) {
         self.sending = None;
+        self.kept.clear();
     }
 
     /// Le message de cette fenêtre part se ranger dans les brouillons.
