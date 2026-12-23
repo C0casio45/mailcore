@@ -248,6 +248,13 @@ fn a_message_lost_by_an_earlier_version_comes_back() {
 
         let server = Server::start(inbox(config(), 1_000, all)).unwrap();
         sync(&server, &store);
+        // Rien d'autre que le compte ne le disait : pas besoin d'attendre un changement.
+        let after = store.sync_state(folder(&store, "INBOX")).unwrap();
+        assert_eq!(
+            (after.uidnext, after.highest_modseq),
+            (state.uidnext, state.highest_modseq),
+            "{shape}"
+        );
 
         assert_eq!(
             subjects(&store, "INBOX"),
@@ -260,6 +267,38 @@ fn a_message_lost_by_an_earlier_version_comes_back() {
             "{shape} : le reste a été relu"
         );
     }
+}
+
+#[test]
+fn a_missing_message_deleted_since_is_forgotten_and_the_folder_is_up_to_date_again() {
+    // Absent **à bon droit** : le retenir ferait redemander et relister ce dossier pour toujours.
+    let (_dir, store) = empty_store();
+    let all = numbered(3, |n| n);
+    let without: Vec<Message> = all.iter().filter(|it| it.uid != 2).cloned().collect();
+    let report = pass(
+        inbox(Config::with_inbox(), 1_000, all).with_fault(Fault::OmitsBody {
+            uid: 2,
+            how: Omission::Absent,
+            once: false,
+        }),
+        &store,
+    );
+    assert_eq!(report.missing, [("INBOX".to_owned(), 1)]);
+    let state = |store: &Store| store.sync_state(folder(store, "INBOX")).unwrap();
+    assert_eq!(state(&store).uidnext, Some(2));
+
+    let server = Server::start(inbox(Config::with_inbox(), 1_000, without)).unwrap();
+    let report = sync(&server, &store);
+
+    assert!(report.missing.is_empty(), "{:?}", report.missing);
+    assert!(
+        bodies_asked(&server).is_empty(),
+        "{:?}",
+        bodies_asked(&server)
+    );
+    assert_eq!(state(&store).uidnext, Some(4));
+    assert_eq!(subjects(&store, "INBOX"), ["m001", "m003"]);
+    assert_eq!(sync(&server, &store).skipped, 1);
 }
 
 // --- un message refusé ----------------------------------------------------------------------------
