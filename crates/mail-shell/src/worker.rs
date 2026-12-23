@@ -2813,6 +2813,29 @@ mod tests {
         serving.join().unwrap();
     }
 
+    /// `main` garde le service pour l'arrêter fenêtre fermée : les fils le tiennent encore, et une
+    /// lecture en route aboutit.
+    #[test]
+    fn the_service_kept_aside_stops_under_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let service: std::sync::Arc<_> =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled())
+                .unwrap()
+                .into();
+        let backend = super::Backend::Embedded(std::sync::Arc::clone(&service));
+        let worker = Worker::start(backend, std::sync::Arc::default());
+        let (stopped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            service.stop();
+            stopped.send(()).unwrap();
+        });
+        done.recv_timeout(PATIENCE).expect("l'arrêt n'aboutit pas");
+        worker.ask(Request::Folders);
+        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
+    }
+
     #[test]
     fn a_backend_never_writes_its_token() {
         let (host, token) = ("exemple.invalid".to_owned(), TOKEN.to_owned());
