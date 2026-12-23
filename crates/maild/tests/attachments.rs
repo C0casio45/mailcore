@@ -427,7 +427,6 @@ fn a_child_killed_for_a_search_accuses_nothing() {
     assert_eq!(store.unscanned_total().unwrap(), 1);
 }
 
-/// Deux extracteurs sur un même store : le second voit le verrou et ne lance rien.
 /// Un enfant qui écrit sans s'arrêter — une bibliothèque qui avertit à chaque objet — ne retient ni
 /// une recherche, ni son propre budget de processeur.
 #[test]
@@ -466,6 +465,7 @@ fn a_chattering_child_makes_no_one_wait_and_is_still_judged() {
     assert!(started.elapsed() < Duration::from_secs(60));
 }
 
+/// Deux extracteurs sur un même store : le second voit le verrou et ne lance rien.
 #[test]
 fn a_second_extractor_on_the_same_store_waits_its_turn() {
     let (_dir, _root, store) = store();

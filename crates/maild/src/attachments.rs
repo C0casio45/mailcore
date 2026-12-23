@@ -1443,6 +1443,22 @@ struct Supervision<'a> {
     probed: Instant,
 }
 
+/// Depuis quand quelqu'un attend que l'enfant s'arrête.
+#[derive(Default)]
+struct Patience(Option<Instant>);
+
+impl Patience {
+    /// La raison d'arrêter l'enfant **même s'il écrit encore** : elle tient depuis [`DRAIN`].
+    fn over(&mut self, reason: Option<Kill>, now: Instant) -> Option<Kill> {
+        let Some(reason) = reason else {
+            self.0 = None;
+            return None;
+        };
+        let since = *self.0.get_or_insert(now);
+        (now.duration_since(since) >= DRAIN).then_some(reason)
+    }
+}
+
 impl<'a> Supervision<'a> {
     /// Lance l'enfant, le borne, lui écrit sa requête, le surveille jusqu'à sa sortie, et range ce
     /// qu'il rend au fil de l'eau.
@@ -1572,8 +1588,7 @@ impl<'a> Supervision<'a> {
         let mut batch: Vec<Scan> = Vec::new();
         let mut flushed = Instant::now();
         let mut heard = Instant::now();
-        // Quand on a vu qu'il fallait s'arrêter, et la dernière fois qu'on a regardé.
-        let mut asked: Option<Instant> = None;
+        let mut patience = Patience::default();
         let mut looked = Instant::now();
         let blob_of = |id: MessageId| {
             request
@@ -1591,13 +1606,8 @@ impl<'a> Supervision<'a> {
             // écrit sans s'arrêter faisait attendre une recherche aussi longtemps.
             if supervision.kill.is_none() && looked.elapsed() >= WATCH {
                 looked = Instant::now();
-                match (asked, supervision.watch.interrupt()) {
-                    (Some(since), Some(reason)) if since.elapsed() >= DRAIN => {
-                        supervision.kill(reason);
-                    }
-                    (None, Some(_)) => asked = Some(looked),
-                    (_, None) => asked = None,
-                    _ => {}
+                if let Some(reason) = patience.over(supervision.watch.interrupt(), looked) {
+                    supervision.kill(reason);
                 }
             }
             let received = match lines.try_recv() {
@@ -1822,7 +1832,9 @@ pub fn catch_up(root: &Utf8Path, program: &Path) -> Result<(u64, u64), Failure> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{Item, Machine, Said, Step, bounded_line};
+    use std::time::Instant;
+
+    use super::{DRAIN, Item, Kill, Machine, Patience, Said, Step, WATCH, bounded_line};
     use mailcore::BlobHash;
     use mailcore::attachtext::PdfState;
 
@@ -1851,6 +1863,21 @@ mod tests {
 
     /// Chaque état a sa phrase ; seul l'échec promet un nouvel essai — c'est le seul où un recul
     /// est posé —, et le refus d'un système sans borne n'en promet aucun.
+    /// Une file jamais vide ne dépend pas de la chance : la demande se compte depuis qu'on l'a vue.
+    #[test]
+    fn a_request_to_stop_waits_for_the_lines_already_written_but_not_longer() {
+        let start = Instant::now();
+        let mut patience = Patience::default();
+        assert!(patience.over(None, start).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN).is_none());
+        let early = start + DRAIN * 2 - WATCH;
+        assert!(patience.over(Some(Kill::Stop), early).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN * 2).is_some());
+        // Une demande retirée repart de zéro.
+        assert!(patience.over(None, start + DRAIN * 2).is_none());
+        assert!(patience.over(Some(Kill::Stop), start + DRAIN * 3).is_none());
+    }
+
     #[test]
     fn every_state_has_its_sentence_and_only_a_failure_promises_a_retry() {
         use super::{Failure, Status, describe};
