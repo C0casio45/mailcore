@@ -150,6 +150,11 @@ pub fn measure(
     runs: usize,
     account: Option<i64>,
 ) -> Result<()> {
+    // Tout banc qui lance un service sur `store_root` passe d'abord par le garde. Les trois qui
+    // n'y sont pas fabriquent leur store jetable : un banc nouveau est donc gardé par défaut.
+    if !matches!(bench, "sync" | "sync-real" | "signature") {
+        crate::guard::silent(store_root)?;
+    }
     if bench == "offline" {
         anyhow::ensure!(
             shell == Shell::Egui,
@@ -234,8 +239,7 @@ pub fn measure(
     }
     println!();
 
-    report(&collected);
-    Ok(())
+    report(&collected, bench)
 }
 
 /// Mesure le **critère 4 de `docs/PHASE-2.md`** : le travail par image **pendant une
@@ -946,7 +950,7 @@ fn build_rust(shell: Shell) -> Result<Utf8PathBuf> {
 }
 
 /// Le chemin d'un exécutable du profil release.
-fn release_path(binary: &str) -> Result<Utf8PathBuf> {
+pub(crate) fn release_path(binary: &str) -> Result<Utf8PathBuf> {
     let root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .context("racine du workspace")?
@@ -978,7 +982,7 @@ fn release_path(binary: &str) -> Result<Utf8PathBuf> {
 /// Un drapeau global plutôt qu'un paramètre : la demande traverse cinq fonctions dont aucune
 /// n'a de décision à prendre là-dessus, et un booléen de plus dans chacune serait cinq
 /// occasions de l'oublier.
-fn skip_build() -> bool {
+pub(crate) fn skip_build() -> bool {
     SKIP_BUILD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1205,10 +1209,8 @@ fn millis(it: Duration) -> String {
 }
 
 /// Le rapport final, verdict compris.
-fn report(runs: &[Run]) {
-    let Some(first) = runs.first() else {
-        return;
-    };
+fn report(runs: &[Run], bench: &str) -> Result<()> {
+    let first = runs.first().context("aucune exécution")?;
 
     println!("Critère 1 — démarrage à froid jusqu'à l'interface, budget 400 ms");
     if let Some(cold) = first.interactive {
@@ -1268,6 +1270,12 @@ fn report(runs: &[Run]) {
         }
     );
 
+    if bench == "startup" {
+        let cold = first.interactive.context("critère 1 non mesuré")?;
+        anyhow::ensure!(cold <= BUDGET, "critère 1 en échec : {}", millis(cold));
+        return Ok(());
+    }
+
     if let Some(frames) = runs.iter().find_map(|it| it.frames.as_deref()) {
         println!();
         println!("Critère 2 — défilement, 60 fps constant");
@@ -1295,27 +1303,50 @@ fn report(runs: &[Run]) {
             println!("  Images perdues           {dropped:.0} sur la série, contre le repos");
         }
 
-        // Le compte d'images perdues n'existe que dans le banc du front web ; la sonde native
-        // ne le calcule pas. Absent, le verdict se prend sur le seul travail par image — qui
-        // est de toute façon le chiffre qui se compare au budget.
-        let verdict = match (work, dropped) {
-            (Some(work), _) if work > BUDGET_FRAME_MS => {
-                format!("ÉCHOUÉ — {work:.2} ms de travail par image pour un budget de 16,7 ms")
-            }
-            (Some(_), Some(dropped)) if dropped > 0.0 => {
-                "ÉCHOUÉ — des images ont été perdues".to_owned()
-            }
-            (Some(work), _) => format!(
-                "passé — {work:.2} ms par image, dans le budget de 16,7 ms d'une image à 60 fps"
-            ),
-            _ => "non mesuré".to_owned(),
-        };
-        println!("  Verdict                  {verdict}");
         println!("  Le travail par image est l'écart entre le début de l'image, décidé par le");
         println!("  compositeur, et l'instant où notre rappel reprend la main : la mise à jour");
         println!("  du défilement y est incluse. La latence d'entrée d'une vraie molette, non —");
         println!("  ça demanderait un pilote de navigateur.");
     }
+    let frames: Vec<Option<&str>> = runs.iter().map(|it| it.frames.as_deref()).collect();
+    let worst = frames_within_budget(&frames)?;
+    println!("  Verdict                  passé — {worst:.2} ms par image au pire des exécutions");
+    Ok(())
+}
+
+/// Le pire travail par image de **toutes** les exécutions, si chacune tient son budget.
+///
+/// Un relevé absent, sans image ou sans ligne n'est pas un relevé rapide : son p95 vaut zéro parce
+/// qu'il n'y a rien à classer. Le compte d'images perdues, lui, n'existe que dans le banc du front
+/// web ; absent, le verdict se prend sur le travail par image.
+fn frames_within_budget(runs: &[Option<&str>]) -> Result<f64> {
+    anyhow::ensure!(!runs.is_empty(), "défilement non mesuré : aucune exécution");
+    let mut worst = 0f64;
+    for (index, line) in runs.iter().enumerate() {
+        let index = index + 1;
+        let line =
+            line.with_context(|| format!("défilement non mesuré : exécution {index} sans relevé"))?;
+        let number = |key: &str| -> Option<f64> { field(line, key)?.parse().ok() };
+        for key in ["images", "lignes"] {
+            anyhow::ensure!(
+                number(key).is_some_and(|it| it > 0.0),
+                "défilement non mesuré : exécution {index}, aucune des {key} attendues"
+            );
+        }
+        let work = number("travail_p95")
+            .filter(|it| it.is_finite())
+            .with_context(|| format!("défilement non mesuré : exécution {index} sans p95"))?;
+        anyhow::ensure!(
+            work <= BUDGET_FRAME_MS,
+            "ÉCHOUÉ — exécution {index} : {work:.2} ms de travail par image pour 16,7 ms"
+        );
+        anyhow::ensure!(
+            number("perdues").is_none_or(|it| it <= 0.0),
+            "ÉCHOUÉ — exécution {index} : des images ont été perdues"
+        );
+        worst = worst.max(work);
+    }
+    Ok(worst)
 }
 
 /// Mesure le **critère 4 sur un vrai serveur** : le travail par image pendant une **vraie**
@@ -1629,5 +1660,32 @@ fn verdict_of(lines: &[String], what: &str, remedy: &str) -> Result<()> {
     println!("  La cadence de l'écran n'entre pas dans ce chiffre : voir le critère 2 de");
     println!("  docs/PHASE-1.md, qui explique pourquoi c'est le travail qu'on compare au");
     println!("  budget et pas l'intervalle entre deux images.");
-    Ok(())
+    let frames: Vec<Option<&str>> = lines.iter().map(|it| Some(it.as_str())).collect();
+    frames_within_budget(&frames).map(|_| ())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    /// Un verdict porte sur toutes les exécutions, et une exécution vide n'en est pas une.
+    #[test]
+    fn every_run_is_judged_and_an_empty_one_is_not_a_pass() {
+        let run = |images: u32, lines: u32, work: f64| {
+            format!("critere=2 lignes={lines} images={images} travail_p95={work:.2} travail_pire=1")
+        };
+        let (good, slow) = (run(600, 200, 3.0), run(600, 200, 20.0));
+        let judge = |runs: &[&String]| {
+            let runs: Vec<Option<&str>> = runs.iter().map(|it| Some(it.as_str())).collect();
+            super::frames_within_budget(&runs)
+        };
+        assert!((judge(&[&good, &good]).unwrap() - 3.0).abs() < 1e-9);
+        let failed = judge(&[&good, &slow]).unwrap_err().to_string();
+        assert!(failed.contains("ÉCHOUÉ — exécution 2"), "{failed}");
+        for empty in [run(0, 200, 0.0), run(600, 0, 0.0)] {
+            let failed = judge(&[&good, &empty]).unwrap_err().to_string();
+            assert!(failed.contains("non mesuré"), "{failed}");
+        }
+        assert!(super::frames_within_budget(&[]).is_err());
+        assert!(super::frames_within_budget(&[Some(good.as_str()), None]).is_err());
+    }
 }

@@ -399,15 +399,10 @@ fn draw_key(seed: &str, hash: &blake3::Hash) -> blake3::Hash {
     hasher.finalize()
 }
 
-/// Refuse un répertoire de sortie qui tomberait dans le dépôt : il recevrait des documents réels,
-/// et le dépôt est public.
-fn refuse_inside_repository(out: &Utf8Path) -> Result<()> {
-    let repository = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("racine du dépôt")?;
-    let repository = std::fs::canonicalize(repository).context("racine du dépôt")?;
-    // L'ancêtre existant le plus proche : `canonicalize` demande un chemin qui existe, et rend la
-    // casse réelle du disque — `F:\Dev` et `F:\dev` sont le même répertoire sous Windows.
+/// L'ancêtre existant le plus proche d'un chemin de sortie, **résolu** : `canonicalize` demande un
+/// chemin qui existe, et rend la casse réelle du disque — `F:\Dev` et `F:\dev` sont le même
+/// répertoire sous Windows.
+pub(crate) fn resolved(out: &Utf8Path) -> Result<std::path::PathBuf> {
     let mut probe = std::path::absolute(out.as_std_path()).context("chemin de sortie")?;
     while !probe.exists() {
         probe = probe
@@ -415,9 +410,18 @@ fn refuse_inside_repository(out: &Utf8Path) -> Result<()> {
             .map(std::path::Path::to_path_buf)
             .context("aucun ancêtre du chemin de sortie n'existe")?;
     }
-    let probe = std::fs::canonicalize(&probe).context("chemin de sortie")?;
+    std::fs::canonicalize(&probe).context("chemin de sortie")
+}
+
+/// Refuse un répertoire de sortie qui tomberait dans le dépôt : il recevrait des documents réels,
+/// et le dépôt est public.
+fn refuse_inside_repository(out: &Utf8Path) -> Result<()> {
+    let repository = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("racine du dépôt")?;
+    let repository = std::fs::canonicalize(repository).context("racine du dépôt")?;
     anyhow::ensure!(
-        !probe.starts_with(&repository),
+        !resolved(out)?.starts_with(&repository),
         "{out} est dans le dépôt, qui est public : le tirage y déposerait des documents réels"
     );
     Ok(())

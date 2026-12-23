@@ -492,7 +492,7 @@ fn session(account: &Account, jobs: &Jobs, stop: &AtomicBool) -> Ended {
         }
     };
     let since = Instant::now();
-    let outcome = watch_over(&mut client, account.id.0, jobs, stop);
+    let outcome = watch_over(&mut client, account.id.0, jobs, stop, TICK);
     Ended {
         outcome,
         held: since.elapsed(),
@@ -532,11 +532,15 @@ fn sign_in(account: &Account) -> anyhow::Result<mailsync::Client<mailsync::tls::
 /// Sans cette séparation, la boucle qui décide **quand synchroniser** n'aurait aucune
 /// couverture d'intégration — seules les fonctions pures autour en auraient, ce qui laisserait
 /// le mécanisme lui-même non testé.
+///
+/// `tick` est la tranche d'attente, [`TICK`] en service : à cinq secondes, un test ne verrait jamais
+/// ce qui se passe à la fin d'une tranche.
 fn watch_over<S>(
     client: &mut mailsync::Client<S>,
     account: i64,
     jobs: &Jobs,
     stop: &AtomicBool,
+    tick: Duration,
 ) -> anyhow::Result<()>
 where
     S: std::io::Read + std::io::Write + mailsync::Timed,
@@ -581,7 +585,7 @@ where
     loop {
         let armed_at = Instant::now();
         let tag = client.idle_start()?;
-        let outcome = wait(client, stop)?;
+        let outcome = wait(client, stop, tick)?;
         // Les événements annoncés pendant la sortie comptent autant que celui qui nous a
         // réveillés : on sort d'abord, on décide ensuite.
         client.idle_done(&tag)?;
@@ -631,7 +635,11 @@ enum Outcome {
 /// La tranche est une **lecture bornée**, pas un sommeil : elle rend l'événement dès qu'il
 /// arrive, et n'attend la fin de la tranche que s'il n'arrive rien. Le courrier ne subit donc
 /// aucun retard dû au découpage — le découpage ne sert qu'à regarder le drapeau d'arrêt.
-fn wait<S>(client: &mut mailsync::Client<S>, stop: &AtomicBool) -> anyhow::Result<Outcome>
+fn wait<S>(
+    client: &mut mailsync::Client<S>,
+    stop: &AtomicBool,
+    tick: Duration,
+) -> anyhow::Result<Outcome>
 where
     S: std::io::Read + std::io::Write + mailsync::Timed,
 {
@@ -640,7 +648,7 @@ where
         if stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
         }
-        if let Some(event) = client.idle_wait(TICK)? {
+        if let Some(event) = client.idle_wait(tick)? {
             tracing::debug!(evenement = %event.text, "IDLE a parlé");
             return Ok(Outcome::Event);
         }
@@ -930,14 +938,14 @@ mod loop_tests {
         (dir, Jobs::start(mailbox, root, Sources::default()))
     }
 
-    /// Un client connecté, authentifié, avec un délai de lecture court.
+    /// Un client connecté, authentifié, avec un délai de lecture large.
     ///
-    /// Le délai court est ce qui rend les tranches d'attente observables : sans lui, un tour de
-    /// boucle sur une boîte tranquille durerait le délai par défaut du serveur de test.
+    /// Il ne borne que les échanges ordinaires : `idle_wait` pose la tranche à sa place le temps de
+    /// l'attente. À 200 ms, le salut même du serveur le dépassait sur une machine chargée.
     fn connect(server: &Server) -> mailsync::Client<TcpStream> {
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -982,8 +990,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         let caught_up = wait_for_syncs(&jobs, 1, Duration::from_secs(10));
         stop.store(true, Ordering::Relaxed);
@@ -1011,8 +1020,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         assert!(
             wait_for_syncs(&jobs, 2, Duration::from_secs(10)),
@@ -1044,8 +1054,15 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(
+                &mut client,
+                7,
+                &watcher_jobs,
+                &watcher_stop,
+                Duration::from_millis(50),
+            )
+        });
 
         assert!(
             !wait_for_syncs(&jobs, 2, Duration::from_secs(2)),
@@ -1067,7 +1084,9 @@ mod loop_tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let watcher_stop = Arc::clone(&stop);
-        let watcher = std::thread::spawn(move || watch_over(&mut client, 7, &jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &jobs, &watcher_stop, super::TICK)
+        });
 
         std::thread::sleep(Duration::from_millis(300));
         let asked = Instant::now();
@@ -1096,8 +1115,9 @@ mod loop_tests {
 
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         assert!(
             wait_for_syncs(&jobs, 1, Duration::from_secs(10)),
@@ -1146,7 +1166,7 @@ mod account_tests {
             let mut client = mailsync::Client::greet(stream).unwrap();
             client.login("marie@exemple.fr", "secret").unwrap();
             seen.lock().unwrap().push(format!("+{host}"));
-            let outcome = watch_over(&mut client, account.id.0, jobs, stop);
+            let outcome = watch_over(&mut client, account.id.0, jobs, stop, super::TICK);
             drop(client);
             assert!(outcome.is_ok(), "{outcome:?}");
             seen.lock().unwrap().push(format!("-{host}"));
@@ -1344,7 +1364,7 @@ mod courtesy_tests {
 
         let stream = TcpStream::connect(server.address()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
@@ -1352,8 +1372,9 @@ mod courtesy_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let watcher_stop = Arc::clone(&stop);
         let watcher_jobs = jobs.clone();
-        let watcher =
-            std::thread::spawn(move || watch_over(&mut client, 7, &watcher_jobs, &watcher_stop));
+        let watcher = std::thread::spawn(move || {
+            watch_over(&mut client, 7, &watcher_jobs, &watcher_stop, super::TICK)
+        });
 
         std::thread::sleep(Duration::from_secs(2));
         let queued = jobs.list();

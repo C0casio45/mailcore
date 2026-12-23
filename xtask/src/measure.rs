@@ -38,8 +38,19 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const RSS_LIMIT: u64 = 500 * 1000 * 1000;
 
 /// Mesure un import complet : durée, RSS crête, taux de dédup.
+///
+/// Un import **écrit** : il n'a lieu que dans un store neuf, ou dans une réplique sous `target/`. Le
+/// défaut de `--store` est le corpus de mesure, arrêté à une date, et rien ne dirait qu'il a grossi.
 pub fn import(profile: &Utf8PathBuf, store_root: &Utf8PathBuf, dry_run: bool) -> Result<()> {
-    let store = Store::open(store_root).with_context(|| format!("ouverture de {store_root}"))?;
+    anyhow::ensure!(
+        dry_run
+            || !store_root.join("index.sqlite").exists()
+            || crate::guard::under_target(store_root),
+        "{store_root} existe déjà : y importer le changerait. Donnez un chemin neuf, ou une \
+         réplique sous target/"
+    );
+    let store = crate::guard::open_store(store_root)
+        .with_context(|| format!("ouverture de {store_root}"))?;
     let mut options = ImportOptions::new(profile.as_std_path());
     options.dry_run = dry_run;
 
@@ -97,7 +108,25 @@ pub fn import(profile: &Utf8PathBuf, store_root: &Utf8PathBuf, dry_run: bool) ->
         "\nCritère 7 : à vérifier séparément — `xtask profile-snapshot` avant et après, puis\n\
          `xtask profile-diff`."
     );
+    anyhow::ensure!(peak < RSS_LIMIT, "critère 3 en échec : {}", human(peak));
     Ok(())
+}
+
+/// Le p95 d'une série, s'il tient son budget.
+///
+/// Une série vide n'a pas de p95 : elle a longtemps rendu zéro, donc « OK ».
+///
+/// # Errors
+///
+/// Sans échantillon, ou si le p95 atteint le budget.
+pub(crate) fn within(what: &str, latencies: &[Duration], budget: Duration) -> Result<Duration> {
+    anyhow::ensure!(
+        !latencies.is_empty(),
+        "{what} : non mesuré, aucun échantillon"
+    );
+    let p95 = crate::semantic::percentile(latencies, 0.95);
+    anyhow::ensure!(p95 < budget, "{what} : p95 de {p95:?}, seuil {budget:?}");
+    Ok(p95)
 }
 
 fn verdict(number: u8, label: &str, measured: &str, threshold: &str, passed: bool) {
@@ -301,14 +330,7 @@ pub fn search(store_root: &Utf8PathBuf, repeats: usize) -> Result<()> {
         }
     }
 
-    latencies.sort_unstable();
-    let p = |q: f64| -> Duration {
-        if latencies.is_empty() {
-            return Duration::ZERO;
-        }
-        let index = ((latencies.len() as f64 - 1.0) * q).round() as usize;
-        latencies[index.min(latencies.len() - 1)]
-    };
+    let p = |q: f64| crate::semantic::percentile(&latencies, q);
 
     println!("\nMesures     {} requêtes exécutées", latencies.len());
     println!("Sans résultat  {empty}");
@@ -322,14 +344,15 @@ pub fn search(store_root: &Utf8PathBuf, repeats: usize) -> Result<()> {
     println!("p99         {:?}", p(0.99));
     println!("max         {:?}", p(1.00));
 
-    let p95 = p(0.95);
     println!("\n--- critère ---");
-    let mark = if p95 < SEARCH_BUDGET {
-        "OK   "
-    } else {
-        "ÉCHEC"
-    };
-    println!("{mark} critère 4 — recherche p95 : {p95:?} (seuil < {SEARCH_BUDGET:?})");
+    // Une recherche qui échoue n'est pas une recherche rapide : elle n'entre pas dans le p95, donc
+    // elle doit se dire autrement.
+    anyhow::ensure!(
+        failed == 0,
+        "critère 4 non mesuré : {failed} recherche(s) en échec"
+    );
+    let p95 = within("critère 4, recherche", &latencies, SEARCH_BUDGET)?;
+    println!("OK    critère 4 — recherche p95 : {p95:?} (seuil < {SEARCH_BUDGET:?})");
     println!(
         "\nMesuré en processus, sur la machine du store. La part réseau du déploiement de\n\
          référence s'ajoute à l'étape 6 ; comparer les deux relevés dira ce qu'a coûté le\n\
@@ -417,14 +440,7 @@ pub fn complete(store_root: &Utf8PathBuf, repeats: usize) -> Result<()> {
         }
     }
 
-    latencies.sort_unstable();
-    let p = |q: f64| -> Duration {
-        if latencies.is_empty() {
-            return Duration::ZERO;
-        }
-        let index = ((latencies.len() as f64 - 1.0) * q).round() as usize;
-        latencies[index.min(latencies.len() - 1)]
-    };
+    let p = |q: f64| crate::semantic::percentile(&latencies, q);
 
     println!("\nMesures      {} frappes", latencies.len());
     println!("Sans résultat {empty}");
@@ -439,14 +455,9 @@ pub fn complete(store_root: &Utf8PathBuf, repeats: usize) -> Result<()> {
     println!("p99          {:?}", p(0.99));
     println!("max          {:?}", p(1.00));
 
-    let p95 = p(0.95);
     println!("\n--- critère ---");
-    let mark = if p95 < COMPLETE_BUDGET {
-        "OK   "
-    } else {
-        "ÉCHEC"
-    };
-    println!("{mark} critère 4 — complétion p95 : {p95:?} (seuil < {COMPLETE_BUDGET:?})");
+    let p95 = within("critère 4, complétion", &latencies, COMPLETE_BUDGET)?;
+    println!("OK    critère 4 — complétion p95 : {p95:?} (seuil < {COMPLETE_BUDGET:?})");
     if widest.0 < 50 {
         println!(
             "\nATTENTION : le pire préfixe ne touche que {} adresses. Le relevé ne mesure \
@@ -602,7 +613,7 @@ pub fn sync(store_root: &Utf8PathBuf, passes: usize, release: bool) -> Result<()
     let mut worst: Option<(String, Duration)> = None;
     for (id, name) in &accounts {
         let mut timings = Vec::with_capacity(passes);
-        for _ in 0..passes {
+        for pass in 0..passes {
             let started = Instant::now();
             let output = std::process::Command::new(&binary)
                 .args(["--store", store_root.as_str(), "sync", "--account"])
@@ -619,6 +630,16 @@ pub fn sync(store_root: &Utf8PathBuf, passes: usize, release: bool) -> Result<()
                     String::from_utf8_lossy(&output.stdout).trim()
                 );
             }
+            // Le critère est « une passe où rien n'a changé » : un corps reçu, et ce n'en est pas
+            // une. La première passe est l'exception, elle rattrape ce qui est arrivé avant le banc.
+            let received = bodies_received(&String::from_utf8_lossy(&output.stdout))
+                .with_context(|| format!("compte #{id} : bilan de `mail sync` illisible"))?;
+            anyhow::ensure!(
+                received == 0 || (pass == 0 && passes > 1),
+                "compte #{id} : {received} corps reçu(s) à la passe {} — quelque chose a changé, \
+                 le critère 3 n'est pas mesuré",
+                pass + 1
+            );
             timings.push(took);
         }
 
@@ -659,18 +680,25 @@ pub fn sync(store_root: &Utf8PathBuf, passes: usize, release: bool) -> Result<()
             median.as_millis(),
             INCREMENTAL_BUDGET.as_millis()
         ),
-        Some((name, median)) => println!(
-            "\nÉCHEC critère 3 — {name} tient {} ms (seuil {} ms)",
+        Some((name, median)) => anyhow::bail!(
+            "critère 3 en échec — {name} tient {} ms (seuil {} ms)",
             median.as_millis(),
             INCREMENTAL_BUDGET.as_millis()
         ),
         None => {}
     }
-    println!(
-        "\nLa moitié « 0 octet écrit » du critère se lit dans la sortie de `mail sync` :\n\
-         « Corps reçus 0 », et les dossiers annoncés déjà à jour."
-    );
+    println!("      et aucun corps reçu pendant les passes mesurées");
     Ok(())
+}
+
+/// Le nombre de corps que `mail sync` dit avoir reçus. `None` si aucun bilan n'est imprimé.
+fn bodies_received(output: &str) -> Option<u64> {
+    let counts: Vec<u64> = output
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Corps reçus"))
+        .filter_map(|rest| rest.trim().parse().ok())
+        .collect();
+    (!counts.is_empty()).then(|| counts.iter().sum())
 }
 
 /// Le binaire `mail` à lancer, construit ou non.
@@ -903,6 +931,15 @@ const ATTACH_RSS_BUDGET: u64 = 200 * 1024 * 1024;
 ///
 /// Si le store est illisible, ou si l'assemblage échoue.
 pub fn attachment(megabytes: u64) -> Result<()> {
+    attachment_through(megabytes, &mut Discarding::default(), |sink| sink.written)
+}
+
+/// [`attachment`], vers un transport donné. `read` dit ce que le transport a lu.
+fn attachment_through<T: mailsmtp::queue::Transport>(
+    megabytes: u64,
+    sink: &mut T,
+    read: impl Fn(&T) -> u64,
+) -> Result<()> {
     use mailsmtp::compose::{Address, Attachment, Draft};
 
     // **Un store jetable, et pas celui de l'utilisateur.**
@@ -934,6 +971,10 @@ pub fn attachment(megabytes: u64) -> Result<()> {
 
     let before = current_rss();
     println!("RSS au repos {}", human(before));
+
+    // La crête, et pas trois relevés pris **après** chaque étape : un tampon de tout le message,
+    // rendu avant la fin de l'étape, n'y laisserait rien.
+    let sampler = RssSampler::start();
 
     // La pièce jointe est fabriquée **en flux** elle aussi : l'écrire d'abord dans un `Vec`
     // ferait payer à la mesure ce qu'elle cherche à mesurer.
@@ -976,18 +1017,22 @@ pub fn attachment(megabytes: u64) -> Result<()> {
     let job = store
         .outgoing(id)?
         .context("la ligne de file vient de disparaître")?;
-    let mut sink = Discarding::default();
     let delivering = Instant::now();
-    mailsmtp::queue::deliver_one(&store, &mut sink, &job, now_seconds()).context("remise")?;
+    mailsmtp::queue::deliver_one(&store, sink, &job, now_seconds()).context("remise")?;
     let after_delivery = current_rss();
+    let written = read(sink);
     println!(
         "Remise       {:.1}s, {} lus, RSS {}",
         delivering.elapsed().as_secs_f64(),
-        human(sink.written),
+        human(written),
         human(after_delivery)
     );
 
-    let peak = after_staging.max(after_stage).max(after_delivery);
+    let peak = sampler
+        .stop()
+        .max(after_staging)
+        .max(after_stage)
+        .max(after_delivery);
     let growth = peak.saturating_sub(before);
     println!();
     println!("Crête        {}", human(peak));
@@ -999,12 +1044,8 @@ pub fn attachment(megabytes: u64) -> Result<()> {
     println!("--- contrôles ---");
     println!(
         "{} le transport a lu {} pour un message de {}",
-        if sink.written == size {
-            "OK   "
-        } else {
-            "ÉCHEC"
-        },
-        human(sink.written),
+        if written == size { "OK   " } else { "ÉCHEC" },
+        human(written),
         human(size)
     );
     let third = size / 3;
@@ -1017,7 +1058,7 @@ pub fn attachment(megabytes: u64) -> Result<()> {
 
     println!();
     println!("--- critère ---");
-    let passed = peak < ATTACH_RSS_BUDGET && sink.written == size && growth < third;
+    let passed = peak < ATTACH_RSS_BUDGET && written == size && growth < third;
     verdict(
         3,
         "pièces jointes streamées",
@@ -1025,6 +1066,7 @@ pub fn attachment(megabytes: u64) -> Result<()> {
         &format!("< {}", human(ATTACH_RSS_BUDGET)),
         passed,
     );
+    anyhow::ensure!(passed, "critère 3 en échec : crête de {}", human(peak));
     Ok(())
 }
 
@@ -1110,8 +1152,86 @@ impl mailsmtp::queue::Transport for Discarding {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Un transport qui met tout le message en mémoire, puis le rend : ce que le banc interdit.
+    #[derive(Default)]
+    struct Hoarding(u64);
+
+    impl mailsmtp::queue::Transport for Hoarding {
+        fn deliver(
+            &mut self,
+            _job: &mailcore::Outgoing,
+            body: &mut dyn std::io::Read,
+            frontier: &mut dyn FnMut() -> mailsmtp::Result<()>,
+        ) -> mailsmtp::Result<()> {
+            frontier()?;
+            let mut all = Vec::new();
+            body.read_to_end(&mut all).unwrap();
+            self.0 = all.len() as u64;
+            // Plus qu'un intervalle d'échantillonnage : la crête est là, puis elle n'y est plus.
+            std::thread::sleep(SAMPLE_INTERVAL * 3);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_message_held_then_dropped_shows_in_the_peak() {
+        let failed = attachment_through(64, &mut Hoarding::default(), |it| it.0)
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("critère 3 en échec"), "{failed}");
+    }
+
+    #[test]
+    fn a_series_without_samples_is_not_a_pass() {
+        let budget = Duration::from_millis(50);
+        let none = within("essai", &[], budget).unwrap_err().to_string();
+        assert!(none.contains("non mesuré"), "{none}");
+        assert!(within("essai", &[Duration::from_millis(60)], budget).is_err());
+        assert_eq!(
+            within("essai", &[Duration::from_millis(10)], budget).unwrap(),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    fn the_bodies_a_sync_received_are_read_from_its_report() {
+        let report = "Compte #1 — a\n  Dossiers        3 (3 déjà à jour, sans EXAMINE)\n  \
+                      Corps reçus     0\n";
+        assert_eq!(bodies_received(report), Some(0));
+        assert_eq!(bodies_received("  Corps reçus     12\n"), Some(12));
+        // Un bilan absent n'est pas un zéro.
+        assert_eq!(bodies_received("rien\n"), None);
+    }
+
+    /// Ni la simulation ni l'import ne touchent un store qui a déjà servi, hors de `target/`.
+    #[test]
+    fn an_import_leaves_an_existing_store_alone() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = Utf8PathBuf::from_path_buf(profile.path().to_path_buf()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let base = root.join("index.sqlite");
+        {
+            let db = rusqlite::Connection::open(base.as_std_path()).unwrap();
+            mailcore::store::migrations::apply_up_to(&db, 15).unwrap();
+        }
+        let read = || {
+            let journal = std::fs::read(root.join("index.sqlite-wal").as_std_path()).ok();
+            (std::fs::read(base.as_std_path()).unwrap(), journal)
+        };
+        let before = read();
+        for dry_run in [true, false] {
+            assert!(import(&profile, &root, dry_run).is_err(), "{dry_run}");
+            assert!(
+                read() == before,
+                "le store a changé, simulation : {dry_run}"
+            );
+        }
+    }
 
     #[test]
     fn progress_is_sliced_into_twentieths() {
