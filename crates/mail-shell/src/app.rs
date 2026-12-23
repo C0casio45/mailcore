@@ -7083,8 +7083,14 @@ mod tests {
         next.subject = "Le second".to_owned();
         shell.rows = vec![next];
         shell.selected = Some(2);
-        // Tout de suite : rien ne bouge.
+        // La première image fait partir le compte.
+        reader_says(&mut shell);
+        assert!(shell.behind.is_some());
+        // Tant qu'il n'est pas écoulé, rien ne bouge. Il part ici du futur : une machine chargée met
+        // parfois plus de temps que lui entre deux images.
+        shell.behind = Some(Instant::now() + std::time::Duration::from_secs(3_600));
         assert!(reader_says(&mut shell).contains("Le premier"));
+        shell.behind = Some(Instant::now());
         std::thread::sleep(HANDOVER);
         // `opening` est faux : la réponse d'un message déjà quitté vient d'arriver.
         assert!(!shell.opening);
