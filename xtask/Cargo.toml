@@ -61,6 +61,8 @@ tempfile.workspace   = true
 # journaux doivent être capturés au niveau TRACE dans le processus qui synchronise.
 mailauth.workspace   = true
 memchr.workspace     = true
+# Les blobs du store sont compressés : un secret y serait, et ne se verrait pas.
+zstd.workspace       = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
