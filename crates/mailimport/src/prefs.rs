@@ -13,7 +13,8 @@
 //! ## La clé de jointure
 //!
 //! `mail.server.serverN.directory-rel` vaut `[ProfD]ImapMail/<répertoire>` : c'est exactement
-//! le répertoire que le parcours de [`crate::tree`] rencontre. La jointure est donc exacte,
+//! le répertoire que le parcours de [`crate::tree`] rencontre. La clé garde les deux segments :
+//! `Mail/hote` et `ImapMail/hote` sont deux comptes. La jointure est donc exacte,
 //! pas heuristique — et elle survit aux suffixes de déduplication, contrairement à une
 //! comparaison de noms d'hôtes.
 //!
@@ -36,7 +37,7 @@
 //!
 //! Lecture seule, comme tout ce qui touche au profil (règle 1 du `CLAUDE.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Taille maximale lue de `prefs.js`.
@@ -67,26 +68,50 @@ impl Account {
     }
 }
 
-/// Les comptes, indexés par **nom de répertoire** sous `ImapMail/` ou `Mail/`.
+/// Les comptes que `prefs.js` déclare.
+#[derive(Debug, Clone, Default)]
+pub struct Accounts {
+    /// Par chemin relatif au profil : `ImapMail/imap.exemple.fr`.
+    by_path: HashMap<String, Account>,
+    /// Combien de comptes de courrier rangent leurs dossiers ailleurs que dans le profil, où le
+    /// parcours ne va pas.
+    pub elsewhere: u64,
+}
+
+impl Accounts {
+    /// Le compte dont les dossiers sont dans `directory`, sous la racine `root` du profil.
+    #[must_use]
+    pub fn get(&self, root: &str, directory: &str) -> Option<&Account> {
+        self.by_path.get(&format!("{root}/{directory}"))
+    }
+
+    /// Vrai si aucun compte du profil n'est déclaré.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_path.is_empty()
+    }
+}
+
+/// Les comptes déclarés du profil.
 ///
 /// Vide si `prefs.js` est absent ou illisible : ce n'est pas une erreur. Un profil sans
 /// préférences lisibles s'importe très bien, avec des comptes nommés d'après leur répertoire —
 /// ce qui était le comportement avant ce module.
 #[must_use]
-pub fn accounts(profile: &Path) -> HashMap<String, Account> {
+pub fn accounts(profile: &Path) -> Accounts {
     let path = profile.join("prefs.js");
     let Ok(meta) = std::fs::metadata(&path) else {
         tracing::debug!("prefs.js absent : les comptes garderont leur nom de répertoire");
-        return HashMap::new();
+        return Accounts::default();
     };
     if meta.len() > MAX_PREFS {
         tracing::warn!(octets = meta.len(), "prefs.js anormalement gros, ignoré");
-        return HashMap::new();
+        return Accounts::default();
     }
     let Ok(text) = std::fs::read_to_string(&path) else {
         // Encodage inattendu, verrou, permissions : on continue sans.
         tracing::debug!("prefs.js illisible : les comptes garderont leur nom de répertoire");
-        return HashMap::new();
+        return Accounts::default();
     };
 
     accounts_from(&text)
@@ -97,7 +122,7 @@ pub fn accounts(profile: &Path) -> HashMap<String, Account> {
 /// Séparé de la lecture du fichier pour être testable sur des cas tordus sans toucher au
 /// disque — et il y en a, voir les tests.
 #[must_use]
-pub fn accounts_from(text: &str) -> HashMap<String, Account> {
+pub fn accounts_from(text: &str) -> Accounts {
     let prefs = parse(text);
 
     // `mail.accountmanager.accounts` est l'ordre d'affichage de Thunderbird. On le suit quand
@@ -123,34 +148,42 @@ pub fn accounts_from(text: &str) -> HashMap<String, Account> {
         })
         .collect();
 
-    let mut out = HashMap::new();
+    let mut out = Accounts::default();
+    let mut seen = HashSet::new();
     for account in declared.iter().chain(discovered.iter()) {
+        if !seen.insert(account) {
+            continue;
+        }
         let Some(server) = prefs.get(&format!("mail.account.{account}.server")) else {
             continue;
         };
-        let Some(directory) = prefs.get(&format!("mail.server.{server}.directory-rel")) else {
-            continue;
-        };
-        let Some(dirname) = last_segment(directory) else {
-            continue;
-        };
-
-        // La première source qui répond gagne, et on ne réécrit pas une entrée déjà posée :
-        // `declared` passe avant `discovered`, donc l'ordre de Thunderbird est respecté.
-        if out.contains_key(&dirname) {
-            continue;
-        }
-
-        let identity = prefs
-            .get(&format!("mail.account.{account}.identities"))
-            .and_then(|list| list.split(',').map(str::trim).find(|it| !it.is_empty()));
-
         let kind = prefs
             .get(&format!("mail.server.{server}.type"))
             .map(String::as_str)
             .map(str::trim)
             .filter(|it| !it.is_empty())
             .map(str::to_lowercase);
+
+        let Some(directory) = prefs.get(&format!("mail.server.{server}.directory-rel")) else {
+            continue;
+        };
+        let Some(path) = in_profile(directory) else {
+            // Ni les forums ni la messagerie instantanée, qui ne sont pas du courrier.
+            if matches!(kind.as_deref(), Some("imap" | "pop3" | "none")) {
+                out.elsewhere += 1;
+            }
+            continue;
+        };
+
+        // La première source qui répond gagne, et on ne réécrit pas une entrée déjà posée :
+        // `declared` passe avant `discovered`, donc l'ordre de Thunderbird est respecté.
+        if out.by_path.contains_key(&path) {
+            continue;
+        }
+
+        let identity = prefs
+            .get(&format!("mail.account.{account}.identities"))
+            .and_then(|list| list.split(',').map(str::trim).find(|it| !it.is_empty()));
 
         // Les replis sur le serveur ne valent que pour un compte qui parle à un serveur de
         // courrier. Découvert sur le profil réel : `Local Folders` porte
@@ -176,22 +209,28 @@ pub fn accounts_from(text: &str) -> HashMap<String, Account> {
         // Une entrée est posée même sans adresse : le **type** vaut à lui seul le détour,
         // puisque c'est lui qui dit qu'un compte est un agrégateur de flux.
         if label.is_some() || kind.is_some() {
-            out.insert(dirname, Account { label, kind });
+            out.by_path.insert(path, Account { label, kind });
         }
     }
 
-    tracing::debug!(comptes = out.len(), "comptes lus depuis prefs.js");
+    tracing::debug!(comptes = out.by_path.len(), "comptes lus depuis prefs.js");
     out
 }
 
-/// Le dernier segment d'un chemin, quel que soit le séparateur.
-///
-/// `directory-rel` utilise `/` même sur Windows, mais `directory` — qu'on pourrait vouloir
-/// lire en repli un jour — utilise `\`. Accepter les deux coûte un caractère.
-fn last_segment(path: &str) -> Option<String> {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    let segment = trimmed.rsplit(['/', '\\']).next()?.trim();
-    (!segment.is_empty()).then(|| segment.to_owned())
+/// La clé d'un `directory-rel` : `[ProfD]ImapMail/hote` donne `ImapMail/hote`, quel que soit le
+/// séparateur. `None` quand le compte n'est pas à un endroit que [`crate::tree`] parcourt.
+fn in_profile(directory: &str) -> Option<String> {
+    let mut segments = directory
+        .trim()
+        .strip_prefix("[ProfD]")?
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|it| !it.is_empty());
+    let (first, name) = (segments.next()?, segments.next()?);
+    let root = crate::tree::ACCOUNT_ROOTS
+        .iter()
+        .find(|it| it.eq_ignore_ascii_case(first))?;
+    segments.next().is_none().then(|| format!("{root}/{name}"))
 }
 
 /// Les paires `user_pref("clé", "valeur")` d'un `prefs.js`, valeurs de chaîne seulement.
@@ -295,13 +334,13 @@ user_pref("mail.server.server1.login_at_startup", true);
         let accounts = accounts_from(REAL);
         assert_eq!(
             accounts
-                .get("outlook.office365.com")
+                .get("ImapMail", "outlook.office365.com")
                 .and_then(|it| it.label.as_deref()),
             Some("etudiant@ecole.invalid")
         );
         assert_eq!(
             accounts
-                .get("imap.gmail-1.com")
+                .get("ImapMail", "imap.gmail-1.com")
                 .and_then(|it| it.label.as_deref()),
             Some("autre@gmail.com")
         );
@@ -313,10 +352,57 @@ user_pref("mail.server.server1.login_at_startup", true);
         // l'appelant garder le nom de répertoire — mais son **type** vaut le détour, puisque
         // c'est ce champ qui distingue un agrégateur de flux d'une boîte mail.
         let accounts = accounts_from(REAL);
-        let local = accounts.get("Local Folders").expect("le type est connu");
+        let local = accounts
+            .get("Mail", "Local Folders")
+            .expect("le type est connu");
         assert_eq!(local.label, None);
         assert_eq!(local.kind.as_deref(), Some("none"));
         assert!(!local.is_feed());
+    }
+
+    #[test]
+    fn two_accounts_with_the_same_directory_name_stay_two() {
+        let accounts = accounts_from(
+            r#"
+user_pref("mail.accountmanager.accounts", "account1,account2");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.server.server1.directory-rel", "[ProfD]Mail/hote.invalid");
+user_pref("mail.server.server1.type", "pop3");
+user_pref("mail.server.server1.userName", "un@hote.invalid");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.server.server2.directory-rel", "[ProfD]ImapMail/hote.invalid");
+user_pref("mail.server.server2.type", "imap");
+user_pref("mail.server.server2.userName", "deux@hote.invalid");
+"#,
+        );
+        for (root, address) in [
+            ("Mail", "un@hote.invalid"),
+            ("ImapMail", "deux@hote.invalid"),
+        ] {
+            let account = accounts.get(root, "hote.invalid").unwrap();
+            assert_eq!(account.label.as_deref(), Some(address));
+        }
+        assert_eq!(accounts.elsewhere, 0);
+    }
+
+    #[test]
+    fn a_mail_account_kept_outside_the_profile_is_counted_once() {
+        let accounts = accounts_from(
+            r#"
+user_pref("mail.accountmanager.accounts", "account1,account2,account3");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.server.server1.directory-rel", "[ProfD]../../courrier/hote.invalid");
+user_pref("mail.server.server1.type", "pop3");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.server.server2.directory-rel", "[ProfD]News/forum.invalid");
+user_pref("mail.server.server2.type", "nntp");
+user_pref("mail.account.account3.server", "server3");
+user_pref("mail.server.server3.directory-rel", "[ProfD]Mail/hote.invalid");
+user_pref("mail.server.server3.type", "none");
+"#,
+        );
+        assert_eq!(accounts.elsewhere, 1);
+        assert!(accounts.get("Mail", "hote.invalid").is_some());
     }
 
     #[test]
@@ -331,7 +417,9 @@ user_pref("mail.server.server9.directory-rel", "[ProfD]Mail/un nom quelconque");
 user_pref("mail.server.server9.type", "rss");
 "#,
         );
-        let feeds = accounts.get("un nom quelconque").expect("compte trouvé");
+        let feeds = accounts
+            .get("Mail", "un nom quelconque")
+            .expect("compte trouvé");
         assert!(feeds.is_feed());
         assert_eq!(feeds.label, None);
     }
@@ -348,7 +436,7 @@ user_pref("mail.server.server1.type", "imap");
 user_pref("mail.server.server1.userName", "boite@exemple.fr");
 "#,
         );
-        let account = accounts.get("Feeds").expect("compte trouvé");
+        let account = accounts.get("ImapMail", "Feeds").expect("compte trouvé");
         assert!(!account.is_feed());
         assert_eq!(account.label.as_deref(), Some("boite@exemple.fr"));
     }
@@ -369,7 +457,7 @@ user_pref("mail.identity.id1.useremail", "tom@exemple.fr");
         );
         assert_eq!(
             accounts
-                .get("mail.exemple.fr")
+                .get("ImapMail", "mail.exemple.fr")
                 .and_then(|it| it.label.as_deref()),
             Some("tom@exemple.fr")
         );
@@ -391,7 +479,9 @@ user_pref("mail.server.server1.name", "Local Folders");
 user_pref("mail.server.server1.type", "none");
 "#,
         );
-        let local = accounts.get("Local Folders").expect("compte trouvé");
+        let local = accounts
+            .get("Mail", "Local Folders")
+            .expect("compte trouvé");
         assert_eq!(local.label, None, "un libellé factice a été retenu");
         assert_eq!(local.kind.as_deref(), Some("none"));
     }
@@ -412,7 +502,7 @@ user_pref("mail.identity.id1.useremail", "archives@exemple.fr");
         );
         assert_eq!(
             accounts
-                .get("Sauvegardes")
+                .get("Mail", "Sauvegardes")
                 .and_then(|it| it.label.as_deref()),
             Some("archives@exemple.fr")
         );
@@ -430,7 +520,7 @@ user_pref("mail.server.server1.userName", "boite@vieux.serveur.fr");
         );
         assert_eq!(
             accounts
-                .get("vieux.serveur.fr")
+                .get("ImapMail", "vieux.serveur.fr")
                 .and_then(|it| it.label.as_deref()),
             Some("boite@vieux.serveur.fr")
         );
@@ -450,7 +540,7 @@ user_pref("mail.server.server1.userName", "peut-etre-pas-une-adresse");
 "#,
         );
         // Le compte n'apparaît pas du tout : ni libellé, ni type à retenir.
-        assert!(!accounts.contains_key("quelque-chose"));
+        assert!(accounts.get("Mail", "quelque-chose").is_none());
     }
 
     #[test]
@@ -468,7 +558,7 @@ user_pref("mail.account.account2.identities", "id2");
         );
         assert_eq!(
             accounts
-                .get("orphelin.fr")
+                .get("ImapMail", "orphelin.fr")
                 .and_then(|it| it.label.as_deref()),
             Some("vieux@orphelin.fr")
         );
@@ -514,15 +604,16 @@ user_pref("mail.account.account2.identities", "id2");
     #[test]
     fn a_directory_ending_in_a_separator_still_yields_its_name() {
         assert_eq!(
-            last_segment("[ProfD]ImapMail/compte/").as_deref(),
-            Some("compte")
+            in_profile("[ProfD]ImapMail/compte/").as_deref(),
+            Some("ImapMail/compte")
         );
         assert_eq!(
-            last_segment("[ProfD]ImapMail\\compte").as_deref(),
-            Some("compte")
+            in_profile("[ProfD]ImapMail\\compte").as_deref(),
+            Some("ImapMail/compte")
         );
-        assert_eq!(last_segment("/").as_deref(), None);
-        assert_eq!(last_segment("").as_deref(), None);
+        for elsewhere in ["/", "", "[ProfD]", "[ProfD]Mail", "[ProfD]../Mail/compte"] {
+            assert_eq!(in_profile(elsewhere), None, "{elsewhere}");
+        }
     }
 
     #[test]

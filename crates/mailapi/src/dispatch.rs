@@ -1103,13 +1103,18 @@ fn invitation(read: mailcal::Invitation) -> dto::Invitation {
     });
     let all_day = read.start.as_ref().is_some_and(mailcal::Moment::is_all_day);
     let refused = read.gaps.iter().any(mailcal::Gap::is_refusal);
+    let end_wall = if all_day {
+        read.last_day().as_ref().map(date)
+    } else {
+        read.end.as_ref().map(|it| wall(it, false))
+    };
 
     dto::Invitation {
         kind: read.method.label().to_owned(),
         summary: read.summary,
         start_wall: read.start.as_ref().map(|it| wall(it, all_day)),
         start_unix: read.start.as_ref().and_then(|it| it.unix),
-        end_wall: read.end.as_ref().map(|it| wall(it, all_day)),
+        end_wall,
         end_unix: read.end.as_ref().and_then(|it| it.unix),
         zone,
         all_day,
@@ -1134,13 +1139,18 @@ fn invitation(read: mailcal::Invitation) -> dto::Invitation {
 fn wall(moment: &mailcal::Moment, all_day: bool) -> String {
     let it = &moment.wall;
     if all_day || moment.is_all_day() {
-        format!("{:04}-{:02}-{:02}", it.year, it.month, it.day)
+        date(it)
     } else {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}",
             it.year, it.month, it.day, it.hour, it.minute
         )
     }
+}
+
+/// Une date sans heure.
+fn date(it: &mailcal::Civil) -> String {
+    format!("{:04}-{:02}-{:02}", it.year, it.month, it.day)
 }
 
 /// Projette un organisateur ou un participant.
@@ -1192,6 +1202,31 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
 mod tests {
     use super::*;
     use mailcore::{FolderKind, MessageFlags, NewMessage, Store};
+
+    #[test]
+    fn a_single_whole_day_is_shown_as_one_date() {
+        let shown = |dates: &str| {
+            let it = invitation(mailcal::read(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{dates}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            )));
+            (it.start_wall.unwrap_or_default(), it.end_wall)
+        };
+        assert_eq!(
+            shown("DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260911"),
+            ("2026-09-10".to_owned(), None)
+        );
+        assert_eq!(
+            shown("DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260913"),
+            ("2026-09-10".to_owned(), Some("2026-09-12".to_owned()))
+        );
+        assert_eq!(
+            shown("DTSTART:20260910T120000Z\r\nDTEND:20260910T130000Z"),
+            (
+                "2026-09-10 12:00".to_owned(),
+                Some("2026-09-10 13:00".to_owned())
+            )
+        );
+    }
 
     /// Un store avec un dossier et `count` messages, un par seconde décroissante.
     fn mailbox(count: usize) -> (tempfile::TempDir, Mailbox, i64) {

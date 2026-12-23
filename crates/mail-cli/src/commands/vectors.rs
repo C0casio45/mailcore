@@ -157,6 +157,18 @@ pub fn run(
             stats.empty
         );
     }
+    if stats.unreadable > 0 {
+        println!(
+            "Illisibles         {} — contenu abîmé, sans vecteur",
+            stats.unreadable
+        );
+    }
+    if stats.postponed > 0 {
+        println!(
+            "À reprendre        {} — lecture refusée par le système ; relancez `mail vectors`",
+            stats.postponed
+        );
+    }
     if stats.missing_blobs > 0 {
         println!(
             "Blobs absents      {} — voir `mail doctor`",

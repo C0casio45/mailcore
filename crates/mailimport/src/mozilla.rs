@@ -73,6 +73,12 @@ impl MozillaHeaders {
         self.status & status::EXPUNGED != 0
     }
 
+    /// Vrai si Thunderbird n'a téléchargé que les en-têtes de ce message.
+    #[must_use]
+    pub const fn is_partial(&self) -> bool {
+        self.status & status::PARTIAL != 0
+    }
+
     /// Vrai si le message est marqué lu.
     #[must_use]
     pub const fn is_read(&self) -> bool {
