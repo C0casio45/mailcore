@@ -2049,10 +2049,14 @@ mod tests {
 
     /// La fixture, indexée, **fermée** : comme la laisse l'application qui s'arrête.
     fn closed_indexed_store() -> (tempfile::TempDir, camino::Utf8PathBuf) {
+        // La boîte est fermée **avant** la passe : ouverte, elle fait suivre `meta.json` par un fil de
+        // tantivy, qui rouvrait l'index — et recréait son verrou — pendant le test, si la machine tardait.
         let (dir, mailbox) = mailbox();
-        crate::index::update(mailbox.store(), &crate::Progress::new()).unwrap();
         let root = mailbox.store().root().to_owned();
         drop(mailbox);
+        let store = Store::open(&root).unwrap();
+        crate::index::update(&store, &crate::Progress::new()).unwrap();
+        drop(store);
         (dir, root)
     }
 

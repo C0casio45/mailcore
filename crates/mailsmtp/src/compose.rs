@@ -1096,6 +1096,16 @@ mod tests {
     }
 
     #[test]
+    fn a_control_character_in_a_name_is_refused_even_at_its_edge() {
+        for control in (0..=0x9f_u8).map(char::from).filter(|it| it.is_control()) {
+            assert!(Address::parse("jean@exemple.fr", Some(&format!("Je{control}an"))).is_err());
+            let edge = format!("Jean{control}<ailleurs@encore.fr>");
+            assert!(Address::mailbox(&edge).is_err(), "{edge:?}");
+        }
+        assert!(Address::mailbox("Jean <jean@exemple.fr>").is_ok());
+    }
+
+    #[test]
     fn an_address_the_envelope_cannot_carry_is_refused_with_its_reason() {
         for bad in [
             "éloïse@exemple.fr",
