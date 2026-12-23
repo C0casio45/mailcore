@@ -3006,7 +3006,11 @@ mod tests {
         });
         done.recv_timeout(PATIENCE).unwrap();
         worker.ask(Request::Folders);
-        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        // L'index finit de s'ouvrir quand il veut, et ça s'annonce.
+        let mut reply = Reply::Changed;
+        while matches!(reply, Reply::Changed) {
+            reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        }
         assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
     }
 
