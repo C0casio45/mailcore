@@ -1451,19 +1451,28 @@ impl Api {
         let params: mailapi::dispatch::CancelParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;
 
+        let id = mailcore::OutboxId(params.id);
+        let refused = |source: mailcore::Error| {
+            tracing::warn!(%source, "annulation non écrite");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "l'annulation n'a pas pu être écrite",
+            )
+        };
+
         let (cancelled, draft) = self
-            .read(move |mailbox| {
-                let store = mailbox.store();
-                let recalled = store
-                    .recall_outgoing(mailcore::OutboxId(params.id), unix_now())
-                    .map_err(|source| {
-                        tracing::warn!(%source, "annulation non écrite");
-                        Error::new(
-                            jsonrpc::INTERNAL_ERROR,
-                            "l'annulation n'a pas pu être écrite",
-                        )
-                    })?;
-                let draft = match recalled {
+            .apart(move |mailbox| {
+                let started = held(mailbox).store().start_recall(id).map_err(refused)?;
+                let Some(started) = started else {
+                    return Ok((false, None));
+                };
+                // **Sans la boîte** : avec de grosses pièces, tous les autres clients attendaient. Rien
+                // n'est décidé avant le second verrou — voir `mailcore::store::recall`.
+                let reread = started.reread();
+
+                let guard = held(mailbox);
+                let store = guard.store();
+                let draft = match store.finish_recall(reread, unix_now()).map_err(refused)? {
                     mailcore::Recalled::TooLate => return Ok((false, None)),
                     mailcore::Recalled::Unreadable => None,
                     // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
@@ -4048,6 +4057,94 @@ mod tests {
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
         assert_eq!(back, json!({"cancelled": true, "draft": null}));
         assert!(store.outbox().unwrap().is_empty());
+    }
+
+    /// Le disque retient l'**annulation** : elle doit ranger de nouveau une pièce que le magasin n'a
+    /// plus. La boîte est aux autres pendant ce temps, et le facteur garde le dernier mot : une ligne
+    /// qu'il prend alors n'est ni annulée ni copiée dans les brouillons.
+    #[tokio::test]
+    async fn a_slow_disk_holds_the_cancellation_and_the_postman_has_the_last_word() {
+        for taken in [false, true] {
+            let (_dir, api, root, message) = api_with_a_part_that_can_send();
+            // Le facteur a son store à lui, comme en vrai.
+            let store = Store::open(&root).unwrap();
+            let piece = store.blobs().put(b"une piece").unwrap().hash;
+            let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour.",
+                "attachments": [{"filename": "a.bin", "blob": piece.to_hex(), "size": 9}]});
+            let id = call(&api, "outbox.send", send).await["id"].clone();
+            let id = mailcore::OutboxId(id.as_i64().unwrap());
+            assert!(store.blobs().delete(piece).unwrap());
+
+            let disk = Stall::new(&root);
+            let cancelling = tokio::spawn({
+                let api = api.clone();
+                async move { call(&api, "outbox.cancel", json!({"id": id.0})).await }
+            });
+            stuck(&disk).await;
+            reads_go_on(&api, &disk, message).await;
+            // Rien n'est tranché : ni annulé, ni rendu.
+            assert_eq!(store.outbox().unwrap().len(), 1);
+            assert!(store.drafts().unwrap().is_empty());
+            if taken {
+                let queued = mailcore::SendState::Queued;
+                assert!(store.claim_outgoing(id, queued).unwrap());
+            }
+            drop(disk);
+
+            let back = cancelling.await.unwrap();
+            assert_eq!(back["cancelled"], !taken);
+            assert_eq!(back["draft"].is_null(), taken);
+            assert_eq!(store.drafts().unwrap().len(), usize::from(!taken));
+            assert_eq!(store.outbox().unwrap().len(), usize::from(taken));
+        }
+    }
+
+    /// Annuler pendant que le contenu s'écrit encore : il n'y a rien à annuler, et l'envoi n'en est ni
+    /// perdu ni doublé. Une fois en file, il s'annule, et rend **un** brouillon.
+    #[tokio::test]
+    async fn a_send_still_being_written_is_not_cancelled_and_then_comes_back_once() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let send = |text: &str| json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": text});
+        let first = call(&api, "outbox.send", send("premier")).await["id"].clone();
+
+        let disk = Stall::new(&root);
+        let sending = tokio::spawn({
+            let (api, params) = (api.clone(), send("second"));
+            async move { call(&api, "outbox.send", params).await }
+        });
+        stuck(&disk).await;
+        // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
+        let next = first.as_i64().unwrap() + 1;
+        let early = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(early, json!({"cancelled": false, "draft": null}));
+        let other = call(&api, "outbox.cancel", json!({"id": first})).await;
+        assert_eq!(other["draft"]["body"], "premier");
+        assert!(!sending.is_finished());
+        drop(disk);
+
+        let queued = sending.await.unwrap();
+        assert_eq!(queued["id"], next);
+        assert_eq!(store.outbox().unwrap().len(), 1);
+        let back = call(&api, "outbox.cancel", json!({"id": next})).await;
+        assert_eq!(back["draft"]["body"], "second");
+        assert!(store.outbox().unwrap().is_empty());
+        let drafts = store.drafts().unwrap();
+        assert_eq!(drafts.iter().filter(|it| it.body == "second").count(), 1);
+        assert_eq!(drafts.len(), 2);
+    }
+
+    /// La phrase d'un envoi refusé va au client, qui peut être une autre machine.
+    #[tokio::test]
+    async fn a_send_the_store_refuses_does_not_say_where_the_store_is() {
+        let (_dir, api, root) = api_that_can_send();
+        std::fs::remove_dir_all(root.join("tmp")).unwrap();
+        std::fs::write(root.join("tmp"), b"").unwrap();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "Bonjour."});
+        let refused = refusal(&api, "outbox.send", send).await;
+        assert!(refused.contains("magasin"), "{refused}");
+        let place = root.file_name().unwrap();
+        assert!(!refused.contains(place), "{refused}");
     }
 
     /// Le nom vient d'un tiers : il ne fait jamais un destinataire de plus.

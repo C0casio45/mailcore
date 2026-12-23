@@ -1086,6 +1086,132 @@ fn a_cancelled_send_comes_back_to_the_screen() {
     assert!(it.shell.compose.is_none());
 }
 
+/// La réponse d'une annulation peut précéder celle de l'envoi, qui a son propre fil : la ligne se voit
+/// dans la file dès qu'elle est écrite. Un seul message revient, et rien n'est annoncé en file.
+#[test]
+fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
+    for known in [true, false] {
+        let mut it = Played::new();
+        it.shell.flight.send(1, Some(7));
+        it.shell.sending = Some(written("à relire", Some(7), 1));
+        it.shell.flight.save(1);
+        it.say(Reply::Saved {
+            window: 1,
+            id: Some(7),
+        });
+        it.say(Reply::Cancelled {
+            id: 3,
+            cancelled: true,
+            draft: known.then(|| Box::new(listed(8, "à relire"))),
+        });
+        it.take();
+        it.say(Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        })));
+        let deleted: Vec<_> = it
+            .take()
+            .into_iter()
+            .filter_map(|it| match it {
+                Request::DeleteDraft { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, [7]);
+        let back = it.shell.compose.clone().unwrap();
+        assert_eq!(back.text, "à relire");
+        assert_eq!(back.draft, known.then_some(8));
+        assert_eq!(it.shell.cancellable, None);
+        let (_, said) = it.shell.status.clone().unwrap();
+        assert!(said.contains("annulé"), "{said}");
+    }
+}
+
+/// Le vrai service, le vrai store, et un disque qui retient l'envoi pendant que la fenêtre se range :
+/// annulé, il reste **un** brouillon ; pris par le facteur avant l'annulation, il n'en reste aucun.
+#[test]
+fn a_draft_held_by_its_send_ends_as_one_draft_or_as_one_message() {
+    use crate::worker::tests::{PATIENCE, sending_account};
+    use mailcore::store::blobs::slow::Stall;
+
+    fn until(shell: &mut Shell, wanted: impl Fn(&Shell) -> bool) {
+        let started = std::time::Instant::now();
+        while !wanted(shell) {
+            assert!(started.elapsed() < PATIENCE, "rien n'arrive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            shell.absorb();
+        }
+    }
+
+    for (taken, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("store");
+        let account = sending_account(&root);
+        let service =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+        // C'est le test qui joue le facteur.
+        service.postman.stop();
+        let store = mailcore::Store::open(&root).unwrap();
+        let mut shell = reading();
+        shell.worker = Worker::start(
+            crate::worker::Backend::Embedded(service.into()),
+            std::sync::Arc::default(),
+        );
+
+        let window = shell.flight.open();
+        let mut compose = written("à relire", None, window);
+        compose.account = account;
+        if stored {
+            // Déjà dans les brouillons avant « Envoyer ».
+            shell.compose = Some(compose.clone());
+            shell.save_draft(compose.clone());
+            until(&mut shell, |it| it.flight.saving() == 0);
+            compose = shell.compose.take().unwrap();
+            assert!(compose.draft.is_some());
+        }
+        let disk = Stall::new(&root);
+        shell.flight.send(window, compose.draft);
+        shell.sending = Some(compose.clone());
+        shell.worker.ask(Request::Send(Box::new(compose.clone())));
+        until(&mut shell, |_| disk.reached());
+        // La fenêtre se ferme : elle se range, et son brouillon attend l'envoi.
+        shell.save_draft(compose);
+        until(&mut shell, |it| it.flight.saving() == 0);
+        assert!(shell.flight.is_sending());
+        assert_eq!(store.drafts().unwrap().len(), 1);
+        assert!(store.outbox().unwrap().is_empty());
+
+        drop(disk);
+        until(&mut shell, |it| it.cancellable.is_some());
+        let id = shell.cancellable.take().unwrap();
+        if taken {
+            let queued = mailcore::SendState::Queued;
+            assert!(
+                store
+                    .claim_outgoing(mailcore::OutboxId(id), queued)
+                    .unwrap()
+            );
+        }
+        shell.flight.cancel();
+        shell.worker.ask(Request::Cancel { id });
+        // Le service sert dans l'ordre : l'effacement demandé à la mise en file est passé.
+        until(&mut shell, |it| !it.flight.is_cancelling());
+
+        let drafts = store.drafts().unwrap();
+        assert_eq!(drafts.len(), usize::from(!taken), "{taken} {stored}");
+        assert_eq!(store.outbox().unwrap().len(), usize::from(taken));
+        assert_eq!(shell.compose.is_some(), !taken);
+        if let Some(back) = &shell.compose {
+            assert_eq!(back.text, "à relire");
+            assert_eq!(back.draft, drafts[0].id.map(|it| it.0));
+        }
+    }
+}
+
 fn thread_of(ids: &[i64]) -> Box<dto::Thread> {
     Box::new(dto::Thread {
         count: ids.len(),

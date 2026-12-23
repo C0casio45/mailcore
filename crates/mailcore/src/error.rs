@@ -277,6 +277,63 @@ impl Error {
         matches!(self, Self::UnsupportedSchema { .. })
     }
 
+    /// Ce qu'un client a le droit de lire de cette erreur : l'API, un modèle par MCP.
+    ///
+    /// Le `Display` porte un chemin de fichier, donc souvent le nom de session, une empreinte ou un
+    /// serveur. Aucun ne traverse le réseau (`docs/PRIVACY.md`, section 8) : la cause va au journal,
+    /// et c'est à l'appelant de l'y écrire. Le `match` est complet exprès — une variante neuve doit
+    /// choisir sa phrase.
+    #[must_use]
+    pub const fn for_client(&self) -> &'static str {
+        match self {
+            Self::Query(_) => "requête de recherche invalide",
+            Self::Sqlite(_)
+            | Self::Io { .. }
+            | Self::NoStore { .. }
+            | Self::WalUnavailable { .. } => "le store est illisible",
+            Self::Tantivy(_) => "l'index plein texte est illisible",
+            Self::BlobNotFound(_) => "le contenu du message est introuvable",
+            Self::InvalidHash(_) | Self::UnsupportedSchema { .. } | Self::SchemaBehind { .. } => {
+                "le store n'est pas exploitable par cette version"
+            }
+            // Un lecteur à qui on demande d'écrire. Le chemin reste au journal, comme les autres.
+            Self::ReadOnly { .. } => "le store est ouvert en lecture seule",
+            Self::StoreInUse { .. } => "le store est utilisé par une autre application",
+            // La configuration d'un compte est cassée, ou un serveur répond hors spécification.
+            // Le message reste vague pour la même raison que les autres : il porterait un nom
+            // d'hôte et un identifiant, et ni l'un ni l'autre n'a à traverser le réseau.
+            Self::UnknownAuth { .. }
+            | Self::UnknownSecurity { .. }
+            | Self::InconsistentAccount { .. } => "la configuration d'un compte est invalide",
+            Self::ModseqOutOfRange { .. } => "un serveur a répondu hors spécification",
+            Self::VectorsBusy { .. } => "une passe de vectorisation est déjà en cours",
+            // Une ligne du store porte une valeur d'une forme impossible. Le message reste vague
+            // pour la même raison : la cause se lit au journal, pas chez le client.
+            Self::CorruptRow { .. } | Self::UnknownSendState { .. } => {
+                "une ligne du store n'est pas exploitable"
+            }
+            // Les deux magasins dérivés ne s'accordent plus : format, version ou dimension. Le
+            // chemin du fichier et la dimension du modèle restent au journal pour la raison qui vaut
+            // pour tout le reste de cette fonction — ils décrivent l'installation de quelqu'un.
+            //
+            // Le message ne dit pas quoi faire, et c'est voulu : la seule réponse juste est une
+            // passe complète, qui appartient à qui tient le démon et non au client qui a cherché.
+            // Nommer un geste qu'aucune méthode de l'API ne réalise serait le critère 8 de la
+            // phase 3 pris à l'envers.
+            Self::VectorFormat { .. } | Self::VectorDim { .. } => {
+                "le magasin de vecteurs n'est pas exploitable"
+            }
+            // Une valeur refusée par la mise en forme rangée, à l'écriture. Le sens inverse est
+            // toléré par le store, donc ce chemin ne se rencontre pas en lecture.
+            Self::Unserialisable { .. } => "une valeur n'a pas pu être enregistrée",
+            // `messages.move` rend la phrase elle-même, qui ne nomme ni dossier ni message : elle
+            // n'arrive ici que par un chemin qui ne l'a pas fait, et reste alors générique.
+            Self::MoveRefused { .. } => "le déplacement a été refusé",
+            // Même raisonnement : `filters.*` rendent la phrase eux-mêmes.
+            Self::FilterRefused { .. } => "le filtre a été refusé",
+        }
+    }
+
     /// Vrai si l'échec est une **contention passagère** sur l'index, et non un refus définitif.
     ///
     /// ## Pourquoi ça mérite une méthode

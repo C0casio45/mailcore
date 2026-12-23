@@ -75,6 +75,19 @@ pub fn one(mailbox: &str) -> (Option<String>, String) {
     )
 }
 
+/// Vrai si deux adresses nues sont la **même boîte** : la casse ne compte que dans le domaine.
+///
+/// RFC 5321 §2.4 : ce qui précède l'arobase appartient au serveur qui reçoit. L'enveloppe d'un envoi
+/// et le brouillon qu'une annulation rend posent la même question, ici : un destinataire que l'une
+/// compte et que l'autre confond disparaîtrait du message réécrit.
+#[must_use]
+pub fn same_mailbox(a: &str, b: &str) -> bool {
+    let split = |it: &str| it.rfind('@').unwrap_or(0);
+    let (local_a, domain_a) = a.split_at(split(a));
+    let (local_b, domain_b) = b.split_at(split(b));
+    local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
+}
+
 /// Retire les guillemets d'un nom entièrement cité, et rien d'un autre.
 fn unquoted(name: &str) -> String {
     let Some(inner) = name.strip_prefix('"').and_then(|it| it.strip_suffix('"')) else {

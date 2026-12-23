@@ -478,6 +478,11 @@ pub struct Shell {
     sending: Option<Compose>,
     /// Le dernier mis en file, avec sa ligne : de quoi le rouvrir s'il est annulé.
     last_sent: Option<(i64, Compose)>,
+    /// Les envois annulés pendant qu'un envoi est en vol, et si le service en a rendu le message.
+    ///
+    /// L'envoi a son propre fil : sa ligne se voit dans la file, donc s'annule, avant que sa réponse
+    /// n'arrive. Celle-ci annoncerait alors un message en file, et effacerait la seule copie de l'autre.
+    undone: Vec<(i64, bool)>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
     /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
@@ -793,6 +798,7 @@ impl Shell {
             flight: crate::drafting::InFlight::default(),
             sending: None,
             last_sent: None,
+            undone: Vec::new(),
             unsaved: Vec::new(),
             reopening: None,
             suggestions: Vec::new(),
@@ -1584,6 +1590,17 @@ impl Shell {
                     for id in useless {
                         self.delete_draft(id, true);
                     }
+                    let undone = std::mem::take(&mut self.undone);
+                    if let Some((_, known)) = undone.iter().find(|(id, _)| *id == queued.id) {
+                        // Annulé avant cette réponse : rien ne partira, donc rien à annoncer.
+                        let back = self.sending.take().filter(|_| !known);
+                        if let Some(back) = back {
+                            self.bring_back(back, false);
+                        }
+                        self.worker.ask(Request::Outbox);
+                        self.worker.ask(Request::Drafts { opening: None });
+                        continue;
+                    }
                     // **Le délai vient du service, jamais d'une constante d'ici.** Écrire
                     // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
                     // maintien change, et un client distant peut parler à un démon d'une autre
@@ -1756,6 +1773,7 @@ impl Shell {
                     }
                     if what == "envoi" {
                         self.sending = None;
+                        self.undone.clear();
                         self.closing.not_sent(&message, transport);
                         // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
                         // n'est pas en file — une adresse mal écrite, un compte sans serveur
@@ -1820,16 +1838,26 @@ impl Shell {
             return;
         }
         let known = draft.is_some();
+        if kept.is_none() && self.flight.is_sending() {
+            self.undone.push((id, known));
+        }
         let back = draft
             .map(|it| self.reopened(it))
             .or_else(|| kept.map(|(_, it)| it));
-        let Some(mut back) = back else {
+        let Some(back) = back else {
             self.say(
                 theme::Tone::Attention,
-                "Envoi annulé : le message ne partira pas. Son contenu n'a pas pu être relu.",
+                "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
+                 n'est pas dans les brouillons.",
             );
             return;
         };
+        self.bring_back(back, known);
+    }
+
+    /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
+    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte.
+    fn bring_back(&mut self, mut back: Compose, known: bool) {
         self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
         back.window = self.flight.open();
@@ -6949,6 +6977,22 @@ mod tests {
         )));
         shell.selected = Some(1);
         shell
+    }
+
+    #[test]
+    fn a_cancelled_send_that_cannot_be_given_back_says_so() {
+        let mut shell = reading();
+        shell.cancelled(7, true, None);
+        let (_, said) = shell.status.clone().unwrap();
+        assert!(
+            said.contains("ne partira pas") && said.contains("pas pu être rendu"),
+            "{said}"
+        );
+        assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
+        // Le contrôle : trop tard ne promet pas que rien ne part.
+        shell.cancelled(7, false, None);
+        let (_, said) = shell.status.clone().unwrap();
+        assert!(!said.contains("ne partira pas"), "{said}");
     }
 
     /// Les textes du lecteur, tel qu'il se dessine maintenant.

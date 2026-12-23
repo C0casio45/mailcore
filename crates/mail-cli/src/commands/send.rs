@@ -327,7 +327,7 @@ pub fn list(root: Option<&Utf8PathBuf>) -> Result<()> {
             job.sender,
             job.recipients.join(", "),
         );
-        if let Some(error) = &job.last_error {
+        if let Some(error) = explained(job) {
             println!("    {error}");
         }
         // **Le geste, à côté de la phrase qui le demande.** Le critère 8 veut que l'utilisateur
@@ -344,10 +344,16 @@ pub fn list(root: Option<&Utf8PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Ce qui empêche une ligne de partir, prêt pour le terminal : le serveur y est cité, et il écrit ce
+/// qu'il veut.
+fn explained(line: &mailcore::Outgoing) -> Option<String> {
+    line.last_error.as_deref().map(human::line)
+}
+
 /// Dit ce qu'une remise a donné, et échoue quand il le faut.
 fn report(store: &Store, id: mailcore::OutboxId, outcome: Outcome) -> Result<()> {
     let line = store.outgoing(id)?;
-    let error = line.as_ref().and_then(|it| it.last_error.clone());
+    let error = line.as_ref().and_then(explained);
     // **Pris en charge ailleurs n'est pas « tout va bien ».** Un autre remettant — le facteur
     // d'une coquille ouverte sur le même store — a pris la ligne ; ce qui compte est comment sa
     // tentative a fini. Un doute ou un refus doivent se dire, et faire échouer la commande,
@@ -778,7 +784,7 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
         "{}",
         match recalled {
             mailcore::Recalled::Draft(_) => "Il est revenu dans les brouillons.",
-            _ => "Son contenu n'a pas pu être relu : il n'est pas dans les brouillons.",
+            _ => "Son texte n'a pas pu être rendu : il n'est pas dans les brouillons.",
         }
     );
     Ok(())
@@ -842,6 +848,23 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    /// Un serveur d'envoi hostile efface l'écran, ou renverse le sens d'écriture, dans son refus.
+    #[test]
+    fn what_a_server_said_cannot_drive_the_terminal() {
+        let (_dir, store, id) = line_in(Some(SendState::Queued));
+        let hostile = "refus\u{e9} (550) : non\u{1b}[2J\r\n#8 envoyé\u{202e}\u{9b}2J";
+        store
+            .record_attempt(id, SendState::Failed, 1, Some(hostile), None, false)
+            .unwrap();
+        let shown = report(&store, id, Outcome::Failed).unwrap_err().to_string();
+        assert!(
+            !shown.contains(|it: char| it.is_control() || it == '\u{202e}'),
+            "{shown:?}"
+        );
+        // Le contrôle : ce qui se lit reste, accents et code compris.
+        assert!(shown.contains("refusé (550) : non"), "{shown:?}");
     }
 
     /// Un store à un compte complet, et le message à envoyer.
