@@ -563,8 +563,7 @@ pub(crate) mod child {
                 marked(pdf, "linger")
             }
 
-            /// Le texte est rendu, la fin du message ne le sera pas : c'est là qu'un enfant en
-            /// priorité minimale attend, sur une machine pleine.
+            /// Le texte est rendu, la fin du message ne le sera pas.
             pub(crate) fn linger(&self) {
                 let _ = std::fs::write(self.dir.join("lingering"), b"");
                 loop {
@@ -1570,7 +1569,25 @@ impl<'a> Supervision<'a> {
         };
 
         loop {
-            let received = lines.recv_timeout(WATCH);
+            // **Ce qui est déjà arrivé se lit avant d'arrêter l'enfant ou de le juger.** Relever son
+            // temps processeur parcourt la table des processus : une à deux secondes sur une machine
+            // pleine. Fait à chaque ligne, ce relevé laissait un texte et la fin de son message
+            // attendre dans la file, où un arrêt les jetait.
+            let received = match lines.try_recv() {
+                Ok(line) => Ok(line),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if supervision.kill.is_none()
+                        && let Some(reason) = supervision.watch.interrupt()
+                    {
+                        supervision.kill(reason);
+                    }
+                    lines.recv_timeout(WATCH)
+                }
+            };
+            // Le budget et le silence se comptent depuis la dernière ligne : ils ne se regardent que
+            // quand il n'y en a plus.
+            let quiet = matches!(received, Err(mpsc::RecvTimeoutError::Timeout));
             // **Après un `kill`, plus rien n'entre dans l'automate.** La mort s'attribue à ce qui
             // était en cours quand elle a été décidée : une ligne écrite entre le relevé et le
             // `kill` — le texte d'une pièce qui finissait, le début du message suivant — ferait
@@ -1609,13 +1626,11 @@ impl<'a> Supervision<'a> {
                 // Le lecteur a vu la fin du flux : l'enfant est sorti, ou va sortir.
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if supervision.kill.is_none() {
-                if let Some(reason) = supervision.watch.interrupt() {
-                    supervision.kill(reason);
+            if quiet && supervision.kill.is_none() {
+                if heard.elapsed() > supervision.limits.silence {
+                    supervision.kill(Kill::Wall);
                 } else if supervision.over_budget() {
                     supervision.kill(Kill::Cpu);
-                } else if heard.elapsed() > supervision.limits.silence {
-                    supervision.kill(Kill::Wall);
                 }
             }
             if !batch.is_empty() && flushed.elapsed() >= COMMIT_EVERY {

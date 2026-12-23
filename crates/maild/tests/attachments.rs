@@ -676,9 +676,9 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
     );
 }
 
-/// L'interruption tombe **entre le texte d'une pièce et la fin de son message**. Le texte est gardé, le message
-/// reste à lire et rien n'est encore dû ; le passage suivant le finit sans relire la pièce, compte la
-/// remise, et le texte entre dans la recherche.
+/// L'interruption tombe **entre le texte d'une pièce et la fin de son message**. Le texte est gardé,
+/// le message reste à lire et rien n'est encore dû ; le passage suivant le finit sans relire la
+/// pièce, compte la remise, et le texte entre dans la recherche.
 #[test]
 fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_the_next_one() {
     let (_dir, root, store) = store();
@@ -690,6 +690,7 @@ fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_t
     let witness = root.join("témoins").join("lingering");
     // Le témoin dit que l'enfant a écrit le texte, pas que le parent l'a reçu : interrompu juste
     // avant, il ne garde rien, et on recommence.
+    let mut pause = Duration::from_millis(100);
     let kept = wait_for(|| {
         let _ = std::fs::remove_file(&witness);
         let stop = AtomicBool::new(false);
@@ -698,7 +699,7 @@ fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_t
         let (holder, seen) = (activity.clone(), witness.clone());
         let search = std::thread::spawn(move || {
             let written = wait_for(|| seen.exists());
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(pause);
             (holder.hold(), written)
         });
         let passed = extractor.pass(
@@ -712,6 +713,7 @@ fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_t
         let (_held, written) = search.join().unwrap();
         assert!(written, "l'enfant n'a jamais rendu le texte");
         assert_eq!(passed, Passed::Stopped);
+        pause *= 2;
         !store.message_pdfs(id).unwrap().is_empty()
     });
     assert!(kept, "le texte n'a jamais été gardé");
