@@ -68,6 +68,17 @@ pub enum Error {
         reason: String,
     },
 
+    /// La connexion s'est arrêtée : fermée par le serveur, ou muette au-delà du délai de lecture.
+    ///
+    /// **Réessayable, et distincte de [`Error::Malformed`].** Un serveur qui raccroche ou qui tarde
+    /// n'a rien dit de faux. Les confondre faisait compter un refus de dépôt dans « Envoyés » pour
+    /// une simple coupure, et annonçait « ne pas réessayer » pour un câble débranché.
+    #[error("connexion perdue : {reason}")]
+    Disconnected {
+        /// Ce qui s'est arrêté.
+        reason: String,
+    },
+
     /// Un littéral annoncé dépasse le plafond.
     ///
     /// **C'est une défense, pas une limite fonctionnelle.** `{4294967295}` d'un serveur
@@ -152,7 +163,9 @@ impl Error {
     #[must_use]
     pub fn retryable(&self) -> bool {
         match self {
-            Self::Network(_) | Self::Io { .. } | Self::Tls { .. } => true,
+            Self::Network(_) | Self::Disconnected { .. } | Self::Io { .. } | Self::Tls { .. } => {
+                true
+            }
             Self::Store(source) => source.is_locked(),
             Self::AuthRefused { .. }
             | Self::Refused { .. }
@@ -166,6 +179,39 @@ impl Error {
         }
     }
 
+    /// Ce qu'un journal a le droit de dire de cette erreur.
+    ///
+    /// ## Jamais le texte du serveur
+    ///
+    /// Le journal de la coquille est fait pour être joint à un rapport public — `docs/PRIVACY.md`
+    /// §8 —, et un refus cite souvent la boîte : « Mailbox doesn't exist: Dossier ». Le nom que
+    /// l'utilisateur a choisi partait donc dans le fichier. Le `Display` complet reste ce que
+    /// l'écran montre ; ici, l'espèce de l'erreur, la commande, et un code de réponse **connu**.
+    #[must_use]
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::Network(source) => format!("réseau : {:?}", source.kind()),
+            Self::InvalidHost { .. } => "nom d'hôte invalide".to_owned(),
+            Self::Tls { .. } => "échec TLS".to_owned(),
+            Self::AuthRefused { .. } => "authentification refusée".to_owned(),
+            Self::Refused { command, reason } => {
+                let code = response_code(reason).unwrap_or("aucun code");
+                format!("refus de {} ({code})", command_name(command))
+            }
+            Self::Malformed { .. } => "réponse hors spécification".to_owned(),
+            Self::Unreadable { source } | Self::Io { source, .. } => {
+                format!("lecture ou écriture : {:?}", source.kind())
+            }
+            // Les autres sont composées ici, de nombres et de phrases à nous.
+            Self::Disconnected { .. }
+            | Self::LiteralTooLarge { .. }
+            | Self::MissingCapability { .. }
+            | Self::NotSyncable { .. }
+            | Self::SizeMismatch { .. }
+            | Self::Store(_) => self.to_string(),
+        }
+    }
+
     /// Vrai si c'est un **refus du serveur** — un `NO` ou un `BAD` étiqueté.
     ///
     /// ## La seule erreur dont on sait ce que le serveur a fait
@@ -176,7 +222,7 @@ impl Error {
     /// et le passage suivant demande au serveur. Se fier à [`Error::retryable`] ou à
     /// [`Error::Network`] serait faux d'un système à l'autre : un processus tué donne un `RST`
     /// sous Windows, donc une erreur réseau, et une fin de flux propre sous Linux, donc
-    /// [`Error::Malformed`] — la leçon du critère 2 de la phase 3, trouvée par la CI.
+    /// [`Error::Disconnected`] — la leçon du critère 2 de la phase 3, trouvée par la CI.
     #[must_use]
     pub const fn is_refusal(&self) -> bool {
         matches!(self, Self::Refused { .. })
@@ -192,6 +238,53 @@ impl Error {
         reason
             .to_ascii_uppercase()
             .contains(&format!("[{}", code.to_ascii_uppercase()))
+    }
+}
+
+/// Le code de réponse d'un refus, s'il est **de cette liste** : un serveur écrit ce qu'il veut
+/// entre crochets.
+fn response_code(reason: &str) -> Option<&'static str> {
+    const KNOWN: [&str; 24] = [
+        "ALERT",
+        "ALREADYEXISTS",
+        "AUTHENTICATIONFAILED",
+        "AUTHORIZATIONFAILED",
+        "BADCHARSET",
+        "CANNOT",
+        "CLIENTBUG",
+        "CONTACTADMIN",
+        "CORRUPTION",
+        "EXPIRED",
+        "EXPUNGEISSUED",
+        "INUSE",
+        "LIMIT",
+        "NONEXISTENT",
+        "NOPERM",
+        "OVERQUOTA",
+        "PRIVACYREQUIRED",
+        "READ-ONLY",
+        "SERVERBUG",
+        "THROTTLED",
+        "TOOBIG",
+        "TRYCREATE",
+        "UNAVAILABLE",
+        "UNKNOWN-CTE",
+    ];
+    let code = reason.trim_start().strip_prefix('[')?;
+    let code = code.split([']', ' ']).next()?;
+    KNOWN.into_iter().find(|it| it.eq_ignore_ascii_case(code))
+}
+
+/// Le nom d'une commande, sans ses arguments : un nom de boîte en est un.
+fn command_name(command: &str) -> &str {
+    let name = command.split_whitespace().next().unwrap_or("?");
+    if name
+        .bytes()
+        .all(|it| it.is_ascii_alphabetic() || it == b'-')
+    {
+        name
+    } else {
+        "?"
     }
 }
 
@@ -212,6 +305,48 @@ mod tests {
             reason: "NO".to_owned(),
         };
         assert!(!refused.retryable());
+    }
+
+    #[test]
+    fn a_closed_connection_is_retryable() {
+        let closed = Error::Disconnected {
+            reason: "le serveur a fermé la connexion".to_owned(),
+        };
+        assert!(closed.retryable());
+        assert!(!closed.is_refusal());
+    }
+
+    #[test]
+    fn the_log_form_keeps_the_kind_and_drops_what_the_server_wrote() {
+        let refused = |reason: &str| {
+            Error::Refused {
+                command: "EXAMINE Dossier-Secret".to_owned(),
+                reason: reason.to_owned(),
+            }
+            .for_log()
+        };
+        assert_eq!(
+            refused("[NONEXISTENT] Mailbox doesn't exist: Dossier-Secret"),
+            "refus de EXAMINE (NONEXISTENT)"
+        );
+        // Un code inventé, ou un nom entre crochets, n'est pas recopié.
+        assert_eq!(
+            refused("[Dossier-Secret] non"),
+            "refus de EXAMINE (aucun code)"
+        );
+        for error in [
+            Error::Malformed {
+                reason: "Dossier-Secret".to_owned(),
+            },
+            Error::AuthRefused {
+                reason: "Dossier-Secret".to_owned(),
+            },
+            Error::Tls {
+                reason: "Dossier-Secret".to_owned(),
+            },
+        ] {
+            assert!(!error.for_log().contains("Secret"), "{}", error.for_log());
+        }
     }
 
     #[test]

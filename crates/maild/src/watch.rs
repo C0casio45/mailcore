@@ -252,7 +252,7 @@ fn watch(account: &Account, jobs: &Jobs, stop: &AtomicBool) {
                 }
                 tracing::warn!(
                     compte = account.id.0,
-                    %source,
+                    source = %for_log(&source),
                     attente = backoff.as_secs(),
                     "veille interrompue : reconnexion différée"
                 );
@@ -263,6 +263,14 @@ fn watch(account: &Account, jobs: &Jobs, stop: &AtomicBool) {
             }
         }
     }
+}
+
+/// Ce que le journal dit d'une veille rompue : jamais le texte du serveur, qui cite une boîte ou un
+/// compte — `docs/PRIVACY.md` §8.
+fn for_log(source: &anyhow::Error) -> String {
+    source
+        .downcast_ref::<mailsync::Error>()
+        .map_or_else(|| source.to_string(), mailsync::Error::for_log)
 }
 
 /// Une session de veille : une connexion, tenue jusqu'à l'arrêt ou jusqu'à une panne.

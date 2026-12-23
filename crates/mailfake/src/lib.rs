@@ -30,8 +30,9 @@
 //! `LOGOUT`. Et les écritures que le client émet : `UID STORE` pour `\Seen`, `APPEND` pour la
 //! copie dans « Envoyés » (littéral synchronisant), et depuis le
 //! déplacement côté serveur (`docs/design-deplacement.md`) `UID MOVE` (RFC 6851), `UID COPY`,
-//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Et une seule recherche,
-//! `UID SEARCH HEADER`, celle par laquelle la poussée retrouve une copie par son `Message-ID`.
+//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Et deux recherches :
+//! `UID SEARCH HEADER`, par laquelle la poussée retrouve une copie par son `Message-ID`, et
+//! `UID SEARCH UID`, qui confirme qu'une copie n'est plus là.
 //!
 //! **`EXPUNGE` et `CLOSE` sont servis, et purgent vraiment** — alors que le client ne doit
 //! jamais les émettre. C'est la seule façon qu'un test « le message qu'un autre client a marqué
@@ -525,6 +526,21 @@ pub enum Fault {
     RefusesFetchOf {
         /// L'UID visé.
         uid: u32,
+        /// Le texte du refus, après `NO`.
+        text: String,
+    },
+
+    /// Ne dit rien de ce message dans un `UID FETCH` qui ne demande pas de corps, et conclut par `OK`
+    /// — un index du serveur en retard sur son stockage. `UID SEARCH UID` le trouve toujours.
+    ForgetsInFetch {
+        /// L'UID visé.
+        uid: u32,
+    },
+
+    /// [`Fault::RefusesMailbox`], avec un refus qui dit ce texte : un vrai serveur y cite la boîte.
+    RefusesMailboxSaying {
+        /// Le nom de la boîte, tel que le client l'envoie.
+        name: String,
         /// Le texte du refus, après `NO`.
         text: String,
     },

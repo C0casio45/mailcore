@@ -907,6 +907,7 @@ fn marked_deleted(fetched: &crate::client::Fetched) -> bool {
     fetched
         .flags
         .iter()
+        .flatten()
         .any(|it| it.eq_ignore_ascii_case("\\Deleted"))
 }
 

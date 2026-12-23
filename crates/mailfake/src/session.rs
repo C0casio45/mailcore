@@ -862,6 +862,14 @@ fn select(
         drop(guard);
         return reply(wire, tag, "NO", "[NOPERM] boîte fermée");
     }
+    if let Some(Fault::RefusesMailboxSaying { text, .. }) = guard
+        .config
+        .find(|it| matches!(it, Fault::RefusesMailboxSaying { name, .. } if *name == wanted))
+    {
+        let text = text.clone();
+        drop(guard);
+        return reply(wire, tag, "NO", &text);
+    }
 
     // **La dérive d'UIDVALIDITY.** Elle est calculée à partir du nombre de `SELECT` servis,
     // donc deux `SELECT` de la même boîte dans la même session rendent deux valeurs — ce qui
@@ -1368,9 +1376,8 @@ fn uid_store(
     reply(wire, tag, "OK", &format!("{touched} messages marqués"))
 }
 
-/// `UID SEARCH HEADER <champ> <chaîne>` (RFC 3501 §6.4.4), **et aucun autre critère**.
-///
-/// La seule recherche que le client émet : retrouver dans une cible la copie d'un message par son
+/// `UID SEARCH HEADER <champ> <chaîne>` et `UID SEARCH UID <ensemble>` (RFC 3501 §6.4.4), **et
+/// aucun autre critère** : les deux recherches que le client émet. La première sert à retrouver dans une cible la copie d'un message par son
 /// `Message-ID`, quand ni `COPYUID` ni la taille ne la désignent. La correspondance est celle de
 /// la RFC — une **sous-chaîne**, sans casse, de la valeur de l'en-tête dépliée —, pas une égalité :
 /// un client qui prendrait le résultat pour une identité le découvre ici. Un autre critère rend
@@ -1386,12 +1393,26 @@ fn uid_search(
         return reply(wire, tag, "BAD", "aucune boîte sélectionnée");
     };
     let criteria: Vec<&str> = command.args.iter().skip(1).map(String::as_str).collect();
+    if let [key, range] = criteria.as_slice()
+        && key.eq_ignore_ascii_case("UID")
+    {
+        let mailbox = lock(state).config.mailboxes[index].clone();
+        let found: String = uid_set(range, &mailbox)
+            .into_iter()
+            .filter(|uid| mailbox.messages.iter().any(|it| it.uid == *uid))
+            .map(|uid| format!(" {uid}"))
+            .collect();
+        if matches!(emit(wire, &format!("* SEARCH{found}"))?, Flow::Stop) {
+            return Ok(Flow::Stop);
+        }
+        return reply(wire, tag, "OK", "UID SEARCH terminé");
+    }
     let [key, field, value] = criteria.as_slice() else {
         return reply(
             wire,
             tag,
             "BAD",
-            "UID SEARCH non servi : seul HEADER <champ> <chaîne> l'est",
+            "UID SEARCH non servi : seuls HEADER <champ> <chaîne> et UID <ensemble> le sont",
         );
     };
     if !key.eq_ignore_ascii_case("HEADER") {
@@ -1600,6 +1621,9 @@ fn uid(
             continue;
         }
         let mut asked = asked;
+        if !asked.body && config.has(&Fault::ForgetsInFetch { uid }) {
+            continue;
+        }
         if asked.body {
             if let Some(Fault::RefusesFetchOf { text, .. }) = config.find(
                 |it| matches!(it, Fault::RefusesFetchOf { uid: refused, .. } if *refused == uid),

@@ -1266,6 +1266,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
                     );
                     total.failures.extend(report.failures);
                 }
+                total.missing.extend(report.missing);
                 tracing::info!(
                     compte = account.id.0,
                     dossiers = report.folders,
@@ -1282,7 +1283,8 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
                 tracing::warn!(
                     compte = account.id.0,
                     reessayable = source.retryable(),
-                    %source,
+                    // Sans le texte du serveur : il cite souvent une boîte — `docs/PRIVACY.md` §8.
+                    source = %source.for_log(),
                     "compte en échec"
                 );
                 failed += 1;
@@ -1308,6 +1310,14 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
             format!(", {comptes} compte(s) et {dossiers} dossier(s) en échec")
         }
     };
+    // Des messages que le serveur a et que l'application ne montre pas : ce n'est pas un échec, et
+    // ça ne se tait pas.
+    let absent: usize = total.missing.iter().map(|(_, count)| count).sum();
+    let absent = if absent > 0 {
+        format!(", {absent} message(s) que le serveur n'a pas rendus")
+    } else {
+        String::new()
+    };
     // Les dossiers évités sont dits, pas tus : « 80 dossiers en 5 s » sans explication ferait
     // douter du chiffre, et « 78 déjà à jour » le rend lisible.
     let avoided = if total.skipped > 0 {
@@ -1316,7 +1326,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Result<String,
         String::new()
     };
     Ok(format!(
-        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{notes}{interrupted}",
+        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{absent}{notes}{interrupted}",
         total.folders, total.fetched, total.stored
     ))
 }
