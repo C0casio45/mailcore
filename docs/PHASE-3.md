@@ -1740,6 +1740,13 @@ enregistré après que quelqu'un d'autre a supprimé le sien peut donc recevoir 
 vient d'être rendu. Le test a été retourné pour dire ce qui est vrai — il y a une ligne, et elle
 porte le texte en cours — plutôt que d'affirmer une unicité que le moteur ne promet pas.
 
+*Corrigé le 2026-12-23.* Un numéro redonné laissait une fenêtre, ou un autre poste, effacer ou écraser
+le brouillon suivant — parfois la seule copie d'un message annulé. Le store garde maintenant le plus
+grand numéro donné dans `sqlite_sequence`, écrit avec la ligne, et n'en redonne plus aucun ; la première
+fois, il laisse mille numéros d'écart. **La limite** : un programme d'avant sur le même store ignore cette
+marque. Il peut redonner le numéro d'un brouillon supprimé, et un numéro qu'il aurait donné au-dessus de la
+marque, puis supprimé, peut l'être aussi par le programme neuf.
+
 La migration a été vérifiée sur une **copie** du vrai index, comme le veut la règle : 41,2 Mo,
 73 825 messages, migration en **2,4 ms**, aucune ligne perdue, aucune référence orpheline,
 intégrité SQLite intacte.
