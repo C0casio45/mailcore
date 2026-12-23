@@ -390,26 +390,113 @@ fn a_message_read_far_down_the_list_can_be_marked_unread() {
     assert!(it.shell.rows[149].unread);
 }
 
-fn opened_reply(id: i64) -> Reply {
+fn opened_reply(ask: u64, id: i64) -> Reply {
     let mut message = super::tests::opened("a@exemple.fr", None, &[], "corps");
     message.row.id = id;
-    Reply::Open(Box::new(Some(crate::worker::Opened {
+    let found = Box::new(Some(crate::worker::Opened {
         message,
         body: Vec::new(),
         inline: Vec::new(),
         served_ms: 0.0,
-    })))
+    }));
+    Reply::Open { ask, found }
+}
+
+fn gone_reply(ask: u64) -> Reply {
+    Reply::Open {
+        ask,
+        found: Box::new(None),
+    }
+}
+
+fn unopened_reply(ask: u64, transport: bool) -> Reply {
+    Reply::OpenFailed {
+        ask,
+        message: "non".to_owned(),
+        transport,
+    }
+}
+
+/// Le numéro de la seule ouverture demandée depuis la dernière fois.
+fn asked_open(it: &Played) -> u64 {
+    let asks: Vec<u64> = it
+        .take()
+        .iter()
+        .filter_map(|it| match it {
+            Request::Open { ask, .. } => Some(*ask),
+            _ => None,
+        })
+        .collect();
+    let [ask] = asks[..] else { panic!("{asks:?}") };
+    ask
 }
 
 #[test]
-fn an_error_never_hides_the_message_that_did_arrive() {
+fn a_late_answer_changes_nothing_whatever_it_says() {
+    // Trouvé, absent, refusé : et le même message redemandé compte comme une autre demande.
+    for second in [1, 2] {
+        for late in [
+            |ask| opened_reply(ask, 1),
+            gone_reply,
+            |ask| unopened_reply(ask, false),
+            |ask| unopened_reply(ask, true),
+        ] {
+            let mut it = Played::new();
+            it.shell.message = None;
+            it.shell.open_message(1, false);
+            let old = asked_open(&it);
+            it.shell.open_message(second, true);
+            let new = asked_open(&it);
+            let reply = late(old);
+            let label = format!("{second} {reply:?}");
+            let down = matches!(
+                reply,
+                Reply::OpenFailed {
+                    transport: true,
+                    ..
+                }
+            );
+            it.say(reply);
+            assert!(it.shell.opening, "{label}");
+            assert!(it.shell.message.is_none(), "{label}");
+            assert_eq!(it.shell.open_error, None, "{label}");
+            // Une coupure reste une coupure, d'où qu'elle vienne.
+            assert_eq!(it.shell.offline.is_some(), down, "{label}");
+
+            it.say(opened_reply(new, second));
+            assert!(!it.shell.opening && it.shell.acts_on_shown(), "{label}");
+        }
+    }
+}
+
+#[test]
+fn the_answer_that_is_awaited_is_heard_whatever_it_says() {
     let mut it = Played::new();
     it.shell.open_message(1, false);
-    it.shell.open_message(2, false);
-    it.say(failed("message", false));
-    it.say(opened_reply(2));
+    let ask = asked_open(&it);
+    it.say(gone_reply(ask));
+    assert!(it.shell.message.is_none() && !it.shell.opening);
+    assert!(it.shell.open_error.is_some());
+
+    it.shell.open_message(1, false);
     assert_eq!(it.shell.open_error, None);
-    assert!(it.shell.acts_on_shown());
+    let ask = asked_open(&it);
+    it.say(unopened_reply(ask, false));
+    assert_eq!(it.shell.open_error.as_deref(), Some("non"));
+    assert!(!it.shell.opening);
+}
+
+#[test]
+fn a_closed_message_does_not_come_back() {
+    let mut it = Played::new();
+    it.shell.open_message(1, false);
+    let ask = asked_open(&it);
+    it.shell.close_message();
+    it.say(opened_reply(ask, 1));
+    assert!(it.shell.message.is_none());
+    assert_eq!(it.shell.selected, None);
+    it.say(unopened_reply(ask, false));
+    assert_eq!(it.shell.open_error, None);
 }
 
 #[test]
@@ -821,7 +908,8 @@ fn found(ids: &[i64]) -> Box<dto::Results> {
 fn the_thread_of_another_message_is_never_shown() {
     let mut it = Played::new();
     it.shell.open_message(2, false);
-    it.say(opened_reply(2));
+    let ask = asked_open(&it);
+    it.say(opened_reply(ask, 2));
     let thread = || thread_of(&[1, 7]);
     it.say(Reply::Thread {
         of: 1,

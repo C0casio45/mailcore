@@ -126,7 +126,14 @@ pub enum Request {
         limit: u32,
     },
     /// Ouvrir un message. `remote_images` n'est vrai que si l'utilisateur l'a demandé.
-    Open { id: i64, remote_images: bool },
+    ///
+    /// `ask` : le numéro de la demande, rendu par **toutes** ses réponses. Il ne va pas au service.
+    /// L'identifiant ne suffit pas : on redemande le même message, et un absent n'en rend aucun.
+    Open {
+        id: i64,
+        remote_images: bool,
+        ask: u64,
+    },
     /// Le fil de discussion d'un message.
     Thread { id: i64 },
     /// Une recherche plein texte.
@@ -459,7 +466,18 @@ pub enum Reply {
         after: Option<String>,
         page: Box<dto::Page>,
     },
-    Open(Box<Option<Opened>>),
+    /// Le message demandé, ou `None` : il n'existe plus.
+    Open {
+        ask: u64,
+        found: Box<Option<Opened>>,
+    },
+    /// Un message n'a pas pu être ouvert. À part de [`Reply::Failed`], pour porter le numéro.
+    OpenFailed {
+        ask: u64,
+        message: String,
+        transport: bool,
+    },
+    /// Le fil de discussion d'un message.
     ///
     /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
     Thread {
@@ -1415,8 +1433,8 @@ fn interactive(
 
         let at = std::time::Instant::now();
         let mut reply = serve(&mut link, request);
-        if let Reply::Open(opened) = &mut reply
-            && let Some(opened) = opened.as_mut()
+        if let Reply::Open { found, .. } = &mut reply
+            && let Some(opened) = found.as_mut()
         {
             opened.served_ms = at.elapsed().as_secs_f64() * 1000.0;
         }
@@ -1429,6 +1447,9 @@ fn interactive(
                 transport: true,
                 ..
             } | Reply::SaveFailed {
+                transport: true,
+                ..
+            } | Reply::OpenFailed {
                 transport: true,
                 ..
             }
@@ -1755,23 +1776,29 @@ fn serve(link: &mut Link, request: Request) -> Reply {
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
         // brouillon refusé revient à l'interface, qui en tient sinon le seul exemplaire perdu.
-        let (window, draft) = match &request {
-            Request::StagePart { window, .. } => (Some(*window), None),
-            Request::SaveDraft(it) => (None, Some(it.clone())),
-            _ => (None, None),
+        let (window, draft, open) = match &request {
+            Request::StagePart { window, .. } => (Some(*window), None, None),
+            Request::SaveDraft(it) => (None, Some(it.clone()), None),
+            Request::Open { ask, .. } => (None, None, Some(*ask)),
+            _ => (None, None, None),
         };
-        move |message: String, transport: bool| match (window, draft) {
-            (Some(window), _) => Reply::AttachFailed {
+        move |message: String, transport: bool| match (window, draft, open) {
+            (_, _, Some(ask)) => Reply::OpenFailed {
+                ask,
+                message,
+                transport,
+            },
+            (Some(window), ..) => Reply::AttachFailed {
                 window,
                 message,
                 transport,
             },
-            (None, Some(draft)) => Reply::SaveFailed {
+            (None, Some(draft), _) => Reply::SaveFailed {
                 draft,
                 message,
                 transport,
             },
-            (None, None) => Reply::Failed {
+            (None, None, None) => Reply::Failed {
                 what,
                 message,
                 transport,
@@ -1926,7 +1953,9 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             let (method, params) = page_call(*folder, after.as_deref(), *limit);
             ("page", method, params)
         }
-        Request::Open { id, remote_images } => (
+        Request::Open {
+            id, remote_images, ..
+        } => (
             "message",
             m::MESSAGES_GET,
             json!({
@@ -2129,10 +2158,10 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             after,
             page: Box::new(from(result)?),
         },
-        Request::Open { .. } => {
+        Request::Open { ask, .. } => {
             // Le découpage du corps se fait **ici**, sur ce fil : voir `Opened`.
             let message: Option<dto::Message> = from(result)?;
-            Reply::Open(Box::new(message.map(|message| {
+            let found = Box::new(message.map(|message| {
                 let body = message
                     .html
                     .as_ref()
@@ -2147,7 +2176,8 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                     // Rempli par `interactive`, qui seul voit le début de l'appel.
                     served_ms: 0.0,
                 }
-            })))
+            }));
+            Reply::Open { ask, found }
         }
         Request::Thread { id } => Reply::Thread {
             of: id,
@@ -2476,6 +2506,36 @@ mod tests {
         // compte à moitié déclaré est ce que l'ordre « trousseau d'abord » cherche à éviter.
         let refusal = remote().declare_account(&AccountForm::new()).unwrap_err();
         assert!(refusal.contains("serveur"), "{refusal}");
+    }
+
+    /// Un message ouvert, absent ou refusé : le numéro de la demande revient avec chaque réponse.
+    #[test]
+    fn every_answer_to_an_opening_carries_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let id = message_with_images(&root);
+        let (mut link, _, stopping) = daemon(&root);
+        let open = |id, ask| Request::Open {
+            id,
+            remote_images: false,
+            ask,
+        };
+        let found = serve(&mut link, open(id, 3));
+        assert!(matches!(&found, Reply::Open { ask: 3, found } if found.is_some()));
+        let gone = serve(&mut link, open(id + 1000, 4));
+        assert!(
+            matches!(&gone, Reply::Open { ask: 4, found } if found.is_none()),
+            "{gone:?}"
+        );
+        stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
+        if let Link::Remote { token, .. } = &mut link {
+            *token = "faux".to_owned();
+        }
+        let refused = serve(&mut link, open(id, 5));
+        assert!(
+            matches!(refused, Reply::OpenFailed { ask: 5, .. }),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -2905,11 +2965,12 @@ mod tests {
         let open = Request::Open {
             id,
             remote_images: false,
+            ask: 7,
         };
-        let Reply::Open(opened) = serve(&mut link, open) else {
+        let Reply::Open { ask: 7, found } = serve(&mut link, open) else {
             panic!("message non ouvert");
         };
-        let opened = opened.unwrap();
+        let opened = found.unwrap();
         let wanted: Vec<(usize, &str)> =
             opened.inline.iter().map(|it| (it.part, &*it.cid)).collect();
         assert_eq!(wanted, [(3, "deux"), (1, "un"), (2, "faux")]);

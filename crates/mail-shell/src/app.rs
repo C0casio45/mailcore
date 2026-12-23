@@ -287,7 +287,10 @@ pub struct Shell {
     body: Vec<Block>,
     /// Combien de blocs du corps sont affichés. Voir [`BODY_STEP`].
     body_shown: usize,
+    /// Une demande d'ouverture attend sa réponse : la dernière, `open_ask`.
     opening: bool,
+    /// Le numéro de la dernière demande d'ouverture. Voir [`Request::Open`].
+    open_ask: u64,
     /// Depuis quand le lecteur montre autre chose que le message choisi.
     behind: Option<Instant>,
     open_error: Option<String>,
@@ -750,6 +753,7 @@ impl Shell {
             body: Vec::new(),
             body_shown: BODY_STEP,
             opening: false,
+            open_ask: 0,
             behind: None,
             open_error: None,
             images_shown: false,
@@ -1052,17 +1056,30 @@ impl Shell {
         });
     }
 
+    /// Demande un message au service, sous un numéro neuf : les réponses aux demandes d'avant ne
+    /// comptent plus.
+    fn ask_open(&mut self, id: i64, remote_images: bool) {
+        self.open_ask += 1;
+        self.opening = true;
+        self.worker.ask(Request::Open {
+            id,
+            remote_images,
+            ask: self.open_ask,
+        });
+    }
+
+    /// Cette réponse est-elle celle qu'on attend ? Un message refermé n'attend plus rien.
+    fn awaits(&self, ask: u64) -> bool {
+        self.opening && ask == self.open_ask
+    }
+
     /// Ouvre un message.
     fn open_message(&mut self, id: i64, with_images: bool) {
         self.selected = Some(id);
         self.reader_front = true;
-        self.opening = true;
         self.open_error = None;
         self.images_shown = with_images;
-        self.worker.ask(Request::Open {
-            id,
-            remote_images: with_images,
-        });
+        self.ask_open(id, with_images);
 
         // **Marquer lu, dans le dossier ouvert.** Les drapeaux appartiennent à la référence,
         // pas au message : le même contenu peut être non lu ailleurs, et c'est celui qu'on
@@ -1218,19 +1235,41 @@ impl Shell {
                         );
                     }
                 }
-                Reply::Open(message) => {
+                Reply::Open { ask, .. } | Reply::OpenFailed { ask, .. } if !self.awaits(ask) => {
+                    // On a demandé autre chose depuis, ou refermé : ni le message, ni son absence
+                    // n'est plus la question. Une coupure, elle, reste une coupure.
+                    if let Reply::OpenFailed {
+                        message,
+                        transport: true,
+                        ..
+                    } = reply
+                    {
+                        self.offline = Some(message);
+                    }
+                }
+                Reply::OpenFailed {
+                    message, transport, ..
+                } => {
+                    self.opening = false;
+                    self.open_error = Some(message.clone());
+                    if self.bench_state.phase == Phase::Probing {
+                        self.probe.open = Some(Probe::verdict(transport));
+                    }
+                    if transport {
+                        self.offline = Some(message);
+                    } else {
+                        self.say(theme::Tone::Failed, format!("Message : {message}"));
+                    }
+                }
+                Reply::Open { found, .. } => {
                     self.opening = false;
                     if self.bench_state.phase == Phase::Probing {
                         self.probe.open = Some("servi");
                     }
-                    match *message {
+                    match *found {
                         Some(opened) => {
                             if self.bench == Bench::Open {
                                 self.bench_state.open_served.push(opened.served_ms);
-                            }
-                            // L'échec d'un autre, ouvert juste avant, ne cache pas celui-ci.
-                            if self.selected == Some(opened.message.row.id) {
-                                self.open_error = None;
                             }
                             self.reading_opened(&opened);
                             // Le corps arrive **déjà découpé** : l'analyse a eu lieu sur le fil
@@ -1611,12 +1650,8 @@ impl Shell {
                     if transport {
                         self.offline = Some(message.clone());
                     }
-                    if self.bench_state.phase == Phase::Probing {
-                        match what {
-                            "message" => self.probe.open = Some(Probe::verdict(transport)),
-                            "recherche" => self.probe.search = Some(Probe::verdict(transport)),
-                            _ => {}
-                        }
+                    if what == "recherche" && self.bench_state.phase == Phase::Probing {
+                        self.probe.search = Some(Probe::verdict(transport));
                     }
                     if what == "page" {
                         let awaited = std::mem::take(&mut self.loading_page);
@@ -1632,10 +1667,6 @@ impl Shell {
                             self.page_refused = Some(message);
                             continue;
                         }
-                    }
-                    if what == "message" {
-                        self.opening = false;
-                        self.open_error = Some(message.clone());
                     }
                     if what == "recherche" {
                         self.searching = None;
@@ -4127,8 +4158,7 @@ impl Shell {
     /// L'ancien reste [`HANDOVER`] à l'écran, sans actions : le retirer tout de suite ferait
     /// clignoter le volet à chaque J. Au-delà, on croirait lire celui qu'on a choisi.
     ///
-    /// On compare ce qui est **choisi** à ce qui est montré, et pas `opening` : dans une rafale, la
-    /// réponse d'un message déjà quitté le remet à faux.
+    /// On compare ce qui est **choisi** à ce qui est montré, et pas `opening`.
     fn shows_the_next(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(wanted) = self.selected.filter(|_| {
             self.message.is_some() && self.open_error.is_none() && !self.acts_on_shown()
@@ -4688,10 +4718,7 @@ impl Shell {
                     let target = self.rows.first().map(|row| row.id);
                     self.bench_state.phase = Phase::Probing;
                     if let Some(id) = target {
-                        self.worker.ask(Request::Open {
-                            id,
-                            remote_images: false,
-                        });
+                        self.ask_open(id, false);
                     } else {
                         self.probe.open = Some("aucune ligne");
                     }
@@ -6193,7 +6220,6 @@ mod tests {
         // Tout de suite : rien ne bouge.
         assert!(reader_says(&mut shell).contains("Le premier"));
         std::thread::sleep(HANDOVER);
-        // `opening` est faux : la réponse d'un message déjà quitté vient d'arriver.
         assert!(!shell.opening);
         let said = reader_says(&mut shell);
         assert!(
@@ -6277,7 +6303,7 @@ mod tests {
             // Un autre s'ouvre : l'ancien est encore là.
             let mut shell = reading();
             shell.selected = Some(2);
-            shell.opening = true;
+            shell.ask_open(2, false);
             press(&mut shell, key);
             assert!(shell.compose.is_none(), "{key:?} pendant l'ouverture");
 
