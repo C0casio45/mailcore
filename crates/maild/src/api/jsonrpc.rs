@@ -1458,6 +1458,7 @@ impl Api {
 
     /// Retire un envoi que le facteur n'a pas encore pris, et **le rend en brouillon** : `draft` le
     /// porte tel que rangé. `null` quand il est trop tard, ou quand le contenu ne se relit pas.
+    /// `missing` nomme les pièces qui n'ont pas pu le suivre.
     ///
     /// Elle ne réveille **pas** le facteur, contrairement à ses voisines : il n'y a rien de
     /// nouveau à remettre, et le réveiller ne ferait qu'ouvrir une connexion pour rien.
@@ -1474,20 +1475,21 @@ impl Api {
             )
         };
 
-        let (cancelled, draft) = self
+        let (cancelled, draft, missing) = self
             .apart(move |mailbox| {
                 let started = held(mailbox).store().start_recall(id).map_err(refused)?;
                 let Some(started) = started else {
-                    return Ok((false, None));
+                    return Ok((false, None, Vec::new()));
                 };
                 // **Sans la boîte** : avec de grosses pièces, tous les autres clients attendaient. Rien
                 // n'est décidé avant le second verrou — voir `mailcore::store::recall`.
                 let reread = started.reread();
+                let missing = reread.missing().to_vec();
 
                 let guard = held(mailbox);
                 let store = guard.store();
                 let draft = match store.finish_recall(reread, unix_now()).map_err(refused)? {
-                    mailcore::Recalled::TooLate => return Ok((false, None)),
+                    mailcore::Recalled::TooLate => return Ok((false, None, Vec::new())),
                     mailcore::Recalled::Unreadable => None,
                     // L'annulation est écrite : ne pas savoir relire le brouillon ici n'en fait pas
                     // un échec, et la liste des brouillons le montre.
@@ -1496,14 +1498,14 @@ impl Api {
                         None
                     }),
                 };
-                Ok((true, draft.as_ref().map(draft_dto)))
+                Ok((true, draft.as_ref().map(draft_dto), missing))
             })
             .await?;
 
         // **`false` n'est pas une erreur.** La ligne était déjà partie : le client a perdu une
         // course, ce qui est un cas normal d'une fenêtre de rétractation, et l'interface doit
         // pouvoir dire « trop tard » plutôt qu'afficher une panne.
-        encode(&json!({ "cancelled": cancelled, "draft": draft }))
+        encode(&json!({ "cancelled": cancelled, "draft": draft, "missing": missing }))
     }
 
     /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
@@ -4042,7 +4044,7 @@ mod tests {
                 .unwrap()
         );
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": false, "draft": null}));
+        assert_eq!(back, json!({"cancelled": false, "draft": null, "missing": []}));
         assert!(
             store.drafts().unwrap().is_empty(),
             "il partirait, et resterait à écrire"
@@ -4069,7 +4071,7 @@ mod tests {
             )
             .unwrap();
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": true, "draft": null}));
+        assert_eq!(back, json!({"cancelled": true, "draft": null, "missing": []}));
         assert!(store.outbox().unwrap().is_empty());
     }
 
@@ -4131,7 +4133,7 @@ mod tests {
         // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
         let next = first.as_i64().unwrap() + 1;
         let early = call(&api, "outbox.cancel", json!({"id": next})).await;
-        assert_eq!(early, json!({"cancelled": false, "draft": null}));
+        assert_eq!(early, json!({"cancelled": false, "draft": null, "missing": []}));
         let other = call(&api, "outbox.cancel", json!({"id": first})).await;
         assert_eq!(other["draft"]["body"], "premier");
         assert!(!sending.is_finished());

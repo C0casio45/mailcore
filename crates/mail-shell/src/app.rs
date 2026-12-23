@@ -463,6 +463,9 @@ pub struct Shell {
     /// L'envoi a son propre fil : sa ligne se voit dans la file, donc s'annule, avant que sa réponse
     /// n'arrive. Celle-ci annoncerait alors un message en file, et effacerait la seule copie de l'autre.
     undone: Vec<(i64, bool)>,
+    /// Les pièces qu'un message annulé n'a pas pu reprendre, par brouillon. Rouvert plus tard, il
+    /// partirait sans elles et sans un mot.
+    lacking: std::collections::HashMap<i64, Vec<String>>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
     /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
@@ -837,6 +840,7 @@ impl Shell {
             sending: None,
             last_sent: None,
             undone: Vec::new(),
+            lacking: std::collections::HashMap::new(),
             unsaved: Vec::new(),
             reopening: None,
             suggestions: Vec::new(),
@@ -1745,7 +1749,15 @@ impl Shell {
                     id,
                     cancelled,
                     draft,
-                } => self.cancelled(id, cancelled, draft.map(|it| *it)),
+                    missing,
+                } => {
+                    if let Some(draft) = draft.as_ref().and_then(|it| it.id)
+                        && !missing.is_empty()
+                    {
+                        self.lacking.insert(draft, missing);
+                    }
+                    self.cancelled(id, cancelled, draft.map(|it| *it));
+                }
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1983,22 +1995,30 @@ impl Shell {
         if !known {
             back.draft = None;
         }
-        if self.compose.is_none() {
+        let without = match &back.missing[..] {
+            [] => None,
+            [name] => Some(format!("sans sa pièce {}", elide(name, 60))),
+            many => Some(format!("sans {} de ses pièces", many.len())),
+        };
+        let place = if self.compose.is_none() {
             self.put_on_screen(back);
-            self.say(theme::Tone::Done, "Envoi annulé : le message est rouvert.");
-            return;
-        }
-        if !known {
-            self.save_draft(back);
-        }
-        self.say(
-            theme::Tone::Done,
-            "Envoi annulé : le message est dans les brouillons.",
-        );
+            "rouvert"
+        } else {
+            if !known {
+                self.save_draft(back);
+            }
+            "dans les brouillons"
+        };
+        let (tone, end) = match without {
+            Some(without) => (theme::Tone::Attention, format!(", {without}")),
+            None => (theme::Tone::Done, String::new()),
+        };
+        self.say(tone, format!("Envoi annulé : le message est {place}{end}."));
     }
 
     /// La fenêtre de rédaction d'un brouillon rangé.
     fn reopened(&mut self, draft: dto::Draft) -> Compose {
+        let lacking = draft.id.and_then(|it| self.lacking.get(&it));
         Compose {
             account: draft.account,
             to: draft.to,
@@ -2013,7 +2033,7 @@ impl Shell {
             draft: draft.id,
             window: self.flight.open(),
             notice: None,
-            missing: Vec::new(),
+            missing: lacking.cloned().unwrap_or_default(),
             under: None,
         }
     }
@@ -2559,6 +2579,12 @@ impl Shell {
     /// l'application attend tout ce qui passe par ici.
     fn save_draft(&mut self, draft: Compose) {
         self.flight.save(draft.window);
+        if let Some(id) = draft.draft
+            && draft.missing.is_empty()
+        {
+            // Jointes de nouveau, ou laissées de côté en connaissance de cause.
+            self.lacking.remove(&id);
+        }
         self.worker.ask(Request::SaveDraft(Box::new(draft)));
     }
 

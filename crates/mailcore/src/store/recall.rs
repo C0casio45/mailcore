@@ -39,8 +39,7 @@ pub enum Recalled {
     TooLate,
     /// Le message ne partira pas, et il est dans les brouillons.
     Draft(DraftId),
-    /// Le message ne partira pas, et il n'a pas pu être rendu : son contenu ne se relit pas, ou une
-    /// de ses pièces ne se range plus.
+    /// Le message ne partira pas, et il n'a pas pu être rendu : son contenu ne se relit pas.
     Unreadable,
 }
 
@@ -60,6 +59,7 @@ pub struct Recall {
 pub struct Reread {
     id: OutboxId,
     draft: Option<Draft>,
+    missing: Vec<String>,
 }
 
 // À la main : un `Debug` dérivé écrirait les destinataires et le texte du message.
@@ -77,6 +77,15 @@ impl std::fmt::Debug for Reread {
             .field("id", &self.id)
             .field("lisible", &self.draft.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl Reread {
+    /// Le nom des pièces qui n'ont pas pu être rangées : le brouillon revient sans elles. **À dire** —
+    /// renvoyé tel quel, le message partirait sans.
+    #[must_use]
+    pub fn missing(&self) -> &[String] {
+        &self.missing
     }
 }
 
@@ -135,7 +144,7 @@ impl Store {
     ///
     /// [`crate::Error`] si l'annulation elle-même ne s'écrit pas. Rien n'est alors annulé.
     pub fn finish_recall(&self, reread: Reread, now: i64) -> Result<Recalled> {
-        let Reread { id, draft } = reread;
+        let Reread { id, draft, .. } = reread;
         let Some(draft) = draft else {
             return Ok(if self.cancel_outgoing(id)? {
                 tracing::warn!(job = id.0, "envoi annulé sans brouillon");
@@ -172,20 +181,25 @@ impl Recall {
     /// qui ne se relit pas n'est pas une erreur — il s'annulera sans brouillon.
     #[must_use]
     pub fn reread(self) -> Reread {
-        let draft = self.line.as_ref().and_then(|line| {
-            let draft = self.draft_of(line);
-            draft
+        let reread = self.line.as_ref().and_then(|line| {
+            self.draft_of(line)
                 .inspect_err(|source| {
                     tracing::warn!(job = self.id.0, %source, "envoi à annuler illisible");
                 })
                 .ok()
                 .flatten()
         });
-        Reread { id: self.id, draft }
+        let (draft, missing) = reread.unzip();
+        Reread {
+            id: self.id,
+            draft,
+            missing: missing.unwrap_or_default(),
+        }
     }
 
-    /// Le brouillon que ces octets étaient. `None` s'ils ne se lisent pas comme un message.
-    fn draft_of(&self, line: &Outgoing) -> Result<Option<Draft>> {
+    /// Le brouillon que ces octets étaient, et le nom des pièces qui n'ont pas pu être rangées. `None`
+    /// s'ils ne se lisent pas comme un message.
+    fn draft_of(&self, line: &Outgoing) -> Result<Option<(Draft, Vec<String>)>> {
         let raw = self.blobs.read(line.blob)?;
         let Some(parsed) = MessageParser::default().parse(&raw) else {
             return Ok(None);
@@ -227,16 +241,24 @@ impl Recall {
             _ => true,
         };
 
-        let mut attachments = Vec::new();
+        // Une pièce qui ne se range plus — purgée du magasin, et le disque refuse l'écriture — ne fait
+        // pas perdre le texte.
+        let (mut attachments, mut missing) = (Vec::new(), Vec::new());
         for (filename, mime, bytes) in query::attached_files(&raw, &parsed) {
-            attachments.push(DraftAttachment {
-                blob: self.blobs.put(&bytes)?.hash,
-                filename,
-                mime,
-                size: bytes.len() as u64,
-            });
+            match self.blobs.put(&bytes) {
+                Ok(put) => attachments.push(DraftAttachment {
+                    blob: put.hash,
+                    filename,
+                    mime,
+                    size: bytes.len() as u64,
+                }),
+                Err(source) => {
+                    tracing::warn!(job = self.id.0, %source, "pièce d'un envoi annulé non rangée");
+                    missing.push(filename);
+                }
+            }
         }
-        Ok(Some(Draft {
+        let draft = Draft {
             id: None,
             account: line.account,
             to: to.join(", "),
@@ -249,7 +271,8 @@ impl Recall {
             sign,
             attachments,
             updated_at: 0,
-        }))
+        };
+        Ok(Some((draft, missing)))
     }
 }
 

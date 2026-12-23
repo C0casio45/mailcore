@@ -69,8 +69,12 @@ impl World {
     fn cancelled_for_good(&self, line: &Outgoing) {
         let recalled = self.store.recall_outgoing(line.id, QUEUED + 1);
         assert_eq!(recalled.unwrap(), Recalled::Unreadable);
-        assert!(self.store.outbox().unwrap().is_empty());
         assert!(self.store.drafts().unwrap().is_empty());
+        self.gone_for_good(line);
+    }
+
+    fn gone_for_good(&self, line: &Outgoing) {
+        assert!(self.store.outbox().unwrap().is_empty());
         let mut sink = Sink(0);
         let outcome = deliver_one(&self.store, &mut sink, line, QUEUED + 60).unwrap();
         assert_eq!((outcome, sink.0), (Outcome::NoLongerDue, 0));
@@ -109,19 +113,23 @@ fn a_message_the_system_refuses_to_open_is_cancelled() {
     world.cancelled_for_good(&line);
 }
 
-/// Le message se lit et partirait : c'est sa pièce qui ne se range plus. L'annulation échouait, et
-/// **le message partait**.
+/// Le message se lit et partirait : c'est une de ses pièces qui ne se range plus. L'annulation échouait,
+/// et **le message partait**. Puis elle rendait un message sans rien : le texte et l'autre pièce, eux, se
+/// lisaient.
 #[test]
 fn a_message_whose_piece_cannot_be_kept_does_not_leave_once_cancelled() {
     let world = World::new();
     let piece = world.store.blobs().put(b"contenu").unwrap().hash;
+    let other = world.store.blobs().put(b"present").unwrap().hash;
     let mut draft = draft();
-    draft.attachments.push(Attachment {
-        filename: "a.bin".to_owned(),
-        mime: "application/octet-stream".to_owned(),
-        blob: piece,
-        size: 7,
-    });
+    for (filename, blob) in [("a.bin", piece), ("b.bin", other)] {
+        draft.attachments.push(Attachment {
+            filename: filename.to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            blob,
+            size: 7,
+        });
+    }
     let (line, witness) = (world.stage(&draft), world.stage(&draft));
     std::fs::remove_file(blob(&world.root, piece)).unwrap();
     std::fs::remove_dir_all(world.root.join("tmp")).unwrap();
@@ -133,7 +141,17 @@ fn a_message_whose_piece_cannot_be_kept_does_not_leave_once_cancelled() {
     assert_eq!((outcome, sink.0), (Outcome::Sent, 1));
     assert!(world.store.forget_outgoing(witness.id).unwrap());
 
-    world.cancelled_for_good(&line);
+    let reread = world.store.start_recall(line.id).unwrap().unwrap().reread();
+    assert_eq!(reread.missing(), ["a.bin"]);
+    let recalled = world.store.finish_recall(reread, QUEUED + 1).unwrap();
+    let Recalled::Draft(id) = recalled else {
+        panic!("{recalled:?}");
+    };
+    world.gone_for_good(&line);
+    let back = world.store.draft(id).unwrap().unwrap();
+    assert_eq!(back.body.trim_end(), "Bonjour.");
+    let kept: Vec<_> = back.attachments.iter().map(|it| it.blob).collect();
+    assert_eq!(kept, [other]);
 }
 
 /// L'enveloppe distingue `jean@` de `Jean@` : deux boîtes, donc deux destinataires. Le brouillon rendu

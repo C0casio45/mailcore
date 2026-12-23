@@ -147,6 +147,47 @@ fn a_late_client_never_reaches_the_draft_that_came_back() {
     }
 }
 
+/// Une pièce purgée que le disque refuse de ranger : le texte revient, et la réponse la nomme.
+#[test]
+fn a_text_comes_back_without_the_piece_that_cannot_be_stored() {
+    for purged in [true, false] {
+        let bed = bed();
+        let bytes = b"piece inventee".repeat(50);
+        let piece = bed.piece("devis.pdf", &bytes);
+        let sent = bed.call(
+            "outbox.send",
+            json!({"account":1,"to":["jean@ailleurs.invalid"],"bcc":["cache@ailleurs.invalid"],
+                "text":"trois paragraphes","attachments":[piece]}),
+        );
+        if purged {
+            let hash = mailcore::BlobHash::of(&bytes);
+            std::fs::remove_file(bed.root.join("blobs").join(hash.shard_path())).unwrap();
+            std::fs::remove_dir_all(bed.root.join("tmp")).unwrap();
+            std::fs::write(bed.root.join("tmp"), b"").unwrap();
+        }
+        let back = bed.call("outbox.cancel", json!({"id": sent["id"]}));
+        assert_eq!(back["cancelled"], true);
+        let draft = &back["draft"];
+        assert_eq!(
+            draft["body"].as_str().unwrap().trim_end(),
+            "trois paragraphes"
+        );
+        assert_eq!(draft["bcc"], "cache@ailleurs.invalid");
+        assert_eq!(
+            draft["attachments"].as_array().unwrap().len(),
+            usize::from(!purged)
+        );
+        let missing = if purged {
+            json!(["devis.pdf"])
+        } else {
+            json!([])
+        };
+        assert_eq!(back["missing"], missing);
+        assert_eq!(bed.store.drafts().unwrap().len(), 1);
+        assert!(bed.store.outbox().unwrap().is_empty());
+    }
+}
+
 /// L'annulation posée à chaque instant de la remise, par une autre connexion.
 #[test]
 fn a_cancel_at_each_step_of_the_delivery() {

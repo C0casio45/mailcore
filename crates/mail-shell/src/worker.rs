@@ -629,6 +629,8 @@ pub enum Reply {
         id: i64,
         cancelled: bool,
         draft: Option<Box<dto::Draft>>,
+        /// Le nom des pièces que ce brouillon n'a plus.
+        missing: Vec<String>,
     },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
@@ -2422,12 +2424,19 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 // Un démon d'avant ne rend pas le message : voir `Shell::cancelled`.
                 #[serde(default)]
                 draft: Option<Box<dto::Draft>>,
+                #[serde(default)]
+                missing: Vec<String>,
             }
-            let Cancelled { cancelled, draft } = from(result)?;
+            let Cancelled {
+                cancelled,
+                draft,
+                missing,
+            } = from(result)?;
             Reply::Cancelled {
                 id,
                 cancelled,
                 draft,
+                missing,
             }
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,

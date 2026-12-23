@@ -1094,6 +1094,7 @@ fn a_cancelled_send_comes_back_to_the_screen() {
         id: 3,
         cancelled,
         draft: draft.map(Box::new),
+        missing: Vec::new(),
     };
     let sent = |it: &mut Played| {
         let compose = written("à relire", Some(7), 1);
@@ -1169,6 +1170,7 @@ fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
             id: 3,
             cancelled: true,
             draft: known.then(|| Box::new(listed(8, "à relire"))),
+            missing: Vec::new(),
         });
         it.take();
         it.say(Reply::Queued(Box::new(dto::Queued {
@@ -1620,4 +1622,39 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
     // Le contrôle : en file, la même ligne les a.
     let queued = texts("queued");
     assert!(gestures.iter().all(|it| queued.contains(it)), "{queued}");
+}
+
+/// Une pièce n'a pas suivi : l'écran la nomme, et le message ne repart pas sans elle en silence — même
+/// rouvert plus tard.
+#[test]
+fn a_cancelled_message_names_the_piece_it_lost() {
+    for busy in [false, true] {
+        let mut it = Played::new();
+        it.shell.compose = busy.then(|| written("autre", None, 5));
+        it.say(Reply::Cancelled {
+            id: 3,
+            cancelled: true,
+            draft: Some(Box::new(listed(8, "à relire"))),
+            missing: vec!["devis.pdf".to_owned()],
+        });
+        let (tone, said) = it.shell.status.clone().unwrap();
+        assert!(
+            tone == theme::Tone::Attention && said.contains("sans sa pièce devis.pdf"),
+            "{said}"
+        );
+        let reopen = |it: &mut Played| {
+            it.shell.compose = None;
+            it.shell.replace_compose(listed(8, "à relire"));
+            it.shell.compose.clone().unwrap().missing
+        };
+        if !busy {
+            assert_eq!(it.shell.compose.as_ref().unwrap().missing, ["devis.pdf"]);
+        }
+        assert_eq!(reopen(&mut it), ["devis.pdf"], "{busy}");
+        // « Continuer sans », puis rangé : elle n'est plus réclamée.
+        let mut kept = it.shell.compose.take().unwrap();
+        kept.missing.clear();
+        it.shell.save_draft(kept);
+        assert!(reopen(&mut it).is_empty(), "{busy}");
+    }
 }

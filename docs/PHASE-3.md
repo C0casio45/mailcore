@@ -3014,6 +3014,8 @@ chercher n'en est pas une. Le panneau reste le chemin de celui qui a fermé trop
 *Précisé le 2026-12-23.* L'annulation passe maintenant par `Store::recall_outgoing`, qui rend le
 message : la ligne de file redevient un **brouillon**, dans la même transaction et avec le même refus
 dans le `WHERE`. Un message qui ne se relit pas s'annule quand même, sans brouillon, et l'écran le dit.
+Une pièce qui ne se range plus ne fait plus perdre le texte : le brouillon revient sans elle, et elle est
+nommée.
 `cancel_outgoing` reste pour ce cas-là.
 
 **Un reste connu, laissé tel quel.** Si le service se coupe pendant « Envoyer », la fenêtre garde le

@@ -472,6 +472,7 @@ fn a_cancelled_answer_comes_back_under_its_message() {
         id: 3,
         cancelled: true,
         draft: None,
+        missing: Vec::new(),
     });
     assert!(desk.it.shell.writes_under());
 }
