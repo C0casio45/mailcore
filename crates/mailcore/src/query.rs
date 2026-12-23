@@ -2446,7 +2446,7 @@ mod tests {
 
     /// Le câblage du produit : l'index d'une passe passe bien par `directory::Patient`. Le
     /// `meta.json` est tenu comme le tient le veilleur de tantivy — une ouverture ordinaire — et
-    /// relâché au bout de 300 ms par un autre fil ; la passe doit attendre au lieu d'échouer.
+    /// relâché au troisième refus ; la passe doit attendre au lieu d'échouer.
     #[cfg(windows)]
     #[test]
     fn an_index_pass_waits_for_a_meta_json_held_elsewhere() {
@@ -2466,12 +2466,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
 
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(held);
-        });
+        crate::index::directory::release::after(3, search.as_std_path(), held);
         let stats = crate::index::update(mailbox.store(), &crate::Progress::new()).unwrap();
-        releaser.join().unwrap();
+        assert!(
+            crate::index::directory::release::done(search.as_std_path()),
+            "rien n'a été refusé"
+        );
         assert_eq!(stats.indexed, 1);
     }
 
