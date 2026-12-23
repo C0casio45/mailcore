@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result, bail};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 
 /// La variable d'environnement qui porte le jeton porteur.
 pub const TOKEN_VAR: &str = "MAILCORE_TOKEN";
@@ -102,6 +102,21 @@ impl Config {
     /// Si l'écoute est non locale sans jeton, si le jeton est trop court, ou si TLS est
     /// incomplet.
     pub fn validate(&self) -> Result<()> {
+        // **En tête, avant l'adresse et avant `--insecure-no-tls`.** Une moitié de paire est une
+        // faute de frappe dans un déploiement : qui l'a écrite croit être en HTTPS. Le drapeau dit
+        // « je n'ai pas de TLS », pas « devine ce que je voulais ».
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            let (given, missing) = if self.tls_cert.is_some() {
+                ("--tls-cert", "--tls-key")
+            } else {
+                ("--tls-key", "--tls-cert")
+            };
+            bail!(
+                "{given} sans {missing} : le service tournerait en clair alors que TLS est \
+                 demandé. Fournir les deux, ou retirer {given} pour servir sans TLS."
+            );
+        }
+
         let Listen::Tcp(address) = &self.listen else {
             return Ok(());
         };
@@ -128,10 +143,10 @@ impl Config {
             return Ok(());
         }
 
-        match (&self.tls_cert, &self.tls_key) {
-            (Some(_), Some(_)) => Ok(()),
-            _ if self.allow_plaintext => Ok(()),
-            _ => bail!(
+        match self.tls() {
+            Some(_) => Ok(()),
+            None if self.allow_plaintext => Ok(()),
+            None => bail!(
                 "écoute sur {address}, hors bouclage, sans TLS. Trois issues : fournir \
                  --tls-cert et --tls-key ; écouter sur 127.0.0.1 derrière un tunnel déjà \
                  chiffré ; ou, si une barrière extérieure au démon assure le confinement — \
@@ -141,13 +156,23 @@ impl Config {
         }
     }
 
+    /// Le certificat et la clé, si le service parle TLS.
+    ///
+    /// **La seule réponse à « est-ce chiffré ? »** : la validation, le journal, le rappel du
+    /// démarrage et le montage du serveur la posent tous ici. Chacun regardait son champ, et un
+    /// certificat sans clé servait en clair pendant que le journal annonçait `https://`.
+    #[must_use]
+    pub fn tls(&self) -> Option<(&Utf8Path, &Utf8Path)> {
+        self.tls_cert.as_deref().zip(self.tls_key.as_deref())
+    }
+
     /// Vrai si le trafic circulera en clair sur une interface non locale.
     ///
     /// À rappeler bruyamment au démarrage : un drapeau posé une fois dans un fichier de
     /// déploiement se fait oublier, et l'oubli porte ici sur le contenu d'une boîte mail.
     #[must_use]
     pub fn serves_plaintext_off_loopback(&self) -> bool {
-        !self.listen.is_loopback() && self.tls_cert.is_none()
+        !self.listen.is_loopback() && self.tls().is_none()
     }
 
     /// Le jeton lu depuis l'environnement, s'il y en a un.
@@ -298,6 +323,51 @@ mod tests {
         config.tls_cert = None;
         config.tls_key = Some(Utf8PathBuf::from("key.pem"));
         assert!(config.validate().is_err(), "clé sans certificat acceptée");
+    }
+
+    #[test]
+    fn half_a_pair_is_refused_whatever_the_address_and_the_flag() {
+        // Un certificat dont la clé a été oubliée, avec `--insecure-no-tls` : le démon servait en
+        // clair, journalisait `tls=true`, et le rappel du démarrage se taisait.
+        for listen in [
+            Listen::Local,
+            tcp([127, 0, 0, 1], 7847),
+            tcp([0, 0, 0, 0], 7847),
+        ] {
+            for allow_plaintext in [false, true] {
+                for (cert, key, missing) in [
+                    (Some("cert.pem"), None, "--tls-key"),
+                    (None, Some("key.pem"), "--tls-cert"),
+                ] {
+                    let mut config = config(listen.clone(), Some(GOOD_TOKEN));
+                    config.allow_plaintext = allow_plaintext;
+                    config.tls_cert = cert.map(Utf8PathBuf::from);
+                    config.tls_key = key.map(Utf8PathBuf::from);
+                    let refused = config.validate();
+                    let said = refused.map_or_else(|it| it.to_string(), |()| "accepté".to_owned());
+                    assert!(
+                        said.contains(&format!("sans {missing}")),
+                        "{listen:?}, clair affirmé : {allow_plaintext}, {cert:?}/{key:?} : {said}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wanted_plaintext_deployments_still_start() {
+        // Le bouclage derrière un tunnel, et le conteneur qui l'affirme : sans aucun certificat,
+        // les deux sont voulus, avec ou sans le drapeau pour le premier.
+        for allow_plaintext in [false, true] {
+            let mut local = config(tcp([127, 0, 0, 1], 7847), Some(GOOD_TOKEN));
+            local.allow_plaintext = allow_plaintext;
+            assert!(local.validate().is_ok());
+            assert!(local.tls().is_none());
+        }
+        let mut container = config(tcp([0, 0, 0, 0], 7847), Some(GOOD_TOKEN));
+        container.allow_plaintext = true;
+        assert!(container.validate().is_ok());
+        assert!(container.serves_plaintext_off_loopback());
     }
 
     #[test]

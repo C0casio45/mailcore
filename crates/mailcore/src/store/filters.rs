@@ -289,6 +289,15 @@ fn validated(spec: &FilterSpec) -> Result<FilterSpec> {
     })
 }
 
+/// Ce qu'une poussée a laissé derrière elle — voir [`Store::filter_leftovers`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// Messages encore à déplacer, ou dont le sort chez le serveur reste à vérifier.
+    pub waiting: u64,
+    /// Messages que le serveur a refusé de déplacer : ils restent où ils étaient.
+    pub refused: u64,
+}
+
 impl Store {
     /// Les filtres d'un compte, ou de tous, dans l'ordre d'application.
     ///
@@ -481,6 +490,31 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Ce qui reste des déplacements qu'un filtre a demandés depuis `since`.
+    ///
+    /// Une ligne partie n'existe plus : ce qui est encore là n'est pas chez le serveur. Des
+    /// messages et non des lignes — un message copié deux fois dans la boîte en a deux.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn filter_leftovers(&self, id: FilterId, since: i64) -> Result<Leftovers> {
+        let count = |refused: bool| -> Result<u64> {
+            let found: i64 = self
+                .connection()
+                .prepare_cached(
+                    "SELECT count(DISTINCT message_id) FROM moves
+                      WHERE filter_id = ?1 AND asked_at >= ?2 AND (state = 'refused') = ?3",
+                )?
+                .query_row(params![id.0, since, refused], |row| row.get(0))?;
+            Ok(found.unsigned_abs())
+        };
+        Ok(Leftovers {
+            waiting: count(false)?,
+            refused: count(true)?,
+        })
     }
 
     /// Les boîtes de réception d'un compte, ou de tous.

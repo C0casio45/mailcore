@@ -517,11 +517,14 @@ fn a_silent_message_is_set_aside_and_the_older_ones_are_read() {
         &store,
         &message("silencieux", &[pdf("jamais lu", Some("sleep"))]),
     );
-    let mut extractor = hooked(&root).with_limits(Limits {
-        silence: Duration::from_secs(2),
-        backoff: Duration::from_millis(10),
-        ..Limits::default()
-    });
+    let slot = std::sync::Arc::new(Mutex::new(maild::attachments::Status::Waiting));
+    let mut extractor = hooked(&root)
+        .with_limits(Limits {
+            silence: Duration::from_secs(2),
+            backoff: Duration::from_millis(10),
+            ..Limits::default()
+        })
+        .publishing_to(std::sync::Arc::clone(&slot));
     assert_eq!(
         pass(&mut extractor, &store),
         Passed::Failed(Failure::Silent)
@@ -531,6 +534,13 @@ fn a_silent_message_is_set_aside_and_the_older_ones_are_read() {
         pass(&mut extractor, &store),
         Passed::Advanced { .. }
     ));
+    // Il ne reste que lui : la phrase ne dit pas que tout est lu.
+    assert_eq!(pass(&mut extractor, &store), Passed::Nothing);
+    let status = *slot.lock().unwrap();
+    assert_eq!(status, maild::attachments::Status::SetAside { messages: 1 });
+    let said = maild::attachments::describe(status);
+    assert_eq!(said.pending, 1);
+    assert!(said.sentence.contains("mis de côté"), "{}", said.sentence);
     assert_eq!(store.message_pdfs(older).unwrap(), [(0, PdfState::Text)]);
     // Et le silencieux n'est accusé de rien : il reste à lire.
     assert!(store.message_pdfs(silent).unwrap().is_empty());

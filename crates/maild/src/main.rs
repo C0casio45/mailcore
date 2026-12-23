@@ -299,7 +299,7 @@ fn check(requested: Requested) -> Result<()> {
     );
     println!(
         "TLS         {}",
-        if config.tls_cert.is_some() {
+        if config.tls().is_some() {
             "configuré"
         } else {
             "aucun"

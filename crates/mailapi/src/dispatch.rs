@@ -683,7 +683,8 @@ pub struct SetSignatureParams {
 /// Paramètres de `jobs.start`, servis par le transport.
 #[derive(Debug, Deserialize)]
 pub struct StartJobParams {
-    /// `import`, `index` ou `thread`.
+    /// Le genre de tâche, tel que `maild` le nomme : `import`, `index`, `thread`, `contacts`,
+    /// `sync`…
     pub kind: String,
     /// Le rang du profil à importer dans la liste rendue par `jobs.sources`.
     ///
@@ -727,6 +728,53 @@ pub struct JobParams {
     pub id: u64,
 }
 
+/// Un message lu, dont le corps reste à rendre. Voir [`open_message`].
+#[derive(Debug)]
+pub struct Opened {
+    message: Option<dto::Message>,
+    body: Option<(mailcore::BodySource, mailhtml::Policy)>,
+}
+
+/// `messages.get`, sans le rendu du corps.
+///
+/// Le rendu est ce qui coûte, et il ne demande rien à la boîte : celui qui la partage derrière un
+/// verrou le rend entre ceci et [`Opened::finish`], et un message lourd ne retarde pas les autres
+/// clients.
+///
+/// # Errors
+///
+/// Celles de [`call`].
+pub fn open_message(mailbox: &Mailbox, params: Value) -> Result<Opened, Error> {
+    let params: GetParams = decode(params)?;
+    let id = MessageId(params.id);
+    let message = mailbox.message(id).map_err(opaque)?.map(message);
+    let body = if message.is_some() && params.body == BodyFormat::Html {
+        let policy = mailhtml::Policy {
+            allow_remote_images: params.remote_images,
+            keep_cid: params.inline_images,
+        };
+        let source = mailbox.body_source(id).map_err(opaque)?;
+        source.map(|source| (source, policy))
+    } else {
+        None
+    };
+    Ok(Opened { message, body })
+}
+
+impl Opened {
+    /// Rend le corps, et la réponse entière.
+    ///
+    /// # Errors
+    ///
+    /// Une réponse qui ne se sérialise pas.
+    pub fn finish(mut self) -> Result<Value, Error> {
+        if let (Some(message), Some((source, policy))) = (&mut self.message, self.body) {
+            message.html = Some(html(source.render(policy)));
+        }
+        value(&self.message)
+    }
+}
+
 /// Exécute une méthode.
 ///
 /// # Errors
@@ -761,6 +809,10 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: PageParams = decode(params)?;
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // **La révision avant les lignes.** Une écriture arrivée entre les deux donnait
+            // d'anciennes lignes sous la nouvelle révision, et le client qui attend sur ce nombre
+            // n'était jamais réveillé. Dans cet ordre, l'erreur est une relecture de trop.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox
                 .page(FolderId(params.folder), after, limit)
                 .map_err(opaque)?;
@@ -782,7 +834,7 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(|item| dto::Row::new(item, None)).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
@@ -790,6 +842,8 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             let params: InboxParams = decode::<Option<_>>(params)?.unwrap_or_default();
             let after = params.after.as_deref().map(decode_cursor).transpose()?;
             let limit = params.limit.unwrap_or(DEFAULT_PAGE);
+            // Avant les lignes, comme `messages.page`.
+            let revision = mailbox.revision().map_err(opaque)?;
             let items = mailbox.inboxes_page(after, limit).map_err(opaque)?;
             // La règle de `messages.page`.
             let next = mailcore::query::truncated(items.len(), limit as usize)
@@ -802,27 +856,11 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
             value(&dto::Page {
                 rows: items.iter().map(row).collect(),
                 next,
-                revision: mailbox.revision().map_err(opaque)?,
+                revision,
             })
         }
 
-        method::MESSAGES_GET => {
-            let params: GetParams = decode(params)?;
-            let id = MessageId(params.id);
-            let Some(detail) = mailbox.message(id).map_err(opaque)? else {
-                return value(&Option::<dto::Message>::None);
-            };
-
-            let mut converted = message(detail);
-            if params.body == BodyFormat::Html {
-                let policy = mailhtml::Policy {
-                    allow_remote_images: params.remote_images,
-                    keep_cid: params.inline_images,
-                };
-                converted.html = mailbox.render(id, policy).map_err(opaque)?.map(html);
-            }
-            value(&Some(converted))
-        }
+        method::MESSAGES_GET => open_message(mailbox, params)?.finish(),
 
         method::MESSAGES_SOURCE => {
             let params: MessageParams = decode(params)?;
@@ -1796,16 +1834,27 @@ mod tests {
 
     #[test]
     fn a_malformed_query_blames_the_client() {
-        let (_dir, mailbox, _) = mailbox(1);
-        // Sans index, la recherche rend une liste vide plutôt qu'une erreur : c'est le
-        // contrat de `mailcore`, et le drapeau dit au client de ne pas mentir à l'utilisateur.
-        let results: dto::Results = serde_json::from_value(ok(
+        // **Avec un index** : sans lui, toute requête rend une liste vide, et ce test passait sur
+        // une requête bien formée.
+        let (dir, _, _) = mailbox(1);
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        mailcore::index::rebuild(&Store::open(root).unwrap(), &mailcore::Progress::new()).unwrap();
+        let mailbox = Mailbox::open(root).unwrap();
+
+        let found = ok(&mailbox, method::SEARCH_QUERY, json!({"query": "sujet"}));
+        assert_eq!(
+            found["search_available"],
+            json!(true),
+            "le test ne dirait rien"
+        );
+
+        let refused = call(
             &mailbox,
             method::SEARCH_QUERY,
-            json!({"query": "sujet"}),
-        ))
-        .unwrap();
-        assert!(results.rows.is_empty() || results.search_available);
+            json!({"query": "champinconnu:x"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, jsonrpc::INVALID_PARAMS, "{}", refused.message);
     }
 
     #[test]
