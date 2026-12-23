@@ -620,6 +620,9 @@ impl Mailbox {
         // d'autre ne bouge à ce moment-là.
         let opening = match self.search_state() {
             SearchState::Opening => 0,
+            // Puis celui qu'on remplace : la date de `meta.json` change **avant** que la boîte ne
+            // remonte l'index, et un client réveillé entre les deux garderait l'ancienne réponse.
+            SearchState::Ready if self.search_upgrading() => 3,
             SearchState::Ready => 1,
             SearchState::Absent => 2,
         };
@@ -724,7 +727,24 @@ impl Mailbox {
     ///
     /// [`crate::Error::Query`] si la requête est mal formée.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        self.search_within(query, limit.min(MAX_RESULTS))
+        self.search_within(query, limit.min(MAX_RESULTS), index::Order::Relevance)
+    }
+
+    /// [`Self::search`], du plus récent au plus ancien : les messages qui portent **tous** les
+    /// mots, sous n'importe quelle forme. Leur score est nul — la date les range, pas lui.
+    ///
+    /// # Errors
+    ///
+    /// Comme [`Self::search`].
+    pub fn search_newest(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_within(query, limit.min(MAX_RESULTS), index::Order::Date)
+    }
+
+    /// Vrai tant que l'index est de la forme d'avant : la recherche répond, mais ni les accents
+    /// oubliés ni les pluriels n'y trouvent rien. Voir [`crate::index::upgrade`]. Ne bloque jamais.
+    #[must_use]
+    pub fn search_upgrading(&self) -> bool {
+        matches!(self.search.get(), Some(Some(searcher)) if searcher.fields().tolerant.is_none())
     }
 
     /// Combien de messages indexés contiennent ce mot, replié en minuscules par l'appelant.
@@ -823,16 +843,21 @@ impl Mailbox {
     ///
     /// Les mêmes que [`Self::search`].
     pub fn search_deep(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        self.search_within(query, limit)
+        self.search_within(query, limit, index::Order::Relevance)
     }
 
-    /// Le corps commun des deux, qui ne décide d'aucun plafond.
-    fn search_within(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+    /// Le corps commun, qui ne décide d'aucun plafond.
+    fn search_within(
+        &self,
+        query: &str,
+        limit: usize,
+        order: index::Order,
+    ) -> Result<Vec<SearchResult>> {
         let Some(searcher) = self.searcher() else {
             return Ok(Vec::new());
         };
 
-        let hits = searcher.search(query, limit)?;
+        let hits = searcher.search_by(query, limit, order)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
             // Un résultat dont le message a disparu de SQLite est ignoré plutôt que rendu
@@ -1873,9 +1898,12 @@ mod tests {
     /// La fixture, indexée, **fermée** : comme la laisse l'application qui s'arrête.
     fn closed_indexed_store() -> (tempfile::TempDir, camino::Utf8PathBuf) {
         let (dir, mailbox) = mailbox();
-        crate::index::update(mailbox.store(), &crate::Progress::new()).unwrap();
         let root = mailbox.store().root().to_owned();
+        // Fermée **avant** d'indexer : son chercheur suit les validations dans un fil, qui peut
+        // tenir le verrou de tantivy après elle, et l'instantané du disque lit alors un fichier
+        // verrouillé.
         drop(mailbox);
+        crate::index::update(&Store::open(&root).unwrap(), &crate::Progress::new()).unwrap();
         (dir, root)
     }
 

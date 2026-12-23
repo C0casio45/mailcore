@@ -30,7 +30,7 @@ use crate::store::Store;
 /// Trop petit multiplie les segments et allonge la fusion ; trop grand pèse sur le RSS, que
 /// le critère 3 plafonne. 128 Mio laisse de la marge sous les 500 Mo tout en produisant des
 /// segments d'une taille raisonnable.
-const WRITER_HEAP: usize = 128 * 1024 * 1024;
+pub(super) const WRITER_HEAP: usize = 128 * 1024 * 1024;
 
 /// Messages indexés avant de rendre la main au compteur de progression.
 const PROGRESS_EVERY: u64 = 5_000;
@@ -63,6 +63,16 @@ pub struct IndexStats {
 /// le store est illisible. Un message qui échoue individuellement est compté, pas propagé.
 pub fn rebuild(store: &Store, progress: &Progress) -> Result<IndexStats> {
     let (index, fields) = match open_or_create(store) {
+        // Un index d'avant les champs tolérants ne se refait pas sur place : tantivy n'ajoute pas
+        // de champ à un index. Il est refait à côté, puis ce qui n'y est pas encore est indexé.
+        Ok((index, fields)) if fields.tolerant.is_none() => {
+            drop(index);
+            let rebuilt = super::upgrade::upgrade(store, progress)?.unwrap_or_default();
+            if !progress.is_cancelled() {
+                update(store, progress)?;
+            }
+            return Ok(rebuilt);
+        }
         Ok(opened) => opened,
         // **Une reconstruction répare aussi un index illisible.** `open_or_create` refuse, à raison,
         // d'écraser un index qu'elle n'a pas su ouvrir : elle sert des chemins de lecture. Une
@@ -309,6 +319,7 @@ pub fn open_or_create_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
     let directory = Patient::open(dir.as_std_path()).map_err(TantivyError::from)?;
     match Index::open(directory.clone()) {
         Ok(index) => {
+            super::tolerant::register(&index);
             let fields = schema::resolve(&index.schema())?;
             Ok((index, fields))
         }
@@ -324,6 +335,7 @@ pub fn open_or_create_in(dir: &camino::Utf8Path) -> Result<(Index, Fields)> {
             }
             let (schema, fields) = schema::build();
             let index = Index::create(directory, schema, IndexSettings::default())?;
+            super::tolerant::register(&index);
             Ok((index, fields))
         }
     }
@@ -347,7 +359,7 @@ fn unreadable(error: &crate::Error) -> bool {
 }
 
 /// Indexe un message. Une défaillance individuelle est comptée, jamais propagée.
-fn index_one(
+pub(super) fn index_one(
     store: &Store,
     writer: &IndexWriter,
     fields: Fields,
@@ -403,15 +415,22 @@ fn index_one(
     // marquer : une coupure entre les deux fait réindexer, et réindexer ne fait rien de plus.
     // Sans objet lors d'une reconstruction, où l'index vient d'être vidé.
     writer.delete_term(tantivy::Term::from_field_i64(fields.id, row.id.0));
-    writer.add_document(doc!(
+    let mut document = doc!(
         fields.id => row.id.0,
         fields.subject => row.subject.as_str(),
         fields.body => text.as_str(),
-        fields.from => sender,
-        fields.to => recipients,
+        fields.from => sender.as_str(),
+        fields.to => recipients.as_str(),
         fields.folder => row.folders.as_str(),
         fields.date => row.date,
-    ))?;
+    );
+    if let Some(tolerant) = fields.tolerant {
+        document.add_text(tolerant.subject, &row.subject);
+        document.add_text(tolerant.body, &text);
+        document.add_text(tolerant.from, &sender);
+        document.add_text(tolerant.to, &recipients);
+    }
+    writer.add_document(document)?;
     stats.indexed += 1;
     Ok(revision)
 }

@@ -11,7 +11,12 @@
 //! relit depuis le blob, qui est la source de vérité. Dupliquer le texte dans l'index
 //! doublerait l'espace disque et créerait une seconde copie à garder cohérente.
 
-use tantivy::schema::{FAST, INDEXED, STORED, Schema, TEXT};
+use tantivy::schema::{
+    FAST, Field, FieldType, INDEXED, IndexRecordOption, STORED, Schema, SchemaBuilder, TEXT,
+    TextFieldIndexing, TextOptions,
+};
+
+use super::tolerant::{FOLDED, STEMMED};
 
 /// Les champs de l'index, résolus une fois.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +35,77 @@ pub struct Fields {
     pub folder: tantivy::schema::Field,
     /// La date, en secondes Unix. `FAST` pour pouvoir trier et filtrer sans lire le document.
     pub date: tantivy::schema::Field,
+    /// Les doubles tolérants, ou `None` pour un index écrit avant eux — ou par d'autres règles que
+    /// les nôtres. Un tel index se lit et s'écrit comme avant : il répond, sans tolérance, jusqu'à
+    /// ce que [`super::upgrade`] l'ait refait.
+    pub tolerant: Option<Tolerant>,
+}
+
+/// Les champs tolérants : les quatre champs interrogés, sans accents, et réduits à leur racine pour
+/// le sujet et le corps — voir [`super::tolerant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tolerant {
+    /// Le sujet.
+    pub subject: Field,
+    /// Le corps et le texte des pièces.
+    pub body: Field,
+    /// L'expéditeur, sans accents seulement.
+    pub from: Field,
+    /// Les destinataires, sans accents seulement.
+    pub to: Field,
+}
+
+impl Tolerant {
+    /// Les noms, dans l'ordre de [`Self::searched`], et l'analyseur de chacun.
+    const NAMES: [(&'static str, &'static str); 4] = [
+        ("subject_racine", STEMMED),
+        ("body_racine", STEMMED),
+        ("from_replie", FOLDED),
+        ("to_replie", FOLDED),
+    ];
+
+    const fn new([subject, body, from, to]: [Field; 4]) -> Self {
+        Self {
+            subject,
+            body,
+            from,
+            to,
+        }
+    }
+
+    /// Les quatre, dans l'ordre de [`Fields::searched`].
+    #[must_use]
+    pub const fn searched(&self) -> [Field; 4] {
+        [self.subject, self.body, self.from, self.to]
+    }
+
+    fn build(builder: &mut SchemaBuilder) -> Self {
+        Self::new(Self::NAMES.map(|(name, analyzer)| {
+            // Sans positions : aucune phrase ne s'y cherche, et elles pèsent.
+            let indexing = TextFieldIndexing::default()
+                .set_tokenizer(analyzer)
+                .set_index_option(IndexRecordOption::WithFreqs);
+            let options = TextOptions::default().set_indexing_options(indexing);
+            builder.add_text_field(name, options)
+        }))
+    }
+
+    /// `None` si l'un manque, ou s'il a été écrit avec un autre analyseur : des racines faites par
+    /// d'autres règles ne se comparent pas aux nôtres, et l'écart ne se verrait pas.
+    fn resolve(schema: &Schema) -> Option<Self> {
+        let mut found = Vec::with_capacity(Self::NAMES.len());
+        for (name, analyzer) in Self::NAMES {
+            let field = schema.get_field(name).ok()?;
+            let FieldType::Str(options) = schema.get_field_entry(field).field_type() else {
+                return None;
+            };
+            if options.get_indexing_options()?.tokenizer() != analyzer {
+                return None;
+            }
+            found.push(field);
+        }
+        found.try_into().ok().map(Self::new)
+    }
 }
 
 impl Fields {
@@ -52,8 +128,28 @@ impl Fields {
 }
 
 /// Construit le schéma et ses accesseurs.
+///
+/// **Les champs tolérants viennent en dernier, et tout champ futur après eux** : tantivy range un
+/// champ par son numéro. Les sept premiers gardent donc le leur, et un lecteur ouvert sur l'ancien
+/// index — le serveur MCP d'une session en cours — lit les segments du nouveau sans se tromper de
+/// champ quand [`super::upgrade`] les met à la place.
 #[must_use]
 pub fn build() -> (Schema, Fields) {
+    let (mut builder, mut fields) = exact();
+    fields.tolerant = Some(Tolerant::build(&mut builder));
+    (builder.build(), fields)
+}
+
+/// Le schéma **d'avant** les champs tolérants : pour fabriquer l'index qu'un store porte encore, et
+/// le bras « avant » du banc.
+#[doc(hidden)]
+#[must_use]
+pub fn build_former() -> (Schema, Fields) {
+    let (builder, fields) = exact();
+    (builder.build(), fields)
+}
+
+fn exact() -> (SchemaBuilder, Fields) {
     let mut builder = Schema::builder();
 
     // `id` est le seul champ stocké : c'est la clé de retour vers SQLite. `FAST` en plus de
@@ -66,9 +162,8 @@ pub fn build() -> (Schema, Fields) {
     let folder = builder.add_text_field("folder", TEXT);
     let date = builder.add_i64_field("date", INDEXED | FAST);
 
-    let schema = builder.build();
     (
-        schema,
+        builder,
         Fields {
             id,
             subject,
@@ -77,6 +172,7 @@ pub fn build() -> (Schema, Fields) {
             to,
             folder,
             date,
+            tolerant: None,
         },
     )
 }
@@ -87,7 +183,8 @@ pub fn build() -> (Schema, Fields) {
 ///
 /// [`crate::Error::Tantivy`] si l'index sur le disque a été écrit par une version dont le
 /// schéma diffère. Refuser plutôt que deviner : un champ manquant rendrait des résultats
-/// silencieusement incomplets.
+/// silencieusement incomplets. Les champs tolérants font exception, parce que leur absence se voit :
+/// [`Fields::tolerant`].
 pub fn resolve(schema: &Schema) -> crate::Result<Fields> {
     Ok(Fields {
         id: schema.get_field("id")?,
@@ -97,6 +194,7 @@ pub fn resolve(schema: &Schema) -> crate::Result<Fields> {
         to: schema.get_field("to")?,
         folder: schema.get_field("folder")?,
         date: schema.get_field("date")?,
+        tolerant: Tolerant::resolve(schema),
     })
 }
 
@@ -118,6 +216,33 @@ mod tests {
         assert_eq!(built.to, resolved.to);
         assert_eq!(built.folder, resolved.folder);
         assert_eq!(built.date, resolved.date);
+        assert!(built.tolerant.is_some());
+        assert_eq!(built.tolerant, resolved.tolerant);
+    }
+
+    #[test]
+    fn a_former_index_resolves_without_its_tolerant_fields_and_keeps_its_numbers() {
+        let (former, old) = build_former();
+        let resolved = resolve(&former).expect("un index d'avant se lit encore");
+        assert!(resolved.tolerant.is_none());
+
+        // Ce qui permet à un lecteur ouvert sur l'ancien index de lire les segments du nouveau.
+        let (_, new) = build();
+        assert_eq!(old.searched(), new.searched());
+        assert_eq!(
+            [old.id, old.folder, old.date],
+            [new.id, new.folder, new.date]
+        );
+    }
+
+    #[test]
+    fn roots_made_by_other_rules_are_not_ours() {
+        let (mut builder, _) = exact();
+        for (name, _) in Tolerant::NAMES {
+            let indexing = TextFieldIndexing::default().set_tokenizer("mailcore-racine-99");
+            builder.add_text_field(name, TextOptions::default().set_indexing_options(indexing));
+        }
+        assert!(resolve(&builder.build()).unwrap().tolerant.is_none());
     }
 
     #[test]
