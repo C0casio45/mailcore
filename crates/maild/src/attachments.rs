@@ -191,6 +191,12 @@ pub enum Status {
     Waiting,
     /// Rien à lire.
     Idle,
+    /// Il ne reste que des messages mis de côté : leur lecture n'a rien dit, et ils ne seront
+    /// repris qu'au prochain lancement.
+    SetAside {
+        /// Combien.
+        messages: u64,
+    },
     /// Un job ou la recherche par le sens tient la machine : la lecture attend.
     Paused,
     /// L'enfant lit ; `pending` messages restaient à lire au lancement.
@@ -233,6 +239,16 @@ pub fn describe(status: Status) -> mailapi::dto::Attachments {
             State::Idle,
             0,
             "Le texte des PDF joints est lu : il se cherche comme celui des messages.".to_owned(),
+        ),
+        // `Waiting` et non un état de plus : un client qui ne le connaîtrait pas ne lirait plus rien.
+        Status::SetAside { messages } => said(
+            State::Waiting,
+            messages,
+            format!(
+                "Le texte des PDF joints est lu, sauf celui de {} mis de côté jusqu'au prochain \
+                 démarrage : leur lecture ne répondait pas.",
+                crate::semantic::messages(messages)
+            ),
         ),
         Status::Working { pending } => said(
             State::Working,
@@ -830,7 +846,17 @@ impl Extractor {
                     remarked: 0,
                 };
             }
-            self.set(Status::Idle);
+            // Ce qui reste, compté par le store et non par la liste : un message mis de côté puis
+            // supprimé n'est plus à lire.
+            let left = if self.silent.is_empty() {
+                0
+            } else {
+                store.unscanned_total().unwrap_or(self.silent.len() as u64)
+            };
+            self.set(match left {
+                0 => Status::Idle,
+                messages => Status::SetAside { messages },
+            });
             return Passed::Nothing;
         }
         let pending = store
