@@ -883,7 +883,10 @@ fn a_target_the_server_no_longer_lists_is_refused_and_names_create() {
     assert!(sent(&server, "UID MOVE").is_empty());
     let row = store.all_moves().unwrap().remove(0);
     assert_eq!(row.state, MoveState::Refused);
-    assert!(row.last_error.unwrap().contains("--create"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(mailsync::moves::TARGET_GONE)
+    );
     assert_eq!(
         listed(&store, folder(&store, "INBOX")),
         ["devis", "facture", "relance"]
@@ -1120,7 +1123,10 @@ fn a_target_the_server_does_not_have_answers_trycreate_and_the_phrase_names_crea
     let row = &store.all_moves().unwrap()[0];
     assert_eq!(row.state, MoveState::Refused);
     let reason = row.last_error.as_deref().unwrap();
-    assert!(reason.contains("--create"), "{reason}");
+    assert!(
+        [mailsync::moves::NO_TARGET, mailsync::moves::TARGET_GONE].contains(&reason),
+        "{reason}"
+    );
     assert!(sent(&server, "CREATE").is_empty());
     assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
     no_mailbox_purge(&server);
@@ -1525,7 +1531,10 @@ fn a_copy_answered_ok_without_copyuid_is_verified_before_any_purge() {
     let row = store.all_moves().unwrap().remove(0);
     assert_eq!(row.state, MoveState::Copied);
     assert!(row.cancellable(), "{row:?}");
-    assert!(row.last_error.unwrap().contains("--cancel"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(mailsync::moves::COPY_NOT_FOUND)
+    );
     assert_eq!(on_server(&server, "INBOX"), ["devis", "facture", "relance"]);
     no_mailbox_purge(&server);
 }
@@ -1618,7 +1627,7 @@ fn a_copy_that_cannot_be_found_is_never_made_a_second_time() {
         assert_eq!(row.copied, None, "{case}");
         let reason = row.last_error.unwrap();
         assert!(
-            reason.contains("ni recopiée") && reason.contains("--cancel"),
+            reason.contains("ni recopiée") && reason.contains("Annuler le déplacement"),
             "{case} : {reason}"
         );
         assert!(
