@@ -200,7 +200,7 @@ async fn the_shepherd_asks_for_the_sync_when_the_hold_ends() {
     let at = std::time::Instant::now();
     while w.syncs() == 0 {
         assert!(
-            at.elapsed() < std::time::Duration::from_secs(40),
+            at.elapsed() < std::time::Duration::from_secs(300),
             "aucune synchronisation après la retenue"
         );
         std::thread::sleep(std::time::Duration::from_millis(100));

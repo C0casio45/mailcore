@@ -407,7 +407,7 @@ pub(crate) mod tests {
     #[test]
     fn boundaries_that_never_come_are_refused_and_the_headers_stay() {
         let raw = without_boundaries(12_000);
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         assert!(parse(raw.as_bytes()).is_none());
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
         assert_eq!(headers(raw.as_bytes()).unwrap().subject(), Some("devis"));
@@ -460,7 +460,7 @@ pub(crate) mod tests {
             let all: String = (0..pieces).map(|i| format!(" a{i}*1=b;\r\n")).collect();
             format!("Content-Type: text/plain;\r\n{all} x=y\r\n")
         };
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         for before in ["", ":", " \t"] {
             let raw = format!("{before}{}Subject: devis\r\n\r\nx\r\n", field(60_000));
             assert!(parse(raw.as_bytes()).is_none(), "{before:?}");

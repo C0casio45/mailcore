@@ -733,7 +733,7 @@ mod tests {
         }
         writer.commit().unwrap();
 
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         let stats = super::update(&store, &Progress::default()).unwrap();
         assert_eq!((stats.indexed, stats.degraded), (2, 1));
         assert_eq!(store.unindexed_total().unwrap(), 0);

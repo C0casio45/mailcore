@@ -891,7 +891,7 @@ mod tests {
         .unwrap();
 
         let (_dir, store) = store();
-        let started = std::time::Instant::now();
+        let started = mailbound::ThreadClock::start();
         let stats = import(&store, dir.path());
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
         assert_eq!((stats.messages_read, stats.blobs_created), (2, 2));

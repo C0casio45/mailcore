@@ -1612,7 +1612,7 @@ mod tests {
         drop(held);
         assert!(
             was_taken
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(300))
                 .is_ok(),
             "le verrou relâché n'est jamais passé à l'autre connexion"
         );

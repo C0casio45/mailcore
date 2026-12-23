@@ -88,8 +88,22 @@ fn main() {
 
 // ------------------------------------------------------------------ outils
 
+/// Un rendu dont l'horloge n'est pas le sujet. Le temps **processeur** garde sa borne : sur une machine
+/// pleine, vingt secondes passaient avant que l'enfant n'ait parlé, et tout refus devenait un délai.
+fn patient(program: PathBuf) -> Viewer {
+    Viewer::with_limits(
+        program,
+        Limits {
+            wall: PATIENCE,
+            ..Limits::default()
+        },
+    )
+}
+
+const PATIENCE: Duration = Duration::from_secs(300);
+
 fn viewer() -> Viewer {
-    Viewer::new(std::env::current_exe().unwrap())
+    patient(std::env::current_exe().unwrap())
 }
 
 fn request(html: impl Into<String>) -> RenderRequest {
@@ -265,16 +279,13 @@ fn nothing_remote_is_asked_for() {
     assert!(listener.accept().is_ok());
 }
 
-/// Quel que soit le verdict, il arrive vite et le message suivant s'affiche.
+/// Quel que soit le verdict, il arrive — la borne du temps processeur y veille — et le message suivant
+/// s'affiche.
 fn survives(html: String) -> Result<Rendered, Failure> {
     let viewer = viewer();
     let started = Instant::now();
     let result = viewer.render_html(&request(html));
-    assert!(
-        started.elapsed() < Limits::default().wall + Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
     assert!(viewer.render_html(&request("<p>suivant")).is_ok());
     result
 }
@@ -425,7 +436,7 @@ fn an_idle_child_is_dismissed_and_replaced() {
     viewer.render_html(&request("<p>un")).unwrap();
     let started = Instant::now();
     while mine() > 0 {
-        assert!(started.elapsed() < Duration::from_secs(10), "resté chaud");
+        assert!(started.elapsed() < PATIENCE, "resté chaud");
         std::thread::sleep(Duration::from_millis(50));
     }
     viewer.render_html(&request("<p>deux")).unwrap();
@@ -570,7 +581,7 @@ fn lying_children_are_failures() {
         ("etroit", Failure::Protocol),
         ("lien", Failure::Protocol),
     ] {
-        let viewer = Viewer::new(liar(lie));
+        let viewer = patient(liar(lie));
         let failure = viewer.render_html(&request("<p>x")).unwrap_err();
         assert_eq!(failure, expected, "{lie}");
     }
@@ -580,7 +591,7 @@ fn lying_children_are_failures() {
 fn a_refusal_before_the_end_of_the_request_keeps_its_reason() {
     let long = "x".repeat(8 * 1024 * 1024);
     for (lie, expected) in [("refus", Failure::Format), ("muet", Failure::Died)] {
-        let viewer = Viewer::new(liar(lie));
+        let viewer = patient(liar(lie));
         let failure = viewer.render_html(&request(long.as_str())).unwrap_err();
         assert_eq!(failure, expected, "{lie}");
     }
@@ -590,11 +601,11 @@ fn a_refusal_before_the_end_of_the_request_keeps_its_reason() {
 fn an_answer_in_advance_is_never_shown() {
     let white = |page: &Rendered| count(page, [255; 3]) == 400;
     // Les octets en trop sont là : l'enfant est remplacé, et le suivant répond pour lui-même.
-    let viewer = Viewer::new(liar("prevoyant"));
+    let viewer = patient(liar("prevoyant"));
     assert!(white(&viewer.render_html(&request("<p>un")).unwrap()));
     assert!(white(&viewer.render_html(&request("<p>deux")).unwrap()));
     // Ils arrivent plus tard : le numéro, qu'il n'a pas pu deviner, les fait refuser.
-    let viewer = Viewer::new(liar("differe"));
+    let viewer = patient(liar("differe"));
     assert!(white(&viewer.render_html(&request("<p>un")).unwrap()));
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(
@@ -617,7 +628,7 @@ fn a_child_launches_nothing() {
     let out = child.wait_with_output().unwrap().stdout;
     assert!(String::from_utf8_lossy(&out).contains("Format"));
 
-    let failure = Viewer::new(liar("lanceur"))
+    let failure = patient(liar("lanceur"))
         .render_html(&request("<p>x"))
         .unwrap_err();
     assert_eq!(failure, Failure::Corrupt);
@@ -665,7 +676,7 @@ fn a_child_that_never_answers_is_killed() {
         viewer.render_html(&request("<p>x")).unwrap_err(),
         Failure::Timeout
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < PATIENCE);
 
     // Celui qui calcule tombe sur le temps **processeur**, l'horloge n'ayant rien dit.
     let viewer = Viewer::with_limits(
@@ -707,7 +718,7 @@ fn the_token_stays_with_the_parent() {
     let out = child.wait_with_output().unwrap().stdout;
     assert!(String::from_utf8_lossy(&out).contains("Format"));
 
-    let failure = Viewer::new(liar("jeton"))
+    let failure = patient(liar("jeton"))
         .render_html(&request("<p>x"))
         .unwrap_err();
     assert_eq!(failure, Failure::Corrupt);

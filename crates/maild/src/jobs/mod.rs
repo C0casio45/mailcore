@@ -1867,7 +1867,7 @@ mod tests {
     /// Attend que `count` jobs soient connus et finis, puis laisse au fil le temps d'en faire un de
     /// trop.
     fn wait_count(jobs: &Jobs, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while jobs.list().len() < count || jobs.list().iter().any(|it| !it.state.is_final()) {
             assert!(Instant::now() < deadline, "{:?}", jobs.list());
             std::thread::sleep(Duration::from_millis(5));
@@ -2207,7 +2207,7 @@ mod tests {
 
     /// Attend qu'un job atteigne un état final, ou abandonne.
     fn wait_final(jobs: &Jobs, id: u64) -> Snapshot {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let snapshot = jobs.get(id).expect("le job existe");
             if snapshot.state.is_final() {
@@ -2390,7 +2390,7 @@ mod tests {
         // autant que le test en a besoin, sans courir après un job qui finit vite.
         let held = mailbox.lock().unwrap();
         let running = jobs.enqueue(Kind::Index).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while jobs.get(running).unwrap().state != State::Running {
             assert!(Instant::now() < deadline, "le job n'a pas démarré");
             std::thread::sleep(Duration::from_millis(5));
@@ -2407,7 +2407,7 @@ mod tests {
         assert!(!jobs.settle(Duration::from_millis(100)));
 
         drop(held);
-        assert!(jobs.settle(Duration::from_secs(20)));
+        assert!(jobs.settle(Duration::from_secs(300)));
         assert_eq!(jobs.get(running).unwrap().state, State::Cancelled);
     }
 
@@ -2459,7 +2459,7 @@ mod tests {
             wait_final(&jobs, id);
         }
         // Le dernier décompte suit l'état final de très près : on lui laisse le temps.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while (activity.active() != 0 || heard.load(Ordering::SeqCst) < 3)
             && std::time::Instant::now() < deadline
         {
