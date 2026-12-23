@@ -25,17 +25,9 @@
 //! Le schéma de `mailcore` n'a aucune colonne où ranger un secret : ce n'est pas une
 //! discipline, c'est une impossibilité. Voir la migration v2.
 
-use std::io::{BufRead, Write};
-
 use anyhow::{Context, Result, bail};
 use camino::Utf8PathBuf;
 use mailcore::{AccountKind, AuthKind, Security, Server, Store};
-
-/// Ouvre le store local.
-fn open(root: Option<&Utf8PathBuf>) -> Result<Store> {
-    let root = crate::store_root(root)?;
-    Store::open(&root).with_context(|| format!("ouverture du store {root}"))
-}
 
 /// Ce que la ligne de commande dit d'un compte à déclarer.
 ///
@@ -99,7 +91,14 @@ pub fn add(root: Option<&Utf8PathBuf>, it: Declaration<'_>) -> Result<()> {
         security,
     };
 
-    // **Le trousseau d'abord.** Si le secret n'arrive pas à s'enregistrer — session Linux sans
+    // **Le store s'ouvre avant toute question.** Refusé après un consentement complet, il laisserait
+    // au trousseau un secret qu'aucun compte ne désigne — et, avec `--renew`, l'ancien remplacé.
+    let store = {
+        let root = crate::store_root(root)?;
+        Store::open(&root).with_context(|| format!("ouverture du store {root}"))?
+    };
+
+    // **Le trousseau avant l'écriture du compte.** Si le secret n'arrive pas à s'enregistrer — session Linux sans
     // Secret Service, consentement refusé — on ne veut pas d'un compte inscrit dans le store
     // dont la synchronisation échouera sans expliquer pourquoi.
     //
@@ -118,7 +117,9 @@ pub fn add(root: Option<&Utf8PathBuf>, it: Declaration<'_>) -> Result<()> {
             println!();
         }
         (AuthKind::Password, false) => {
-            let secret = read_secret(host, username)?;
+            let secret = super::secret::read(&format!(
+                "Mot de passe applicatif pour {username} sur {host}"
+            ))?;
             if secret.is_empty() {
                 bail!("secret vide : rien n'a été enregistré");
             }
@@ -127,7 +128,6 @@ pub fn add(root: Option<&Utf8PathBuf>, it: Declaration<'_>) -> Result<()> {
         (AuthKind::OAuth2, false) => consent(host, username, client_id, redirect_port)?,
     }
 
-    let store = open(root)?;
     let account = {
         let writer = store.writer()?;
         let account = writer.upsert_imap_account(username, &server)?;
@@ -205,10 +205,12 @@ fn consent(
         )
     })?;
 
-    let client_secret = read_client_secret()?;
+    // Un vide n'est pas une erreur ici : tous les fournisseurs n'en imposent pas.
+    let client_secret =
+        super::secret::read("Secret client OAuth2 (vide si le fournisseur n'en impose pas)")?;
     let credentials = mailauth::oauth::ClientCredentials {
         client_id: client_id.to_owned(),
-        client_secret: client_secret.filter(|it| !it.is_empty()),
+        client_secret: Some(client_secret).filter(|it| !it.is_empty()),
     };
 
     // L'URL est **affichée**, pas seulement journalisée : `tracing` peut être configuré pour
@@ -231,30 +233,6 @@ fn consent(
     Ok(())
 }
 
-/// Lit le secret client, en acceptant une ligne vide.
-///
-/// La même mécanique que [`read_secret`] — `IsTerminal` avant `rpassword`, BOM retiré — mais un
-/// vide n'est pas une erreur ici : tous les fournisseurs n'en imposent pas.
-fn read_client_secret() -> Result<Option<String>> {
-    use std::io::IsTerminal;
-
-    if std::io::stdin().is_terminal() {
-        eprint!("Secret client OAuth2 (vide si le fournisseur n'en impose pas) : ");
-        std::io::stderr().flush().ok();
-        let secret = rpassword::read_password().context("lecture du secret client sans écho")?;
-        eprintln!();
-        return Ok(Some(secret.trim().to_owned()).filter(|it| !it.is_empty()));
-    }
-
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("lecture du secret client sur l'entrée standard")?;
-    let secret = line.strip_prefix('\u{FEFF}').unwrap_or(&line);
-    Ok(Some(secret.trim().to_owned()).filter(|it| !it.is_empty()))
-}
-
 /// L'instant présent en secondes Unix, pour datter la péremption d'un jeton d'accès.
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -270,7 +248,7 @@ fn now() -> i64 {
 ///
 /// Si le store est illisible, ou si un compte y est incohérent.
 pub fn list(root: Option<&Utf8PathBuf>) -> Result<()> {
-    let store = open(root)?;
+    let store = super::open_reader(root)?;
     let accounts = store.full_accounts()?;
     if accounts.is_empty() {
         println!("Aucun compte. `mail account add --host … --username …` pour en déclarer un.");
@@ -395,7 +373,7 @@ fn suggest_submission(imap_host: &str) -> String {
 /// Si le compte est inconnu ou sans serveur, si le mode de chiffrement ou le mécanisme est
 /// inconnu, ou si le store est illisible.
 pub fn submission(root: Option<&Utf8PathBuf>, id: i64, wanted: Submission<'_>) -> Result<()> {
-    let store = open(root)?;
+    let store = super::open_existing(root)?;
     let accounts = store.full_accounts()?;
     let account = accounts
         .iter()
@@ -456,6 +434,46 @@ pub fn submission(root: Option<&Utf8PathBuf>, id: i64, wanted: Submission<'_>) -
     Ok(())
 }
 
+/// Ce qu'un oubli emporte vraiment. Une entrée du trousseau est désignée par le serveur et
+/// l'identifiant, sans le store : oublier depuis un store d'essai coupe aussi celui du quotidien.
+fn scope(server: &Server) -> String {
+    format!(
+        "Le secret de {} sur {} est commun à tous les stores de cette machine : un autre store qui \
+         déclare ce compte ne pourra plus ni relever ni envoyer.",
+        server.username, server.host
+    )
+}
+
+/// Demande la confirmation. Sans terminal, personne ne peut répondre : c'est un refus, et la phrase
+/// nomme l'option.
+fn confirm() -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        bail!("confirmation impossible sans terminal : relancer avec `--yes`");
+    }
+    eprint!("Oublier ce secret ? [oui/NON] ");
+    std::io::stderr().flush().ok();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("lecture de la confirmation")?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "o" | "oui"))
+}
+
+/// Écrit la pause, puis efface le secret. Dans l'autre ordre, un store occupé laisserait un compte
+/// actif sans secret, dont chaque relève échoue.
+fn pause_then(
+    store: &Store,
+    account: mailcore::AccountId,
+    erase: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let writer = store.writer()?;
+    writer.set_account_enabled(account, false)?;
+    writer.commit()?;
+    erase().context("le compte est en pause, mais son secret est encore dans le trousseau")
+}
+
 /// Oublie le secret d'un compte, et met sa synchronisation en pause.
 ///
 /// ## Le compte et son courrier restent
@@ -466,9 +484,10 @@ pub fn submission(root: Option<&Utf8PathBuf>, id: i64, wanted: Submission<'_>) -
 ///
 /// # Errors
 ///
-/// Si le compte est inconnu, si le store est illisible, ou si le trousseau ne répond pas.
-pub fn forget(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
-    let store = open(root)?;
+/// Si le compte est inconnu, si le store est illisible, si personne ne confirme, ou si le trousseau
+/// ne répond pas.
+pub fn forget(root: Option<&Utf8PathBuf>, id: i64, confirmed: bool) -> Result<()> {
+    let store = super::open_existing(root)?;
     let accounts = store.full_accounts()?;
     let account = accounts
         .iter()
@@ -479,16 +498,20 @@ pub fn forget(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
         .as_ref()
         .with_context(|| format!("le compte #{id} n'a pas de serveur"))?;
 
-    // **Les deux entrées, quel que soit le mécanisme déclaré.** Un compte a pu passer du mot
-    // de passe applicatif à OAuth2 ; n'effacer que celle qui correspond au mécanisme du jour
-    // laisserait l'autre au trousseau, où l'utilisateur ne pensera pas à la chercher après
-    // avoir lu « secret oublié ».
-    mailauth::forget(&server.host, &server.username)?;
-    mailauth::session::forget_oauth2(&server.host, &server.username)?;
+    println!("{}", scope(server));
+    if !confirmed && !confirm()? {
+        bail!("rien n'a été fait");
+    }
 
-    let writer = store.writer()?;
-    writer.set_account_enabled(account.id, false)?;
-    writer.commit()?;
+    pause_then(&store, account.id, || {
+        // **Les deux entrées, quel que soit le mécanisme déclaré.** Un compte a pu passer du mot
+        // de passe applicatif à OAuth2 ; n'effacer que celle qui correspond au mécanisme du jour
+        // laisserait l'autre au trousseau, où l'utilisateur ne pensera pas à la chercher après
+        // avoir lu « secret oublié ».
+        mailauth::forget(&server.host, &server.username)?;
+        mailauth::session::forget_oauth2(&server.host, &server.username)?;
+        Ok(())
+    })?;
 
     println!("Secret oublié, synchronisation du compte #{id} en pause.");
     println!("Le courrier déjà téléchargé reste dans le store.");
@@ -508,41 +531,85 @@ pub fn forget(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Lit le secret : sans écho sur un terminal, ligne à ligne sinon.
-///
-/// ## Le terminal est détecté **avant** d'appeler `rpassword`, pas après
-///
-/// La première version essayait `rpassword::read_password()` et retombait sur une lecture
-/// ordinaire en cas d'échec. Ça ne marche pas sur Windows : `rpassword` y ouvre la console
-/// (`CONIN$`) au lieu de lire l'entrée standard, donc il **ignore un tube** et attend une
-/// frappe qui ne viendra jamais. Le cas scripté — `mail account add … < secret.txt` — se
-/// bloquait pour toujours.
-///
-/// `IsTerminal` de la bibliothèque standard répond à la vraie question : est-ce qu'il y a
-/// quelqu'un pour taper ?
-fn read_secret(host: &str, username: &str) -> Result<String> {
-    use std::io::IsTerminal;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
 
-    if std::io::stdin().is_terminal() {
-        eprint!("Mot de passe applicatif pour {username} sur {host} : ");
-        std::io::stderr().flush().ok();
-        let secret = rpassword::read_password().context("lecture du secret sans écho")?;
-        eprintln!();
-        return Ok(secret.trim().to_owned());
+    fn a_store() -> (tempfile::TempDir, Utf8PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        (dir, root)
     }
 
-    // Pas de terminal : le secret vient d'un tube ou d'un fichier, et il n'y a pas d'écho à
-    // masquer. Pas de message d'invite non plus — il polluerait la sortie d'un script.
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("lecture du secret sur l'entrée standard")?;
+    fn server() -> Server {
+        Server {
+            host: "imap.exemple.invalid".to_owned(),
+            port: 993,
+            username: "compte@exemple.invalid".to_owned(),
+            auth: AuthKind::Password,
+            security: Security::Tls,
+        }
+    }
 
-    // **Le BOM est retiré explicitement.** `trim` ne le fait pas : U+FEFF n'est pas un
-    // caractère d'espacement au sens de Rust. Un éditeur Windows — VS Code, Notepad — peut
-    // enregistrer en « UTF-8 avec BOM », et le secret partirait alors avec trois octets
-    // invisibles en tête. Le serveur refuse, et rien dans le message ne dit pourquoi.
-    let secret = line.strip_prefix('\u{FEFF}').unwrap_or(&line);
-    Ok(secret.trim().to_owned())
+    /// Le store refusé, la commande s'arrête là : ni question, ni trousseau.
+    #[test]
+    fn a_store_that_does_not_open_is_said_before_any_question() {
+        let (_dir, root) = a_store();
+        drop(Store::open(&root).unwrap());
+        rusqlite::Connection::open(root.join("index.sqlite"))
+            .unwrap()
+            .pragma_update(None, "user_version", 9_999)
+            .unwrap();
+        let error = add(
+            Some(&root),
+            Declaration {
+                host: "imap.exemple.invalid",
+                port: None,
+                username: "compte@exemple.invalid",
+                security: "tls",
+                auth: "oauth2",
+                client_id: None,
+                redirect_port: None,
+                renew: false,
+            },
+        )
+        .unwrap_err();
+        // Sans `--client-id`, la question suivante aurait son propre refus.
+        assert!(
+            format!("{error:#}").contains("ouverture du store"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn forgetting_says_that_other_stores_lose_the_secret_too() {
+        assert!(scope(&server()).contains("tous les stores"));
+        let (_dir, root) = a_store();
+        let store = Store::open(&root).unwrap();
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_imap_account("compte", &server()).unwrap();
+        writer.set_account_enabled(account, true).unwrap();
+
+        // Le store est occupé : le secret ne doit pas être effacé.
+        let mut erased = false;
+        let other = Store::open(&root).unwrap();
+        assert!(
+            pause_then(&other, account, || {
+                erased = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!erased, "secret effacé sans que la pause soit écrite");
+
+        writer.commit().unwrap();
+        pause_then(&other, account, || {
+            erased = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(erased);
+        assert!(!store.full_accounts().unwrap()[0].enabled);
+    }
 }

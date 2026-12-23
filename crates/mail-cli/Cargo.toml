@@ -27,9 +27,10 @@ mailsync.workspace           = true
 mailauth.workspace           = true
 mailsmtp.workspace           = true
 rpassword.workspace          = true
+# `mail import --dry-run` tourne sur un store jetable.
+tempfile.workspace           = true
 
 [dev-dependencies]
-tempfile.workspace = true
 # Un store d'un schéma plus ancien, que l'essai à blanc de `mail move` doit refuser sans le migrer :
 # monté par `apply_up_to` de `mailcore` — `test-support` — sur une connexion ouverte ici.
 rusqlite.workspace = true

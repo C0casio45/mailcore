@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::{Progress, Store};
+use mailcore::Progress;
 
 /// Traduit une erreur de `mailvec` en phrase utilisable.
 ///
@@ -38,6 +38,9 @@ fn explain(error: mailvec::Error) -> anyhow::Error {
             "une autre passe écrit déjà les vecteurs de ce store — le démon, ou un autre \
              `mail vectors`.\nRelancez quand elle aura fini : ce qu'elle a fait reste fait."
         ),
+        newer @ mailvec::Error::Newer { .. } => {
+            anyhow::anyhow!("{newer}.\nPour les effacer quand même : `mail vectors --rebuild`.")
+        }
         other => anyhow::Error::new(other).context("vectorisation"),
     }
 }
@@ -56,7 +59,7 @@ pub fn run(
     bert: bool,
 ) -> Result<()> {
     let root = crate::store_root(store_root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(Some(&root))?;
     // Le répertoire par défaut est **celui que le démon lit** pour la famille choisie : la passe
     // explicite et la passe de fond doivent écrire avec le même modèle, sinon la seconde refuse
     // de continuer ce que la première a commencé.
@@ -86,6 +89,8 @@ pub fn run(
         // réparer, et refuser pour toujours sur un fichier abîmé.
         println!("Mode               reconstruction complète");
     } else {
+        // Avant d'annoncer quoi que ce soit : « le corpus entier est revectorisé » serait faux.
+        mailvec::pass::refuse_newer(&store.vectors_path()).map_err(explain)?;
         let pending = mailvec::pass::pending(&store, budget)
             .map_err(explain)
             .context("état du magasin de vecteurs")?;

@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use mailcore::Store;
 
 /// Point d'entrée de la sous-commande.
 ///
@@ -19,7 +18,7 @@ use mailcore::Store;
 /// Si le store est introuvable ou illisible.
 pub fn run(store_root: Option<&Utf8PathBuf>) -> Result<()> {
     let root = crate::store_root(store_root)?;
-    let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
+    let store = super::open_existing(Some(&root))?;
 
     println!("Store   {root}");
     println!("threading en cours...\n");

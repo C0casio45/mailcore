@@ -19,6 +19,11 @@ use mailapi::human;
 /// elle est rapportée, et le code de sortie reste zéro. Diagnostiquer n'est pas échouer.
 pub fn run(store_root: Option<&Utf8PathBuf>, purge_orphans: bool) -> Result<()> {
     let root = crate::store_root(store_root)?;
+    // Le geste nommé qui migre : il le dit, et il ne crée pas de store au passage.
+    super::refuse_absent(&root)?;
+    if let Err(mailcore::Error::SchemaBehind { found, expected }) = Store::open_reader(&root) {
+        println!("Migration du store du schéma {found} au schéma {expected} — sans retour.");
+    }
     let store = Store::open(&root).with_context(|| format!("ouverture du store {root}"))?;
     let stats = store.stats().context("statistiques")?;
 
