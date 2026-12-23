@@ -687,6 +687,53 @@ fn sends(it: &Played) -> usize {
 }
 
 #[test]
+fn a_draft_kept_while_its_message_leaves_goes_with_it() {
+    // L'envoi a son propre fil : la fenêtre fermée pendant qu'il voyage est rangée **avant** qu'il
+    // ne réponde. Restée dans les brouillons, elle ferait envoyer le message deux fois.
+    let deleted = |it: &Played| {
+        let asked = it.take().into_iter().filter_map(|it| match it {
+            Request::DeleteDraft { id } => Some(id),
+            _ => None,
+        });
+        asked.collect::<Vec<_>>()
+    };
+    let kept = |it: &mut Played| {
+        it.shell.flight.send(1, None);
+        it.shell.sending = Some(written("parti", None, 1));
+        it.shell.flight.save(1);
+        it.say(Reply::Saved {
+            window: 1,
+            id: Some(9),
+        });
+        assert!(deleted(it).is_empty());
+    };
+    let queued = || {
+        Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        }))
+    };
+    let mut it = Played::new();
+    kept(&mut it);
+    it.say(queued());
+    assert_eq!(deleted(&it), [9]);
+
+    // Refusé, c'est ce brouillon qui sauve la frappe — y compris de l'envoi suivant.
+    let mut it = Played::new();
+    kept(&mut it);
+    it.say(Reply::Failed {
+        what: "envoi",
+        message: "refusé".to_owned(),
+        transport: false,
+    });
+    it.shell.flight.send(2, None);
+    it.say(queued());
+    assert!(deleted(&it).is_empty());
+}
+
+#[test]
 fn however_long_the_service_takes_a_message_is_sent_once() {
     // Un disque saturé a fait attendre la mise en file quarante-quatre secondes. Pendant ce temps,
     // la fenêtre le dit, et rien de ce qu'on y refait ne redemande l'envoi.

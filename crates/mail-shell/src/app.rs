@@ -1454,6 +1454,7 @@ impl Shell {
                 }
                 Reply::Saved { window, id } => {
                     self.flight.saved(window);
+                    self.flight.keep(window, id);
                     self.closing.stored(window);
                     if self.flight.was_sent(window) {
                         // Rangé pendant que l'envoi voyageait, et l'envoi est passé : le laisser
@@ -1538,7 +1539,12 @@ impl Shell {
                     let draft = closed
                         .and_then(|it| it.draft)
                         .or(sent.and_then(|(_, draft)| draft));
-                    if let Some(id) = draft {
+                    // Avec lui, ceux qu'une fermeture a rangés pendant qu'il voyageait.
+                    let mut useless = self.flight.take_kept();
+                    useless.extend(draft);
+                    useless.sort_unstable();
+                    useless.dedup();
+                    for id in useless {
                         self.worker.ask(Request::DeleteDraft { id });
                     }
                     // **Le délai vient du service, jamais d'une constante d'ici.** Écrire
