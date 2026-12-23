@@ -103,13 +103,13 @@ impl Store {
         let named: Vec<String> = to
             .iter()
             .chain(&cc)
-            .map(|it| addresses::one(it).1.to_lowercase())
+            .map(|it| addresses::one(it).1)
             .collect();
         let bcc: Vec<&str> = line
             .recipients
             .iter()
             .map(String::as_str)
-            .filter(|it| !named.contains(&it.to_lowercase()))
+            .filter(|it| !named.iter().any(|named| addresses::same_mailbox(named, it)))
             .collect();
 
         let mut body = parsed

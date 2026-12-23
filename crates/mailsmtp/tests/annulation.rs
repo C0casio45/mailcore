@@ -136,6 +136,48 @@ fn a_message_whose_piece_cannot_be_kept_does_not_leave_once_cancelled() {
     world.cancelled_for_good(&line);
 }
 
+/// L'enveloppe distingue `jean@` de `Jean@` : deux boîtes, donc deux destinataires. Le brouillon rendu
+/// en perdait un sans le dire.
+#[test]
+fn a_hidden_copy_that_differs_only_by_its_case_comes_back_and_only_hidden() {
+    let world = World::new();
+    let mut it = draft();
+    it.cc
+        .push(Address::parse("paul@ailleurs.invalid", None).unwrap());
+    for hidden in [
+        "Jean@ailleurs.invalid",
+        "PAUL@AILLEURS.invalid",
+        "cache@ailleurs.invalid",
+        // La même boîte que « À », au domaine près : l'enveloppe ne la porte qu'une fois.
+        "jean@AILLEURS.invalid",
+    ] {
+        it.bcc.push(Address::parse(hidden, None).unwrap());
+    }
+    let line = world.stage(&it);
+    assert_eq!(line.recipients.len(), 5);
+
+    // Dans aucun en-tête de ce qui serait parti.
+    let raw = world.store.blobs().read(line.blob).unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let headers = raw.split("\r\n\r\n").next().unwrap();
+    assert!(headers.contains("jean@ailleurs.invalid"), "{headers}");
+    for hidden in ["Jean@", "PAUL@", "cache@"] {
+        assert!(!headers.contains(hidden), "{headers}");
+    }
+
+    let recalled = world.store.recall_outgoing(line.id, QUEUED + 1).unwrap();
+    let Recalled::Draft(id) = recalled else {
+        panic!("{recalled:?}");
+    };
+    let back = world.store.draft(id).unwrap().unwrap();
+    assert_eq!(back.to, "jean@ailleurs.invalid");
+    assert_eq!(back.cc, "paul@ailleurs.invalid");
+    assert_eq!(
+        back.bcc,
+        "Jean@ailleurs.invalid, PAUL@AILLEURS.invalid, cache@ailleurs.invalid"
+    );
+}
+
 /// Le contrôle : illisible ou pas, une ligne déjà prise n'est pas annulée, et rien n'est rendu.
 #[test]
 fn an_unreadable_message_already_taken_is_not_said_cancelled() {

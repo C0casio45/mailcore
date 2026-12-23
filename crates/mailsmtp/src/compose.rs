@@ -604,15 +604,10 @@ impl Draft {
     /// casse, la partie locale peut-être — on ne réunit donc que ce qui est sûr.
     #[must_use]
     pub fn envelope_recipients(&self) -> Vec<&Address> {
-        let same = |a: &Address, b: &Address| {
-            let split = |it: &'_ Address| it.addr.rfind('@').unwrap_or(0);
-            let (local_a, domain_a) = a.addr.split_at(split(a));
-            let (local_b, domain_b) = b.addr.split_at(split(b));
-            local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
-        };
         let mut envelope: Vec<&Address> = Vec::new();
         for address in self.to.iter().chain(&self.cc).chain(&self.bcc) {
-            if !envelope.iter().any(|it| same(it, address)) {
+            let known = |it: &&Address| mailcore::addresses::same_mailbox(&it.addr, &address.addr);
+            if !envelope.iter().any(known) {
                 envelope.push(address);
             }
         }
