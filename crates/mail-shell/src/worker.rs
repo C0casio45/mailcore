@@ -396,12 +396,6 @@ impl Compose {
             .collect()
     }
 
-    /// Vrai s'il y a de quoi tenter un envoi.
-    ///
-    /// **Le sujet et le corps peuvent être vides** : un message sans sujet est un message
-    /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
-    /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
-    /// connaît déjà l'issue.
     /// Rien n'a été écrit ici, et rien n'en est rangé : la fermer ne perd rien.
     #[must_use]
     pub fn is_untouched(&self) -> bool {
@@ -423,6 +417,12 @@ impl Compose {
         of(self) == of(other)
     }
 
+    /// Vrai s'il y a de quoi tenter un envoi.
+    ///
+    /// **Le sujet et le corps peuvent être vides** : un message sans sujet est un message
+    /// valide, et l'interdire serait une politesse imposée. Un destinataire, en revanche, est
+    /// ce sans quoi il n'y a rien à faire — et le refuser ici évite un aller-retour dont on
+    /// connaît déjà l'issue.
     #[must_use]
     pub fn is_sendable(&self) -> bool {
         !Self::recipients(&self.to).is_empty()
