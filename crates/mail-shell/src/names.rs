@@ -74,6 +74,14 @@ impl Names {
         self.0.iter().filter(|it| it.shown).count() > 1
     }
 
+    /// Les noms courts des comptes qui ont des dossiers.
+    pub fn shown(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter(|it| it.shown)
+            .map(|it| it.short.as_str())
+    }
+
     fn find(&self, id: Option<i64>, name: &str) -> Option<&Named> {
         self.0
             .iter()

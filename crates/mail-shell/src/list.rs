@@ -28,6 +28,13 @@ pub(super) struct Found {
     unread: HashSet<i64>,
 }
 
+impl Found {
+    /// Le dossier d'un résultat, quand la liste ouverte le connaissait.
+    pub(super) fn folder_of(&self, id: i64) -> Option<i64> {
+        self.folders.get(&id).copied()
+    }
+}
+
 /// Les mots à montrer : ni les guillemets, ni `from:quelqu'un`.
 fn words_of(query: &str) -> Vec<String> {
     query
@@ -91,9 +98,23 @@ impl Shell {
         }
         let folder = row
             .folder
-            .or_else(|| self.found.folders.get(&row.id).copied())
+            .or_else(|| self.found.folder_of(row.id))
             .and_then(|id| self.folders.iter().find(|it| it.id == id));
         Some(folder.map_or("", |it| self.names.short(it.account_id, &it.account)))
+    }
+
+    /// La largeur de la colonne des comptes : le plus long des noms, dans des bornes.
+    fn account_room(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::FontId::proportional(theme::SMALL_SIZE);
+        let wide = |name: &str| {
+            let color = egui::Color32::PLACEHOLDER;
+            let shown = ui
+                .painter()
+                .layout_no_wrap(name.to_owned(), font.clone(), color);
+            shown.size().x
+        };
+        let widest = self.names.shown().map(wide).fold(0.0, f32::max);
+        super::rows::account_room(widest)
     }
 
     /// La ligne où l'on en est : celle du message ouvert, ou du dernier refermé.
@@ -152,17 +173,23 @@ impl Shell {
         else {
             return;
         };
-        let text = format!("La liste n'a pas pu être lue : {why}");
+        let text = format!("⚠ La liste n'a pas pu être lue : {why}");
         let frame = egui::Frame::NONE.inner_margin(egui::Margin {
             left: 28,
             right: 12,
             top: 6,
             bottom: 8,
         });
+        // La forme de la ligne de problème : même hauteur de bouton, à côté de la phrase.
         let again = frame.show(ui, |ui| {
-            let text = egui::RichText::new(text).color(theme::warn(ui.ctx()));
-            ui.add(egui::Label::new(text).wrap());
-            ui.button("Réessayer").clicked()
+            ui.spacing_mut().interact_size.y = super::panes::CONTROL;
+            ui.spacing_mut().button_padding.x = 14.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(theme::warn(ui.ctx()), text);
+                ui.add_space(8.0);
+                ui.button("Réessayer").clicked()
+            })
+            .inner
         });
         if again.inner {
             self.page_refused = None;
@@ -229,6 +256,7 @@ impl Shell {
             &[]
         };
         let places = self.spans_shown();
+        let account_room = self.account_room(ui);
 
         let mut area = egui::ScrollArea::vertical()
             // Deux défilements : quitter une recherche ramène où l'on était dans le dossier.
@@ -290,6 +318,7 @@ impl Shell {
                     can_mark,
                     read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
                     account: self.account_of(row),
+                    account_room,
                     reachable: rank == reachable,
                     words,
                 };
@@ -394,6 +423,28 @@ mod tests {
         shell.know_folders(vec![inbox(4, 1)]);
         shell.current = Some(HOME);
         assert_eq!(shell.account_of(&row(1, Some(4))), None);
+    }
+
+    /// « Local Folders » était coupé à « Local Fold… ».
+    #[test]
+    fn a_long_account_name_widens_its_column_and_a_very_long_one_does_not_eat_the_subject() {
+        let mut shell = reading();
+        shell.accounts.clear();
+        let mut wide = |name: &str| {
+            let mut other = inbox(6, 2);
+            other.account = name.to_owned();
+            shell.know_folders(vec![inbox(4, 1), other]);
+            let mut found = 0.0;
+            settled(&mut Screen::new(), |ui| found = shell.account_room(ui));
+            found
+        };
+        let usual = wide("Perso");
+        let long = wide("Local Folders");
+        assert!(long > usual, "{long} contre {usual}");
+        assert_eq!(
+            wide(&"Archives ".repeat(20)),
+            super::super::rows::account_room(9_999.0)
+        );
     }
 
     #[test]

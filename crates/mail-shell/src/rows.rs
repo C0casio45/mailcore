@@ -11,7 +11,9 @@ use crate::theme;
 /// bord droit de la liste recule, et l'œil retrouve chaque nom à sa place.
 pub(super) const MARK: f32 = 28.0;
 const SENDER: f32 = 164.0;
+/// Le compte : « Association » y tient. Un nom plus long élargit la colonne, jusqu'à la borne.
 const ACCOUNT: f32 = 78.0;
+const ACCOUNT_MOST: f32 = 116.0;
 const DATE: f32 = 52.0;
 /// Le blanc entre deux colonnes, et au bout de la ligne.
 const GAP: f32 = 12.0;
@@ -28,6 +30,11 @@ pub(super) const SELECTION_BAR: f32 = 2.0;
 const ACTION: f32 = 26.0;
 const CLIP: f32 = 14.0;
 
+/// La place du compte quand le plus long de leurs noms mesure tant.
+pub(super) fn account_room(widest: f32) -> f32 {
+    (widest.ceil() + GAP + 4.0).clamp(ACCOUNT, ACCOUNT_MOST)
+}
+
 /// Ce que la liste sait d'une ligne, et que la ligne ne sait pas.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Around<'a> {
@@ -38,6 +45,8 @@ pub(super) struct Around<'a> {
     pub read_unknown: bool,
     /// Le compte. `Some("")` garde la colonne quand il n'est pas connu ; `None` la retire.
     pub account: Option<&'a str>,
+    /// La largeur de sa colonne : voir [`account_room`].
+    pub account_room: f32,
     /// La ligne se prend avec Tab.
     pub reachable: bool,
     /// Les mots cherchés, en minuscules : ils se voient dans l'objet.
@@ -178,8 +187,9 @@ pub(super) fn row_widget(
     }
     right -= DATE;
     if let Some(account) = around.account {
-        right -= ACCOUNT - GAP;
-        let shown = cut(ui, account, small, aside, ACCOUNT - GAP - 4.0);
+        let room = around.account_room.max(ACCOUNT);
+        right -= room - GAP;
+        let shown = cut(ui, account, small, aside, room - GAP - 4.0);
         put(ui, rect, right, shown, aside);
         right -= GAP;
     } else {
