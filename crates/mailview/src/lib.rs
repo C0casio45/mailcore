@@ -29,6 +29,7 @@
 
 mod child;
 mod columns;
+mod contrast;
 mod drawing;
 #[doc(hidden)]
 pub mod engine;

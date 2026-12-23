@@ -28,7 +28,7 @@ use parley::fontique::Script;
 
 use crate::lengths::LIMIT;
 use crate::wire::{LINKS_CAP, RECTS_CAP, URLS_CAP, acceptable_url, canvas_width};
-use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, legacy, lengths, picture};
+use crate::{Failure, MAX_PIXELS, MAX_WIDTH, Rect, columns, contrast, legacy, lengths, picture};
 
 /// L'imbrication la plus profonde rendue. Le moteur descend l'arbre par récursion : c'est ce
 /// plafond, avec la pile de l'enfant, qui l'empêche de déborder.
@@ -176,6 +176,7 @@ impl Engine {
         legacy::inline_buttons(&mut doc, &captions);
         relax_cell_heights(&mut doc, self.cells);
         lengths::settle(&mut doc)?;
+        contrast::settle(&mut doc);
         doc.resolve(0.0);
         // La première mise en page mesure ce que chaque colonne demande ; la seconde l'applique.
         if columns::trim_spans(&mut doc) {
