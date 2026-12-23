@@ -999,6 +999,7 @@ pub fn opaque(source: mailcore::Error) -> Error {
         // L'API est servie par un démon qui écrit : un store ouvert en lecture n'y arrive pas.
         // Le cas existe quand même, et le chemin reste ici, comme les autres.
         mailcore::Error::ReadOnly { .. } => "le store est ouvert en lecture seule",
+        mailcore::Error::StoreInUse { .. } => "le store est utilisé par une autre application",
         // La configuration d'un compte est cassée, ou un serveur répond hors spécification.
         // Le message reste vague pour la même raison que les autres : il porterait un nom
         // d'hôte et un identifiant, et ni l'un ni l'autre n'a à traverser le réseau.
@@ -1603,6 +1604,16 @@ mod tests {
             !few.truncated,
             "un seul résultat sur mille demandés n'est pas une coupe"
         );
+
+        // Une requête hors bornes dit pourquoi, sans quoi l'utilisateur ne sait pas la corriger.
+        for (query, reason) in [
+            ("a ".repeat(600), "requête trop longue"),
+            ("(".repeat(9), "trop de parenthèses"),
+        ] {
+            let error =
+                call(&mailbox, method::SEARCH_QUERY, json!({ "query": query })).unwrap_err();
+            assert!(error.message.contains(reason), "{error:?}");
+        }
     }
 
     #[test]

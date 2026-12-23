@@ -45,9 +45,80 @@ pub struct Store {
     conn: rusqlite::Connection,
     /// Vrai pour un store ouvert par [`Store::open_reader`] : voir [`Store::is_reader`].
     reader: bool,
+    /// Le verrou de présence, **partagé** tant que ce store est ouvert en écriture. `None` pour un
+    /// lecteur, et sur un système de fichiers sans verrous : voir [`Store::alone`].
+    presence: Option<std::fs::File>,
+}
+
+/// Le fichier du verrou de présence, à la racine du store.
+const PRESENCE_LOCK: &str = "store.lock";
+
+/// Le store tenu **seul**. Rendu, il redevient partagé.
+#[derive(Debug)]
+pub(crate) struct Alone<'a> {
+    presence: &'a std::fs::File,
+}
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        if let Err(source) = self.presence.unlock() {
+            tracing::warn!(%source, "verrou exclusif du store non rendu");
+        }
+        share(self.presence);
+    }
+}
+
+/// Reprend le verrou de présence en partagé, une fois l'autre rendu. Un échec se journalise : le store reste utilisable,
+/// il n'est seulement plus annoncé.
+fn share(presence: &std::fs::File) {
+    if let Err(source) = presence.lock_shared() {
+        tracing::warn!(%source, "verrou de présence du store non repris");
+    }
 }
 
 impl Store {
+    /// Annonce ce store comme ouvert : un verrou partagé, que tous les écrivains prennent
+    /// ensemble. N'attend que la fin d'une purge ([`Store::alone`]).
+    ///
+    /// Un système de fichiers sans verrous n'empêche pas d'ouvrir son courrier : c'est la purge
+    /// qui y sera refusée.
+    fn announce(root: &Utf8Path) -> Option<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(PRESENCE_LOCK).as_std_path())
+            .and_then(|file| file.lock_shared().map(|()| file))
+            .inspect_err(|source| tracing::warn!(%source, "store ouvert sans verrou de présence"))
+            .ok()
+    }
+
+    /// Tient le store seul, ou refuse : pour ce qui efface des contenus.
+    ///
+    /// Un blob s'écrit **avant** la ligne qui le désigne, donc aucune lecture de la base ne dit
+    /// qu'il est orphelin tant qu'un autre écrivain vit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StoreInUse`] si un autre écrivain a le store ouvert, dans ce processus ou un
+    /// autre, ou si rien ne permet de le savoir ; [`Error::ReadOnly`] pour un lecteur.
+    pub(crate) fn alone(&self) -> Result<Alone<'_>> {
+        self.refuse_if_reader(&self.root)?;
+        let in_use = || Error::StoreInUse {
+            root: self.root.clone(),
+        };
+        let presence = self.presence.as_ref().ok_or_else(in_use)?;
+        // Un verrou partagé ne se convertit pas sur tous les systèmes : il se rend, puis se
+        // reprend. **Refusé, le partage se reprend sans rendre une seconde fois** : Windows refuse
+        // de rendre un verrou qu'on n'a pas, et le store restait alors ouvert sans être annoncé.
+        presence.unlock().map_err(|_| in_use())?;
+        if presence.try_lock().is_err() {
+            share(presence);
+            return Err(in_use());
+        }
+        Ok(Alone { presence })
+    }
+
     /// Ouvre — et crée si besoin — un store sous `root`.
     ///
     /// Migre le schéma au passage. Appelable sur un store neuf comme sur un store existant.
@@ -63,6 +134,8 @@ impl Store {
             source: e,
         })?;
 
+        // Avant la base : une purge en cours finit d'abord.
+        let presence = Self::announce(&root);
         let blobs = FsBlobStore::open(&root)?;
         let conn = db::open(&root.join("index.sqlite"))?;
 
@@ -72,6 +145,7 @@ impl Store {
             blobs,
             conn,
             reader: false,
+            presence,
         })
     }
 
@@ -123,6 +197,7 @@ impl Store {
             blobs,
             conn,
             reader: true,
+            presence: None,
         })
     }
 

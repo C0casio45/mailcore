@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attachtext;
+mod blobread;
 pub mod contacts;
 pub mod dedup;
 pub mod error;

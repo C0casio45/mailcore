@@ -1093,8 +1093,9 @@ impl Worker {
                 // jusqu'à son redémarrage.
                 let available = self.reload_search();
                 Ok(format!(
-                    "{} messages indexés, recherche {}",
+                    "{} messages indexés{}, recherche {}",
                     stats.indexed,
+                    unreadable(stats.unreadable),
                     if available {
                         "disponible"
                     } else {
@@ -1209,7 +1210,11 @@ impl Worker {
                         // Sans ce rechargement, le démon continuerait de chercher dans
                         // l'ancien index jusqu'à son redémarrage. Le même point que `Kind::Index`.
                         self.reload_search();
-                        said.push_str(&format!(" — {} message(s) indexés", stats.indexed));
+                        said.push_str(&format!(
+                            " — {} message(s) indexés{}",
+                            stats.indexed,
+                            unreadable(stats.unreadable)
+                        ));
                     }
                     Ok(_) => {}
                     // Aucune des trois passes de suivi ne fait échouer la moisson : le courrier
@@ -1280,6 +1285,15 @@ impl Worker {
         self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ce qu'une passe d'index dit des messages dont le contenu ne se lit pas. Rien s'il n'y en a pas.
+fn unreadable(count: u64) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!(", dont {count} au contenu illisible, trouvables par leurs seuls en-têtes")
     }
 }
 

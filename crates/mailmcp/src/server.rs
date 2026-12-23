@@ -188,7 +188,7 @@ impl MailServer {
         name = "get_contact_history",
         description = "Rend les messages échangés avec une adresse électronique, dans les \
                        deux sens : ceux qu'elle a envoyés et ceux qui lui étaient adressés. \
-                       Trié par pertinence. Utile pour retrouver le contexte d'une relation \
+                       Du plus récent au plus ancien. Utile pour retrouver le contexte d'une relation \
                        avant de rédiger."
     )]
     async fn get_contact_history(

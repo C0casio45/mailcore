@@ -33,6 +33,17 @@ pub enum Error {
     /// sans laisser croire que le moteur est cassé.
     #[error("requête invalide")]
     Query(#[from] tantivy::query::QueryParserError),
+
+    /// Le store est ouvert ailleurs, et l'opération demande d'y être seul.
+    #[error(
+        "le store {root} est utilisé par une autre application — mailcore, son démon ou une \
+         commande `mail` : fermez-la, puis recommencez. Rien n'a été touché"
+    )]
+    StoreInUse {
+        /// La racine du store.
+        root: camino::Utf8PathBuf,
+    },
+
     /// Le blob demandé n'existe pas dans le store.
     #[error("blob absent : {0}")]
     BlobNotFound(crate::model::BlobHash),

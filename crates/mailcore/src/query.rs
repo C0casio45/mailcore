@@ -671,10 +671,8 @@ impl Mailbox {
     /// comparent, ils ne l'analysent pas. Elle ne s'ordonne pas non plus — « différent »
     /// veut dire « relire », pas « plus récent ».
     ///
-    /// Limite connue et assumée : le `Searcher` est monté à l'ouverture. Après un
-    /// `mail index`, la révision change donc — le client saura qu'il doit relire — mais le
-    /// démon continue de chercher dans l'ancien index jusqu'à son redémarrage. Recharger un
-    /// index à chaud est de la phase 2.
+    /// Après une reconstruction faite par le démon, l'index est remonté par
+    /// [`Self::reload_search`].
     ///
     /// # Errors
     ///
@@ -917,7 +915,7 @@ impl Mailbox {
             return Ok(Vec::new());
         };
 
-        let hits = searcher.search(query, limit)?;
+        let hits = searcher.search_in(&self.store, query, limit)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
             // Un résultat dont le message a disparu de SQLite est ignoré plutôt que rendu
@@ -1214,29 +1212,74 @@ impl Mailbox {
         Ok(Some(crate::source::render(&raw, total)))
     }
 
-    /// Les échanges avec une adresse, du plus récent au plus ancien.
+    /// Les échanges avec une adresse — **elle, et aucune autre** —, du plus récent au plus ancien.
     ///
-    /// Interroge l'index plein texte plutôt que SQLite : les destinataires (`To`, `Cc`) sont
-    /// indexés mais pas stockés en colonnes, parce qu'ils sont multivalués et qu'une table
-    /// de jointure pour eux coûterait plus que ce qu'elle rapporte. La contrepartie est que
-    /// cette fonction a besoin de l'index.
+    /// L'index propose, l'adresse exacte dispose. Les destinataires (`To`, `Cc`) sont indexés mais
+    /// pas stockés en colonnes, donc cette fonction a besoin de l'index ; mais il découpe une
+    /// adresse en mots, et la suite « paul, exemple, fr » est aussi dans `jean-paul@exemple.fr`.
+    /// Chaque candidat est donc vérifié : l'expéditeur dans SQLite, les destinataires dans les
+    /// en-têtes du message.
+    ///
+    /// Les candidats sont lus par date, et la recherche s'arrête à `limit` messages trouvés ou à
+    /// [`MAX_CANDIDATES`] examinés : un homonyme très bavard ne fait pas lire toute la boîte.
+    ///
+    /// Le score rendu vaut toujours 1 : la correspondance est exacte, elle ne se classe pas.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Query`] si l'adresse produit une requête invalide.
+    /// [`crate::Error::Tantivy`] ou [`crate::Error::Sqlite`] si l'index ou le store est illisible.
     pub fn contact_history(&self, address: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        let cleaned: String = address
+        /// La RFC 5321 en permet 254 ; au-delà, ce n'est pas une adresse.
+        const LONGEST_ADDRESS: usize = 320;
+        const STEP: usize = 200;
+
+        let address = address.trim().to_lowercase();
+        let limit = limit.min(MAX_RESULTS);
+        // Ce que l'index a découpé devient une espace, jamais rien : `o'brien` y est « o, brien ».
+        let words: String = address
             .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '+'))
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
             .collect();
-        if cleaned.is_empty() {
+        let Some(searcher) = self.searcher() else {
+            return Ok(Vec::new());
+        };
+        if words.trim().is_empty() || address.len() > LONGEST_ADDRESS || limit == 0 {
             return Ok(Vec::new());
         }
-        // Guillemets : une adresse contient des points et des arobases que l'analyseur de
-        // requêtes découperait en plusieurs termes.
-        self.search(&format!("from:\"{cleaned}\" OR to:\"{cleaned}\""), limit)
+
+        let query = format!("from:\"{words}\" OR to:\"{words}\"");
+        let mut results = Vec::new();
+        for offset in (0..MAX_CANDIDATES).step_by(STEP) {
+            let candidates = searcher.recent(&query, offset, STEP)?;
+            let last = candidates.len() < STEP;
+            for id in candidates {
+                let Some(item) = self.store.message(id)? else {
+                    continue;
+                };
+                let concerned = item.from_addr.trim().to_lowercase() == address
+                    || crate::filters::recipients_of(&self.store, item.blob)
+                        .is_some_and(|list| list.iter().any(|(to, _)| *to == address));
+                if concerned {
+                    results.push(SearchResult { item, score: 1.0 });
+                    if results.len() == limit {
+                        return Ok(results);
+                    }
+                }
+            }
+            if last {
+                return Ok(results);
+            }
+        }
+        tracing::debug!(
+            examines = MAX_CANDIDATES,
+            "historique d'un contact arrêté au plafond"
+        );
+        Ok(results)
     }
 }
+
+/// Combien de messages [`Mailbox::contact_history`] examine au plus.
+const MAX_CANDIDATES: usize = 5_000;
 
 /// Un objet prêt à tenir sur une ligne : les caractères de contrôle — retours à la ligne d'un
 /// en-tête replié mal décodé compris — deviennent des espaces, et les bords sont rognés.
@@ -1443,7 +1486,7 @@ fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitatio
 
 /// L'invitation d'un message, s'il en porte une.
 ///
-/// La **première** pièce lisible : Google envoie la même invitation deux fois — en ligne et en
+/// La **première** pièce qui dit quelque chose — lisible, ou dont les manques sont nommés : Google envoie la même invitation deux fois — en ligne et en
 /// pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
 /// visible que l'absence.
 ///

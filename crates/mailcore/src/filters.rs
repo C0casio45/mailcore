@@ -12,10 +12,10 @@
 //! va dans `tracing` (`docs/PRIVACY.md` §8). Un test capture le journal pour le vérifier.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 
+use crate::blobread::header_block;
 use crate::error::{Error, Result};
-use crate::model::{AccountId, MessageId};
+use crate::model::{AccountId, BlobHash, MessageId};
 use crate::store::Store;
 use crate::store::filters::{
     Candidate, Field, Filter, FilterId, FilterOutcome, FilterSpec, Operator,
@@ -129,7 +129,7 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
                     continue;
                 }
                 let recipients = if needs_recipients {
-                    recipients_of(store, candidate)
+                    recipients_of(store, candidate.blob)
                 } else {
                     None
                 };
@@ -315,7 +315,7 @@ fn matching(
         cursor = last.uid;
         for candidate in &batch {
             let recipients = if needs_recipients {
-                recipients_of(store, candidate)
+                recipients_of(store, candidate.blob)
             } else {
                 None
             };
@@ -436,33 +436,12 @@ fn condition_holds(
     }
 }
 
-/// Les destinataires d'un candidat, lus dans les en-têtes de son blob — au plus
+/// Les destinataires d'un message, lus dans les en-têtes de son blob — au plus
 /// [`HEADER_LIMIT`] octets. `None` si le blob ne se lit pas ou n'a pas d'en-têtes.
-fn recipients_of(store: &Store, candidate: &Candidate) -> Option<Recipients> {
-    let reader = store.blobs().open(candidate.blob).ok()?;
-    let head = header_prefix(reader)?;
+pub(crate) fn recipients_of(store: &Store, blob: BlobHash) -> Option<Recipients> {
+    let reader = store.blobs().open(blob).ok()?;
+    let head = header_block(reader, HEADER_LIMIT).ok()?;
     recipients_in(&head)
-}
-
-/// Lit les en-têtes d'un flux : jusqu'à la première ligne vide, ou [`HEADER_LIMIT`] octets.
-fn header_prefix(reader: impl Read) -> Option<Vec<u8>> {
-    let mut head = Vec::with_capacity(4096);
-    reader
-        .take(HEADER_LIMIT as u64)
-        .read_to_end(&mut head)
-        .ok()?;
-    if let Some(end) = find(&head, b"\r\n\r\n") {
-        head.truncate(end + 4);
-    } else if let Some(end) = find(&head, b"\n\n") {
-        head.truncate(end + 2);
-    }
-    Some(head)
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// Les adresses et noms de `To` et `Cc`, repliés. Ce qui n'est pas une adresse — une valeur sans
@@ -620,14 +599,14 @@ mod tests {
     #[test]
     fn a_header_prefix_stops_at_the_blank_line_and_at_the_limit() {
         let message = b"To: a@exemple.fr\r\n\r\nTo: corps@exemple.fr\r\n".to_vec();
-        let head = header_prefix(message.as_slice()).unwrap();
+        let head = header_block(message.as_slice(), HEADER_LIMIT).unwrap();
         assert_eq!(head, b"To: a@exemple.fr\r\n\r\n");
         let found = recipients_in(&head).unwrap();
         assert_eq!(found, vec![("a@exemple.fr".to_owned(), String::new())]);
 
         let mut huge = b"Subject: x\r\n".to_vec();
         huge.extend(std::iter::repeat_n(b'a', HEADER_LIMIT * 2));
-        let head = header_prefix(huge.as_slice()).unwrap();
+        let head = header_block(huge.as_slice(), HEADER_LIMIT).unwrap();
         assert_eq!(
             head.len(),
             HEADER_LIMIT,
