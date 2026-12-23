@@ -85,6 +85,14 @@ pub struct Span {
     pub style: Style,
 }
 
+impl Span {
+    /// Sa fin. Un document relu porte des nombres que ce code n'a pas écrits : leur somme ne déborde
+    /// pas.
+    const fn end(&self) -> usize {
+        self.at.saturating_add(self.len)
+    }
+}
+
 /// Un document stylé.
 ///
 /// ## La sérialisation est un format rangé, pas un détail
@@ -220,7 +228,7 @@ impl Document {
     pub fn style_at(&self, at: usize) -> Style {
         self.spans
             .iter()
-            .find(|span| span.at <= at && at < span.at + span.len)
+            .find(|span| span.at <= at && at < span.end())
             .map_or_else(Style::default, |span| span.style.clone())
     }
 
@@ -242,7 +250,7 @@ impl Document {
         }
         let mut kept: Vec<Span> = Vec::with_capacity(self.spans.len() + 2);
         for span in &self.spans {
-            let end = span.at + span.len;
+            let end = span.end();
             // Ce qui dépasse **avant** la sélection reste tel quel.
             if span.at < from {
                 kept.push(Span {
@@ -286,9 +294,19 @@ impl Document {
         self.spans.retain(|it| it.len > 0 && !it.style.is_plain());
         self.spans.sort_by_key(|it| it.at);
         let mut merged: Vec<Span> = Vec::with_capacity(self.spans.len());
-        for span in self.spans.drain(..) {
+        // Triés **et disjoints** : un document relu peut porter des intervalles qui se chevauchent, ou
+        // qui dépassent du texte. Le premier garde sa place, le suivant commence où il finit.
+        let mut free = 0;
+        for mut span in self.spans.drain(..) {
+            let end = span.end().min(self.text.len());
+            span.at = span.at.max(free);
+            if span.at >= end {
+                continue;
+            }
+            span.len = end - span.at;
+            free = end;
             match merged.last_mut() {
-                Some(last) if last.at + last.len == span.at && last.style == span.style => {
+                Some(last) if last.end() == span.at && last.style == span.style => {
                     last.len += span.len;
                 }
                 _ => merged.push(span),
@@ -324,12 +342,12 @@ impl Document {
 
         for span in &mut self.spans {
             if span.at >= at {
-                span.at += grew;
-            } else if span.at + span.len >= at {
+                span.at = span.at.saturating_add(grew);
+            } else if span.end() >= at {
                 // L'insertion tombe dans cet intervalle, ou juste à sa fin : il grandit. « Juste
                 // à sa fin » est ce qui fait qu'un caractère tapé après un mot en gras est
                 // gras.
-                span.len += grew;
+                span.len = span.len.saturating_add(grew);
             }
         }
 
@@ -356,7 +374,7 @@ impl Document {
         self.text.replace_range(from..to, "");
 
         for span in &mut self.spans {
-            let end = span.at + span.len;
+            let end = span.end();
             if span.at >= to {
                 span.at -= shrunk;
             } else if end > from {
@@ -405,7 +423,7 @@ impl Document {
         self.text.push_str(separator);
         self.text.push_str(&other.text);
         self.spans.extend(other.spans.iter().map(|span| Span {
-            at: span.at + at,
+            at: span.at.saturating_add(at),
             len: span.len,
             style: span.style.clone(),
         }));
@@ -586,8 +604,9 @@ impl Document {
         // Les intervalles sont triés et disjoints : un seul parcours suffit, sans recherche.
         // C'est l'invariant que `normalise` maintient, et la raison qu'il existe.
         for span in &self.spans {
-            let start = span.at.max(from);
-            let end = (span.at + span.len).min(to);
+            // Jamais en arrière : deux intervalles qui se chevauchent écriraient deux fois le texte.
+            let start = span.at.max(at);
+            let end = span.end().min(to);
             if start >= end {
                 continue;
             }
@@ -1324,6 +1343,69 @@ mod tests {
         });
         assert_eq!(it.to_text(), "clique");
         assert!(!it.to_html().contains("javascript"), "{}", it.to_html());
+    }
+
+    /// Une signature relue dont les styles se chevauchent ou débordent rend son texte une seule fois.
+    #[test]
+    fn overlapping_spans_do_not_repeat_the_text() {
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        let italic = Style {
+            italic: true,
+            ..Style::default()
+        };
+        let span = |at, len, style: &Style| Span {
+            at,
+            len,
+            style: style.clone(),
+        };
+        let huge = usize::MAX;
+        for spans in [
+            vec![span(0, 7, &bold), span(3, 8, &italic)],
+            vec![span(0, 11, &bold), span(2, 3, &italic), span(4, 2, &bold)],
+            vec![span(4, 3, &italic), span(0, 5, &bold), span(0, 5, &bold)],
+            vec![span(3, huge, &bold), span(huge, huge, &italic)],
+            vec![span(1, huge - 1, &bold), span(1, huge, &italic)],
+        ] {
+            let read = Document {
+                text: "Tom Exemple".to_owned(),
+                spans,
+                blocks: Vec::new(),
+            };
+            let mut tidy = read.clone();
+            tidy.normalise();
+            for it in [&read, &tidy] {
+                let text: String = it.fragments(0, 11).iter().map(|it| it.text).collect();
+                assert_eq!(text, "Tom Exemple", "{:?}", it.spans);
+                assert!(it.style_at(3).bold || it.style_at(3).italic);
+            }
+            assert_eq!(
+                tidy.to_html().matches("mple").count(),
+                1,
+                "{:?}",
+                tidy.spans
+            );
+            for pair in tidy.spans.windows(2) {
+                assert!(pair[0].at + pair[0].len <= pair[1].at, "{:?}", tidy.spans);
+            }
+            assert!(tidy.spans.iter().all(|it| it.at + it.len <= 11));
+
+            // Toute opération sur le document tel quel : ni panique, ni texte changé.
+            let mut edited = read.clone();
+            edited.insert(4, "é");
+            edited.apply(2, 6, &italic);
+            edited.remove(4, 6);
+            edited.append(&read);
+            assert_eq!(edited.text, "Tom Exemple\n\nTom Exemple");
+        }
+        // Le contrôle : des intervalles déjà disjoints ne bougent pas.
+        let mut sound = Document::plain("Tom Exemple");
+        sound.spans = vec![span(0, 3, &bold), span(3, 2, &italic), span(7, 4, &bold)];
+        let before = sound.spans.clone();
+        sound.normalise();
+        assert_eq!(sound.spans, before);
     }
 
     #[test]
