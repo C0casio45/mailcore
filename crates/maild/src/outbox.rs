@@ -1491,6 +1491,49 @@ mod tests {
     }
 
     #[test]
+    fn a_departure_that_cannot_be_written_is_neither_sent_again_nor_told_with_a_path() {
+        // Le test précédent, par la vraie remise : le serveur a pris le message, et `sent` ne s'écrit
+        // jamais. L'arrêt est déjà demandé, donc l'attente est la courte — vingt vraies secondes.
+        let (_dir, root, store, account, blob) = without_submission();
+        let base = root.join("index.sqlite");
+        let shown = base.as_str().replace('\'', "''");
+        rusqlite::Connection::open(&base)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER plein BEFORE UPDATE ON outbox WHEN NEW.state = 'sent'
+                 BEGIN SELECT RAISE(ABORT, 'disque plein : {shown}'); END;"
+            ))
+            .unwrap();
+        let id = queue(&store, account, blob);
+        let job = store.outgoing(id).unwrap().unwrap();
+        // La panne est posée, et sa cause porte bien le chemin qu'on cherche ensuite.
+        let cause = store
+            .record_attempt(id, mailcore::SendState::Sent, 2_000, None, None, false)
+            .unwrap_err();
+        assert!(cause.to_string().contains(root.as_str()), "{cause}");
+
+        let outcome = super::deliver_one_until(&store, &mut Accepting, &job, 2_000, &|| true);
+        let said = outcome.as_ref().unwrap_err().to_string();
+        assert!(said.contains("envoi réussi"), "{said}");
+        assert!(!said.contains(root.as_str()), "{said}");
+        assert!(!super::settled(&store, &job, 2_000, outcome));
+
+        // Ni le lot suivant, ni une lecture d'avant ne le reprennent, ni une annulation ne le rend.
+        assert!(store.deliverable(i64::MAX, 10).unwrap().is_empty());
+        let again = super::deliver_one_until(&store, &mut Never, &job, i64::MAX, &|| true);
+        assert_eq!(again.unwrap(), super::Outcome::NoLongerDue);
+        assert_eq!(
+            store.recall_outgoing(id, 3_000).unwrap(),
+            mailcore::Recalled::TooLate
+        );
+        assert!(store.drafts().unwrap().is_empty());
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!(line.state, mailcore::SendState::Committing);
+        let kept = line.last_error.unwrap_or_default();
+        assert!(!kept.contains(root.as_str()), "{kept}");
+    }
+
+    #[test]
     fn the_clock_is_read_again_for_each_message_of_a_batch() {
         // Un lot dure le temps de ses transferts. À l'heure du début du lot, un jeton d'une heure
         // paraissait encore bon une heure plus tard.

@@ -3009,6 +3009,11 @@ message : la ligne de file redevient un **brouillon**, dans la même transaction
 dans le `WHERE`. Un message qui ne se relit pas s'annule quand même, sans brouillon, et l'écran le dit.
 `cancel_outgoing` reste pour ce cas-là.
 
+**Un reste connu, laissé tel quel.** Si le service se coupe pendant « Envoyer », la fenêtre garde le
+message : elle ne sait pas s'il est en file. S'il y était et qu'on l'annule ensuite depuis « File
+d'envoi », le service en refait un brouillon à côté de celui de la fenêtre. Il peut donc y avoir deux
+brouillons du même message. Rien n'est perdu et rien n'est parti ; il faut en supprimer un.
+
 #### Ce qui reste ouvert
 
 **`mail search` n'affiche aucun identifiant**, alors que `mail source --id` documente

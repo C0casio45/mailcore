@@ -1587,11 +1587,13 @@ impl Shell {
                     useless.extend(draft);
                     useless.sort_unstable();
                     useless.dedup();
-                    for id in useless {
-                        self.delete_draft(id, true);
-                    }
                     let undone = std::mem::take(&mut self.undone);
-                    if let Some((_, known)) = undone.iter().find(|(id, _)| *id == queued.id) {
+                    let undone = undone.iter().find(|(id, _)| *id == queued.id);
+                    for id in useless {
+                        // Annulé, il n'est plus en file : un brouillon resté ne dira pas qu'il l'est.
+                        self.delete_draft(id, undone.is_none());
+                    }
+                    if let Some((_, known)) = undone {
                         // Annulé avant cette réponse : rien ne partira, donc rien à annoncer.
                         let back = self.sending.take().filter(|_| !known);
                         if let Some(back) = back {

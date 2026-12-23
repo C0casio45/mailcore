@@ -1126,6 +1126,18 @@ fn a_send_cancelled_before_its_own_answer_leaves_one_draft() {
         assert_eq!(it.shell.cancellable, None);
         let (_, said) = it.shell.status.clone().unwrap();
         assert!(said.contains("annulé"), "{said}");
+        // Et si le vieux brouillon reste, on ne le dit pas en file.
+        it.say(Reply::DraftKept {
+            id: 7,
+            message: "refusé".to_owned(),
+            transport: false,
+        });
+        it.take();
+        let (_, said) = it.shell.status.clone().unwrap();
+        assert!(
+            said.contains("non supprimé") && !said.contains("en file"),
+            "{said}"
+        );
     }
 }
 
