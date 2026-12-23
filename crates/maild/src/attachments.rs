@@ -475,6 +475,7 @@ pub(crate) mod child {
                 hash: hash.to_hex(),
                 size: bytes.len() as u64,
             });
+            let lingers = hook.is_some_and(|hook| hook.lingers(&bytes));
             let extract = extract_apart(bytes, hook.cloned());
             spent += extract.text.len();
             say(&Said::Text {
@@ -483,6 +484,9 @@ pub(crate) mod child {
                 text: extract.text,
             });
             known.insert(hash);
+            if let Some(hook) = hook.filter(|_| lingers) {
+                hook.linger();
+            }
         }
         say(&Said::Scanned {
             message: item.message,
@@ -543,17 +547,33 @@ pub(crate) mod child {
             dir: PathBuf,
         }
 
+        fn marked(pdf: &[u8], mark: &str) -> bool {
+            let mark = format!("%mailcore-test:{mark}\n");
+            pdf.windows(mark.len())
+                .any(|window| window == mark.as_bytes())
+        }
+
         impl Hook {
             pub(crate) fn from_env() -> Option<Self> {
                 std::env::var_os(crate::attachments::HOOK_ENV).map(|dir| Self { dir: dir.into() })
             }
 
+            /// Si ce PDF demande une attente entre son texte et la fin de son message.
+            pub(crate) fn lingers(&self, pdf: &[u8]) -> bool {
+                marked(pdf, "linger")
+            }
+
+            /// Le texte est rendu, la fin du message ne le sera pas : c'est là qu'un enfant en
+            /// priorité minimale attend, sur une machine pleine.
+            pub(crate) fn linger(&self) {
+                let _ = std::fs::write(self.dir.join("lingering"), b"");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
+
             pub(crate) fn act(&self, pdf: &[u8]) {
-                let marked = |mark: &str| {
-                    let mark = format!("%mailcore-test:{mark}\n");
-                    pdf.windows(mark.len())
-                        .any(|window| window == mark.as_bytes())
-                };
+                let marked = |mark: &str| marked(pdf, mark);
                 if marked("crash") {
                     std::process::abort();
                 }
