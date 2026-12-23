@@ -719,8 +719,16 @@ mod tests {
         bytes: crate::MAX_ATTACHMENT,
     };
 
-    fn fetch(host: &str) -> Result<Vec<u8>> {
-        Client::connect(host, "jeton")?.download(7, 1, QUICK, &AtomicBool::new(false))
+    /// Pour ce qui n'est pas une affaire de temps : avec [`QUICK`], une machine chargée répondait
+    /// « trop lent » à la place du refus attendu.
+    const PATIENT: Limits = Limits {
+        stall: Duration::from_secs(60),
+        total: Duration::from_secs(120),
+        bytes: crate::MAX_ATTACHMENT,
+    };
+
+    fn fetch(host: &str, limits: Limits) -> Result<Vec<u8>> {
+        Client::connect(host, "jeton")?.download(7, 1, limits, &AtomicBool::new(false))
     }
 
     /// Une réponse conforme, à la taille annoncée près.
@@ -735,9 +743,12 @@ mod tests {
     }
 
     fn answered(raw: Vec<u8>) -> Result<Vec<u8>> {
-        fetch(&liar(move |stream| {
-            let _ = stream.write_all(&raw);
-        }))
+        fetch(
+            &liar(move |stream| {
+                let _ = stream.write_all(&raw);
+            }),
+            PATIENT,
+        )
     }
 
     #[test]
@@ -793,40 +804,52 @@ mod tests {
     fn an_endless_answer_is_stopped() {
         // Des en-têtes sans fin : arrêtés par la taille, bien avant l'échéance.
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
-            while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                while stream.write_all(b"X-Bruit: encore\r\n").is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Malformed), "{error:?}");
-        assert!(started.elapsed() < QUICK.total);
+        assert!(started.elapsed() < PATIENT.total);
 
         // Un corps sans fin derrière une petite annonce : jamais plus que l'annonce en mémoire.
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b""));
-            while stream.write_all(&[7; 4096]).is_ok() {}
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b""));
+                while stream.write_all(&[7; 4096]).is_ok() {}
+            }),
+            PATIENT,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::Incomplete), "{error:?}");
     }
 
     #[test]
     fn a_silent_or_dripping_daemon_does_not_hold_the_thread() {
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("10", b"abc"));
-            std::thread::sleep(Duration::from_secs(5));
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("10", b"abc"));
+                std::thread::sleep(Duration::from_secs(5));
+            }),
+            QUICK,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
 
         // Un octet toutes les 50 ms n'est jamais muet 300 ms : seule l'échéance totale l'arrête.
         let started = Instant::now();
-        let error = fetch(&liar(|stream| {
-            let _ = stream.write_all(&part("1000", b""));
-            while stream.write_all(b"x").is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }))
+        let error = fetch(
+            &liar(|stream| {
+                let _ = stream.write_all(&part("1000", b""));
+                while stream.write_all(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }),
+            QUICK,
+        )
         .unwrap_err();
         assert!(matches!(error, Error::TooSlow), "{error:?}");
         assert!(started.elapsed() >= QUICK.total);
@@ -882,7 +905,7 @@ mod tests {
     #[test]
     fn a_caller_can_ask_for_less_than_the_limit() {
         let small = |bytes| {
-            let limits = Limits { bytes, ..QUICK };
+            let limits = Limits { bytes, ..PATIENT };
             let host = liar(|stream| {
                 let _ = stream.write_all(&part("5", b"bytes"));
             });
