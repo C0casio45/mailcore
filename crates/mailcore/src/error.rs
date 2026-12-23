@@ -260,6 +260,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// Vrai si le store a été migré par un binaire plus récent que celui-ci.
+    #[must_use]
+    pub const fn is_newer_schema(&self) -> bool {
+        matches!(self, Self::UnsupportedSchema { .. })
+    }
+
     /// Vrai si l'échec est une **contention passagère** sur l'index, et non un refus définitif.
     ///
     /// ## Pourquoi ça mérite une méthode

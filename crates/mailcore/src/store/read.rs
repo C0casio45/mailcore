@@ -1476,6 +1476,20 @@ impl Store {
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
+    /// Vérifie que le store est **encore** au schéma de ce binaire.
+    ///
+    /// La version n'est contrôlée qu'à l'ouverture. Un service qui garde sa connexion pendant qu'un
+    /// binaire plus récent migre le même store écrirait, et enverrait, dans un schéma qu'il ne
+    /// connaît pas. Une lecture d'un entier dans l'en-tête du fichier : à demander avant d'écrire.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::UnsupportedSchema`] si le store a été migré par plus récent que nous,
+    /// [`crate::Error::Sqlite`] si le pragma est illisible.
+    pub fn require_current(&self) -> Result<()> {
+        super::migrations::require_current(self.connection())
+    }
+
     /// Le nombre de lignes que **cette connexion** a modifiées depuis son ouverture.
     ///
     /// ## Le complément indispensable de [`Store::data_version`]
