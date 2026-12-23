@@ -14,6 +14,14 @@ use crate::engine::{attribute, cells_of, declaration, declared_pixels, elements,
 /// en fin de ligne.
 const BUTTON_CAP: usize = 60;
 
+/// Ce que les marges intérieures et les bordures d'un bouton font au plus, tous côtés réunis. Une marge
+/// infinie arrête le moteur dès que l'élément est une boîte : au-delà, il reste du texte en ligne.
+const AROUND_CAP: f32 = 400.0;
+
+/// Les espaces que les tabulations d'une page peuvent ajouter. Au-delà, une tabulation en vaut un :
+/// sans plafond, un corps de tabulations pèserait huit fois ce que la borne d'entrée a accepté.
+const TABS_CAP: usize = 100_000;
+
 fn style(doc: &BaseDocument, id: NodeId) -> &str {
     doc.get_node(id)
         .and_then(|it| it.attr(local_name!("style")))
@@ -322,7 +330,8 @@ pub(crate) fn inline_buttons(doc: &mut BaseDocument, set_aside: &HashSet<NodeId>
                 .sum::<f32>();
         let visible = declaration(style, "background-color").is_some_and(|it| it != "transparent")
             || border("border-top") + border("border-bottom") + border("border-left") > 0.0;
-        if around <= 0.0 || !visible || !is_short(doc, id) {
+        let sized = around > 0.0 && around <= AROUND_CAP;
+        if !(sized && visible && is_short(doc, id)) {
             continue;
         }
         within.insert(id);
@@ -570,6 +579,7 @@ pub(crate) fn font_aliases(doc: &mut BaseDocument, known: impl Fn(&str) -> bool)
 /// moteur les dessinait comme un caractère absent, un carré vide.
 pub(crate) fn tabs(doc: &mut BaseDocument) {
     let mut changes = Vec::new();
+    let mut room = TABS_CAP;
     // Chaque nœud avec ce que son parent fait des blancs.
     let mut stack = vec![(doc.root_node().id, false)];
     while let Some((id, parent)) = stack.pop() {
@@ -582,7 +592,8 @@ pub(crate) fn tabs(doc: &mut BaseDocument) {
                 for letter in text.content.chars() {
                     match letter {
                         '\t' => {
-                            let wide = 8 - column % 8;
+                            let wide = (8 - column % 8).min(room + 1);
+                            room -= wide - 1;
                             out.extend(std::iter::repeat_n(' ', wide));
                             column += wide;
                         }
@@ -672,7 +683,10 @@ pub(crate) fn spanned_grids(doc: &mut BaseDocument) {
 
 #[cfg(test)]
 mod tests {
-    use super::roman;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    use super::{TABS_CAP, roman, tabs};
 
     #[test]
     fn numbers_are_written_in_roman() {
@@ -687,5 +701,29 @@ mod tests {
         ] {
             assert_eq!(roman(number), expected);
         }
+    }
+
+    /// Ce que pèse le texte d'une page une fois ses tabulations remplacées.
+    fn weight(html: &str) -> usize {
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        tabs(&mut doc);
+        assert!(!doc.tree().iter().any(|(_, it)| {
+            it.text_data()
+                .is_some_and(|text| text.content.contains('\t'))
+        }));
+        doc.tree()
+            .iter()
+            .filter_map(|(_, it)| Some(it.text_data()?.content.len()))
+            .sum()
+    }
+
+    /// Les tabulations n'ajoutent pas plus que leur plafond, même réparties dans plusieurs textes.
+    #[test]
+    fn tabs_do_not_multiply_the_page() {
+        // Sous le plafond, chacune va à la colonne suivante.
+        assert_eq!(weight(&format!("<pre>{}</pre>", "\t".repeat(1_000))), 8_000);
+        let many = "\t".repeat(100_000);
+        let html = format!("<pre>{many}</pre><pre>{many}</pre><pre>{many}</pre>");
+        assert_eq!(weight(&html), 300_000 + TABS_CAP);
     }
 }

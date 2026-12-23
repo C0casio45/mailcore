@@ -2107,6 +2107,24 @@ mod tests {
         assert_eq!(red_rows(170), 3, "le haut, le milieu et le bas");
     }
 
+    /// Des attributs d'autrefois hostiles : ni panique, ni page démesurée.
+    #[test]
+    fn hostile_legacy_markup_is_laid_out() {
+        let items = "<li>".repeat(2_000);
+        for html in [
+            "<ol type=i start=2147483647><li>a<li>b<li value=-2147483648>c</ol>".to_owned(),
+            "<ol type=i start=99999999999999><li value=x>a</ol><ol type='\"'><li>b</ol>".to_owned(),
+            format!("<ol type=I start=2147483000>{items}</ol>"),
+            "<img align='é' src=x><table align=''><tr><td>a</table><img align=left>".to_owned(),
+            "<p dir=auto></p><ul dir=auto><li></ul><p dir='\u{202e}'>a".to_owned(),
+            "<font face=\"',;}{Helvetica\">a</font><font face=''>b</font>".to_owned(),
+            "<a style='background:red;padding:1e999px;line-height:-5'>a</a>".to_owned(),
+        ] {
+            let page = page(&html);
+            assert!(page.width < 4_000, "{html:.80}");
+        }
+    }
+
     /// Une tabulation d'Apple Mail se dessinait comme un carré vide.
     #[test]
     fn a_kept_tab_is_blank() {
