@@ -10,8 +10,27 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::Result;
-use crate::model::{BlobHash, Folder, FolderId, FolderKind, MessageFlags, MessageId, ThreadId};
+use crate::model::{
+    BlobHash, Folder, FolderId, FolderKind, MessageFlags, MessageId, OutboxId, ThreadId,
+};
 use crate::store::Store;
+use crate::store::drafts::DraftId;
+
+/// Toutes les tables qui désignent un blob, par leur colonne `blob_hash`.
+///
+/// **La seule liste**, lue par le compte des orphelins et par leur purge. Oublier une table ici
+/// fait effacer ce qu'elle désigne : la file d'envoi l'a été une journée, les pièces jointes des
+/// brouillons trois mois. Un test compare la liste au schéma.
+const BLOB_TABLES: [&str; 3] = ["messages", "outbox", "draft_attachments"];
+
+/// Ce qui désigne un blob disparu **sans pouvoir être réimporté** — [`Store::missing_outgoing_blobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobOwner {
+    /// Le corps d'une ligne de la file d'envoi.
+    Outgoing(OutboxId),
+    /// Une pièce jointe d'un brouillon.
+    Draft(DraftId),
+}
 
 /// Une ligne de liste : ce qu'il faut pour afficher un message sans ouvrir son blob.
 ///
@@ -756,30 +775,7 @@ impl Store {
     /// [`crate::Error::Sqlite`] si l'index est illisible, [`crate::Error::Io`] si
     /// l'arborescence des blobs l'est.
     pub fn orphan_blobs(&self) -> Result<u64> {
-        // **Les deux tables, et la seconde a été oubliée pendant une journée.**
-        //
-        // Cette fonction ne lisait que `messages`, ce qui était complet quand elle a été
-        // écrite : rien d'autre ne désignait un blob. La file d'envoi en désigne aussi, et le
-        // décalage s'est vu à la première purge sur le store réel — 6 orphelins comptés,
-        // 4 supprimés, parce que `purge_orphan_blobs` regardait bien les deux.
-        //
-        // Le sens de l'erreur était le bon : compter en trop fait annoncer de la place qu'on
-        // n'a pas, l'inverse aurait fait purger des messages en attente d'envoi. Mais deux
-        // définitions d'« orphelin » dans le même module sont un mensonge en attente.
-        let mut known: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-        for table in ["messages", "outbox"] {
-            let sql = format!("SELECT blob_hash FROM {table}");
-            let mut statement = self.connection().prepare(&sql)?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let bytes: Vec<u8> = row.get(0)?;
-                let mut buffer = [0_u8; 32];
-                let len = bytes.len().min(32);
-                buffer[..len].copy_from_slice(&bytes[..len]);
-                known.insert(buffer);
-            }
-        }
-
+        let known = self.named_blobs()?;
         let mut orphans = 0_u64;
         self.blobs.for_each_hash(&mut |hash| {
             if !known.contains(hash.as_bytes()) {
@@ -788,6 +784,69 @@ impl Store {
             Ok(())
         })?;
         Ok(orphans)
+    }
+
+    /// Les empreintes que le store désigne, toutes tables confondues ([`BLOB_TABLES`]).
+    ///
+    /// Une seule définition pour le compte et la purge : ils en ont eu deux, et l'écart s'est vu
+    /// à la première purge sur le store réel — 6 orphelins comptés, 4 supprimés.
+    fn named_blobs(&self) -> Result<std::collections::HashSet<[u8; 32]>> {
+        let mut named = std::collections::HashSet::new();
+        for table in BLOB_TABLES {
+            let mut statement = self
+                .connection()
+                .prepare(&format!("SELECT blob_hash FROM {table}"))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(0)?;
+                named.insert(*blob_hash(&bytes).as_bytes());
+            }
+        }
+        Ok(named)
+    }
+
+    /// Les envois et les brouillons dont un blob a disparu.
+    ///
+    /// À part de [`Store::missing_blobs`], qui compte des **messages** — la couverture de l'index
+    /// en dépend — et dont le remède est la réimportation. Ici il n'y en a pas : le corps d'un
+    /// message en file, la pièce d'un brouillon, n'existent nulle part ailleurs.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Sqlite`].
+    pub fn missing_outgoing_blobs(&self) -> Result<Vec<BlobOwner>> {
+        let mut missing = Vec::new();
+        for (sql, draft) in [
+            ("SELECT id, blob_hash FROM outbox ORDER BY id", false),
+            (
+                "SELECT draft_id, blob_hash FROM draft_attachments ORDER BY draft_id, rank",
+                true,
+            ),
+        ] {
+            let mut statement = self.connection().prepare(sql)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(1)?;
+                if !self.blobs().contains(blob_hash(&bytes))? {
+                    let id = row.get(0)?;
+                    missing.push(if draft {
+                        BlobOwner::Draft(DraftId(id))
+                    } else {
+                        BlobOwner::Outgoing(OutboxId(id))
+                    });
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Les temporaires laissés dans `blobs/tmp` par un processus mort, avec leur taille.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Io`] si le répertoire est illisible.
+    pub fn stale_temporaries(&self) -> Result<Vec<(camino::Utf8PathBuf, u64)>> {
+        self.blobs.stale_temporaries()
     }
 
     /// Les messages dont le blob a disparu du système de fichiers.
@@ -1340,20 +1399,21 @@ impl Store {
         collect(rows)
     }
 
-    /// Supprime les blobs que plus aucun message et plus aucune ligne de file ne désignent.
+    /// Supprime les blobs que plus rien ne désigne, et les temporaires abandonnés
+    /// ([`FsBlobStore::stale_temporaries`](crate::store::blobs::FsBlobStore::stale_temporaries)).
     ///
     /// ## Ce que « plus aucun » veut dire ici, et ce qu'il ne couvre pas
     ///
-    /// Un blob est orphelin s'il n'est ni dans `messages.blob_hash`, ni dans `outbox.blob_hash`.
+    /// Un blob est orphelin si aucune table de `BLOB_TABLES` ne le désigne.
     /// C'est vrai à l'instant de la lecture, et **ce n'est pas suffisant en général** : un
     /// import ou une moisson en cours écrit ses blobs **avant** les lignes qui les désignent —
     /// c'est l'ordre qui évite qu'une ligne pointe vers un blob absent. Un blob fraîchement
-    /// écrit y ressemble donc à un orphelin.
+    /// écrit y ressemble donc à un orphelin. **Une fenêtre de rédaction ouverte aussi** : la pièce
+    /// qu'on y joint n'est désignée qu'une fois le brouillon rangé ou le message mis en file.
     ///
-    /// D'où le contrat de cette fonction : **l'appelant garantit qu'aucune tâche d'écriture ne
-    /// tourne.** `mail doctor --purge-orphans` le demande explicitement, et rien ne l'appelle
-    /// automatiquement — un ramasse-miettes qui tourne pendant un import supprimerait du
-    /// courrier en cours d'arrivée.
+    /// D'où le refus : la purge **tient le store seule** (`Store::alone`), et n'efface rien si une
+    /// application, le démon ou une autre commande l'a ouvert. Rien ne l'appelle
+    /// automatiquement.
     ///
     /// ## Elle rend ce qu'elle a libéré
     ///
@@ -1363,33 +1423,34 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Sqlite`] si l'index est illisible, [`crate::Error::Io`] si le magasin
-    /// l'est. Un blob qui refuse de disparaître est **compté** et n'interrompt pas la purge.
+    /// [`crate::Error::StoreInUse`] si le store est ouvert ailleurs, [`crate::Error::Sqlite`] si
+    /// l'index est illisible, [`crate::Error::Io`] si le magasin l'est. Un blob qui refuse de disparaître est **compté** et n'interrompt pas la purge.
     pub fn purge_orphan_blobs(&self) -> Result<PurgeReport> {
-        // Les deux ensembles de clés vivantes, lus **avant** de parcourir le disque : dans
-        // l'autre ordre, un blob écrit entre les deux lectures serait vu orphelin.
-        let mut alive = std::collections::HashSet::new();
-        for table in ["messages", "outbox"] {
-            let sql = format!("SELECT blob_hash FROM {table}");
-            let mut statement = self.connection().prepare(&sql)?;
-            let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-            for row in rows {
-                alive.insert(row?);
-            }
-        }
+        self.purge_orphans(|| {})
+    }
+
+    /// La purge. `between` est appelée entre ses deux lectures — le disque et la base — pour qu'un
+    /// test y fasse arriver du courrier.
+    fn purge_orphans(&self, between: impl FnOnce()) -> Result<PurgeReport> {
+        let _alone = self.alone()?;
 
         // Le trait est amené dans la portée : `FsBlobStore` a des méthodes propres et des
         // méthodes de trait, et seules les secondes suppriment.
         use crate::store::blobs::BlobStore as _;
 
         let mut report = PurgeReport::default();
+        // **Le disque d'abord, la base ensuite.** Un contenu rangé avec sa ligne entre les deux
+        // n'est pas dans le premier relevé, et un orphelin qu'un message vient de reprendre est
+        // dans le second. L'ordre inverse effaçait le courrier reçu pendant le parcours. Le verrou
+        // ci-dessus l'interdit déjà ; un binaire d'avant lui ne le prend pas.
         let mut doomed = Vec::new();
         self.blobs.for_each_hash(&mut |hash| {
-            if !alive.contains(hash.as_bytes().as_slice()) {
-                doomed.push(hash);
-            }
+            doomed.push(hash);
             Ok(())
         })?;
+        between();
+        let alive = self.named_blobs()?;
+        doomed.retain(|hash| !alive.contains(hash.as_bytes()));
 
         for hash in doomed {
             // La taille est relevée **avant** la suppression : après, il n'y a plus rien à
@@ -1410,8 +1471,21 @@ impl Store {
                 }
             }
         }
+        for (path, size) in self.blobs.stale_temporaries()? {
+            match std::fs::remove_file(path.as_std_path()) {
+                Ok(()) => {
+                    report.temporaries += 1;
+                    report.freed = report.freed.saturating_add(size);
+                }
+                Err(source) => {
+                    tracing::warn!(%source, "temporaire abandonné non supprimé");
+                    report.failed += 1;
+                }
+            }
+        }
         tracing::info!(
             removed = report.removed,
+            temporaries = report.temporaries,
             freed = report.freed,
             failed = report.failed,
             "blobs orphelins purgés"
@@ -1862,6 +1936,8 @@ mod orphan_tests {
 pub struct PurgeReport {
     /// Combien de blobs ont été supprimés.
     pub removed: u64,
+    /// Combien de temporaires abandonnés l'ont été.
+    pub temporaries: u64,
     /// Octets rendus au système de fichiers, tels que mesurés **avant** suppression.
     pub freed: u64,
     /// Combien ont refusé de disparaître. Comptés, jamais propagés.
@@ -1999,6 +2075,169 @@ mod purge_tests {
         // Le blob devient orphelin — c'est la purge qui s'en occupe, pas le retrait.
         assert_eq!(store.orphan_blobs().unwrap(), 1);
     }
+
+    /// Un brouillon rangé, avec une pièce jointe dont le blob est rendu.
+    fn draft_with_a_piece(store: &Store) -> (crate::store::drafts::DraftId, BlobHash) {
+        let piece = store.blobs().put(b"le devis en piece jointe").unwrap().hash;
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("imap", "compte").unwrap();
+        writer.commit().unwrap();
+        let id = store
+            .save_draft(
+                &crate::store::drafts::Draft {
+                    id: None,
+                    account,
+                    to: "jean@ailleurs.fr".to_owned(),
+                    cc: String::new(),
+                    bcc: String::new(),
+                    subject: "devis".to_owned(),
+                    body: String::new(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    sign: false,
+                    attachments: vec![crate::store::drafts::DraftAttachment {
+                        blob: piece,
+                        filename: "devis.pdf".to_owned(),
+                        mime: "application/pdf".to_owned(),
+                        size: 24,
+                    }],
+                    updated_at: 0,
+                },
+                1_000,
+            )
+            .unwrap();
+        (id, piece)
+    }
+
+    #[test]
+    fn a_blob_a_draft_attaches_survives_too() {
+        // **La troisième table, oubliée comme l'avait été la file.** La pièce d'un brouillon
+        // rangé n'est désignée que par `draft_attachments` : la purger la perd, et l'envoi du
+        // brouillon échoue sur une pièce introuvable.
+        let (_dir, store) = store();
+        let (_, piece) = draft_with_a_piece(&store);
+
+        assert_eq!(store.orphan_blobs().unwrap(), 0, "comptée orpheline");
+        let report = store.purge_orphan_blobs().unwrap();
+        assert_eq!(report.removed, 0, "la pièce d'un brouillon a été purgée");
+        assert!(store.blobs().contains(piece).unwrap());
+    }
+
+    #[test]
+    fn a_temporary_left_by_a_dead_process_is_purged_once_a_day_old() {
+        // Un processus tué pendant le dépôt d'une grosse pièce laisse son temporaire, que rien ne
+        // vidait. Un temporaire récent est peut-être celui d'une écriture en cours : il reste.
+        let (dir, store) = store();
+        let tmp = dir.path().join("tmp");
+        let (old, recent) = (tmp.join("ancien"), tmp.join("recent"));
+        std::fs::write(&old, b"un reste").unwrap();
+        std::fs::write(&recent, b"en cours").unwrap();
+        let two_days = std::time::Duration::from_secs(2 * 24 * 3_600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - two_days)
+            .unwrap();
+
+        store.purge_orphan_blobs().unwrap();
+        assert!(!old.exists(), "le reste d'un processus mort est gardé");
+        assert!(recent.exists(), "un temporaire récent a été effacé");
+    }
+
+    #[test]
+    fn a_lost_body_that_was_to_be_sent_is_reported() {
+        let (_dir, store) = store();
+        let account = {
+            let writer = store.writer().unwrap();
+            let id = writer.upsert_account("imap", "compte").unwrap();
+            writer.commit().unwrap();
+            id
+        };
+        store
+            .enqueue(
+                account,
+                BlobHash::of(b"jamais range"),
+                "marie@exemple.fr",
+                &["jean@ailleurs.fr".to_owned()],
+                10,
+                1_000,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.missing_outgoing_blobs().unwrap(),
+            [BlobOwner::Outgoing(OutboxId(1))]
+        );
+        // Et la pièce d'un brouillon, une fois son blob perdu.
+        let (draft, piece) = draft_with_a_piece(&store);
+        assert_eq!(store.missing_outgoing_blobs().unwrap().len(), 1);
+        crate::store::blobs::BlobStore::delete(store.blobs(), piece).unwrap();
+        assert_eq!(
+            store.missing_outgoing_blobs().unwrap(),
+            [BlobOwner::Outgoing(OutboxId(1)), BlobOwner::Draft(draft)]
+        );
+        // `missing_blobs` compte des messages, et rien d'autre : la couverture de l'index en
+        // dépend.
+        assert!(store.missing_blobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mail_received_during_the_purge_keeps_its_content() {
+        // Un message rangé pendant la purge, contenu puis ligne, dans les règles. Et un contenu
+        // **déjà là**, orphelin au début, que ce message retrouve et désigne.
+        let (_dir, store) = store();
+        store.blobs().put(b"orphelin, puis designe").unwrap();
+        store.blobs().put(b"orphelin pour de bon").unwrap();
+        let bodies: [&[u8]; 2] = [b"recu pendant la purge", b"orphelin, puis designe"];
+
+        let report = store
+            .purge_orphans(|| {
+                let writer = store.writer().unwrap();
+                for body in bodies {
+                    writer
+                        .insert_message(&NewMessage {
+                            blob: store.blobs().put(body).unwrap().hash,
+                            rfc822_id: None,
+                            date: 1,
+                            from_addr: "a@b.c",
+                            from_name: None,
+                            subject: "sujet",
+                            size: 15,
+                            has_attachments: false,
+                        })
+                        .unwrap();
+                }
+                writer.commit().unwrap();
+            })
+            .unwrap();
+
+        assert!(
+            store.missing_blobs().unwrap().is_empty(),
+            "du courrier reçu a perdu son contenu"
+        );
+        assert_eq!(report.removed, 1, "le vrai orphelin est resté");
+    }
+
+    #[test]
+    fn a_store_someone_else_has_open_is_not_purged() {
+        let (dir, store) = store();
+        let orphan = store.blobs().put(b"orphelin").unwrap().hash;
+        let other = Store::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        assert!(
+            store.purge_orphan_blobs().is_err(),
+            "la purge tourne sous une application ouverte"
+        );
+        assert!(store.blobs().contains(orphan).unwrap());
+        // Refusé, ce store s'annonce encore : l'autre non plus ne peut pas purger sous lui.
+        assert!(other.purge_orphan_blobs().is_err());
+
+        // L'application fermée, elle passe — et la purge finie, le store reste tenu.
+        drop(other);
+        assert_eq!(store.purge_orphan_blobs().unwrap().removed, 1);
+        let other = Store::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        assert!(other.purge_orphan_blobs().is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2046,5 +2285,29 @@ mod orphan_agreement_tests {
         );
         assert_eq!(counted, 1, "le blob en file a été compté orphelin");
         assert!(store.blobs().contains(queued).unwrap());
+    }
+
+    #[test]
+    fn every_table_of_the_schema_that_names_a_blob_is_in_the_list() {
+        // La prochaine table qui désignera un blob ne doit pas être oubliée comme les deux
+        // précédentes : c'est le schéma qui le dit, pas la mémoire de quelqu'un.
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let store = Store::open(&root).unwrap();
+        let mut statement = store
+            .connection()
+            .prepare(
+                "SELECT t.name FROM sqlite_master t, pragma_table_info(t.name) c
+                  WHERE t.type = 'table' AND c.name = 'blob_hash' ORDER BY t.name",
+            )
+            .unwrap();
+        let tables: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut listed = BLOB_TABLES;
+        listed.sort_unstable();
+        assert_eq!(tables, listed);
     }
 }

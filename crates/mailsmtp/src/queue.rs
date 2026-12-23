@@ -440,8 +440,7 @@ fn message_for_user(failure: &Error, frontier_error: Option<&str>, retrying: boo
 /// Le message assemblé contient leur base64, qui n'est pas le même contenu que le fichier
 /// brut : les deux blobs coexistent, et celui de la pièce devient orphelin dès la mise en file.
 /// `Store::orphan_blobs` le compte et `mail doctor` le dit. Le supprimer ici demanderait de
-/// savoir qu'aucun autre brouillon ne l'utilise, ce qui suppose des brouillons persistés — ils
-/// n'existent pas encore.
+/// savoir qu'aucun brouillon rangé ne l'utilise (`draft_attachments`) ; la purge, elle, le sait.
 ///
 /// ## `hold` est la fenêtre pendant laquelle l'utilisateur peut encore se rétracter
 ///
