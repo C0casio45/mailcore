@@ -526,6 +526,7 @@ fn gap_kind(gap: &mailcal::Gap) -> String {
             return format!("date illisible ({property})");
         }
         mailcal::Gap::UnknownZone { .. } => "fuseau nommé mais non défini",
+        mailcal::Gap::UnreadableZone { .. } => "fuseau à la règle illisible",
         mailcal::Gap::FloatingTime { .. } => "heure sans fuseau",
         mailcal::Gap::NoEnd => "pas de fin",
         mailcal::Gap::UnreadableDuration { .. } => "durée illisible",
