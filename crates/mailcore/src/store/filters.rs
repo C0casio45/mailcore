@@ -684,7 +684,9 @@ impl Store {
             TransactionBehavior::Immediate,
         )?;
         {
-            let mut mark = tx.prepare_cached("UPDATE messages SET filtered = 1 WHERE id = ?1")?;
+            let mut mark = tx.prepare_cached(
+                "UPDATE messages SET filtered = 1 WHERE id = ?1 AND filtered = 0",
+            )?;
             for message in examined {
                 mark.execute(params![message.0])?;
             }

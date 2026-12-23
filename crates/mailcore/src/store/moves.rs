@@ -319,6 +319,15 @@ const HOLD_BOUND: i64 = 60;
 /// `outbox.retry_after`.
 const DUE: &str = "NOT (state = 'pending' AND asked_at > ?2 AND asked_at <= ?2 + 60)";
 
+/// L'utilisateur garde le message `?1` dans le dossier `?2`, si c'est une boîte de réception.
+///
+/// `messages.filtered` vaut 0 — jamais examiné —, 1 — examiné —, et **au-delà, un compte** de ces
+/// gestes. Tout ce qui n'est pas 0 veut dire « examiné », comme avant. Le compte sert à voir un geste
+/// fait puis annulé pendant qu'un filtre lisait la boîte : il ne laisse aucune ligne dans `moves`.
+pub(super) const KEEP_IN_INBOX: &str = "
+    UPDATE messages SET filtered = max(filtered, 1) + 1
+     WHERE id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')";
+
 /// Les copies d'un message dans un dossier, avec l'état de leur ligne.
 ///
 /// **L'index est nommé.** Laissé libre, SQLite prend la clé primaire pour servir l'`ORDER BY`, et lit
@@ -446,15 +455,58 @@ impl Store {
     ///
     /// Celles de [`Self::request_moves`].
     pub fn request_arrival_moves(&self, request: &MoveRequest<'_>, now: i64) -> Result<MovePlan> {
+        self.request_still(request, now, |_, mark| mark == 0)
+    }
+
+    /// Demande les déplacements d'un filtre appliqué **à la main** : comme [`Self::request_moves`],
+    /// sans les messages que l'utilisateur a gardés depuis que `kept` a été lu
+    /// ([`Self::kept_marks`]).
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::request_moves`].
+    pub fn request_applied_moves(
+        &self,
+        request: &MoveRequest<'_>,
+        now: i64,
+        kept: &HashMap<MessageId, i64>,
+    ) -> Result<MovePlan> {
+        self.request_still(request, now, |message, mark| {
+            mark <= 1 || kept.get(&message) == Some(&mark)
+        })
+    }
+
+    /// Les messages que l'utilisateur a gardés dans une boîte de réception — un geste annulé, ou un
+    /// geste vers elle —, avec leur marque, qui change à chaque fois ([`KEEP_IN_INBOX`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sqlite`].
+    pub fn kept_marks(&self) -> Result<HashMap<MessageId, i64>> {
+        let mut statement = self
+            .connection()
+            .prepare_cached("SELECT id, filtered FROM messages WHERE filtered > 1")?;
+        let rows = statement.query_map([], |row| Ok((MessageId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// La demande, réduite aux messages dont la marque convient encore dans la transaction qui écrit.
+    fn request_still(
+        &self,
+        request: &MoveRequest<'_>,
+        now: i64,
+        wanted: impl Fn(MessageId, i64) -> bool,
+    ) -> Result<MovePlan> {
         let tx = self.immediate_moves()?;
         let mut messages = Vec::with_capacity(request.messages.len());
         {
-            let mut fresh = tx.prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND filtered = 0)",
-            )?;
-            for message in request.messages {
-                if fresh.query_row(params![message.0], |row| row.get(0))? {
-                    messages.push(*message);
+            let mut marks = tx.prepare_cached("SELECT filtered FROM messages WHERE id = ?1")?;
+            for &message in request.messages {
+                let mark: Option<i64> = marks
+                    .query_row(params![message.0], |row| row.get(0))
+                    .optional()?;
+                if mark.is_some_and(|mark| wanted(message, mark)) {
+                    messages.push(message);
                 }
             }
         }
@@ -493,6 +545,28 @@ impl Store {
         }
         Ok(plan)
     }
+}
+
+/// Retire une ligne que [`Store::cancel_move`] peut retirer, et garde le message dans sa boîte de
+/// réception : un filtre qui l'avait lu avant ne doit pas l'emporter.
+pub(super) fn cancel_row(tx: &rusqlite::Connection, id: MoveId) -> Result<Option<MoveState>> {
+    let row: Option<(String, i64, i64)> = tx
+        .query_row(
+            "DELETE FROM moves
+              WHERE id = ?1
+                AND (state IN ('pending', 'refused')
+                     OR (state = 'copied' AND copied_uid IS NULL))
+          RETURNING state, message_id, folder_id",
+            params![id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((state, message, folder)) = row else {
+        return Ok(None);
+    };
+    tx.prepare_cached(KEEP_IN_INBOX)?
+        .execute(params![message, folder])?;
+    MoveState::parse(&state).map(Some)
 }
 
 /// L'écriture du geste : chaque ligne planifiée est écrite ou **remplace** la précédente, sauf si
@@ -538,11 +612,7 @@ pub(super) fn stage(
         // drapeau des filtres, sinon sa copie neuve — un UID au-dessus du repère — serait prise
         // pour une arrivée et rangée aussitôt ailleurs. Un filtre, lui, ne vise jamais la boîte
         // de réception (`save_filter` le refuse).
-        let mut keep_in_inbox = tx.prepare_cached(
-            "UPDATE messages SET filtered = 1
-              WHERE id = ?1 AND filtered = 0
-                AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')",
-        )?;
+        let mut keep_in_inbox = tx.prepare_cached(KEEP_IN_INBOX)?;
         for row in plan.staged.drain(..) {
             let (target_id, target_path) = target_columns(&row.target);
             let changed = upsert.execute(params![
@@ -1077,9 +1147,8 @@ impl Store {
     ) -> Result<usize> {
         let tx = self.connection().unchecked_transaction()?;
         tx.execute(
-            "UPDATE messages SET filtered = 1
-              WHERE filtered = 0
-                AND EXISTS (SELECT 1 FROM folders WHERE id = ?3 AND kind = 'inbox')
+            "UPDATE messages SET filtered = max(filtered, 1) + 1
+              WHERE EXISTS (SELECT 1 FROM folders WHERE id = ?3 AND kind = 'inbox')
                 AND id IN (SELECT message_id FROM moves
                             WHERE folder_id = ?1 AND state = 'pending' AND target_path = ?2
                               AND filter_id IS NULL)",
@@ -1246,19 +1315,10 @@ impl Store {
     ///
     /// [`Error::Sqlite`], [`Error::CorruptRow`].
     pub fn cancel_move_saying(&self, id: MoveId) -> Result<Option<MoveState>> {
-        let state: Option<String> = self
-            .connection()
-            .query_row(
-                "DELETE FROM moves
-                  WHERE id = ?1
-                    AND (state IN ('pending', 'refused')
-                         OR (state = 'copied' AND copied_uid IS NULL))
-              RETURNING state",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .optional()?;
-        state.as_deref().map(MoveState::parse).transpose()
+        let tx = self.immediate_moves()?;
+        let state = cancel_row(&tx, id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     /// Relance une ligne refusée : `refused` → `pending`. Seulement depuis `refused`, qui ne

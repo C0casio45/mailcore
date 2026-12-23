@@ -68,6 +68,11 @@ Ce qui est retenu, deux faits rangés et aucun de déduit :
 - **un drapeau par message** : `messages.filtered`, posé quand le message a été examiné **dans une
   boîte de réception**, et seulement là. C'est lui qui dit la vérité ; le repère ne fait que
   choisir les candidats.
+  Au-delà de 1, il **compte les fois où l'utilisateur a gardé ce message** dans une boîte de
+  réception — un geste annulé, un geste vers elle. « Examiné » reste « différent de 0 ». Un filtre
+  relit ce compte en écrivant : un geste fait puis annulé pendant qu'il lisait la boîte ne laisse
+  pas d'autre trace, et le message gardé partait quand même, à l'arrivée comme en appliquant le
+  filtre à la main.
 
 Ce que chacun des deux couvre :
 

@@ -11,7 +11,7 @@
 //! l'utilisateur lui a donné, et une phrase de refus peut nommer une boîte : rien de tout ça ne
 //! va dans `tracing` (`docs/PRIVACY.md` §8). Un test capture le journal pour le vérifier.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::blobread::header_block;
 use crate::error::{Error, Result};
@@ -243,12 +243,11 @@ pub fn apply_now(
             reason: "le dossier cible n'existe plus : choisissez-en un autre".to_owned(),
         });
     }
-    let Some((inbox, matched)) = matching(store, &filter, progress)? else {
+    let Some(found) = matching(store, &filter, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(&filter, inbox, &matched, |request| {
-        store.request_moves(request, now, dry_run)
-    })?;
+    let outcome = stage_matched(store, &filter, &found, now, dry_run)?;
+    let matched = found.messages;
     if !dry_run {
         store.record_filter_outcomes(&[FilterOutcome {
             filter: id,
@@ -304,26 +303,30 @@ pub fn count_draft(
         refused: 0,
         last_refusal: None,
     };
-    let Some((inbox, matched)) = matching(store, &draft, progress)? else {
+    let Some(found) = matching(store, &draft, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(&draft, inbox, &matched, |request| {
-        store.request_moves(request, now, true)
-    })?;
+    let outcome = stage_matched(store, &draft, &found, now, true)?;
     Ok(Applied {
-        matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
+        matched: u64::try_from(found.messages.len()).unwrap_or(u64::MAX),
         ..outcome
     })
+}
+
+/// Ce qu'une application à la main a trouvé.
+struct Matched {
+    inbox: FolderId,
+    messages: Vec<MessageId>,
+    /// Les marques des messages gardés, telles qu'au début ([`Store::kept_marks`]).
+    kept: HashMap<MessageId, i64>,
 }
 
 /// Les messages de la boîte de réception du compte de `filter` qui lui correspondent, examinés ou
 /// non. `None` : la passe a été annulée, la boîte est vide, ou rien ne correspond — il n'y a rien
 /// à mettre en file.
-fn matching(
-    store: &Store,
-    filter: &Filter,
-    progress: &crate::Progress,
-) -> Result<Option<(FolderId, Vec<MessageId>)>> {
+fn matching(store: &Store, filter: &Filter, progress: &crate::Progress) -> Result<Option<Matched>> {
+    // Avant la première lecture : ce que l'utilisateur garde ensuite se verra à l'écriture.
+    let kept = store.kept_marks()?;
     let inboxes = store.inboxes_to_filter(Some(filter.account))?;
     let [inbox] = inboxes.as_slice() else {
         return Err(Error::FilterRefused {
@@ -368,7 +371,29 @@ fn matching(
     if matched.is_empty() || progress.is_cancelled() {
         return Ok(None);
     }
-    Ok(Some((inbox.folder, matched)))
+    Ok(Some(Matched {
+        inbox: inbox.folder,
+        messages: matched,
+        kept,
+    }))
+}
+
+/// Met en file ce que [`matching`] a trouvé, sauf ce que l'utilisateur a gardé ou promis ailleurs
+/// depuis.
+fn stage_matched(
+    store: &Store,
+    filter: &Filter,
+    found: &Matched,
+    now: i64,
+    dry_run: bool,
+) -> Result<Applied> {
+    stage(filter, found.inbox, &found.messages, |request| {
+        if dry_run {
+            store.request_moves(request, now, true)
+        } else {
+            store.request_applied_moves(request, now, &found.kept)
+        }
+    })
 }
 
 /// Met en file les déplacements d'un filtre. Un refus de la demande **entière** — la cible n'est

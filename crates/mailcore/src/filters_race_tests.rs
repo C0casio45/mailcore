@@ -11,9 +11,17 @@ use crate::store::write::NewMessage;
 
 const NOW: i64 = 1_700_000_000;
 
+/// Ce que devient le geste avant que la passe n'écrive.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Held,
+    Undone,
+    Cancelled,
+}
+
 /// Un geste vers la corbeille passe entre la lecture et l'écriture d'une passe qui veut ranger les
 /// deux arrivées dans « Lettres ». Rend la cible en file de chacune : celle du geste, le témoin.
-fn a_gesture_during_the_pass(undone: bool) -> (Option<String>, Option<String>) {
+fn a_gesture_during_the_pass(by_hand: bool, after: After) -> (Option<String>, Option<String>) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(camino::Utf8Path::from_path(dir.path()).unwrap()).unwrap();
     let writer = store.writer().unwrap();
@@ -81,22 +89,52 @@ fn a_gesture_during_the_pass(undone: bool) -> (Option<String>, Option<String>) {
         )
         .unwrap();
 
-    let read = read_arrivals(&store, std::slice::from_ref(&filter), inbox, 0, 2).unwrap();
-    assert_eq!(read.wanted[&filter.id], [touched, witness]);
-    let filed = store
-        .file_messages(
-            &[(touched, Origin::Folder(inbox))],
-            &Target::Role(Role::Trash),
-            NOW,
-            HOLD,
-        )
-        .unwrap();
-    if undone {
+    let gesture = |message| {
+        store
+            .file_messages(
+                &[(message, Origin::Folder(inbox))],
+                &Target::Role(Role::Trash),
+                NOW,
+                HOLD,
+            )
+            .unwrap()
+    };
+    let undo = |filed: &crate::store::filing::Filed| {
         let undone = store.undo_moves(&filed.receipt, NOW + 1).unwrap();
         assert_eq!(undone.restored.len(), 1);
-    }
-    let outcomes = stage_arrivals(&store, &[filter], inbox, &read, NOW + 2).unwrap();
-    assert_eq!((outcomes[0].moved, outcomes[0].refused), (1, 0));
+    };
+    let interfere = || {
+        let filed = gesture(touched);
+        match after {
+            After::Held => {}
+            After::Undone => undo(&filed),
+            After::Cancelled => {
+                let row = store.all_moves().unwrap()[0].id;
+                assert!(store.cancel_move(row).unwrap());
+            }
+        }
+    };
+    let taken = if by_hand {
+        // Le filtre appliqué à la main vise aussi ce qui a été examiné, et ce qui a été gardé
+        // **avant** : les deux messages ont déjà eu un geste annulé.
+        for message in [touched, witness] {
+            undo(&gesture(message));
+        }
+        let found = matching(&store, &filter, &crate::Progress::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.messages, [touched, witness]);
+        interfere();
+        let applied = stage_matched(&store, &filter, &found, NOW + 2, false).unwrap();
+        (applied.staged, applied.refused.len() as u64)
+    } else {
+        let read = read_arrivals(&store, std::slice::from_ref(&filter), inbox, 0, 2).unwrap();
+        assert_eq!(read.wanted[&filter.id], [touched, witness]);
+        interfere();
+        let outcomes = stage_arrivals(&store, &[filter], inbox, &read, NOW + 2).unwrap();
+        (outcomes[0].moved, outcomes[0].refused)
+    };
+    assert_eq!(taken, (1, 0));
 
     let rows = store.all_moves().unwrap();
     let target = |message| {
@@ -111,10 +149,9 @@ fn a_gesture_during_the_pass(undone: bool) -> (Option<String>, Option<String>) {
     (target(touched), target(witness))
 }
 
-#[test]
-fn a_gesture_made_during_the_pass_wins() {
+fn wins(by_hand: bool) {
     assert_eq!(
-        a_gesture_during_the_pass(false),
+        a_gesture_during_the_pass(by_hand, After::Held),
         (
             Some("corbeille, retenue true".to_owned()),
             Some("lettres".to_owned())
@@ -122,10 +159,31 @@ fn a_gesture_made_during_the_pass_wins() {
     );
 }
 
+fn keeps(by_hand: bool) {
+    for after in [After::Undone, After::Cancelled] {
+        assert_eq!(
+            a_gesture_during_the_pass(by_hand, after),
+            (None, Some("lettres".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn a_gesture_made_during_the_pass_wins() {
+    wins(false);
+}
+
 #[test]
 fn a_gesture_undone_during_the_pass_keeps_the_message_in_the_inbox() {
-    assert_eq!(
-        a_gesture_during_the_pass(true),
-        (None, Some("lettres".to_owned()))
-    );
+    keeps(false);
+}
+
+#[test]
+fn a_gesture_made_while_a_filter_is_applied_by_hand_wins() {
+    wins(true);
+}
+
+#[test]
+fn a_gesture_undone_while_a_filter_is_applied_by_hand_keeps_the_message_in_the_inbox() {
+    keeps(true);
 }
