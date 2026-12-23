@@ -27,9 +27,10 @@
 //! Le sous-ensemble d'IMAP4rev1 qu'une synchronisation demande, plus `CONDSTORE`, `QRESYNC`,
 //! `LIST-STATUS` (RFC 5819) et `IDLE` (RFC 2177) : `CAPABILITY`, `LOGIN`, `AUTHENTICATE`,
 //! `LIST`, `LSUB`, `SELECT`, `EXAMINE`, `STATUS`, `UID FETCH`, `ENABLE`, `IDLE`, `NOOP`,
-//! `LOGOUT`. Et les écritures que le client émet : `UID STORE` pour `\Seen`, et depuis le
+//! `LOGOUT`. Et les écritures que le client émet : `UID STORE` pour `\Seen`, `APPEND` pour la
+//! copie dans « Envoyés » (littéral synchronisant), et depuis le
 //! déplacement côté serveur (`docs/design-deplacement.md`) `UID MOVE` (RFC 6851), `UID COPY`,
-//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Pas d'`APPEND` : rien ne l'émet. Et une seule recherche,
+//! `UID EXPUNGE` (RFC 4315) et `CREATE`. Et une seule recherche,
 //! `UID SEARCH HEADER`, celle par laquelle la poussée retrouve une copie par son `Message-ID`.
 //!
 //! **`EXPUNGE` et `CLOSE` sont servis, et purgent vraiment** — alors que le client ne doit
@@ -37,6 +38,13 @@
 //! supprimé survit » puisse tomber : un serveur qui les ignorerait le rendrait vert quoi que
 //! fasse le client. Chaque commande reçue est au journal ([`Server::commands`]), pour vérifier
 //! aussi ce qui **n'a pas** été envoyé.
+//!
+//! ## Aussi strict qu'un vrai serveur
+//!
+//! Une indulgence ici est un défaut qu'on ne verra qu'en production. Un `FETCH` ne rend donc que
+//! ce qui a été demandé ; `ENABLE` est refusé boîte ouverte (RFC 5161 §3.1) ; `CHANGEDSINCE` est
+//! refusé sans `CONDSTORE` ; un changement de drapeau monte le `MODSEQ`, et un `UID STORE` le dit
+//! même en `.SILENT` (RFC 7162 §3.1.3) ; une ligne de commande au-delà de [`LINE_MAX`] est refusée.
 //!
 //! **Pas de TLS.** Il écoute sur le bouclage, dans un test, et monter une autorité de
 //! certification jetable n'éprouverait que `rustls`. Le mode de chiffrement se vérifie sur un
@@ -59,6 +67,12 @@ mod session;
 mod wire;
 
 pub use session::CONTINUATION;
+
+/// La plus longue ligne de commande acceptée, en octets, sans le `CRLF`.
+///
+/// La RFC 2683 §3.2.1.5 demande à un serveur d'en accepter 8 000 ; ne pas aller au-delà est ce qui
+/// montre un client qui compte sur mieux.
+pub const LINE_MAX: usize = 8_000;
 
 /// Un message servi par le serveur.
 #[derive(Debug, Clone)]
@@ -250,6 +264,27 @@ impl Mailbox {
             }
         }
         announced
+    }
+
+    /// Pose ou retire des drapeaux sur un message, et rend son `MODSEQ` neuf si quelque chose a
+    /// changé. Un drapeau déjà là n'est ni doublé, ni un changement.
+    pub(crate) fn change_flags(&mut self, uid: u32, flags: &[String], add: bool) -> Option<u64> {
+        let modseq = self.highest_modseq().saturating_add(1);
+        let message = self.messages.iter_mut().find(|it| it.uid == uid)?;
+        let mut changed = false;
+        for flag in flags {
+            let present = message.flags.iter().any(|it| it.eq_ignore_ascii_case(flag));
+            if add && !present {
+                message.flags.push(flag.clone());
+            } else if !add && present {
+                message.flags.retain(|it| !it.eq_ignore_ascii_case(flag));
+            }
+            changed |= add != present;
+        }
+        if changed {
+            message.modseq = modseq;
+        }
+        changed.then_some(modseq)
     }
 
     /// Ajoute une copie d'un message, sous un UID neuf, et rend cet UID.
@@ -459,6 +494,68 @@ pub enum Fault {
         /// L'écart ajouté à la taille réelle.
         delta: i64,
     },
+
+    /// Dit ces lignes non étiquetées **avant** de répondre à la commande, à chaque fois.
+    ///
+    /// La RFC 3501 §7 permet au serveur de parler de lui-même à tout moment : un `FETCH` de
+    /// drapeaux ou un `EXISTS` parce qu'une autre session vient d'agir. Sur `"IDLE"`, les lignes
+    /// partent avant le `+`.
+    Interjects {
+        /// La commande visée, sous la forme de [`Fault::CutAfterExecuting`].
+        command: String,
+        /// Les lignes, telles qu'elles partiront.
+        lines: Vec<String>,
+    },
+
+    /// Ne rend pas le corps d'un message demandé, et conclut quand même par `OK`.
+    ///
+    /// `BODY[]` est un `nstring` (RFC 3501 §9) : un serveur dont le stockage est abîmé répond
+    /// `NIL`, une chaîne vide, ou rien du tout pour cet UID.
+    OmitsBody {
+        /// L'UID visé.
+        uid: u32,
+        /// Ce qui part à la place.
+        how: Omission,
+        /// Vrai pour une seule fois : la demande suivante est servie normalement.
+        once: bool,
+    },
+
+    /// Refuse par un `NO` tout `UID FETCH` de corps qui porte sur ce message, à chaque fois. Les
+    /// messages qui le précèdent dans l'ensemble sont rendus avant le refus.
+    RefusesFetchOf {
+        /// L'UID visé.
+        uid: u32,
+        /// Le texte du refus, après `NO`.
+        text: String,
+    },
+
+    /// Rend ce corps en **chaîne citée** au lieu d'un littéral — l'autre forme d'un `nstring`.
+    /// Un corps qui porte une fin de ligne ne peut pas l'être et reste un littéral.
+    QuotesBody {
+        /// L'UID visé.
+        uid: u32,
+    },
+
+    /// Écrit les noms de `LIST` et de `STATUS` en littéral `{n}` : un nom y est un `astring`.
+    ListsNamesAsLiterals,
+
+    /// Annonce ce `HIGHESTMODSEQ`, quoi que contiennent les boîtes — ce que fait un serveur dont
+    /// les index ont été reconstruits, y compris **en reculant**.
+    AnnouncesModseq {
+        /// La valeur annoncée.
+        value: u64,
+    },
+}
+
+/// Ce que rend [`Fault::OmitsBody`] à la place du corps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Omission {
+    /// `BODY[] NIL`.
+    Nil,
+    /// `BODY[] ""`.
+    Empty,
+    /// Aucune réponse pour cet UID.
+    Absent,
 }
 
 /// Ce que le serveur annonce et ce qu'il fait.
@@ -656,6 +753,18 @@ impl Config {
     pub fn with_mailboxes(mut self, mailboxes: Vec<Mailbox>) -> Self {
         self.mailboxes = mailboxes;
         self
+    }
+
+    /// Le `HIGHESTMODSEQ` **annoncé** pour une boîte : le sien, sauf sous
+    /// [`Fault::AnnouncesModseq`].
+    pub(crate) fn announced_modseq(&self, mailbox: &Mailbox) -> u64 {
+        self.faults
+            .iter()
+            .find_map(|it| match it {
+                Fault::AnnouncesModseq { value } => Some(*value),
+                _ => None,
+            })
+            .unwrap_or_else(|| mailbox.highest_modseq())
     }
 
     /// Vrai si cette panne est demandée.

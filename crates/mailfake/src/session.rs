@@ -21,7 +21,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use crate::wire::{Command, Done, Wire, parse, quote_bytes, unquote};
-use crate::{Config, Fault, Mailbox, Message, State};
+use crate::{Config, Fault, LINE_MAX, Mailbox, Message, Omission, State};
 
 /// Le préfixe d'une demande de continuation, pour un test qui voudrait le reconnaître.
 pub const CONTINUATION: &str = "+ ";
@@ -87,12 +87,46 @@ pub(crate) fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> io::Result<
             continue;
         };
 
+        if line.len() > LINE_MAX {
+            // Refusée avec son étiquette, et rien n'est exécuté — ni même à moitié.
+            if matches!(
+                reply(
+                    &mut wire,
+                    &command.tag,
+                    "BAD",
+                    "ligne de commande trop longue"
+                )?,
+                Flow::Stop
+            ) {
+                return Ok(());
+            }
+            continue;
+        }
+
         // Le journal d'abord, les pannes ensuite : une commande refusée par une panne a quand
         // même été **reçue**, et c'est ce qu'un test lit.
         let key = command_key(&command);
-        let refused = {
+        let interjected: Vec<String> = {
             let mut guard = lock(state);
             guard.log.push(logged(&command));
+            guard
+                .config
+                .faults
+                .iter()
+                .filter_map(|it| match it {
+                    Fault::Interjects { command, lines } if *command == key => Some(lines.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        for line in interjected {
+            if matches!(emit(&mut wire, &line)?, Flow::Stop) {
+                return Ok(());
+            }
+        }
+        let refused = {
+            let mut guard = lock(state);
             if let Some(at) = guard.config.faults.iter().position(
                 |it| matches!(it, Fault::CutAfterExecuting { command } if *command == key),
             ) {
@@ -514,6 +548,10 @@ fn enable(
         return reply(wire, tag, "BAD", "il faut s'authentifier d'abord");
     }
 
+    if session.selected.is_some() {
+        // RFC 5161 §3.1 : « only valid in the authenticated state ».
+        return reply(wire, tag, "BAD", "ENABLE avec une boîte ouverte");
+    }
     let wants_condstore = command
         .args
         .iter()
@@ -621,8 +659,9 @@ fn list(command: &Command, state: &Arc<Mutex<State>>, wire: &mut Wire) -> io::Re
         .mailboxes
         .iter()
         .filter(|it| !only_subscribed || it.subscribed)
-        .map(Row::of)
+        .map(|it| Row::of(it, &guard.config))
         .collect();
+    let literals = guard.config.has(&Fault::ListsNamesAsLiterals);
     drop(guard);
 
     for (rank, row) in rows.into_iter().enumerate() {
@@ -632,7 +671,7 @@ fn list(command: &Command, state: &Arc<Mutex<State>>, wire: &mut Wire) -> io::Re
         let mut line = format!("* {} ({}) \"", command.name, row.attributes).into_bytes();
         line.push(row.delimiter);
         line.extend_from_slice(b"\" ");
-        line.extend_from_slice(&quote_bytes(&row.name));
+        line.extend_from_slice(&row.wire_name(literals));
         line.extend_from_slice(b"\r\n");
         if wire.write(&line)?.is_some() {
             return Ok(Flow::Stop);
@@ -661,7 +700,7 @@ fn list(command: &Command, state: &Arc<Mutex<State>>, wire: &mut Wire) -> io::Re
             })
             .collect();
         let mut line = b"* STATUS ".to_vec();
-        line.extend_from_slice(&quote_bytes(&row.name));
+        line.extend_from_slice(&row.wire_name(literals));
         line.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
         if wire.write(&line)?.is_some() {
             return Ok(Flow::Stop);
@@ -749,16 +788,26 @@ struct Row {
 }
 
 impl Row {
-    fn of(mailbox: &Mailbox) -> Self {
+    fn of(mailbox: &Mailbox, config: &Config) -> Self {
         Self {
             name: mailbox.name.clone(),
             delimiter: mailbox.delimiter,
             attributes: mailbox.attributes.join(" "),
             uidvalidity: mailbox.uidvalidity,
             uidnext: mailbox.uidnext(),
-            modseq: mailbox.highest_modseq(),
+            modseq: config.announced_modseq(mailbox),
             count: mailbox.messages.len(),
         }
+    }
+
+    /// Le nom tel qu'il part : entre guillemets, ou en littéral.
+    fn wire_name(&self, literal: bool) -> Vec<u8> {
+        if !literal {
+            return quote_bytes(&self.name);
+        }
+        let mut out = format!("{{{}}}\r\n", self.name.len()).into_bytes();
+        out.extend_from_slice(&self.name);
+        out
     }
 }
 
@@ -825,6 +874,7 @@ fn select(
     };
     let mailbox = guard.config.mailboxes[index].clone();
     let condstore = guard.config.condstore;
+    let highest = guard.config.announced_modseq(&mailbox);
     drop(guard);
 
     session.selected = Some(index);
@@ -841,10 +891,7 @@ fn select(
         format!("* OK [UIDNEXT {}] suivant", mailbox.uidnext()),
     ];
     if condstore {
-        lines.push(format!(
-            "* OK [HIGHESTMODSEQ {}] modseq",
-            mailbox.highest_modseq()
-        ));
+        lines.push(format!("* OK [HIGHESTMODSEQ {highest}] modseq"));
     }
 
     // **Le paramètre `QRESYNC`.** `EXAMINE nom (QRESYNC (uidvalidity modseq))`.
@@ -1016,12 +1063,12 @@ fn status(
         return reply(wire, tag, "BAD", "STATUS attend un nom et des éléments");
     };
     let name = unquote(raw);
-    let Some(row) = lock(state)
-        .config
+    let config = lock(state).config.clone();
+    let Some(row) = config
         .mailboxes
         .iter()
         .find(|it| it.name == name.as_bytes())
-        .map(Row::of)
+        .map(|it| Row::of(it, &config))
     else {
         return reply(wire, tag, "NO", "boîte inconnue");
     };
@@ -1219,7 +1266,10 @@ fn uid_expunge(
 /// test de cette poussée impossible à écrire — donc la poussée non vérifiée. Le déplacement sans
 /// `MOVE` y pose `\Deleted` sur ses propres UID, avant un `UID EXPUNGE` qui ne purge qu'eux.
 ///
-/// **Toujours pas d'`APPEND`** : rien dans le client ne l'émet.
+/// ## Le `MODSEQ` monte, et il est dit même en silence
+///
+/// Une boîte à `MODSEQ` date chaque changement de drapeau, le nôtre compris, et la RFC 7162 §3.1.3
+/// demande de rendre le nouveau même sous `.SILENT` à un client qui a activé `CONDSTORE`.
 ///
 /// ## Il refuse après un `EXAMINE`, et c'est le point
 ///
@@ -1270,6 +1320,8 @@ fn uid_store(
         );
     };
 
+    let silent = item.ends_with(".SILENT");
+
     // Les drapeaux demandés : tout ce qui suit l'élément, parenthèses retirées. Le client
     // envoie `(\Seen)`, mais un ensemble de plusieurs doit passer aussi — sinon le test ne
     // dirait rien du jour où le client en poussera deux.
@@ -1285,34 +1337,34 @@ fn uid_store(
     let mailbox = guard.config.mailboxes[index].clone();
     let uids = uid_set(range, &mailbox);
     let mut touched = 0_usize;
+    let mut answers = Vec::new();
     for uid in uids {
-        let Some(message) = guard.config.mailboxes[index]
-            .messages
-            .iter_mut()
-            .find(|it| it.uid == uid)
-        else {
+        let target = &mut guard.config.mailboxes[index];
+        let Some(rank) = target.messages.iter().position(|it| it.uid == uid) else {
             continue;
         };
-        for flag in &wanted {
-            // `+FLAGS` **ajoute** : un drapeau déjà là n'est pas dupliqué, et les autres sont
-            // conservés. `-FLAGS` retire celui-là seulement. `FLAGS` remplacerait, ce qui
-            // effacerait `\Flagged` — la différence est d'un caractère et elle détruit des
-            // données.
-            if add {
-                if !message.flags.iter().any(|it| it.eq_ignore_ascii_case(flag)) {
-                    message.flags.push(flag.clone());
-                }
-            } else {
-                message.flags.retain(|it| !it.eq_ignore_ascii_case(flag));
-            }
-        }
         touched += 1;
+        let changed = target.change_flags(uid, &wanted, add);
+        let mut items = vec![format!("UID {uid}")];
+        if !silent {
+            items.push(format!("FLAGS ({})", target.messages[rank].flags.join(" ")));
+        }
+        if session.condstore
+            && let Some(modseq) = changed
+        {
+            items.push(format!("MODSEQ ({modseq})"));
+        }
+        if items.len() > 1 {
+            answers.push(format!("* {} FETCH ({})", rank + 1, items.join(" ")));
+        }
     }
     drop(guard);
 
-    // `.SILENT` demandé : aucune réponse `FETCH` de confirmation. Sans `.SILENT`, un vrai
-    // serveur en renvoie une par message — mais le client demande le silence, donc le lui
-    // servir est ce qui reproduit son cas.
+    for line in answers {
+        if matches!(emit(wire, &line)?, Flow::Stop) {
+            return Ok(Flow::Stop);
+        }
+    }
     reply(wire, tag, "OK", &format!("{touched} messages marqués"))
 }
 
@@ -1484,10 +1536,10 @@ fn append(
     )
 }
 
-/// `UID FETCH`, et rien d'autre pour l'instant.
+/// `UID` : l'aiguillage des sous-commandes, et `UID FETCH` lui-même.
 fn uid(
     command: &Command,
-    session: &Session,
+    session: &mut Session,
     state: &Arc<Mutex<State>>,
     wire: &mut Wire,
 ) -> io::Result<Flow> {
@@ -1503,9 +1555,6 @@ fn uid(
         "SEARCH" => return uid_search(command, session, state, wire),
         _ => {}
     }
-    if sub == "SEARCH" {
-        return uid_search(command, session, state, wire);
-    }
     if sub != "FETCH" {
         return reply(wire, tag, "BAD", &format!("UID {sub} non servi"));
     }
@@ -1518,83 +1567,69 @@ fn uid(
     let config = guard.config.clone();
     drop(guard);
 
-    // `CHANGEDSINCE` sur un serveur qui a menti sur `CONDSTORE`.
+    // `CHANGEDSINCE` est une extension : un serveur qui ne l'annonce pas — ou qui a menti —
+    // refuse la syntaxe.
     let changed_since = command.args.iter().find_map(|it| parse_changed_since(it));
-    if changed_since.is_some() && config.has(&Fault::AdvertisesCondstoreThenRefuses) {
-        return reply(wire, tag, "BAD", "CHANGEDSINCE non servi");
+    if changed_since.is_some() {
+        if !config.condstore || config.has(&Fault::AdvertisesCondstoreThenRefuses) {
+            return reply(wire, tag, "BAD", "CHANGEDSINCE non servi");
+        }
+        // RFC 7162 §3.1 : l'employer active `CONDSTORE` pour la connexion.
+        session.condstore = true;
     }
 
     let Some(range) = command.args.get(1) else {
         return reply(wire, tag, "BAD", "UID FETCH attend un ensemble d'UID");
     };
-    // **Les éléments demandés décident de la réponse.** La liste est le dernier argument
-    // parenthésé qui n'est pas un modificateur — `(UID FLAGS BODY[])`, et non le
-    // `(CHANGEDSINCE n)` qui peut le suivre.
-    let wants_body = command
-        .args
-        .iter()
-        .skip(2)
-        .any(|it| it.to_ascii_uppercase().contains("BODY"));
+    let mut asked = Asked::of(command.args.iter().skip(2));
+    // `CHANGEDSINCE` demande le `MODSEQ` implicitement (RFC 7162 §3.1.4.1).
+    asked.modseq |= changed_since.is_some();
+    let wanted = uid_set(range, &mailbox);
+
     // **`BODY[]` pose `\Seen` sur une boîte ouverte en écriture** (RFC 3501 §6.4.5) ; `BODY.PEEK[]`
     // et toute lecture sous `EXAMINE`, non. Ce serveur ne le faisait pas, et une lecture faite
     // pendant une poussée — sous `SELECT` — qui oublierait le `.PEEK` aurait passé ses tests en
     // marquant lu, chez le fournisseur, un message que personne n'a ouvert.
-    let peeks = command
-        .args
-        .iter()
-        .skip(2)
-        .any(|it| it.to_ascii_uppercase().contains("BODY.PEEK"));
-    let marks_seen = wants_body && !peeks && !session.read_only;
-    let wanted = uid_set(range, &mailbox);
-    if marks_seen {
-        let mut guard = lock(state);
-        for message in &mut guard.config.mailboxes[index].messages {
-            if wanted.contains(&message.uid)
-                && !message
-                    .flags
-                    .iter()
-                    .any(|it| it.eq_ignore_ascii_case("\\Seen"))
-            {
-                message.flags.push("\\Seen".to_owned());
-            }
-        }
-    }
+    let marks_seen = asked.body && !asked.peek && !session.read_only;
 
     for uid in wanted {
-        let Some(message) = mailbox.messages.iter().find(|it| it.uid == uid) else {
+        let Some(mut message) = mailbox.messages.iter().find(|it| it.uid == uid).cloned() else {
             continue;
         };
         if changed_since.is_some_and(|since| message.modseq <= since) {
             continue;
         }
-        let sequence = position(&mailbox, uid, &config);
-        if matches!(
-            fetch_one(
-                wire,
-                sequence,
-                message,
-                &config,
-                config.condstore,
-                wants_body
-            )?,
-            Flow::Stop
-        ) {
-            return Ok(Flow::Stop);
+        let mut asked = asked;
+        if asked.body {
+            if let Some(Fault::RefusesFetchOf { text, .. }) = config.find(
+                |it| matches!(it, Fault::RefusesFetchOf { uid: refused, .. } if *refused == uid),
+            ) {
+                return reply(wire, tag, "NO", text);
+            }
+            asked.omission = take_omission(state, uid);
+            if asked.omission == Some(Omission::Absent) {
+                continue;
+            }
+            if marks_seen {
+                let mut guard = lock(state);
+                let served = &mut guard.config.mailboxes[index];
+                if served
+                    .change_flags(uid, &["\\Seen".to_owned()], true)
+                    .is_some()
+                    && let Some(fresh) = served.messages.iter().find(|it| it.uid == uid)
+                {
+                    message = fresh.clone();
+                    // Un drapeau que la lecture vient de poser est annoncé avec elle.
+                    asked.flags = true;
+                    asked.modseq |= session.condstore;
+                }
+            }
         }
-        if let Some(Fault::DuplicateUid { uid: doubled }) = config
-            .find(|it| matches!(it, Fault::DuplicateUid { .. }))
-            .filter(|it| matches!(it, Fault::DuplicateUid { uid: d } if *d == uid))
-        {
-            debug_assert_eq!(*doubled, uid);
+        let sequence = position(&mailbox, uid, &config);
+        let twice = config.has(&Fault::DuplicateUid { uid });
+        for _ in 0..=usize::from(twice) {
             if matches!(
-                fetch_one(
-                    wire,
-                    sequence,
-                    message,
-                    &config,
-                    config.condstore,
-                    wants_body
-                )?,
+                fetch_one(wire, sequence, &message, &config, asked)?,
                 Flow::Stop
             ) {
                 return Ok(Flow::Stop);
@@ -1602,6 +1637,61 @@ fn uid(
         }
     }
     reply(wire, tag, "OK", "UID FETCH terminé")
+}
+
+/// Ce qu'un `UID FETCH` a demandé. **Rien d'autre n'est rendu**, l'UID mis à part : un client qui
+/// s'appuie sur un élément qu'il n'a pas demandé doit le découvrir ici.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Asked {
+    flags: bool,
+    size: bool,
+    modseq: bool,
+    body: bool,
+    /// `BODY.PEEK[]` : lire sans marquer lu.
+    peek: bool,
+    /// Ce qui part à la place du corps, sous [`Fault::OmitsBody`].
+    omission: Option<Omission>,
+}
+
+impl Asked {
+    /// Lit la liste d'éléments : `(UID FLAGS BODY[])`. Le modificateur `(CHANGEDSINCE n)` n'en
+    /// porte aucun.
+    fn of<'a>(args: impl Iterator<Item = &'a String>) -> Self {
+        let mut out = Self::default();
+        for arg in args {
+            for item in arg.trim_matches(['(', ')']).split_whitespace() {
+                match item.to_ascii_uppercase().as_str() {
+                    "FLAGS" => out.flags = true,
+                    "RFC822.SIZE" => out.size = true,
+                    "MODSEQ" => out.modseq = true,
+                    "BODY[]" => out.body = true,
+                    "BODY.PEEK[]" => {
+                        out.body = true;
+                        out.peek = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+}
+
+/// La panne [`Fault::OmitsBody`] qui vise cet UID, consommée si elle est à un coup.
+fn take_omission(state: &Arc<Mutex<State>>, wanted: u32) -> Option<Omission> {
+    let mut guard = lock(state);
+    let at = guard
+        .config
+        .faults
+        .iter()
+        .position(|it| matches!(it, Fault::OmitsBody { uid, .. } if *uid == wanted))?;
+    let Fault::OmitsBody { how, once, .. } = guard.config.faults[at] else {
+        return None;
+    };
+    if once {
+        guard.config.faults.remove(at);
+    }
+    Some(how)
 }
 
 /// Le numéro de séquence annoncé pour un UID.
@@ -1630,8 +1720,7 @@ fn fetch_one(
     sequence: usize,
     message: &Message,
     config: &Config,
-    with_modseq: bool,
-    wants_body: bool,
+    asked: Asked,
 ) -> io::Result<Flow> {
     let truncate = config
         .find(|it| matches!(it, Fault::TruncatedLiteral { uid, .. } if *uid == message.uid))
@@ -1674,44 +1763,44 @@ fn fetch_one(
             .unwrap_or(real)
         });
 
-    let flags = message.flags.join(" ");
-    let modseq = if with_modseq {
-        format!(" MODSEQ ({})", message.modseq)
-    } else {
-        String::new()
-    };
+    let mut items = vec![format!("UID {}", message.uid)];
     // `RFC822.SIZE` porte la taille **réelle**, pas celle qu'un
     // [`Fault::LiteralLengthMismatch`] fait annoncer : cette panne-là porte sur la longueur du
     // littéral, et un serveur qui mentirait sur les deux à la fois serait une autre panne.
-    //
-    // Le client s'en sert pour borner un lot de corps en octets. Un serveur de test qui ne le
-    // rendrait pas ferait passer tous ses tests par le chemin « taille inconnue », c'est-à-dire
-    // par l'estimation — et le chemin réel, celui que tous les serveurs du corpus empruntent,
-    // ne serait couvert nulle part.
-    //
-    // **Le corps ne part que s'il a été demandé.** La première version l'envoyait toujours, ce
-    // qui rendait ce serveur plus généreux qu'un vrai : un client qui demanderait `(UID)` et
-    // s'appuierait quand même sur le corps aurait passé tous ses tests ici et échoué en
-    // production. Le `UID FETCH n:* (UID RFC822.SIZE)` de la découverte transférait aussi tous
-    // les corps du dossier pour rien, ce qui rendait les tests plus lents et moins fidèles à la
-    // fois.
-    let head = if wants_body {
-        format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq} \
-             BODY[] {{{declared}}}\r\n",
-            message.uid
-        )
-    } else {
-        format!(
-            "* {sequence} FETCH (UID {} RFC822.SIZE {advertised} FLAGS ({flags}){modseq})\r\n",
-            message.uid
-        )
-    };
+    if asked.size {
+        items.push(format!("RFC822.SIZE {advertised}"));
+    }
+    if asked.flags {
+        items.push(format!("FLAGS ({})", message.flags.join(" ")));
+    }
+    if asked.modseq && config.condstore {
+        items.push(format!("MODSEQ ({})", message.modseq));
+    }
+    let head = format!("* {sequence} FETCH ({}", items.join(" "));
+    if !asked.body {
+        return emit(wire, &format!("{head})"));
+    }
+    match asked.omission {
+        Some(Omission::Nil) => return emit(wire, &format!("{head} BODY[] NIL)")),
+        Some(Omission::Empty) => return emit(wire, &format!("{head} BODY[] \"\")")),
+        Some(Omission::Absent) => return Ok(Flow::Continue),
+        None => {}
+    }
+    // Un guillemet ou un antislash se déguise ; une fin de ligne ne le peut pas.
+    let quoted = config.has(&Fault::QuotesBody { uid: message.uid })
+        && !message.body.iter().any(|it| matches!(it, b'\r' | b'\n'));
+    if quoted {
+        let mut line = format!("{head} BODY[] ").into_bytes();
+        line.extend_from_slice(&quote_bytes(&message.body));
+        line.extend_from_slice(b")\r\n");
+        return Ok(match wire.write(&line)? {
+            Some(Done::Cut) => Flow::Stop,
+            None => Flow::Continue,
+        });
+    }
+    let head = format!("{head} BODY[] {{{declared}}}\r\n");
     if wire.write(head.as_bytes())?.is_some() {
         return Ok(Flow::Stop);
-    }
-    if !wants_body {
-        return Ok(Flow::Continue);
     }
 
     match truncate {
