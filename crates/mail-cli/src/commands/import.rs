@@ -99,14 +99,9 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
         human::bytes(stats.deduplicated_bytes)
     );
 
-    let anomalies = stats.expunged
-        + stats.degraded
-        + stats.costly
-        + stats.undated
-        + stats.unreadable_files
-        + stats.aborted_files
-        + stats.oversized;
-    if anomalies == 0 {
+    let shortfalls = stats.shortfalls();
+    let anomalies = stats.expunged + stats.degraded + stats.costly + stats.undated;
+    if anomalies == 0 && shortfalls.is_empty() {
         return;
     }
 
@@ -131,17 +126,8 @@ fn report(stats: &ImportStats, elapsed: std::time::Duration) {
     if stats.undated > 0 {
         println!("  {} sans date exploitable", stats.undated);
     }
-    if stats.unreadable_files > 0 {
-        println!("  {} dossiers illisibles", stats.unreadable_files);
-    }
-    if stats.aborted_files > 0 {
-        println!(
-            "  {} dossiers abandonnés en cours de lecture",
-            stats.aborted_files
-        );
-    }
-    if stats.oversized > 0 {
-        println!("  {} messages trop gros, sautés", stats.oversized);
+    for shortfall in shortfalls {
+        println!("  {shortfall}");
     }
 }
 

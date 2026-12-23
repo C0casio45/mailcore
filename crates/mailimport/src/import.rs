@@ -26,7 +26,7 @@
 //! est donc déduit du `Content-Type` — une heuristique, corrigée à l'indexation plein texte,
 //! qui elle lit vraiment les corps.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 
 use mail_parser::MimeHeaders;
 use mailcore::{BlobHash, FolderId, MessageFlags, NewMessage, Progress, Store};
@@ -134,6 +134,17 @@ pub struct ImportStats {
     pub aborted_files: u64,
     /// Messages au-delà du plafond de taille, sautés. Le reste de leur dossier est lu.
     pub oversized: u64,
+    /// Répertoires, ou entrées de répertoire, que le parcours du profil n'a pas pu lire.
+    pub unreadable_dirs: u64,
+    /// Dossiers rangés en maildir, que l'import ne sait pas lire.
+    pub maildir_folders: u64,
+    /// Comptes de courrier que Thunderbird range hors du profil.
+    pub accounts_elsewhere: u64,
+    /// Messages laissés parce qu'ils finissaient un fichier modifié pendant sa lecture : rien ne
+    /// dit qu'ils étaient entiers.
+    pub unfinished: u64,
+    /// Messages dont Thunderbird n'a que les en-têtes. Importés tels quels.
+    pub partial: u64,
     /// Octets RFC 5322 stockés, avant compression.
     pub raw_bytes: u64,
     /// Octets réellement écrits sur le disque, après compression et dédup.
@@ -159,7 +170,7 @@ impl ImportStats {
     /// silencieuse serait une perte de données déguisée en fonctionnalité.
     #[must_use]
     pub fn reserves(&self) -> Vec<String> {
-        [
+        let mut said = phrases(&[
             (
                 self.feed_folders_skipped,
                 "dossier(s) de flux RSS écarté(s)",
@@ -168,17 +179,42 @@ impl ImportStats {
                 self.orphan_folders_skipped,
                 "dossier(s) de comptes absents de Thunderbird écarté(s)",
             ),
+        ]);
+        said.extend(self.shortfalls());
+        said
+    }
+
+    /// La part de [`Self::reserves`] que personne n'a demandée.
+    #[must_use]
+    pub fn shortfalls(&self) -> Vec<String> {
+        phrases(&[
             (self.unreadable_files, "dossier(s) illisible(s)"),
             (
                 self.aborted_files,
                 "dossier(s) abandonné(s) en cours de lecture",
             ),
             (self.oversized, "message(s) trop gros, sauté(s)"),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
-        .collect()
+            (
+                self.unreadable_dirs,
+                "emplacement(s) du profil illisible(s)",
+            ),
+            (
+                self.maildir_folders,
+                "dossier(s) au format maildir, que mailcore ne lit pas",
+            ),
+            (
+                self.accounts_elsewhere,
+                "compte(s) rangé(s) hors du profil, non importé(s)",
+            ),
+            (
+                self.unfinished,
+                "message(s) en cours d'écriture par Thunderbird, laissé(s) : relancez l'import",
+            ),
+            (
+                self.partial,
+                "message(s) dont Thunderbird n'a que les en-têtes",
+            ),
+        ])
     }
 
     /// Vrai si du courrier que l'import devait prendre manque.
@@ -186,7 +222,61 @@ impl ImportStats {
     /// Les flux et les comptes retirés n'en sont pas : les écarter est ce qui a été demandé.
     #[must_use]
     pub fn is_incomplete(&self) -> bool {
-        self.unreadable_files + self.aborted_files + self.oversized > 0
+        self.unreadable_files
+            + self.aborted_files
+            + self.oversized
+            + self.unreadable_dirs
+            + self.maildir_folders
+            + self.accounts_elsewhere
+            + self.unfinished
+            > 0
+    }
+}
+
+/// Une phrase par motif dont le compte n'est pas nul.
+fn phrases(counts: &[(u64, &str)]) -> Vec<String> {
+    counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect()
+}
+
+/// Un mbox tel qu'il était à son ouverture.
+///
+/// Thunderbird écrit dans ces fichiers pendant qu'on les lit. Un message à moitié écrit rangé
+/// aujourd'hui aurait une autre empreinte que le même, entier, à l'import suivant : les deux
+/// resteraient.
+struct Opened {
+    file: std::fs::File,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Opened {
+    fn new(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            file,
+        })
+    }
+
+    /// Le contenu, jusqu'à la taille relevée.
+    fn reader(&self) -> MboxReader<BufReader<std::io::Take<&std::fs::File>>> {
+        MboxReader::new(BufReader::with_capacity(
+            READ_BUFFER,
+            (&self.file).take(self.size),
+        ))
+    }
+
+    /// Vrai si le fichier a bougé depuis, ou si on ne peut pas le savoir.
+    fn changed(&self) -> bool {
+        self.file.metadata().map_or(true, |meta| {
+            meta.len() != self.size || meta.modified().ok() != self.modified
+        })
     }
 }
 
@@ -210,7 +300,12 @@ pub fn import_profile(
     progress: &Progress,
 ) -> Result<ImportStats> {
     let scan = tree::scan_profile(&options.profile)?;
-    let mut stats = ImportStats::default();
+    let mut stats = ImportStats {
+        unreadable_dirs: scan.unreadable.len() as u64,
+        maildir_folders: scan.maildir,
+        accounts_elsewhere: scan.elsewhere,
+        ..ImportStats::default()
+    };
 
     // L'unité est l'octet lu, pas le message : le nombre de messages n'est connu qu'une fois
     // tout lu, alors que la taille des mbox l'est dès le parcours. Une barre qui avance
@@ -243,8 +338,8 @@ pub fn import_profile(
 
         stats.folders += 1;
 
-        let handle = match std::fs::File::open(&file.path) {
-            Ok(handle) => handle,
+        let opened = match Opened::new(&file.path) {
+            Ok(opened) => opened,
             Err(source) => {
                 // Ni le nom du dossier ni son chemin : le premier est écrit par l'utilisateur,
                 // le second est sous son répertoire personnel — `docs/PRIVACY.md` §8.
@@ -254,8 +349,7 @@ pub fn import_profile(
             }
         };
 
-        let mut reader = MboxReader::new(BufReader::with_capacity(READ_BUFFER, handle))
-            .with_mangling(options.mangling);
+        let mut reader = opened.reader().with_mangling(options.mangling);
 
         // Une simulation n'écrit rien, donc ni compte ni dossier.
         let folder = if options.dry_run {
@@ -267,7 +361,8 @@ pub fn import_profile(
             writer.commit()?;
             Some(folder)
         };
-        if !import_folder(store, folder, &mut reader, progress, &mut stats)? {
+        let changed = || opened.changed();
+        if !import_folder(store, folder, &mut reader, &changed, progress, &mut stats)? {
             tracing::info!(messages = stats.messages_read, "import interrompu");
             return Ok(stats);
         }
@@ -292,10 +387,13 @@ struct Prepared {
 
 /// Importe un dossier dans `folder`, ou le lit seulement si `folder` est absent. Rend faux si
 /// l'import a été interrompu ; ce qui était lu est écrit.
+///
+/// `changed` dit si le flux a bougé depuis son ouverture : le message qui le finit est alors laissé.
 fn import_folder<R: BufRead>(
     store: &Store,
     folder: Option<FolderId>,
     reader: &mut MboxReader<R>,
+    changed: &dyn Fn() -> bool,
     progress: &Progress,
     stats: &mut ImportStats,
 ) -> Result<bool> {
@@ -343,6 +441,11 @@ fn import_folder<R: BufRead>(
             stats.expunged += 1;
             continue;
         }
+        if reader.at_end() && changed() {
+            stats.unfinished += 1;
+            continue;
+        }
+        stats.partial += u64::from(mozilla.is_partial());
 
         let headers = extract(&message, stats);
         let size = message.len() as u64;
@@ -621,7 +724,17 @@ mod tests {
         let mut reader = MboxReader::new(BufReader::with_capacity(256, input));
         let mut stats = ImportStats::default();
         let progress = Progress::new();
-        assert!(import_folder(&store, Some(folder), &mut reader, &progress, &mut stats).unwrap());
+        assert!(
+            import_folder(
+                &store,
+                Some(folder),
+                &mut reader,
+                &|| false,
+                &progress,
+                &mut stats
+            )
+            .unwrap()
+        );
 
         assert_eq!(refused.get(), 0, "un écrivain a renoncé");
         assert!(slowest.get().as_secs() < 1, "{:?}", slowest.get());
@@ -645,7 +758,17 @@ mod tests {
         let mut reader = MboxReader::new(mbox.as_bytes()).with_limit(1024);
         let mut stats = ImportStats::default();
         let progress = Progress::new();
-        assert!(import_folder(&store, Some(folder), &mut reader, &progress, &mut stats).unwrap());
+        assert!(
+            import_folder(
+                &store,
+                Some(folder),
+                &mut reader,
+                &|| false,
+                &progress,
+                &mut stats
+            )
+            .unwrap()
+        );
 
         assert_eq!(stats.blobs_created, 2);
         assert_eq!(stats.oversized, 1);
@@ -740,6 +863,100 @@ mod tests {
         assert_eq!(stats.messages_read, 2);
         assert_eq!(stats.expunged, 1);
         assert_eq!(stats.blobs_created, 1);
+    }
+
+    #[test]
+    fn a_message_still_being_written_is_left_for_the_next_import() {
+        let (_dir, store) = store();
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("Mail").join("Local Folders");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.join("Inbox");
+        let whole = "From - d\nSubject: un\n\na\n\nFrom - d\nSubject: deux\n\ndebut et fin\n";
+        let (written, rest) = whole.split_at(whole.len() - 7);
+        std::fs::write(&path, written).unwrap();
+
+        let writer = store.writer().unwrap();
+        let account = writer.upsert_account("local", "Local Folders").unwrap();
+        let folder = writer
+            .upsert_folder(account, "Inbox", mailcore::FolderKind::Inbox)
+            .unwrap();
+        writer.commit().unwrap();
+
+        // Thunderbird finit d'écrire après l'ouverture et avant la lecture.
+        let opened = Opened::new(&path).unwrap();
+        let mut end = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut end, rest.as_bytes()).unwrap();
+        drop(end);
+        let mut stats = ImportStats::default();
+        let read = import_folder(
+            &store,
+            Some(folder),
+            &mut opened.reader(),
+            &|| opened.changed(),
+            &Progress::new(),
+            &mut stats,
+        );
+        assert!(read.unwrap());
+        assert_eq!((stats.blobs_created, stats.unfinished), (1, 1));
+        assert!(stats.is_incomplete());
+
+        let again = import(&store, profile.path());
+        assert_eq!((again.blobs_created, again.unfinished), (1, 0));
+        assert_eq!(
+            store.message_count().unwrap(),
+            2,
+            "un message coupé est resté"
+        );
+    }
+
+    #[test]
+    fn a_message_reduced_to_its_headers_is_imported_and_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("Mail").join("compte");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(
+            account.join("Inbox"),
+            "From - d\nX-Mozilla-Status: 0400\nSubject: entetes\n\n\n\
+             From - d\nX-Mozilla-Status: 0001\nSubject: entier\n\ncorps\n",
+        )
+        .unwrap();
+        let (_dir, store) = store();
+        let stats = import(&store, dir.path());
+        assert_eq!((stats.partial, stats.blobs_created), (1, 2));
+        assert!(!stats.is_incomplete());
+        assert_eq!(
+            stats.reserves(),
+            ["1 message(s) dont Thunderbird n'a que les en-têtes"]
+        );
+    }
+
+    #[test]
+    fn what_the_scan_could_not_take_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Mail").join("compte").join("Inbox");
+        std::fs::create_dir_all(folder.join("cur")).unwrap();
+        std::fs::write(folder.join("cur").join("1"), "Subject: un\n\na\n").unwrap();
+        std::fs::write(
+            dir.path().join("prefs.js"),
+            "user_pref(\"mail.account.account1.server\", \"server1\");\n\
+             user_pref(\"mail.server.server1.directory-rel\", \"[ProfD]../ailleurs\");\n\
+             user_pref(\"mail.server.server1.type\", \"pop3\");\n",
+        )
+        .unwrap();
+        let (_dir, store) = store();
+        let stats = import(&store, dir.path());
+        assert!(stats.is_incomplete());
+        assert_eq!(
+            stats.reserves(),
+            [
+                "1 dossier(s) au format maildir, que mailcore ne lit pas",
+                "1 compte(s) rangé(s) hors du profil, non importé(s)"
+            ]
+        );
     }
 
     #[test]

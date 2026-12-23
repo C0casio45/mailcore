@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 
 /// Les répertoires racines d'un profil qui contiennent des comptes.
-const ACCOUNT_ROOTS: &[&str] = &["Mail", "ImapMail"];
+pub(crate) const ACCOUNT_ROOTS: &[&str] = &["Mail", "ImapMail"];
 
 /// Pseudo-comptes de Thunderbird : des répertoires qui ressemblent à des comptes mais ne
 /// stockent rien.
@@ -49,10 +49,12 @@ const ACCOUNT_ROOTS: &[&str] = &["Mail", "ImapMail"];
 /// écrirait, des références en double vers des messages déjà importés ailleurs.
 const PSEUDO_ACCOUNTS: &[&str] = &["smart mailboxes"];
 
-/// Extensions qui ne sont jamais un mbox.
+/// Extensions des fichiers techniques de Thunderbird.
 ///
 /// Liste blanche inversée : on écarte ce qu'on reconnaît, on garde le reste. Un dossier
 /// Thunderbird n'a pas d'extension, donc tout fichier sans extension connue est un candidat.
+/// Le nom ne suffit pourtant pas : rien n'empêche d'appeler un dossier « Projet.dat ». Un fichier
+/// de cette liste qui commence comme un mbox en est un — voir [`holds_messages`].
 const NON_MBOX_EXTENSIONS: &[&str] = &[
     "msf",     // index de Thunderbird
     "dat",     // popstate.dat, msgFilterRules.dat
@@ -148,8 +150,12 @@ pub struct Scan {
     /// Répertoires qu'on n'a pas pu lire — permissions, verrou, chemin trop long.
     ///
     /// Non vide ne fait pas échouer le parcours : un profil partiellement lisible vaut
-    /// mieux qu'une erreur. Mais ça se journalise.
+    /// mieux qu'une erreur. Mais ça se dit.
     pub unreadable: Vec<PathBuf>,
+    /// Dossiers rangés en maildir — un fichier par message —, que l'import ne sait pas lire.
+    pub maildir: u64,
+    /// Comptes de courrier que `prefs.js` place hors du profil.
+    pub elsewhere: u64,
 }
 
 impl Scan {
@@ -162,7 +168,8 @@ impl Scan {
 
 /// Parcourt un profil et rend les mbox qu'il contient.
 ///
-/// N'ouvre aucun fichier. Ne lit que des métadonnées de répertoire.
+/// Ne lit que des métadonnées de répertoire, et les cinq premiers octets des fichiers dont
+/// l'extension fait douter.
 ///
 /// # Errors
 ///
@@ -185,6 +192,7 @@ pub fn scan_profile(profile: &Path) -> Result<Scan> {
     // comptes gardent alors leur nom de répertoire et leur type deviné du répertoire racine,
     // ce qui était le comportement avant.
     let declared = crate::prefs::accounts(profile);
+    scan.elsewhere = declared.elsewhere;
 
     for root_name in ACCOUNT_ROOTS {
         let root = profile.join(root_name);
@@ -205,7 +213,11 @@ pub fn scan_profile(profile: &Path) -> Result<Scan> {
             }
         };
 
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                scan.unreadable.push(root.clone());
+                continue;
+            };
             let account_dir = entry.path();
             if !account_dir.is_dir() {
                 continue;
@@ -218,7 +230,7 @@ pub fn scan_profile(profile: &Path) -> Result<Scan> {
                 continue;
             }
 
-            let entry = declared.get(&directory);
+            let entry = declared.get(root_name, &directory);
 
             // Le nom de répertoire est celui du serveur, dédupliqué par Thunderbird :
             // `imap.gmail.com`, `imap.gmail-1.com`… Quatre comptes s'y ressemblent sur le
@@ -277,7 +289,11 @@ fn walk(
         }
     };
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            scan.unreadable.push(dir.to_path_buf());
+            continue;
+        };
         let path = entry.path();
         let (name, name_lossy) = file_name_of(&path);
 
@@ -298,6 +314,8 @@ fn walk(
                 let mut deeper = logical.to_vec();
                 deeper.push(parent.to_owned());
                 walk(&path, account, kind, account_lossy, declared, &deeper, scan);
+            } else if declared && kind != AccountKind::Feeds && is_maildir(&path) {
+                scan.maildir += 1;
             }
             continue;
         }
@@ -308,8 +326,17 @@ fn walk(
         }
 
         if is_non_mbox(&name) {
-            scan.skipped += 1;
-            continue;
+            match holds_messages(&name, &path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    scan.skipped += 1;
+                    continue;
+                }
+                Err(_) => {
+                    scan.unreadable.push(path);
+                    continue;
+                }
+            }
         }
 
         let mut segments = logical.to_vec();
@@ -351,6 +378,24 @@ fn is_non_mbox(name: &str) -> bool {
     NON_MBOX_EXTENSIONS
         .iter()
         .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Vrai si ce fichier au nom technique est quand même un mbox. Un index n'est jamais ouvert : il y
+/// en a un par dossier, et aucun n'est du courrier.
+fn holds_messages(name: &str, path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    if name.to_ascii_lowercase().ends_with(".msf") {
+        return Ok(false);
+    }
+    let mut start = Vec::with_capacity(5);
+    std::fs::File::open(path)?.take(5).read_to_end(&mut start)?;
+    Ok(start == b"From ")
+}
+
+/// Vrai pour un dossier maildir qui porte au moins un message.
+fn is_maildir(path: &Path) -> bool {
+    std::fs::read_dir(path.join("cur")).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// Le nom d'un chemin, décodé avec remplacement, plus un drapeau disant s'il a fallu.
@@ -704,6 +749,64 @@ mod tests {
         let scan = scan_profile(dir.path()).unwrap();
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].folder, "Trash");
+    }
+
+    #[test]
+    fn a_folder_with_a_technical_name_is_kept_when_it_holds_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("Mail").join("Local Folders");
+        std::fs::create_dir_all(&account).unwrap();
+        for name in ["Projet.dat", "Projet.log", "Projet.bak"] {
+            std::fs::write(account.join(name), b"From a@b d\n").unwrap();
+        }
+        std::fs::write(account.join("popstate.dat"), b"etat").unwrap();
+        std::fs::write(account.join("vide.log"), b"").unwrap();
+        std::fs::write(account.join("Projet.dat.msf"), b"From ").unwrap();
+
+        let scan = scan_profile(dir.path()).unwrap();
+        assert_eq!(folders(&scan), ["Projet.bak", "Projet.dat", "Projet.log"]);
+        assert_eq!(scan.skipped, 3);
+    }
+
+    #[test]
+    fn a_maildir_folder_is_counted_and_an_empty_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("Mail").join("Local Folders");
+        for name in ["Inbox", "Vide"] {
+            std::fs::create_dir_all(account.join(name).join("cur")).unwrap();
+        }
+        std::fs::create_dir_all(account.join("autre")).unwrap();
+        std::fs::write(account.join("Inbox").join("cur").join("1"), b"From: a\n").unwrap();
+
+        let scan = scan_profile(dir.path()).unwrap();
+        assert!(scan.files.is_empty());
+        assert_eq!(scan.maildir, 1);
+    }
+
+    /// `Mail/hote` déclaré ne rend pas vivant ce qui reste de `ImapMail/hote`.
+    #[test]
+    fn an_orphan_with_the_directory_name_of_a_live_account_is_still_an_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        for root in ["Mail", "ImapMail"] {
+            let account = dir.path().join(root).join("hote.invalid");
+            std::fs::create_dir_all(&account).unwrap();
+            std::fs::write(account.join(root), b"From a@b d\n").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("prefs.js"),
+            concat!(
+                "user_pref(\"mail.account.account1.server\", \"server1\");\n",
+                "user_pref(\"mail.server.server1.directory-rel\", \"[ProfD]Mail/hote.invalid\");\n",
+                "user_pref(\"mail.server.server1.type\", \"pop3\");\n",
+            ),
+        )
+        .unwrap();
+
+        let scan = scan_profile(dir.path()).unwrap();
+        assert_eq!(scan.files.len(), 2);
+        for file in &scan.files {
+            assert_eq!(file.declared, file.folder == "Mail", "{}", file.folder);
+        }
     }
 
     #[test]
