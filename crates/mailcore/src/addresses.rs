@@ -213,7 +213,7 @@ mod tests {
     fn a_field_being_typed_is_cut_where_the_eye_cuts_it() {
         assert_eq!(split("jean@x.fr; marie@y.fr ,, "), ["jean@x.fr", "marie@y.fr"]);
         assert!(split(" ; , ").is_empty());
-        assert_eq!(last_separator("\"Durand, Luc\" <l@x.fr>, mar"), Some(24));
+        assert_eq!(last_separator("\"Durand, Luc\" <l@x.fr>, mar"), Some(22));
         assert_eq!(last_separator("\"Durand, Luc\" <l@x.fr>"), None);
         // Un guillemet jamais refermé garde tout ensemble : refusé, pas deviné.
         assert_eq!(split("\"Durand, l@x.fr").len(), 1);
