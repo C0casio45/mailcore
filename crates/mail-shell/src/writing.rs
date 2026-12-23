@@ -674,8 +674,12 @@ impl Shell {
         pending: &mut Pending,
     ) {
         // Une rédaction n'hérite ni du curseur ni de l'historique de la précédente : Ctrl+Z y
-        // ramènerait le texte d'un autre message.
-        ui.push_id(("rédaction", draft.window), |ui| {
+        // ramènerait le texte d'un autre message. Et l'identifiant ne dépend pas du panneau : quand
+        // le message auquel on répond quitte la liste, le curseur reste où il était.
+        let builder = egui::UiBuilder::new()
+            .id(egui::Id::new(("rédaction", draft.window)))
+            .max_rect(ui.available_rect_before_wrap());
+        ui.scope_builder(builder, |ui| {
             self.compose_fields(ui, draft, pending);
         });
     }

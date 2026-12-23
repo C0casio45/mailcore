@@ -401,6 +401,25 @@ mod tests {
         assert!(says(&texts, "corps") && desk.it.shell.settings.is_none());
     }
 
+    #[test]
+    fn a_half_typed_filter_is_asked_about_on_the_way_out() {
+        let mut desk = Desk::new();
+        desk.it.shell.show_page(Tab::Filters);
+        let mut form = crate::filters::Form::new(1);
+        desk.it.shell.filters.as_mut().unwrap().editing = Some(form.clone());
+        // Le contrôle : un formulaire vierge ne retient personne.
+        assert!(says(&desk.press(egui::Key::Escape), "corps"));
+        desk.it.shell.show_page(Tab::Filters);
+        form.name = "Factures".to_owned();
+        desk.it.shell.filters.as_mut().unwrap().editing = Some(form);
+        desk.click("Général");
+        assert!(says(&desk.click("‹ Retour au courrier"), "Abandonner"));
+        let page = desk.it.shell.filters.as_ref().unwrap();
+        assert_eq!(page.editing.as_ref().unwrap().name, "Factures");
+        assert!(says(&desk.click("Abandonner"), "corps"));
+        assert!(desk.it.shell.filters.is_none());
+    }
+
     /// Un refus se lit une fois : dans la page quand elle est là, en bas sinon.
     #[test]
     fn a_refusal_is_said_once() {

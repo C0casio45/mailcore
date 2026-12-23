@@ -3438,8 +3438,14 @@ impl Shell {
         if ctx.text_edit_focused()
             || egui::Popup::is_any_open(ctx)
             || self.is_closing()
-            || self.reading_keys(ctx)
+            || self.following.is_some()
         {
+            return;
+        }
+        // Les touches du lecteur visent un message : ni sous la page « Paramètres », ni à côté de ce
+        // qu'on écrit.
+        let writing = self.compose.is_some() || self.editor.is_some();
+        if !self.pages.is_open() && !writing && self.reading_keys(ctx) {
             return;
         }
         let on_widget = on_widget(ctx);
@@ -3469,9 +3475,12 @@ impl Shell {
             return;
         }
         // On écrit : seul Échap répond. Une lettre tapée à côté du texte ne range ni n'ouvre rien.
-        if self.compose.is_some() || self.editor.is_some() {
+        if writing {
             self.focus_search |= search;
-            if escape {
+            // L'aperçu ouvert à côté se referme d'abord.
+            if escape && !self.narrow && self.parts.is_previewing() {
+                self.parts.close();
+            } else if escape {
                 self.step_back();
             }
             return;

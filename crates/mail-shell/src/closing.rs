@@ -677,6 +677,22 @@ mod tests {
         assert!(window.wait().says("un compte"));
     }
 
+    #[test]
+    fn a_half_typed_filter_holds_the_window_too() {
+        for (name, held) in [("", false), ("Factures", true)] {
+            let mut window = Window::new(super::super::tests::reading());
+            window.shell.open_filters();
+            let mut form = crate::filters::Form::new(1);
+            form.name = name.to_owned();
+            window.shell.filters.as_mut().unwrap().editing = Some(form);
+            assert_eq!(window.close().cancelled, held, "« {name} »");
+            if held {
+                window.wait();
+                assert!(window.wait().says("un filtre"));
+            }
+        }
+    }
+
     /// Le contrôle : une fenêtre d'écriture vide ne retient personne.
     #[test]
     fn an_empty_message_does_not_hold_the_window() {

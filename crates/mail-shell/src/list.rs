@@ -126,7 +126,8 @@ impl Shell {
     /// Referme le message. La liste retrouve sa largeur, et le clavier repart d'où il en était.
     pub(super) fn close_message(&mut self) {
         self.left_at = self.selected.take();
-        self.reader_front = false;
+        // Ce qu'on écrit garde la place : en fenêtre étroite, il disparaîtrait avec le message.
+        self.reader_front = self.compose.is_some() || self.editor.is_some();
         self.message = None;
         self.reading_closed();
         self.body.clear();

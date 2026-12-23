@@ -212,11 +212,39 @@ fn opening_another_message_keeps_the_one_being_written() {
     assert!(desk.it.shell.compose.is_none());
     assert_eq!(desk.kept()[0].text, "trois paragraphes");
     // Son message disparaît de la liste : la réponse reste à l'écran.
+    // À toute largeur, et le curseur ne bouge pas.
+    for width in [1_280.0, 700.0] {
+        let mut desk = Desk::new();
+        desk.size.x = width;
+        desk.it.shell.reader_front = true;
+        desk.it.shell.start_reply(false);
+        desk.play(Vec::new());
+        let focused = desk.ctx.memory(|it| it.focused());
+        assert!(focused.is_some());
+        desk.it.shell.close_message();
+        assert!(says(&desk.play(Vec::new()), "Envoyer"), "{width}");
+        assert_eq!(desk.ctx.memory(|it| it.focused()), focused, "{width}");
+    }
+}
+
+/// Les touches du lecteur visent le message : rien quand une page ou une rédaction le cache.
+#[test]
+fn the_reader_keys_wait_until_the_message_is_back() {
     let mut desk = Desk::new();
-    desk.it.shell.start_reply(false);
-    desk.it.shell.close_message();
-    desk.it.shell.reader_front = true;
-    assert!(says(&desk.play(Vec::new()), "Envoyer"));
+    desk.it.shell.has_layout = true;
+    let turned = |desk: &mut Desk| {
+        desk.ctx.memory_mut(|it| it.stop_text_input());
+        let before = desk.it.shell.page.mode;
+        desk.press(crate::parts::LAYOUT_KEY);
+        desk.it.shell.page.mode != before
+    };
+    assert!(turned(&mut desk), "le contrôle : la touche répond");
+    desk.it.shell.show_page(super::super::pages::Tab::General);
+    assert!(!turned(&mut desk), "sous les paramètres");
+    desk.it.shell.leave_page();
+    desk.it.shell.start_compose();
+    desk.play(Vec::new());
+    assert!(!turned(&mut desk), "sous la rédaction");
 }
 
 /// Quitter est devenu un clic : la pièce qui arrivait encore ne doit pas y rester.

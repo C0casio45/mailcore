@@ -1002,7 +1002,7 @@ impl Link {
     /// ranger. Un texte partagé, parce que quatre refus rédigés séparément finiraient par dire
     /// quatre choses.
     const REMOTE_REFUSAL: &'static str = "les comptes se déclarent sur la machine du démon : c'est son trousseau qui porte le \
-         secret. Ouvrez les Paramètres de mailcore sur cette machine-là.";
+         secret";
 
     /// Le store local, ou le refus qui explique pourquoi il n'y en a pas.
     fn local(&mut self) -> Result<&std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>, String> {

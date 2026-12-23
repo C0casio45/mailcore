@@ -7,6 +7,7 @@
 
 use mailapi::dto;
 
+use crate::filing::Answer;
 use crate::worker::Reply;
 
 /// Ce que l'application dit quand le modèle de la recherche par le sens manque. Elle ne sait pas
@@ -51,6 +52,11 @@ fn soften(said: &mut String) {
     }
 }
 
+fn job(it: &mut dto::Job) {
+    let filter = it.filter.as_mut().and_then(|it| it.last_refusal.as_mut());
+    it.message.iter_mut().chain(filter).for_each(soften);
+}
+
 fn meaning(said: &mut dto::Semantic) {
     said.gesture = None;
     if said.state == dto::SemanticState::ModelAbsent {
@@ -67,11 +73,9 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::OpenFailed { message, .. }
         | Reply::AttachFailed { message, .. }
         | Reply::SaveFailed { message, .. }
+        | Reply::Moves(Answer::Failed { message, .. })
         | Reply::AccountWritten { said: message, .. } => soften(message),
-        Reply::Jobs(jobs) => jobs
-            .iter_mut()
-            .filter_map(|it| it.message.as_mut())
-            .for_each(soften),
+        Reply::Jobs(jobs) => jobs.iter_mut().for_each(job),
         Reply::Outbox(outbox) => outbox
             .iter_mut()
             .filter_map(|it| it.last_error.as_mut())
@@ -81,13 +85,43 @@ pub fn reply(mut it: Reply) -> Reply {
                 meaning(said);
             }
         }
+        Reply::FilterJob { job: it, .. } => job(it),
         Reply::SemanticStatus(Some(said)) => meaning(said),
         Reply::Search { results, .. } => {
             if let Some(said) = &mut results.semantic {
                 meaning(said);
             }
         }
-        _ => {}
+        // **Pas de `_`** : une réponse nouvelle qui porte une phrase doit passer par ici, et une
+        // branche muette la laisserait à l'écran avec sa commande. Du courrier, lui, ne se touche
+        // pas : un message qui cite `mail` se lit tel qu'il a été écrit.
+        Reply::Bootstrap { .. }
+        | Reply::Folders(_)
+        | Reply::Page { .. }
+        | Reply::Open { .. }
+        | Reply::Thread { .. }
+        | Reply::Sources(_)
+        | Reply::SemanticStatus(None)
+        | Reply::Accounts(_)
+        | Reply::Attached { .. }
+        | Reply::Complete { .. }
+        | Reply::Source { .. }
+        | Reply::AccountsDetail(_)
+        | Reply::ConsentUrl(_)
+        | Reply::Moves(_)
+        | Reply::Drafts { .. }
+        | Reply::Saved { .. }
+        | Reply::Filters { .. }
+        | Reply::FilterSaved(_)
+        | Reply::FilterDeleted { .. }
+        | Reply::Signature { .. }
+        | Reply::Queued(_)
+        | Reply::Cancelled { .. }
+        | Reply::Acknowledged
+        | Reply::Started
+        | Reply::Changed
+        | Reply::Online
+        | Reply::HomeUnknown => {}
     }
     it
 }
