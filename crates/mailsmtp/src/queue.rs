@@ -46,6 +46,7 @@
 use std::io::Read;
 use std::time::{Duration, Instant};
 
+use mailcore::store::blobs::BlobStore;
 use mailcore::{Outgoing, SendState, Store};
 
 use crate::client::Stage;
@@ -683,18 +684,35 @@ pub fn stage(
     now: i64,
     hold: i64,
 ) -> Result<(mailcore::OutboxId, u64)> {
-    let recipients: Vec<String> = draft
-        .envelope_recipients()
-        .iter()
-        .map(|it| it.addr().to_owned())
-        .collect();
+    let content = write_content(store.blobs(), draft, now)?;
+    record(store, account, draft, content, now, hold)
+}
 
-    let mut sink = store
-        .blobs()
-        .put_writer()
-        .map_err(|source| Error::Unsendable {
-            reason: format!("le magasin de blobs n'accepte pas d'écriture : {source}"),
-        })?;
+/// Un message assemblé et durable dans le magasin, que **rien ne désigne encore**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "sans `record`, le message n'est pas en file"]
+pub struct Content {
+    blob: mailcore::BlobHash,
+    size: u64,
+}
+
+/// La première moitié de [`stage`] : le message, en flux, dans le magasin.
+///
+/// **Le magasin seul, pas le store** : rien ici ne demande la base, donc `outbox.send` l'appelle sans
+/// tenir la boîte. Relevé le 2026-12-22 : un disque saturé retient ce `fsync` deux minutes, et toute
+/// lecture attendait avec lui.
+///
+/// # Errors
+///
+/// Comme [`stage`].
+pub fn write_content(
+    blobs: &dyn BlobStore,
+    draft: &crate::compose::Draft,
+    now: i64,
+) -> Result<Content> {
+    let mut sink = blobs.put_writer().map_err(|source| Error::Unsendable {
+        reason: format!("le magasin de blobs n'accepte pas d'écriture : {source}"),
+    })?;
     // Le compteur enveloppe le puits : la taille du message n'est connue qu'en l'écrivant, et
     // `SIZE` en a besoin. La compter en relisant le blob demanderait de le décompresser en
     // entier — voir la migration v7 du store.
@@ -703,8 +721,7 @@ pub fn stage(
         written: 0,
     };
     draft.write_to(&mut counting, now, &mut |hash| {
-        store
-            .blobs()
+        blobs
             .open(hash)
             .map_err(|source| Error::Unsendable {
                 reason: format!("pièce jointe introuvable : {source}"),
@@ -719,22 +736,45 @@ pub fn stage(
             reason: format!("le message n'a pas pu être rangé : {source}"),
         })?
         .hash;
+    Ok(Content { blob, size })
+}
+
+/// La seconde moitié de [`stage`] : la ligne de file, et elle seule. `now` est l'instant de la mise en
+/// file, dont `hold` part — pas celui où l'écriture du contenu a commencé.
+///
+/// # Errors
+///
+/// [`Error::Unsendable`] si la ligne ne s'écrit pas : le contenu est alors un orphelin que
+/// `mail doctor` compte, et rien n'est en file.
+pub fn record(
+    store: &Store,
+    account: mailcore::AccountId,
+    draft: &crate::compose::Draft,
+    content: Content,
+    now: i64,
+    hold: i64,
+) -> Result<(mailcore::OutboxId, u64)> {
+    let recipients: Vec<String> = draft
+        .envelope_recipients()
+        .iter()
+        .map(|it| it.addr().to_owned())
+        .collect();
     let not_before = (hold > 0).then(|| now.saturating_add(hold));
     let id = store
         .enqueue(
             account,
-            blob,
+            content.blob,
             draft.from.addr(),
             &recipients,
-            size,
+            content.size,
             now,
             not_before,
         )
         .map_err(|source| Error::Unsendable {
             reason: format!("mise en file impossible : {source}"),
         })?;
-    tracing::info!(job = id.0, size, hold, "message mis en file");
-    Ok((id, size))
+    tracing::info!(job = id.0, size = content.size, hold, "message mis en file");
+    Ok((id, content.size))
 }
 
 /// Un puits qui compte ce qu'il laisse passer.
@@ -780,6 +820,35 @@ mod tests {
             .unwrap()
             .hash;
         (dir, store, account, blob)
+    }
+
+    /// Une coupure entre les deux moitiés de `stage` : au redémarrage, rien n'est en file, et le
+    /// contenu est un orphelin que le ménage reprend.
+    #[test]
+    fn a_content_without_its_line_is_an_orphan_and_never_a_message() {
+        use crate::compose::{Address, Draft};
+        let (dir, store, account, _blob) = fixture();
+        let address = |it| Address::parse(it, None).unwrap();
+        let draft = Draft::new(
+            address("marie@exemple.fr"),
+            vec![address("jean@ailleurs.fr")],
+            "un sujet",
+            "un corps",
+        );
+        let before = store.orphan_blobs().unwrap();
+        let content = write_content(store.blobs(), &draft, 1_000).unwrap();
+        drop(store);
+
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Store::open(root).unwrap();
+        assert!(store.outbox().unwrap().is_empty());
+        assert_eq!(store.orphan_blobs().unwrap(), before + 1);
+
+        // Et la ligne écrite, il ne l'est plus : le même contenu, sans avoir été réécrit.
+        let (id, size) = record(&store, account, &draft, content, 1_000, 10).unwrap();
+        assert_eq!(store.orphan_blobs().unwrap(), before);
+        let line = store.outgoing(id).unwrap().unwrap();
+        assert_eq!((line.size, line.retry_after), (size, Some(1_010)));
     }
 
     fn enqueue(store: &Store, account: AccountId, blob: BlobHash) -> Outgoing {
