@@ -570,7 +570,6 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
     let own = own_addresses(store)?;
 
     let mut stats = ContactStats::default();
-    let parser = mail_parser::MessageParser::default();
 
     // **Une passe traite ce qui était en attente quand elle a commencé, et pas davantage.**
     //
@@ -622,7 +621,7 @@ fn advance(store: &Store, progress: &crate::Progress) -> Result<ContactStats> {
                     continue;
                 }
             };
-            let Some(parsed) = parser.parse(&raw) else {
+            let Some(parsed) = crate::mime::parse(&raw) else {
                 // Un message que l'analyseur refuse en entier : son `From` est quand même connu
                 // du store, donc on le retient plutôt que de le perdre.
                 batch.push(Seen {
