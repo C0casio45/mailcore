@@ -1348,6 +1348,19 @@ pub(super) fn collect_moves(
     Ok(out)
 }
 
+/// Un message à plusieurs endroits, et un geste qui ne dit pas d'où le prendre. Aucune de ces phrases
+/// ne cite d'option de commande : elles vont autant à un écran qu'à un terminal.
+pub const SEVERAL_SOURCES: &str = "le message est dans plusieurs dossiers du compte : choisissez \
+     celui d'où le déplacer";
+
+/// Aucun dossier que le compte annonce comme corbeille.
+pub const NO_TRASH: &str =
+    "ce compte n'a pas de corbeille reconnue : choisissez le dossier où déplacer le message";
+
+/// Plusieurs dossiers pourraient être la corbeille : mailcore n'en choisit pas un.
+pub const SEVERAL_TRASHES: &str = "ce compte a plusieurs dossiers qui ressemblent à une corbeille : \
+     choisissez celui qui convient";
+
 /// La planification, **en lecture seule** : commune au geste et à `--dry-run`.
 pub(super) fn plan_moves(
     conn: &rusqlite::Connection,
@@ -1413,11 +1426,7 @@ pub(super) fn plan_moves(
             }
             [one] => *one,
             _ => {
-                refuse(
-                    &mut plan,
-                    "le message est dans plusieurs dossiers du compte : nommez la source avec \
-                     --from",
-                );
+                refuse(&mut plan, SEVERAL_SOURCES);
                 continue;
             }
         };
@@ -1518,13 +1527,10 @@ fn resolve_destination(
             match found.as_slice() {
                 [one] => Ok(MoveTarget::Folder(FolderId(*one))),
                 [] => Err(Error::MoveRefused {
-                    reason: "ce compte n'a pas de corbeille reconnue : nommez-la avec --to"
-                        .to_owned(),
+                    reason: NO_TRASH.to_owned(),
                 }),
                 _ => Err(Error::MoveRefused {
-                    reason: "ce compte a plusieurs dossiers qui ressemblent à une corbeille : \
-                             nommez celle qui convient avec --to"
-                        .to_owned(),
+                    reason: SEVERAL_TRASHES.to_owned(),
                 }),
             }
         }
@@ -2039,7 +2045,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(plan.refused[0].reason.contains("--from"), "{plan:?}");
+        assert_eq!(plan.refused[0].reason, SEVERAL_SOURCES);
         assert!(f.store.all_moves().unwrap().is_empty(), "rien n'est écrit");
     }
 
@@ -2077,7 +2083,7 @@ mod tests {
             false,
         );
         assert!(
-            matches!(&outcome, Err(Error::MoveRefused { reason }) if reason.contains("--to")),
+            matches!(&outcome, Err(Error::MoveRefused { reason }) if reason == NO_TRASH),
             "{outcome:?}"
         );
         assert!(other.store.all_moves().unwrap().is_empty());

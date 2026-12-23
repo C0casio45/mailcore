@@ -100,7 +100,7 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
             request.dry_run,
         )
         .map_err(|source| match source {
-            mailcore::Error::MoveRefused { reason } => anyhow::anyhow!("{reason}"),
+            mailcore::Error::MoveRefused { reason } => anyhow::anyhow!("{}", for_terminal(&reason)),
             other => anyhow::Error::new(other),
         })?;
 
@@ -127,10 +127,33 @@ pub fn run(root: Option<&Utf8PathBuf>, request: &Request<'_>) -> Result<bool> {
             state_label(row.state),
             row.last_error
                 .as_deref()
-                .unwrap_or("en attente du passage suivant")
+                .map_or_else(|| "en attente du passage suivant".to_owned(), for_terminal)
         );
     }
     Ok(synced && plan.refused.is_empty() && pending.is_empty())
+}
+
+/// La phrase d'un refus, avec l'option de `mail move` qui en sort.
+///
+/// Le store et la poussée écrivent des phrases sans option : une coquille les affiche aussi. C'est
+/// donc le terminal qui ajoute la sienne — en local comme contre un démon, qui rend la même phrase.
+fn for_terminal(reason: &str) -> String {
+    use mailcore::store::moves as store;
+    use mailsync::moves as push;
+    let option = if [push::NO_TARGET, push::TARGET_GONE].contains(&reason) {
+        "--create"
+    } else if reason == push::MARKED_DELETED {
+        "--retry"
+    } else if [push::COPY_UNVERIFIED, push::COPY_NOT_FOUND].contains(&reason) {
+        "--cancel"
+    } else if reason == store::SEVERAL_SOURCES {
+        "--from"
+    } else if [store::NO_TRASH, store::SEVERAL_TRASHES].contains(&reason) {
+        "--to"
+    } else {
+        return reason.to_owned();
+    };
+    format!("{reason} (`mail move {option}`)")
 }
 
 /// Le bilan d'un geste après la poussée : les messages déplacés, et les lignes qui restent.
@@ -191,7 +214,7 @@ pub fn pending(root: Option<&Utf8PathBuf>) -> Result<()> {
             truncate(&subject, 50)
         );
         if let Some(error) = &row.last_error {
-            println!("       {error}");
+            println!("       {}", for_terminal(error));
         }
     }
     Ok(())
@@ -320,7 +343,11 @@ pub fn remote(daemon: &str, request: &Request<'_>) -> Result<()> {
     let moved: mailapi::dto::Moved = client.typed("messages.move", params)?;
     println!("Mis en file         {}", moved.staged.len());
     for refusal in &moved.refused {
-        println!("Refusé  #{:<6} {}", refusal.message, refusal.reason);
+        println!(
+            "Refusé  #{:<6} {}",
+            refusal.message,
+            for_terminal(&refusal.reason)
+        );
     }
     match moved.job {
         Some(job) => {
@@ -377,7 +404,7 @@ pub fn remote_queue(daemon: &str, cancel: Option<i64>, retry: Option<i64>) -> Re
             )
         );
         if let Some(error) = row.last_error {
-            println!("        {error}");
+            println!("        {}", for_terminal(&error));
         }
     }
     Ok(())
@@ -457,7 +484,11 @@ fn show_plan(store: &Store, folders: &[Folder], plan: &MovePlan, dry_run: bool) 
         );
     }
     for refusal in &plan.refused {
-        println!("Refusé  #{:<6} {}", refusal.message.0, refusal.reason);
+        println!(
+            "Refusé  #{:<6} {}",
+            refusal.message.0,
+            for_terminal(&refusal.reason)
+        );
     }
     println!();
     println!(
@@ -630,6 +661,28 @@ mod tests {
             store.all_moves().unwrap().is_empty(),
             "l'essai à blanc a écrit"
         );
+    }
+
+    /// Un écran affiche ces phrases telles quelles ; le terminal y retrouve l'option.
+    #[test]
+    fn a_refusal_names_an_option_only_at_the_terminal() {
+        use mailcore::store::moves as store;
+        use mailsync::moves as push;
+        for (reason, option) in [
+            (push::NO_TARGET, "--create"),
+            (push::TARGET_GONE, "--create"),
+            (push::MARKED_DELETED, "--retry"),
+            (push::COPY_UNVERIFIED, "--cancel"),
+            (push::COPY_NOT_FOUND, "--cancel"),
+            (store::SEVERAL_SOURCES, "--from"),
+            (store::NO_TRASH, "--to"),
+            (store::SEVERAL_TRASHES, "--to"),
+        ] {
+            assert!(!reason.contains("--"), "{reason}");
+            assert!(!reason.contains("mail move"), "{reason}");
+            assert!(for_terminal(reason).contains(option), "{reason}");
+        }
+        assert_eq!(for_terminal("quota plein"), "quota plein");
     }
 
     #[test]

@@ -314,8 +314,9 @@ moisson.
    lignes pointent le dossier. **Un seul `CREATE` par chemin et par passage**, d'une source à
    l'autre. Un niveau du nom qui contient le séparateur du serveur est refusé avant le `CREATE` :
    « Projet v1.2 » sur un serveur à `.` créerait `Projet v1` et son enfant `2`. Sans `--create`, un
-   `[TRYCREATE]` du serveur est un refus : « le dossier n'existe pas sur le serveur ; relancez avec
-   `--create` ».
+   `[TRYCREATE]` du serveur est un refus : « le dossier n'existe pas sur le serveur, et le
+   geste ne demandait pas de le créer ». Aucune phrase de refus ne cite d'option : une coquille les
+   affiche aussi, et `mail move` ajoute la sienne.
 5. **Selon les capacités**, relues après authentification :
    - **`MOVE`** : ligne → `moving` (validée), puis `UID MOVE <ensemble> <cible>`. Le `COPYUID` arrive
      en réponse non étiquetée quand le serveur a aussi `UIDPLUS`. **L'`OK` ne vaut pas une source
