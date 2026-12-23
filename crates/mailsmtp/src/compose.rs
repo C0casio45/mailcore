@@ -145,6 +145,13 @@ impl Address {
     ///
     /// Les refus de [`Self::parse`], et une liste là où une seule adresse est attendue.
     pub fn mailbox(written: &str) -> Result<Self> {
+        // Avant de découper : au bord d'un nom, un caractère de contrôle passe pour un blanc, et le
+        // champ se lirait comme un nom suivi de l'adresse de quelqu'un d'autre.
+        if written.trim().contains(char::is_control) {
+            return Err(Error::Unsendable {
+                reason: "destinataire contenant un caractère de contrôle".to_owned(),
+            });
+        }
         if mailcore::addresses::split(written).len() > 1 {
             return Err(Error::Unsendable {
                 reason: "plusieurs adresses là où une seule est attendue".to_owned(),

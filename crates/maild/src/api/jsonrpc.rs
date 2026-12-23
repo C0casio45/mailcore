@@ -2359,6 +2359,8 @@ mod tests {
             for hostile in [
                 format!("jean@ailleurs.fr{control}RCPT TO:<ailleurs@encore.fr>"),
                 format!("je{control}an@ailleurs.fr"),
+                format!("jean@ailleurs.fr{control}<ailleurs@encore.fr>"),
+                format!("Jean <{control}ailleurs@encore.fr>"),
             ] {
                 for field in ["to", "cc", "bcc"] {
                     let mut sent = json!({"account": 1, "to": ["marie@ailleurs.fr"], "text": "x"});
@@ -3697,6 +3699,60 @@ mod tests {
                 let listed = call(&api, "drafts.list", Value::Null).await;
                 assert_eq!(listed[0]["body"], Value::from(text.as_str()));
                 call(&api, "drafts.delete", json!({"id": draft["id"]})).await;
+            }
+        }
+    }
+
+    /// Envoyer signé, annuler, renvoyer ce que l'annulation a rendu, deux fois : les octets qui
+    /// partiraient portent **une** signature, dans chacune de leurs parties, et sont les mêmes.
+    #[tokio::test]
+    async fn sending_again_what_a_cancellation_gave_back_signs_it_once() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let bold =
+            json!([{"at": 0, "len": 13, "style": {"bold": true, "italic": false, "link": null}}]);
+        for (signature, parts) in [
+            (
+                json!({"text": "Cordialement,\n\nÉloïse", "spans": [], "blocks": []}),
+                1,
+            ),
+            (
+                json!({"text": "Cordialement,\n\nÉloïse", "spans": bold,
+                "blocks": ["Paragraph", "Paragraph", "Paragraph"]}),
+                2,
+            ),
+        ] {
+            let params = json!({"account": 1, "signature": signature});
+            call(&api, "accounts.set_signature", params).await;
+            let mut sent = json!({"account": 1, "to": ["jean@ailleurs.fr"], "subject": "Devis",
+                "text": "Bonjour,\n\nvoici le devis.", "signature": true});
+            let mut first: Option<Vec<String>> = None;
+            for round in 0..3 {
+                let queued = call(&api, "outbox.send", sent.clone()).await;
+                let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+                let line = store.outgoing(id).unwrap().unwrap();
+                let raw = store.blobs().read(line.blob).unwrap();
+                let read = mail_parser::MessageParser::default().parse(&raw).unwrap();
+                let texts: Vec<String> = read
+                    .parts
+                    .iter()
+                    .filter_map(|it| it.text_contents().map(str::to_owned))
+                    .collect();
+                assert_eq!(texts.len(), parts, "passage {round}");
+                for text in &texts {
+                    assert_eq!(
+                        text.matches("Cordialement").count(),
+                        1,
+                        "passage {round} : {text}"
+                    );
+                    assert_eq!(text.matches("voici le devis").count(), 1);
+                }
+                assert_eq!(first.get_or_insert_with(|| texts.clone()), &texts);
+
+                let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
+                let draft = &back["draft"];
+                sent["text"] = draft["body"].clone();
+                sent["signature"] = draft["sign"].clone();
             }
         }
     }
