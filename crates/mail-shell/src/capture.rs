@@ -91,6 +91,10 @@ pub enum Staged {
     Choosing,
     /// Le service est trop ancien pour ranger.
     Outdated,
+    /// Deux messages sont choisis.
+    Picked,
+    /// Et le choix du dossier est ouvert.
+    PickedChoosing,
     /// La liste a été refusée.
     Refused,
 }
@@ -107,6 +111,8 @@ impl Staged {
             "filed" => Self::Filed,
             "choosing" => Self::Choosing,
             "outdated" => Self::Outdated,
+            "picked" => Self::Picked,
+            "picked-choosing" => Self::PickedChoosing,
             "refused" => Self::Refused,
             _ => return None,
         })
@@ -549,6 +555,18 @@ impl Shell {
             Staged::Refused => {
                 self.rows.clear();
                 self.page_refused = Some("la base est occupée".to_owned());
+            }
+            Staged::Picked | Staged::PickedChoosing => {
+                let gazette = |it: &&mailapi::dto::Row| {
+                    it.subject.contains("marchés") || it.subject.contains("numéro de décembre")
+                };
+                let ids: Vec<i64> = self.rows.iter().filter(gazette).map(|it| it.id).collect();
+                for id in ids {
+                    self.pick(id);
+                }
+                if staged == Staged::PickedChoosing {
+                    self.move_aimed(ctx);
+                }
             }
             // Une fois le message ouvert : voir `stage_opened`.
             Staged::Filed | Staged::Choosing | Staged::Outdated => {}

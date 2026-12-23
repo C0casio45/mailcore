@@ -39,6 +39,8 @@ pub(super) fn account_room(widest: f32) -> f32 {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Around<'a> {
     pub selected: bool,
+    /// Choisie avec d'autres : une coche, à la place du point.
+    pub picked: bool,
     /// Le dossier est connu : le drapeau lu peut se retourner d'ici.
     pub can_mark: bool,
     /// On ne sait pas si elle est lue : une recherche ne le dit pas, et rend tout « non lu ».
@@ -135,7 +137,7 @@ pub(super) fn row_widget(
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             true,
-            around.selected,
+            around.selected || around.picked,
             spoken(row, unread, around.account, &date),
         )
     });
@@ -148,7 +150,8 @@ pub(super) fn row_widget(
         visuals.strong_text_color(),
     );
     let accent = theme::accent(ui.ctx());
-    if around.selected {
+    let lit = around.selected || around.picked;
+    if lit {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::ZERO, visuals.selection.bg_fill);
         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
@@ -168,7 +171,7 @@ pub(super) fn row_widget(
     }
 
     // Le gris sur le fond de sélection se lit moins bien : les détails y passent en texte.
-    let aside = if around.selected { text } else { weak };
+    let aside = if lit { text } else { weak };
     let main = if unread { strong } else { text };
     let small = egui::FontId::proportional(theme::SMALL_SIZE);
     let body = egui::FontId::proportional(theme::BODY_SIZE);
@@ -217,8 +220,10 @@ pub(super) fn row_widget(
     }
 
     // Le point du non-lu : le demi-gras seul se lit mal sur une liste dense.
-    if unread {
-        let center = egui::pos2(rect.left() + MARK / 2.0, rect.center().y);
+    let center = egui::pos2(rect.left() + MARK / 2.0, rect.center().y);
+    if around.picked {
+        super::picking::tick(ui.painter(), center, accent);
+    } else if unread {
         ui.painter().circle_filled(center, 3.5, accent);
     }
     let left = rect.left() + MARK;

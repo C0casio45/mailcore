@@ -142,7 +142,7 @@ impl Shell {
 
     /// Le volet de droite est pris : on lit, ou on écrit.
     pub(super) fn has_a_pane(&self) -> bool {
-        self.is_reading() || self.compose.is_some() || self.editor.is_some()
+        self.is_reading() || self.is_picking() || self.compose.is_some() || self.editor.is_some()
     }
 
     /// Les panneaux.
@@ -152,6 +152,7 @@ impl Shell {
         let fill = root.visuals().panel_fill;
         root.painter()
             .rect_filled(root.max_rect(), egui::CornerRadius::ZERO, fill);
+        self.follow_picking();
         let zones = self.zones(root.available_width());
         // La fenêtre rétrécit pendant qu'on lit : c'est le message qu'on garde.
         if zones.narrow && !self.narrow && self.has_a_pane() {
@@ -186,7 +187,8 @@ impl Shell {
                 .show(root, |ui| self.status_bar(ui));
         }
         if zones.narrow {
-            let reading = self.has_a_pane() && self.reader_front;
+            // Choisir demande la liste.
+            let reading = self.has_a_pane() && self.reader_front && !self.is_picking();
             egui::CentralPanel::default().frame(none).show(root, |ui| {
                 if reading {
                     self.reading_zone(ui);
@@ -238,6 +240,17 @@ impl Shell {
     }
 
     pub(super) fn reading_zone(&mut self, ui: &mut egui::Ui) {
+        if self.is_picking() {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 20,
+                    top: 12,
+                    bottom: 0,
+                })
+                .show(ui, |ui| self.picked_pane(ui));
+            return;
+        }
         if self.editor.is_some() {
             Self::writing_frame().show(ui, |ui| self.signature_zone(ui));
             return;
@@ -361,6 +374,12 @@ impl Shell {
         let zones = self.zones(bar.width());
         if zones.narrow {
             // L'aperçu d'une pièce a son propre retour, et Échap le prend d'abord.
+            if self.is_picking() {
+                strip(ui, part(bar.left() + EDGE, bar.right() - EDGE), |ui| {
+                    self.picking_actions(ui);
+                });
+                return;
+            }
             let writing = self.compose.is_some() || self.editor.is_some();
             let front =
                 self.has_a_pane() && self.reader_front && (writing || !self.parts.is_previewing());
@@ -395,7 +414,9 @@ impl Shell {
             self.write_button(ui, ui.available_width());
         });
         // Les gestes du message s'en vont pendant qu'on écrit.
-        let beside = self.is_reading() && self.compose.is_none() && self.editor.is_none();
+        let beside = (self.is_reading() || self.is_picking())
+            && self.compose.is_none()
+            && self.editor.is_none();
         let end = list + zones.list;
         let room = zones.list - 2.0 * EDGE;
         strip(ui, part(list + EDGE, end - EDGE), |ui| {
@@ -501,6 +522,10 @@ impl Shell {
     /// Ranger vise la ligne choisie, et ne disparaît donc pas pendant qu'elle s'ouvre : on range
     /// plusieurs messages de suite sans que le bouton bouge sous la souris.
     pub(super) fn message_actions(&mut self, ui: &mut egui::Ui) {
+        if self.is_picking() {
+            self.picking_actions(ui);
+            return;
+        }
         let (left, shown) = self.filing_buttons(ui, ACTION);
         let Some(message) = &self.message else {
             return;
@@ -532,6 +557,7 @@ impl Shell {
         }
         let mut goal = None;
         let mut moving = false;
+        let mut picking = false;
         let mut wanted = None;
         ui.add_enabled_ui(!frozen, |ui| {
             let more = drop_button(ui, "Plus", "Plus de gestes");
@@ -587,6 +613,12 @@ impl Shell {
                     }
                 }
                 ui.separator();
+                let several = keyed("Choisir plusieurs messages", super::picking::PICK_KEY);
+                if ui.add(several).clicked() {
+                    picking = true;
+                    ui.close();
+                }
+                ui.separator();
                 if self.layout_choice(ui) {
                     ui.close();
                 }
@@ -600,6 +632,9 @@ impl Shell {
                 }
             });
         });
+        if picking {
+            self.ask_to_pick();
+        }
         if moving {
             self.move_aimed(ui.ctx());
         }
@@ -619,6 +654,34 @@ impl Shell {
             Some(Answer::ToggleRead) => self.toggle_read(id),
             None => {}
         }
+    }
+
+    /// Les gestes de ce qu'on a choisi, et de quoi finir.
+    fn picking_actions(&mut self, ui: &mut egui::Ui) {
+        // Quatre boutons, à toute largeur : aucun n'a de menu où se replier.
+        let room = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 4.0;
+        let wide = room.clamp(48.0, ACTION);
+        self.filing_buttons(ui, wide);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Sous la même marge que le volet.
+            if !self.narrow {
+                ui.add_space(20.0 - EDGE);
+            }
+            let done = egui::Button::new("Terminé");
+            let hint = with_key("Ne plus rien choisir", egui::Key::Escape);
+            if ui
+                .add_sized([wide.min(77.0), CONTROL], done)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.stop_picking();
+            }
+            // Sans volet, rien d'autre ne dit combien il y en a hors de vue.
+            if self.narrow {
+                let count = super::plural(self.picked().len(), "choisi", "choisis");
+                ui.add(egui::Label::new(egui::RichText::new(count).weak()).truncate());
+            }
+        });
     }
 
     /// Ce qui empêche le courrier d'arriver, au-dessus de la liste.

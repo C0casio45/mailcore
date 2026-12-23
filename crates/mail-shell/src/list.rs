@@ -257,6 +257,7 @@ impl Shell {
         };
         let places = self.spans_shown();
         let account_room = self.account_room(ui);
+        let picking = self.is_picking();
 
         let mut area = egui::ScrollArea::vertical()
             // Deux défilements : quitter une recherche ramène où l'on était dans le dossier.
@@ -314,7 +315,8 @@ impl Shell {
                     break;
                 };
                 let around = Around {
-                    selected: self.selected == Some(row.id),
+                    selected: !picking && self.selected == Some(row.id),
+                    picked: picking && self.picking.has(row.id),
                     can_mark,
                     read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
                     account: self.account_of(row),
@@ -359,7 +361,14 @@ impl Shell {
         }
         if let Some(id) = to_open {
             self.follow_focus = self.row_focused;
-            self.open_message(id, false);
+            let held = ui.input(|it| it.modifiers);
+            if held.shift {
+                self.pick_to(id);
+            } else if held.command || picking {
+                self.pick(id);
+            } else {
+                self.open_message(id, false);
+            }
         }
         if let Some(id) = to_toggle {
             self.toggle_read(id);

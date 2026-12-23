@@ -11,7 +11,7 @@ use crate::worker::Reply;
 /// La fenêtre entière, un service joué derrière.
 pub(in super::super) struct Desk {
     pub(in super::super) it: Played,
-    ctx: egui::Context,
+    pub(in super::super) ctx: egui::Context,
     size: egui::Vec2,
 }
 
@@ -22,6 +22,50 @@ impl Desk {
             ctx: egui::Context::default(),
             size: egui::vec2(1_280.0, 800.0),
         }
+    }
+
+    pub(in super::super) fn of(it: Played, width: f32) -> Self {
+        Self {
+            it,
+            size: egui::vec2(width, 800.0),
+            ..Self::new()
+        }
+    }
+
+    /// Un clic, ces touches tenues.
+    pub(in super::super) fn click_with(
+        &mut self,
+        label: &str,
+        modifiers: egui::Modifiers,
+    ) -> Vec<(String, egui::Pos2)> {
+        let at = place(&self.play(Vec::new()), label);
+        self.hold(modifiers, click(at))
+    }
+
+    pub(in super::super) fn press_with(
+        &mut self,
+        it: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> Vec<(String, egui::Pos2)> {
+        let mut down = key(it, true);
+        if let egui::Event::Key {
+            modifiers: held, ..
+        } = &mut down
+        {
+            *held = modifiers;
+        }
+        self.hold(modifiers, vec![down])
+    }
+
+    fn hold(
+        &mut self,
+        modifiers: egui::Modifiers,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let mut all = vec![egui::Event::ModifiersChanged(modifiers)];
+        all.extend(events);
+        self.play(all);
+        self.play(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)])
     }
 
     /// Une image avec ces évènements, puis deux pour que tout se pose.
@@ -246,6 +290,9 @@ fn the_reader_keys_wait_until_the_message_is_back() {
     desk.it.shell.show_page(super::super::pages::Tab::General);
     assert!(!turned(&mut desk), "sous les paramètres");
     desk.it.shell.leave_page();
+    desk.it.shell.ask_to_pick();
+    assert!(!turned(&mut desk), "sous ce qu'on choisit");
+    desk.it.shell.stop_picking();
     desk.it.shell.start_compose();
     desk.play(Vec::new());
     assert!(!turned(&mut desk), "sous la rédaction");

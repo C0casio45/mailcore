@@ -134,6 +134,7 @@ impl Shell {
 
     /// Remet à l'écran une rédaction dont le service n'a pas le contenu : la quitter la range.
     pub(super) fn bring_back(&mut self, next: Compose) {
+        self.stop_picking();
         self.compose = Some(next);
         self.reader_front = true;
     }

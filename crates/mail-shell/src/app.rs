@@ -55,6 +55,10 @@ mod moving;
 #[path = "pages.rs"]
 mod pages;
 
+/// Choisir plusieurs messages. Voir [`picking`].
+#[path = "picking.rs"]
+mod picking;
+
 /// Écrire, dans la fenêtre. Voir [`writing`].
 #[path = "writing.rs"]
 mod writing;
@@ -191,7 +195,7 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
 }
 
 /// Les touches, telles que le menu les montre.
-const SHORTCUTS: [(&str, &str); 19] = [
+const SHORTCUTS: [(&str, &str); 20] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
     ("Page préc., suiv.", "Faire défiler le message"),
     ("Entrée", "Ouvrir le message choisi"),
@@ -199,6 +203,7 @@ const SHORTCUTS: [(&str, &str); 19] = [
     ("E", "Archiver"),
     ("Suppr", "Mettre à la corbeille"),
     ("D", "Déplacer"),
+    ("X, Ctrl+clic, Maj+clic", "Choisir plusieurs messages"),
     ("Ctrl Z", "Annuler le dernier rangement"),
     ("C", "Écrire"),
     ("R", "Répondre"),
@@ -309,6 +314,7 @@ pub struct Shell {
     open_ask: u64,
     /// Les gestes de rangement en cours, et de quoi les annuler.
     moving: moving::Moving,
+    picking: picking::Picking,
     /// Le bouton de la phrase du bas, quand elle en a un.
     offer: Option<moving::Offer>,
     /// Depuis quand le lecteur montre autre chose que le message choisi.
@@ -775,6 +781,7 @@ impl Shell {
             opening: false,
             open_ask: 0,
             moving: moving::Moving::default(),
+            picking: picking::Picking::default(),
             offer: None,
             behind: None,
             open_error: None,
@@ -1116,6 +1123,7 @@ impl Shell {
     }
 
     fn show_message(&mut self, id: i64, with_images: bool) {
+        self.stop_picking();
         self.selected = Some(id);
         self.reader_front = true;
         self.open_error = None;
@@ -2212,7 +2220,10 @@ impl Shell {
     /// Le message ouvert est à l'écran : à côté de la liste, ou à sa place dans une petite
     /// fenêtre.
     fn reader_visible(&self) -> bool {
-        (!self.narrow || self.reader_front) && !self.covers_the_reader() && !self.pages.is_open()
+        (!self.narrow || self.reader_front)
+            && !self.covers_the_reader()
+            && !self.pages.is_open()
+            && !self.is_picking()
     }
 
     /// Change la vue centrale, et relit ce qu'elle montre.
@@ -3488,7 +3499,7 @@ impl Shell {
         // Les touches du lecteur visent un message : ni sous la page « Paramètres », ni à côté de ce
         // qu'on écrit.
         let writing = self.compose.is_some() || self.editor.is_some();
-        if !self.pages.is_open() && !writing && self.reading_keys(ctx) {
+        if !self.pages.is_open() && !writing && !self.is_picking() && self.reading_keys(ctx) {
             return;
         }
         let on_widget = on_widget(ctx);
@@ -3528,6 +3539,12 @@ impl Shell {
             }
             return;
         }
+        // Maj et une flèche : le message d'à côté en plus.
+        let delta = i32::from(down) - i32::from(up);
+        if delta != 0 && self.view == View::Messages && ctx.input(|it| it.modifiers.shift_only()) {
+            self.pick_next(delta > 0);
+            return;
+        }
         // Les gestes d'écriture, sans modificateur : une seule touche, comme `j` et `k`. Un
         // modificateur enfoncé les désactive — Ctrl+C copie, il n'écrit pas un message.
         let (write, reply, everyone, forward, toggle_read) = ctx.input(|input| {
@@ -3556,6 +3573,8 @@ impl Shell {
             self.file_aimed(moving::Goal::Trash);
         } else if fresh(moving::MOVE_KEY) {
             self.move_aimed(ctx);
+        } else if fresh(picking::PICK_KEY) {
+            self.ask_to_pick();
         }
         if ctx.input_mut(|it| it.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
             self.undo_last();
@@ -3563,6 +3582,13 @@ impl Shell {
 
         if search {
             self.focus_search = true;
+        }
+        // Pendant qu'on choisit, une touche ne vise ni n'ouvre le message d'en dessous.
+        if self.is_picking() {
+            if escape {
+                self.stop_picking();
+            }
+            return;
         }
         if escape {
             // Échap remonte d'un cran : d'une vue vers la liste, du message vers la liste, de la
@@ -3617,7 +3643,6 @@ impl Shell {
             ctx.request_repaint();
         }
 
-        let delta = i32::from(down) - i32::from(up);
         if delta != 0 {
             let rows = self.visible();
             let position = self.place_in_list();

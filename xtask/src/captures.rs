@@ -202,6 +202,12 @@ fn accounts_series() -> Vec<Shot> {
         shot("b1-choisir-un-dossier", "message:1").staged("choosing"),
         shot("b2-service-ancien", "message:1").staged("outdated"),
         shot("b3-liste-refusee", "list").staged("refused"),
+        shot("e0-plusieurs", "list").staged("picked"),
+        shot("e1-plusieurs-deplacer", "list").staged("picked-choosing"),
+        shot("e2-petite-plusieurs", "list")
+            .sized("800x500")
+            .staged("picked"),
+        shot("e3-sombre-plusieurs", "list").staged("picked").dark(),
         shot("b4-sombre-choisir", "message:1")
             .staged("choosing")
             .dark(),
