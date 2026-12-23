@@ -153,6 +153,8 @@ fn only_what_the_receipt_names_stays_out_and_is_undone() {
         text.contains("Sujet 3") && text.contains("1 n'a pas bougé : Le fournisseur"),
         "{text}"
     );
+    // Le reste est encore choisi : un geste le range ailleurs.
+    assert_eq!(picked(&desk), [5]);
     desk.it.shell.undo_last();
     let restored = Undone {
         restored: vec![place(3)],
@@ -289,6 +291,41 @@ fn choosing_keeps_what_was_being_written() {
         .shell
         .bring_back(super::super::answers::written("suite", None, 6));
     assert!(!desk.it.shell.is_picking());
+}
+
+/// Rangé à moitié faute d'archive dans l'autre compte : le reste attend, choisi, avec la question.
+/// Sauf si l'on lit déjà autre chose.
+#[test]
+fn what_a_half_filed_lot_leaves_waits_with_its_question() {
+    let answer = || mailapi::filing::Filed {
+        receipt: vec![receipt(3)],
+        undecided: vec![Undecided {
+            account: 1,
+            role: Role::Archive,
+            candidates: Vec::new(),
+            messages: vec![5],
+            reason: "Pas de dossier d'archive.".to_owned(),
+        }],
+        ..nothing()
+    };
+    let mut desk = chosen();
+    desk.press(egui::Key::E);
+    desk.it.take();
+    desk.it.say(filed(1, answer()));
+    assert_eq!(picked(&desk), [5]);
+    assert!(
+        desk.it.shell.offer.is_some(),
+        "ce qui est parti s'annule encore"
+    );
+    desk.click("Créer « Archive »");
+    assert_eq!(asked(&desk).0, [5]);
+
+    let mut desk = chosen();
+    desk.press(egui::Key::E);
+    desk.it.shell.open_message(1, false);
+    desk.it.say(filed(1, answer()));
+    assert!(!desk.it.shell.is_picking());
+    assert_eq!(desk.it.shell.selected, Some(1));
 }
 
 /// Maj+flèche ne choisit que dans la liste : ailleurs, elle rangerait ce qu'on écrit.

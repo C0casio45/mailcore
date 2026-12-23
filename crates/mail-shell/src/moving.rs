@@ -137,6 +137,8 @@ struct Gesture {
     taken: Vec<Taken>,
     /// Ils avaient été choisis, et non ouverts.
     picked: bool,
+    /// Le message qu'on voyait, une fois ceux-ci partis.
+    open: Option<i64>,
     receipt: Vec<Receipt>,
     /// « Annuler » a été demandé avant que le reçu n'arrive.
     undo: bool,
@@ -578,6 +580,7 @@ impl Shell {
             from,
             taken,
             picked,
+            open: self.selected,
             receipt: Vec::new(),
             undo: false,
         });
@@ -830,6 +833,7 @@ impl Shell {
                 _ => {
                     let why = why.map(|it| format!(" {it}")).unwrap_or_default();
                     self.say(Tone::Failed, format!("Pas rangé : {named}.{why}"));
+                    self.keep_picked(&gesture, &stayed);
                 }
             }
             return;
@@ -883,13 +887,42 @@ impl Shell {
             hold: filed.hold,
         });
         let undo = gesture.undo;
+        let picked = gesture.clone();
         self.moving.done.push(gesture);
         if self.moving.done.len() > KEPT {
             self.moving.done.remove(0);
         }
         if undo {
             self.undo(Some(number));
+        } else if !stayed.is_empty() {
+            match undecided {
+                Some(it) => self.ask_where(&picked, &stayed, &it),
+                None => {
+                    self.keep_picked(&picked, &stayed);
+                }
+            }
         }
+    }
+
+    /// Ce qui n'a pas bougé reste choisi, pour être rangé autrement d'un geste. Faux quand on est passé
+    /// à autre chose.
+    fn keep_picked(&mut self, gesture: &Gesture, stayed: &[Taken]) -> bool {
+        let busy = self.compose.is_some() || self.editor.is_some() || self.pages.is_open();
+        let same = stayed.first().map(|it| &it.shown) == Some(&self.shown_now());
+        // Un message ouvert depuis : on lit.
+        let reading = self.selected != gesture.open;
+        if !gesture.picked
+            || busy
+            || !same
+            || reading
+            || self.is_picking()
+            || self.view != View::Messages
+        {
+            return false;
+        }
+        let ids: Vec<i64> = stayed.iter().map(|it| it.id).collect();
+        self.pick_again(&ids);
+        true
     }
 
     fn not_moved(&mut self, ask: Ask, message: &str, transport: bool, outdated: bool) {
@@ -1325,22 +1358,15 @@ impl Shell {
 
     /// Le compte n'a pas une archive et une seule : l'utilisateur choisit, rien n'a bougé.
     fn ask_where(&mut self, gesture: &Gesture, stayed: &[Taken], undecided: &Undecided) {
-        let theirs = |it: &&Taken| undecided.messages.contains(&it.id);
-        let ids: Vec<i64> = if gesture.picked {
-            // Un dossier est dans un seul compte : la question ne vaut que pour les siens.
-            let busy = self.compose.is_some() || self.editor.is_some() || self.pages.is_open();
-            let same = stayed.first().map(|it| &it.shown) == Some(&self.shown_now());
-            if busy || !same || self.is_picking() || self.view != View::Messages {
+        let ids: Vec<i64> = stayed.iter().map(|it| it.id).collect();
+        if gesture.picked {
+            // Un dossier est dans un seul compte : la question ne se pose que s'ils y sont tous.
+            let theirs = ids.iter().all(|it| undecided.messages.contains(it));
+            if !self.keep_picked(gesture, stayed) || !theirs {
                 return;
             }
-            let ids: Vec<i64> = stayed.iter().filter(theirs).map(|it| it.id).collect();
-            self.pick_again(&ids);
-            ids
-        } else {
-            stayed.iter().map(|it| it.id).collect()
-        };
-        // On est passé à autre chose : la question tomberait sur un autre message.
-        if ids.is_empty() || self.selected != ids.first().copied() && !gesture.picked {
+        } else if ids.is_empty() || self.selected != ids.first().copied() {
+            // On est passé à autre chose : la question tomberait sur un autre message.
             return;
         }
 
