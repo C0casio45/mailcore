@@ -1658,3 +1658,29 @@ fn a_cancelled_message_names_the_piece_it_lost() {
         assert!(reopen(&mut it).is_empty(), "{busy}");
     }
 }
+
+#[test]
+fn a_second_cancel_does_not_say_that_the_message_is_leaving() {
+    let mut it = Real::new();
+    it.send_a_stored_draft("à relire");
+    it.serve_the_send();
+    let id = it.it.shell.cancellable.unwrap();
+    it.cancel();
+    it.it.shell.flight.cancel();
+    it.it.shell.worker.ask(Request::Cancel { id });
+    it.serve_the_rest();
+    assert!(it.said().starts_with("Envoi annulé"), "{}", it.said());
+    assert!(!it.it.shell.flight.is_cancelling());
+    assert!(it.store.outbox().unwrap().is_empty());
+
+    // Le contrôle : pris par le facteur, c'est bien trop tard.
+    let mut it = Real::new();
+    it.send_a_stored_draft("parti");
+    it.serve_the_send();
+    let id = mailcore::OutboxId(it.it.shell.cancellable.unwrap());
+    let queued = mailcore::SendState::Queued;
+    assert!(it.store.claim_outgoing(id, queued).unwrap());
+    it.cancel();
+    it.serve_the_rest();
+    assert!(it.said().contains("Trop tard"), "{}", it.said());
+}

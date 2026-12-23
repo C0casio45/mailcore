@@ -466,6 +466,9 @@ pub struct Shell {
     /// Les pièces qu'un message annulé n'a pas pu reprendre, par brouillon. Rouvert plus tard, il
     /// partirait sans elles et sans un mot.
     lacking: std::collections::HashMap<i64, Vec<String>>,
+    /// Les envois annulés d'ici : un second « Annuler » du même ne trouve plus sa ligne, et ce n'est pas
+    /// que le message est parti.
+    called_off: Vec<i64>,
     /// Les brouillons que le service n'a pas pu prendre, à lui redonner à son retour.
     unsaved: Vec<Compose>,
     /// Le brouillon cliqué, le temps de le relire : voir [`Request::Drafts`].
@@ -841,6 +844,7 @@ impl Shell {
             last_sent: None,
             undone: Vec::new(),
             lacking: std::collections::HashMap::new(),
+            called_off: Vec::new(),
             unsaved: Vec::new(),
             reopening: None,
             suggestions: Vec::new(),
@@ -1956,6 +1960,10 @@ impl Shell {
         self.flight.cancelled();
         self.worker.ask(Request::Outbox);
         let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+        if !cancelled && self.called_off.contains(&id) {
+            // Ce qu'a dit la première réponse reste vrai.
+            return;
+        }
         if !cancelled {
             // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
             // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
@@ -1965,6 +1973,7 @@ impl Shell {
             );
             return;
         }
+        self.called_off.push(id);
         let known = draft.is_some();
         let under = kept.as_ref().and_then(|(_, it)| it.under);
         if kept.is_none() && self.flight.is_sending() {
@@ -5567,7 +5576,7 @@ mod tests {
         );
         assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
         // Le contrôle : trop tard ne promet pas que rien ne part.
-        shell.cancelled(7, false, None);
+        shell.cancelled(8, false, None);
         let (_, said) = shell.status.clone().unwrap();
         assert!(!said.contains("ne partira pas"), "{said}");
     }
