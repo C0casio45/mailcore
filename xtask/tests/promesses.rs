@@ -4,6 +4,7 @@
 //! démon sait faire sont donc relues ici.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 fn read(path: &str) -> String {
@@ -11,6 +12,59 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(root.parent().unwrap().join(path))
         .unwrap()
         .replace("\r\n", "\n")
+}
+
+/// Ce qui est entre accents graves dans la première colonne de la table qui commence par `header`.
+fn first_column(text: &str, header: &str) -> BTreeSet<String> {
+    let start = text
+        .find(header)
+        .unwrap_or_else(|| panic!("table introuvable : {header}"));
+    text[start..]
+        .lines()
+        .take_while(|line| line.starts_with('|'))
+        .skip(2)
+        .filter_map(|line| line.split('|').nth(1))
+        .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_documented_api_is_the_served_one() {
+    let written = first_column(&read("docs/ARCHITECTURE.md"), "| Méthode |");
+    let served: BTreeSet<String> = mailapi::method::ALL
+        .iter()
+        .map(|it| (*it).to_owned())
+        .collect();
+    let missing: Vec<_> = served.difference(&written).collect();
+    let invented: Vec<_> = written.difference(&served).collect();
+    assert!(
+        missing.is_empty() && invented.is_empty(),
+        "docs/ARCHITECTURE.md : méthodes absentes {missing:?}, méthodes inventées {invented:?}"
+    );
+}
+
+/// Une dépendance « retenue » est dans le verrou.
+#[test]
+fn every_dependency_of_the_table_is_in_the_lock() {
+    let text = read("docs/ARCHITECTURE.md");
+    let lock = read("Cargo.lock");
+    let start = text.find("| Rôle | Crate |").unwrap();
+    let mut seen = 0;
+    for line in text[start..]
+        .lines()
+        .take_while(|it| it.starts_with('|'))
+        .skip(2)
+    {
+        for name in line.split('`').skip(1).step_by(2) {
+            seen += 1;
+            assert!(
+                lock.contains(&format!("\nname = \"{name}\"\n")),
+                "docs/ARCHITECTURE.md annonce `{name}`, absent de Cargo.lock"
+            );
+        }
+    }
+    assert!(seen > 10, "la table n'a pas été lue : {seen} crate(s)");
 }
 
 /// Couper un envoi en cours laisse un message dont personne ne sait s'il est parti.

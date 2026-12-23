@@ -242,8 +242,7 @@ discover → enable → [pour chaque dossier avec des lignes : push_seen, puis p
   poussée faite dans la boucle laisserait une cible déjà sautée attendre le passage suivant ;
 - **`push_seen` d'abord**, pour que le drapeau voyage avec le message : un `\Seen` en attente sur
   une copie déplacée ensuite tomberait sur un UID disparu ;
-- `harvest_watched` appelle aussi `push_moves` après `push_seen`, pour l'appel isolé ; il n'y
-  trouve rien quand le pré-passage a tourné. Une seule fonction, deux appelants ;
+- `harvest_watched` **n'appelle pas** `push_moves` : corrigé à l'écriture, voir plus bas ;
 - `up_to_date` gagne le refus de tête : une ligne `pending`, `moving`, `copying` ou `copied` est,
   avec `\Seen`, une raison locale de ne pas sauter le dossier. C'est le point que `CLAUDE.md`
   désigne pour tout nouvel état poussable.

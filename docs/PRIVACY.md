@@ -37,7 +37,10 @@ Pas de `allow-scripts`, pas de `allow-same-origin`, pas de `allow-forms`.
 
 ## 2. Le déblocage est explicite, par message
 
-Un bandeau : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les images] ».
+**La coquille native n'offre pas ce déblocage.** Son bandeau dit ce qui a été bloqué et n'a pas de
+bouton : son rendu ne sait charger aucune image distante, et celui qui existait annonçait des requêtes
+qui ne partaient pas. Les règles ci-dessous sont celles de l'API et de la coquille Tauri, qui le
+proposent : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les images] ».
 
 - Le déblocage vaut **pour ce message uniquement**, pas pour l'expéditeur, pas pour
   la session, jamais globalement.
@@ -47,7 +50,7 @@ Un bandeau : « Contenu distant bloqué — 3 traceurs détectés. [Afficher les
 
 ## 3. Détection et comptage des traceurs
 
-À l'indexation, on relève les ressources distantes du corps HTML :
+À l'**ouverture** d'un message, on relève les ressources distantes de son corps HTML :
 
 - images de 1×1 ou de dimensions déclarées nulles ;
 - URL portant un identifiant unique corrélé au destinataire ;
@@ -75,9 +78,8 @@ tous les deux messages. Ce n'est pas un cas limite qu'on prévient par principe.
 et ne déclenchent **jamais** de fenêtre de confirmation. Une fenêtre est déjà une
 fuite d'attention, et un clic mal placé une fuite tout court.
 
-Comportement : un badge discret « l'expéditeur a demandé un accusé de réception ».
-Une action manuelle enfouie dans le menu du message permet d'en envoyer un si
-l'utilisateur le veut vraiment.
+Rien ne signale la demande aujourd'hui, et rien ne permet d'y répondre : ces en-têtes sont ignorés.
+Le badge discret et l'action de menu que ce document annonçait n'ont pas été écrits.
 
 ## 5. Assainissement avant rendu
 
@@ -180,7 +182,11 @@ d'un corps choisissent **quels rangs** de ses propres pièces sont demandés, à
 partent l'identifiant du message et ces rangs, vers le démon de l'utilisateur ; l'identifiant écrit
 par l'expéditeur reste dans la coquille.
 
-D'où l'échappatoire, et elle est bornée : **« Ouvrir dans le navigateur »** écrit le HTML
+**Retiré depuis — voir `docs/PHASE-2.md`, « Ouvrir dans le navigateur ».** Les deux paragraphes qui
+suivent décrivent une échappatoire qui n'existe plus ; le rendu fidèle est maintenant celui de
+l'enfant, plus bas.
+
+D'où l'échappatoire, et elle était bornée : **« Ouvrir dans le navigateur »** écrivait le HTML
 **déjà assaini** dans un fichier temporaire, avec `mailhtml::MESSAGE_CSP` en `<meta>` dans son
 en-tête — un fichier local n'a pas d'en-tête HTTP pour la porter — puis le confie au navigateur
 du système. Ce qui s'ouvre là est soumis à la même politique que ce que le service sert à la
@@ -346,7 +352,9 @@ Ce que ça ajoute comme obligations :
 
 - **Chiffrement obligatoire hors interface locale.** Un corps de message, ses en-têtes
   et ses pièces jointes ne circulent jamais en clair sur un réseau, même un LAN
-  domestique. TLS, ou un tunnel déjà chiffré monté en dehors de mailcore.
+  domestique. TLS, ou un tunnel déjà chiffré monté en dehors de mailcore. Ce second cas s'affirme :
+  `--insecure-no-tls` lève le refus de servir en clair hors bouclage, et rien ne vérifie que le tunnel
+  existe. Le `compose.yaml` du dépôt l'emploie, avec un port publié sur le seul bouclage de l'hôte.
 - **Authentification obligatoire hors interface locale**, par jeton porteur généré par
   le démon. Le jeton va dans le trousseau du système, comme les identifiants mail.
 - **Fail closed.** Un démon configuré pour écouter sur une interface non locale sans
@@ -359,11 +367,22 @@ Ce que ça ajoute comme obligations :
 - **Le cache de lecture du client est une donnée sensible.** Il contient des sujets, des
   expéditeurs et des dates, donc les métadonnées de toute la boîte. Il vit dans le
   répertoire de données de l'utilisateur, jamais dans un emplacement partagé ou
-  synchronisé, et se supprime avec l'application.
-- **Aucun journal de contenu.** Ni sujet, ni adresse, ni corps dans les logs du démon,
-  quel que soit le niveau de `tracing`. Un identifiant interne et un compteur suffisent
+  synchronisé. **Rien ne le supprime avec l'application**, qui n'a pas de désinstalleur : il s'efface
+  par le bouton de purge ou par `--purge-cache`.
+- **À côté, `plis-<démon ou store>.json`** retient ce que l'utilisateur a déplié dans la colonne de
+  gauche : une liste de clés comme `compte-1` ou `dossier-3`. Des numéros internes, ni nom de dossier,
+  ni adresse. Il vit dans `%LOCALAPPDATA%\mailcore`, comme le cache ; son nom porte l'hôte du démon ou
+  le chemin du store, et la purge du cache ne l'efface pas.
+- **Aucun journal de contenu.** Ni sujet, ni corps dans les logs du démon, quel que soit le niveau de
+  `tracing`. Ni adresse que nous y écririons ; les réponses des serveurs, elles, y restent telles
+  quelles et peuvent en citer une — voir plus bas. Un identifiant interne et un compteur suffisent
   à déboguer ; un `tracing::debug!` qui recopie un en-tête crée un deuxième exemplaire
   du mail, en clair, dans un fichier que personne ne surveille.
+- **`RUST_LOG` ne passe pas cette règle** (`maild::logging`). À `debug`, la bibliothèque MCP écrit
+  chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
+  barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
+  demande ; seuls nos propres crates descendent sous `info`. `crates/maild/tests/journal_contenu.rs`
+  ouvre un message par le vrai binaire, à `trace`, et cherche le corps dans le journal.
 
 ### Le journal de la coquille va sur disque — 2026-10-19
 
@@ -378,11 +397,6 @@ ce qui la tient.
   plafond, parce que leurs lignes sont recopiées par le parent sans leur niveau.
 - **Une panique n'y laisse que son emplacement** (`maild::panics`). Un message écrit dans le
   source est gardé ; un message formaté à l'exécution est remplacé par sa longueur, parce qu'il
-- **`RUST_LOG` ne passe pas cette règle** (`maild::logging`). À `debug`, la bibliothèque MCP écrit
-  chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
-  barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
-  demande ; seuls nos propres crates descendent sous `info`. `crates/maild/tests/journal_contenu.rs`
-  ouvre un message par le vrai binaire, à `trace`, et cherche le corps dans le journal.
   peut citer la donnée en cause.
 - **Le répertoire personnel y devient `~`**, au point d'écriture et dans ses trois graphies.
   C'est une barrière, pas une liste d'appelants vigilants : un chemin de store, de modèle ou de
