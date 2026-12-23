@@ -1108,7 +1108,21 @@ mod tests {
                 "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
             ),
         ];
+        // Éteinte au milieu d'une année : son mois d'octobre 2007 n'a pas eu lieu.
+        const MID_YEAR: &[(bool, &str, &str, &str, &str)] = &[
+            (
+                false,
+                "-0400",
+                "-0500",
+                "19671029T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20070615T060000Z",
+            ),
+            NEW_YORK[2],
+            NEW_YORK[3],
+        ];
         for (zone, start, hours) in [
+            (MID_YEAR, "20071030T100000", -4),
+            (MID_YEAR, "20071105T100000", -5),
             (NEW_YORK, "20261028T100000", -4),
             (NEW_YORK, "20261102T100000", -5),
             (NEW_YORK, "20260315T100000", -4),
