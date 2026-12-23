@@ -837,6 +837,12 @@ pub struct Unfiled {
     pub size: u64,
 }
 
+/// Ce qui précède, dans [`Outgoing::last_error`] d'un envoi en doute, la réponse du serveur.
+///
+/// Les lignes écrites avant ce préfixe portent une phrase qui dit parfois « renvoyez » : sur un doute,
+/// elle ne doit pas être montrée. Voir [`Outgoing::server_reply`].
+pub const SERVER_SAID: &str = "Le serveur a répondu : ";
+
 /// Un message qui attend de partir, ou qui a fini de partir.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
@@ -883,4 +889,17 @@ pub struct Outgoing {
     ///
     /// Faux sur tout ce qui n'est pas fini : une ligne encore en file n'a rien à renvoyer.
     pub resendable: bool,
+}
+
+impl Outgoing {
+    /// Ce que le serveur a répondu après la fin du message, sur un envoi en doute.
+    ///
+    /// **Une information, jamais une décision** : la ligne reste en doute, et rien ne la renvoie.
+    #[must_use]
+    pub fn server_reply(&self) -> Option<&str> {
+        self.last_error
+            .as_deref()
+            .filter(|_| self.state.is_doubtful())?
+            .strip_prefix(SERVER_SAID)
+    }
 }

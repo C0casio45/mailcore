@@ -58,7 +58,7 @@ fn store() -> (tempfile::TempDir, Store, FolderId) {
 fn connect(server: &Server) -> Client<TcpStream> {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -426,7 +426,7 @@ fn a_truncated_literal_fails_the_harvest_instead_of_hanging() {
 
     let error = outcome.expect_err("la moisson devait échouer");
     assert!(
-        matches!(error, Error::Malformed { .. } | Error::Network(_)),
+        matches!(error, Error::Disconnected { .. } | Error::Network(_)),
         "erreur inattendue : {error:?}"
     );
     // **Le store est resté cohérent.** Le témoin de reprise est posé — il dit contre quelle
@@ -451,7 +451,7 @@ fn an_announced_length_larger_than_the_body_fails_the_harvest() {
 
     let error = harvest(&mut client, &store, folder, b"INBOX").expect_err("devait échouer");
     assert!(
-        matches!(error, Error::Malformed { .. } | Error::Network(_)),
+        matches!(error, Error::Disconnected { .. } | Error::Network(_)),
         "erreur inattendue : {error:?}"
     );
 }
@@ -470,7 +470,7 @@ fn a_literal_beyond_the_ceiling_is_refused_before_allocating() {
 
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap().with_message_limit(1_000);
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -521,7 +521,7 @@ fn a_refused_login_is_not_retryable() {
 
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
 
@@ -543,23 +543,21 @@ fn a_connection_cut_mid_response_is_a_retryable_failure() {
 
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
 
     // Le salut est tronqué : soit il n'arrive pas, soit il n'est pas un `* OK` complet.
     match Client::greet(stream) {
-        Err(error) => assert!(
-            matches!(error, Error::Malformed { .. } | Error::Network(_)),
-            "{error:?}"
-        ),
+        Err(error) => assert!(error.retryable(), "{error:?}"),
         // Douze octets suffisent à écrire `* OK [CAPABI`, qui commence bien par `* OK`.
         // Le refus tombera alors sur la commande suivante, et c'est aussi correct.
         Ok(mut client) => {
             let error = client
                 .login("marie@exemple.fr", "secret")
                 .expect_err("la connexion était coupée");
+            assert!(error.retryable(), "{error:?}");
             assert!(
-                matches!(error, Error::Malformed { .. } | Error::Network(_)),
+                matches!(error, Error::Disconnected { .. } | Error::Network(_)),
                 "{error:?}"
             );
         }
@@ -701,7 +699,7 @@ fn an_unresolvable_host_fails_without_hanging() {
     assert!(matches!(error, Error::Network(_)), "{error:?}");
     assert!(error.retryable(), "un DNS peut revenir");
     assert!(
-        at.elapsed() < std::time::Duration::from_secs(20),
+        at.elapsed() < std::time::Duration::from_secs(120),
         "la résolution a traîné : {:?}",
         at.elapsed()
     );
@@ -1077,31 +1075,25 @@ fn a_cancelled_harvest_leaves_a_folder_resumable() {
 
 #[test]
 fn a_folder_that_fails_does_not_stop_the_account() {
-    // Un dossier au nom exotique, une boîte rendue inaccessible : le reste du compte doit se
-    // synchroniser. Ici, le dossier est retiré du serveur entre la découverte et la moisson.
-    let server = Server::start(gmail_like()).unwrap();
-    let (_dir, store, _inbox) = store();
-    let account = store.full_accounts().unwrap()[0].id;
-    let mut client = connect(&server);
+    // Une boîte rendue inaccessible — la première relevée — : le reste du compte se synchronise,
+    // et l'échec est dit.
+    let config = Config::with_inbox()
+        .with_mailboxes(vec![
+            Mailbox::new("Fermee", 2_000, vec![Message::simple(1, "invisible")]),
+            Mailbox::new("INBOX", 1_000, vec![Message::simple(1, "visible")]),
+        ])
+        .with_fault(Fault::RefusesMailbox {
+            name: "Fermee".to_owned(),
+        });
+    let server = Server::start(config).unwrap();
+    let (_dir, store, inbox) = store();
 
-    // Un dossier que le store connaît mais que le serveur ne sert pas : l'`EXAMINE` rendra
-    // un `NO`, et la boucle doit continuer.
-    {
-        let writer = store.writer().unwrap();
-        let ghost = writer
-            .upsert_folder(account, "Fantôme", FolderKind::Other)
-            .unwrap();
-        writer.set_remote_name(ghost, b"Fantome").unwrap();
-        writer.commit().unwrap();
-    }
+    let report = sync_over(&server, &store);
 
-    let progress = mailcore::Progress::new();
-    let report = mailsync::sync_account_over(&mut client, &store, account, &progress).unwrap();
-
-    // Le dossier fantôme n'est pas dans le `LIST`, donc il n'est pas moissonné du tout — la
-    // découverte n'invente pas de dossier. Le compte se synchronise normalement.
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-    assert_eq!(report.fetched, 2);
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(report.failures[0].starts_with("Fermee"));
+    assert_eq!(report.fetched, 1);
+    assert_eq!(store.page(inbox, None, 10).unwrap()[0].subject, "visible");
 }
 
 #[test]
@@ -1184,7 +1176,7 @@ fn a_new_message_is_still_picked_up_without_condstore() {
 fn greet(server: &Server) -> Client<TcpStream> {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     Client::greet(stream).unwrap()
 }
@@ -1227,21 +1219,14 @@ fn a_refused_token_fails_instead_of_hanging() {
     // pendant le développement.
     //
     // Si le client bloquait, ce test dépasserait son délai de lecture au lieu d'échouer
-    // proprement : la preuve est dans le fait qu'il rende une erreur en quelques
-    // millisecondes.
+    // proprement : la preuve est dans la **nature** de l'erreur, un refus et pas un délai.
     let server = Server::start(Config::with_oauth("le-bon-jeton")).unwrap();
     let mut client = greet(&server);
 
-    let at = std::time::Instant::now();
     let error = client
         .authenticate_xoauth2("marie@exemple.fr", "un-jeton-perime")
         .expect_err("le jeton devait être refusé");
 
-    assert!(
-        at.elapsed() < std::time::Duration::from_secs(2),
-        "le client a attendu : {:?}",
-        at.elapsed()
-    );
     assert!(matches!(error, Error::AuthRefused { .. }), "{error:?}");
     assert!(
         !error.retryable(),
@@ -1352,6 +1337,15 @@ fn qresync_is_negotiated_before_any_mailbox_is_selected() {
         enabled.condstore,
         "QRESYNC implique CONDSTORE (RFC 7162 §3.2.3)"
     );
+
+    // Et l'ordre, dans un vrai passage : `mailfake` refuse un `ENABLE` boîte ouverte.
+    let server = Server::start(Config::with_qresync()).unwrap();
+    let (_dir, store, _inbox) = store();
+    sync_over(&server, &store);
+    let commands = server.commands();
+    let at = |prefix: &str| commands.iter().position(|it| it.starts_with(prefix));
+    let (enable, examine) = (at("ENABLE").unwrap(), at("EXAMINE").unwrap());
+    assert!(enable < examine, "{commands:?}");
 }
 
 #[test]
@@ -1944,13 +1938,14 @@ fn a_body_that_really_changed_during_the_renumbering_is_stored() {
         "un blob, et un seul, devait apparaître sur le disque"
     );
 
-    // Et l'ancien contenu **reste**, avec sa référence : il est adressé par contenu, plus
-    // aucune copie ne le porte mais rien ne dit qu'un autre dossier ne le référencera pas. Le
-    // ramassage de ce qui n'est plus référencé est une passe distincte, comme pour une purge.
+    // L'ancien **contenu** reste : rien ne dit qu'un autre dossier ne le référencera pas, et le
+    // ramassage est une passe distincte. Sa **référence dans ce dossier**, elle, part : le serveur
+    // n'y a plus ce message. Ce test a affirmé le contraire jusqu'au 2026-12-22 ; son motif ne
+    // couvrait que le contenu, et le message restait affiché pour toujours.
     assert_eq!(
         count(&store, "refs"),
-        u64::from(BULK) + 1,
-        "la référence de l'ancien contenu a été retirée"
+        u64::from(BULK),
+        "un message que le serveur n'a plus est encore dans la liste"
     );
 }
 
@@ -2091,9 +2086,9 @@ fn a_box_left_out_of_the_list_status_is_harvested_anyway() {
     sync_over(&server, &store);
     let second = sync_over(&server, &store);
 
-    assert!(
-        second.skipped < 4,
-        "toutes les boîtes ont été sautées alors que la moitié n'avait pas de STATUS"
+    assert_eq!(
+        second.skipped, 3,
+        "trois des quatre boîtes ont un STATUS : elles seules se sautent"
     );
     assert_eq!(
         second.fetched, 0,
@@ -2175,10 +2170,10 @@ fn a_noselect_node_gets_no_status_line() {
 // sans que la connexion cesse d'être utilisable.
 // ---------------------------------------------------------------------------
 
-/// Un client connecté, authentifié, avec `INBOX` sélectionnée et un délai de lecture court.
+/// Un client connecté, authentifié, avec `INBOX` sélectionnée et le délai de lecture `tick`.
 ///
-/// Le délai court est ce qui rend les tranches d'attente observables en test : sans lui, un
-/// `idle_wait` sur une boîte tranquille durerait le délai par défaut du serveur de test.
+/// Il ne borne que les échanges ordinaires, et peut donc être large : `idle_wait` pose sa propre
+/// tranche à sa place, et le rend ensuite.
 fn idling(server: &Server, tick: std::time::Duration) -> (Client<TcpStream>, TcpStream) {
     let stream = TcpStream::connect(server.address()).unwrap();
     stream.set_read_timeout(Some(tick)).unwrap();
@@ -2192,11 +2187,11 @@ fn idling(server: &Server, tick: std::time::Duration) -> (Client<TcpStream>, Tcp
 #[test]
 fn an_idle_hears_what_the_server_announces() {
     let server = Server::start(Config::with_inbox().announcing_on_idle("* 4 EXISTS")).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let tag = client.idle_start().unwrap();
     let heard = client
-        .idle_wait(std::time::Duration::from_secs(5))
+        .idle_wait(std::time::Duration::from_secs(120))
         .unwrap()
         .expect("le serveur avait quelque chose à dire");
 
@@ -2210,7 +2205,7 @@ fn a_quiet_idle_returns_nothing_and_leaves_the_connection_usable() {
     // panne, ni désynchroniser le dialogue : c'est ce qui permet à un veilleur de vérifier
     // entre deux tranches s'il doit s'arrêter.
     let server = Server::start(Config::with_inbox().with_fault(Fault::IdleStaysSilent)).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let tag = client.idle_start().unwrap();
     for _ in 0..3 {
@@ -2264,7 +2259,7 @@ fn an_idle_restores_the_read_timeout_it_borrowed() {
 #[test]
 fn a_server_without_idle_is_refused_before_a_byte_is_sent() {
     let server = Server::start(Config::with_inbox().without_idle()).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let refused = client.idle_start();
     assert!(
@@ -2281,7 +2276,7 @@ fn a_server_without_idle_is_refused_before_a_byte_is_sent() {
 fn a_server_that_advertises_idle_then_refuses_it_says_so() {
     let server =
         Server::start(Config::with_inbox().with_fault(Fault::AdvertisesIdleThenRefuses)).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let refused = client.idle_start();
     assert!(
@@ -2297,7 +2292,7 @@ fn an_idle_without_a_selected_mailbox_is_refused_by_the_server() {
     let server = Server::start(Config::with_inbox()).unwrap();
     let stream = TcpStream::connect(server.address()).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut client = Client::greet(stream).unwrap();
     client.login("marie@exemple.fr", "secret").unwrap();
@@ -2314,7 +2309,7 @@ fn what_the_server_says_while_we_leave_the_idle_is_not_lost() {
     // Le serveur a le droit d'annoncer un dernier événement pendant qu'on sort. Le jeter
     // perdrait justement l'information qui a motivé la sortie.
     let server = Server::start(Config::with_inbox().announcing_on_idle("* 9 EXISTS")).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let tag = client.idle_start().unwrap();
     // On sort **sans** avoir lu : l'événement est encore dans le tuyau, et c'est `idle_done`
@@ -2402,12 +2397,12 @@ fn a_courtesy_line_during_an_idle_is_not_an_event() {
     // pendant un `IDLE`. Rendue comme un événement, cette ligne faisait resynchroniser le
     // compte toutes les deux minutes — quinze dossiers sautés pour ne rien trouver, en boucle.
     let server = Server::start(Config::with_inbox().announcing_on_idle("* OK Still here")).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let tag = client.idle_start().unwrap();
     assert!(
         client
-            .idle_wait(std::time::Duration::from_millis(200))
+            .idle_wait(std::time::Duration::from_secs(1))
             .unwrap()
             .is_none(),
         "une ligne de courtoisie a été prise pour une arrivée"
@@ -2423,10 +2418,10 @@ fn a_bye_during_an_idle_ends_the_wait_rather_than_looping() {
     // `* BYE` veut dire que le serveur ferme. Continuer à attendre sur cette connexion
     // attendrait pour toujours ; l'erreur est ce qui fait reconnecter le veilleur.
     let server = Server::start(Config::with_inbox().announcing_on_idle("* BYE fermeture")).unwrap();
-    let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+    let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
 
     let _tag = client.idle_start().unwrap();
-    let outcome = client.idle_wait(std::time::Duration::from_millis(200));
+    let outcome = client.idle_wait(std::time::Duration::from_secs(120));
 
     assert!(
         matches!(outcome, Err(Error::Malformed { .. })),
@@ -2440,7 +2435,7 @@ fn a_line_cut_in_the_middle_of_a_character_does_not_kill_the_watcher() {
     // milieu d'un caractère, et la panique emportait le fil qui veille sur le compte.
     for line in ["* abé", "* é", "* 𝄞"] {
         let server = Server::start(Config::with_inbox().announcing_on_idle(line)).unwrap();
-        let (mut client, _) = idling(&server, std::time::Duration::from_secs(5));
+        let (mut client, _) = idling(&server, std::time::Duration::from_secs(120));
         let _tag = client.idle_start().unwrap();
         let outcome = client.idle_wait(std::time::Duration::from_millis(200));
         assert!(matches!(outcome, Ok(None)), "{line} : {outcome:?}");

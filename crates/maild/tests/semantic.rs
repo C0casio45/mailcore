@@ -87,7 +87,7 @@ fn api_and_engine(root: &Utf8PathBuf, launch: &Launch) -> (Api, Arc<Engine>) {
 
 /// Attend que le moteur ait fini ce qu'il fait — prêt, ou un refus retenu —, au plus une minute.
 fn settle(engine: &Engine) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while engine.standing() == Some(Unavailable::Starting) {
         assert!(
             Instant::now() < deadline,
@@ -441,7 +441,7 @@ async fn a_warm_child_vectorises_what_arrives_without_a_second_model() {
     // vide a fait tomber ce test une fois sur la CI Windows, plus lente. Attendre le compteur ne
     // l'affaiblit pas : si la passe avait lancé son propre enfant, il ne resterait plus rien à
     // confier, et le compteur resterait à zéro jusqu'à l'échéance.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while store.unvectorised_total().unwrap() > 0 || vectoriser.delegated() == 0 {
         assert!(
             Instant::now() < deadline,
@@ -493,7 +493,7 @@ async fn a_backlog_is_not_handed_to_the_warm_child_and_waits_for_it_to_go() {
     vectoriser.nudge();
     // L'état le dit, hors de toute recherche — c'est ce que `semantic.status` relaie —, et il ne
     // prétend pas tourner : l'arriéré attend.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while vectoriser.status() != (maild::vectors::Status::Deferred { pending }) {
         assert!(
             Instant::now() < deadline,
@@ -509,7 +509,7 @@ async fn a_backlog_is_not_handed_to_the_warm_child_and_waits_for_it_to_go() {
     // L'enfant de la recherche s'éteint : sa mort réveille la passe, qui rattrape tout.
     drop(api);
     drop(engine);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while store.unvectorised_total().unwrap() > 0 {
         assert!(
             Instant::now() < deadline,

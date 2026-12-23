@@ -20,7 +20,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["event", "process", "std"] }
+rustix = { version = "1.1", default-features = false, features = ["event", "process", "std", "time"] }
 
 # **Pas** `workspace = true` : l'espace de travail interdit `unsafe_code` sans recours possible,
 # et ce crate est l'exception écrite. Le reste des règles est recopié tel quel, et chaque bloc

@@ -35,9 +35,11 @@ struct Tally {
     duplicates: usize,
     vanished: usize,
     moved: usize,
+    moved_elsewhere: usize,
     moves_refused: usize,
     moves_waiting: usize,
     failures: Vec<String>,
+    missing: Vec<(String, usize)>,
 }
 
 /// Synchronise les comptes IMAP actifs.
@@ -139,9 +141,11 @@ fn one(store: &Store, account: &Account) -> Tally {
             tally.duplicates = report.duplicates;
             tally.vanished = report.vanished;
             tally.moved = report.moved;
+            tally.moved_elsewhere = report.moved_elsewhere;
             tally.moves_refused = report.moves_refused;
             tally.moves_waiting = report.moves_waiting;
             tally.failures = report.failures;
+            tally.missing = report.missing;
         }
         Err(source) => tally.failures.push(retryable(&source)),
     }
@@ -194,6 +198,17 @@ fn report(account: &Account, tally: &Tally) {
         println!(
             "  Déplacés        {} ({} refusés, {} en attente — `mail move --pending`)",
             tally.moved, tally.moves_refused, tally.moves_waiting
+        );
+    }
+
+    for (folder, count) in &tally.missing {
+        println!("  Manquants       {count} dans « {folder} » : le serveur ne les a pas rendus");
+    }
+
+    if tally.moved_elsewhere > 0 {
+        println!(
+            "  Partis ailleurs {} (un autre client les avait déjà retirés de la source)",
+            tally.moved_elsewhere
         );
     }
 

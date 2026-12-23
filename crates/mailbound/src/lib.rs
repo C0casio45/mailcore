@@ -18,7 +18,8 @@
 //! Sous Windows, une limite de mémoire par processus n'existe qu'au travers d'un **objet de
 //! travail**, et l'API Win32 n'existe qu'en `unsafe`. Aucun crate ne l'enveloppe pour la mémoire
 //! *engagée*. Ces quatre appels sont donc ici, isolés dans un module, chacun avec son contrat, et
-//! le reste du projet garde `#![forbid(unsafe_code)]`.
+//! le reste du projet garde `#![forbid(unsafe_code)]`. Un cinquième s'y est joint le 2026-12-23, pour
+//! les tests : le temps processeur d'un fil, [`ThreadClock`].
 //!
 //! Un effet de plus, voulu : l'objet de travail porte `KILL_ON_JOB_CLOSE`. Si le parent meurt, le
 //! système ferme sa poignée et tue l'enfant — un extracteur orphelin ne survit pas à la coquille.
@@ -111,6 +112,51 @@ pub fn die_with_parent() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Le temps **processeur** consommé par le fil courant depuis [`ThreadClock::start`].
+///
+/// Pour les tests dont le coût est le sujet : une borne en temps mural accuse le code quand c'est la
+/// machine qui est chargée. Il ne compte ni l'attente ni le travail d'un autre fil. Il vit ici parce
+/// que Windows ne le donne que par un appel Win32, et que ce crate est le seul à avoir le droit d'en
+/// faire. Ailleurs que sous Windows et Linux, c'est l'horloge murale.
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadClock(Option<std::time::Duration>);
+
+impl ThreadClock {
+    /// Démarre le relevé. À lire **sur le même fil**.
+    #[must_use]
+    pub fn start() -> Self {
+        Self(thread_time())
+    }
+
+    /// Le temps consommé depuis. Un système qui ne le donne pas rend le plus grand : une borne qu'on ne
+    /// peut pas mesurer n'est pas tenue.
+    #[must_use]
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.0
+            .zip(thread_time())
+            .map_or(std::time::Duration::MAX, |(from, to)| {
+                to.saturating_sub(from)
+            })
+    }
+}
+
+fn thread_time() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    {
+        windows::thread_time()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let it = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        std::time::Duration::try_from(it).ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Some(ORIGIN.get_or_init(std::time::Instant::now).elapsed())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use rustix::event::{PollFd, PollFlags, poll};
@@ -181,12 +227,42 @@ mod linux {
 mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
+    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    pub(super) fn thread_time() -> Option<std::time::Duration> {
+        let zero = FILETIME::default();
+        let [mut created, mut exited, mut kernel, mut user] = [zero; 4];
+        // SAFETY: `GetCurrentThread` rend une pseudo-poignée toujours valide sur ce fil, qui ne se
+        // ferme pas ; les quatre pointeurs désignent des structures vivantes et distinctes, que
+        // Windows écrit pendant l'appel et ne garde pas.
+        let read = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if read == 0 {
+            return None;
+        }
+        // Des centaines de nanosecondes, en deux moitiés.
+        let ticks =
+            |it: FILETIME| (u64::from(it.dwHighDateTime) << 32) | u64::from(it.dwLowDateTime);
+        Some(std::time::Duration::from_nanos(
+            ticks(kernel)
+                .saturating_add(ticks(user))
+                .saturating_mul(100),
+        ))
+    }
 
     /// Un objet de travail, dont la poignée se ferme une fois — par `OwnedHandle`, qui se confie
     /// aussi à un autre fil : l'enfant de rendu est gardé chaud entre deux demandes, et n'est pas
@@ -244,6 +320,24 @@ mod windows {
 mod tests {
     use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
+
+    /// Attendre ne compte pas, calculer compte, et le travail d'un autre fil non plus.
+    #[test]
+    fn the_thread_clock_counts_work_and_not_waiting() {
+        let work = |clock: super::ThreadClock| {
+            let patience = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            while clock.elapsed().as_millis() < 200 && std::time::Instant::now() < patience {
+                std::hint::black_box((0..10_000_u64).sum::<u64>());
+            }
+            clock.elapsed().as_millis()
+        };
+        let clock = super::ThreadClock::start();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let elsewhere = std::thread::spawn(move || work(super::ThreadClock::start()));
+        assert!(elsewhere.join().unwrap() >= 200);
+        assert!(clock.elapsed().as_millis() < 150, "{:?}", clock.elapsed());
+        assert!(work(clock) >= 200);
+    }
 
     /// Le rôle d'enfant de ce binaire de test : attendre la consigne, puis allouer et toucher
     /// `MAILBOUND_ALLOCATE` octets. Sans la variable, ce test ne fait rien.
@@ -431,7 +525,14 @@ mod tests {
             assert!(runs(&pid), "l'enfant est mort avant son parent");
             parent.kill().unwrap();
             parent.wait().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(700));
+            // Celui qui doit survivre est regardé un peu plus tard ; celui qui doit mourir a tout le
+            // temps de le faire, sous les trente secondes de son calcul.
+            let patience =
+                std::time::Duration::from_millis(if value == "suit" { 20_000 } else { 700 });
+            let killed = std::time::Instant::now();
+            while runs(&pid) && killed.elapsed() < patience {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             let alive = runs(&pid);
             if alive {
                 let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();

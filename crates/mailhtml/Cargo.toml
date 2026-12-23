@@ -15,5 +15,9 @@ serde.workspace     = true
 thiserror.workspace = true
 tracing.workspace   = true
 
+[dev-dependencies]
+# Le temps processeur du fil, pour les tests dont le coût est le sujet.
+mailbound.workspace = true
+
 [lints]
 workspace = true

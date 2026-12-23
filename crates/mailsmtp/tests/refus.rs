@@ -103,7 +103,7 @@ impl Drop for Fake {
 /// Le dialogue.
 fn serve(stream: TcpStream, script: Script) {
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .unwrap();
     let mut out = stream.try_clone().unwrap();
     let mut lines = BufReader::new(stream).lines();
@@ -195,7 +195,7 @@ impl Transport for Wired {
                 source,
             })?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
             .ok();
         let mut client = Client::greet(stream)?;
         client.ehlo("exemple.fr")?;

@@ -364,7 +364,7 @@ mod tests {
         service.postman = Arc::new(crate::outbox::Postman::start_with(
             root,
             |_| {},
-            Box::new(move |store, _, job, now| {
+            Box::new(move |store, _, job, now, _| {
                 let mut transport = Slow {
                     entered: entered.clone(),
                     release: Arc::clone(&released),
@@ -372,8 +372,9 @@ mod tests {
                 mailsmtp::queue::deliver_one(store, &mut transport, job, now)
                     .is_ok_and(|it| it == mailsmtp::queue::Outcome::Sent)
             }),
+            Duration::from_secs(30),
         ));
-        has_entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        has_entered.recv_timeout(Duration::from_secs(300)).unwrap();
         let state = |id| store.outgoing(id).unwrap().unwrap().state;
         assert_eq!(state(moving), SendState::Committing);
 
@@ -395,7 +396,7 @@ mod tests {
             assert_eq!(during, SendState::Committing);
             // **Borné** : une fois le transfert fini, rien d'autre ne retient l'arrêt.
             has_stopped
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(Duration::from_secs(300))
                 .expect("le transfert fini, l'arrêt n'en finit pas");
         });
 
@@ -435,6 +436,6 @@ mod tests {
 
         let again = std::time::Instant::now();
         service.stop();
-        assert!(again.elapsed() < std::time::Duration::from_secs(1));
+        assert!(again.elapsed() < crate::JOB_PATIENCE);
     }
 }

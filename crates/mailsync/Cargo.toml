@@ -23,6 +23,8 @@ rustls.workspace     = true
 rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+# Le temps processeur du fil, pour les tests dont le coût est le sujet.
+mailbound.workspace = true
 mailfake.workspace = true
 tempfile.workspace = true
 camino.workspace   = true

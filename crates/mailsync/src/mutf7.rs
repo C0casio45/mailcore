@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn consecutive_ampersands_do_not_loop() {
         // Le cas qui ferait boucler un décodeur qui n'avance pas sur une séquence vide.
-        let at = std::time::Instant::now();
+        let at = mailbound::ThreadClock::start();
         let decoded = decode(b"&&&&&&&&&&");
         assert!(at.elapsed() < std::time::Duration::from_secs(1));
         assert!(!decoded.is_empty());
@@ -380,7 +380,7 @@ mod tests {
         for _ in 0..50_000 {
             raw.extend_from_slice(b"&AOk-");
         }
-        let at = std::time::Instant::now();
+        let at = mailbound::ThreadClock::start();
         let decoded = decode(&raw);
         assert!(
             at.elapsed() < std::time::Duration::from_secs(2),

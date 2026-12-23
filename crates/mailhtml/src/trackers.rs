@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn a_sheet_made_of_imports_is_read_once() {
         let html = format!("<style>{}</style>", "@import ".repeat(200_000));
-        let start = std::time::Instant::now();
+        let start = mailbound::ThreadClock::start();
         assert_eq!(scan(&html).remote_resources, 0);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
@@ -593,7 +593,7 @@ mod tests {
                 "color:red;".repeat(100_000)
             ),
         ] {
-            let start = std::time::Instant::now();
+            let start = mailbound::ThreadClock::start();
             assert_eq!(scan(&html).remote_resources, 100_000);
             assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
         }
