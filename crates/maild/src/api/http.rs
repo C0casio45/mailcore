@@ -38,6 +38,7 @@ use mailmcp::MailServer;
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
+use crate::api::gate::{self, Gate};
 use crate::api::jsonrpc::Api;
 use crate::config::Config;
 
@@ -152,17 +153,19 @@ pub async fn serve(
         None => protected,
     };
 
-    tracing::info!(%address, tls = config.tls_cert.is_some(), "service HTTP");
+    tracing::info!(%address, tls = config.tls().is_some(), "service HTTP");
     tracing::info!("points d'entrée : {MCP_PATH} (MCP), {API_PATH} (JSON-RPC)");
     if config.ui_dir.is_some() {
         tracing::info!(
             "front : http{}://{address}/",
-            if config.tls_cert.is_some() { "s" } else { "" }
+            if config.tls().is_some() { "s" } else { "" }
         );
     }
 
-    match (&config.tls_cert, &config.tls_key) {
-        (Some(cert), Some(key)) => {
+    // **Les deux bornes de ce qui n'a pas encore montré son jeton** : voir `gate`.
+    let limits = gate::Limits::default();
+    match config.tls() {
+        Some((cert, key)) => {
             // Fournisseur cryptographique explicite : `rustls` refuse de démarrer si
             // plusieurs sont compilés et qu'aucun n'est désigné, et le message d'erreur
             // arrive alors au moment de la première connexion, pas au démarrage.
@@ -176,17 +179,27 @@ pub async fn serve(
             .await
             .with_context(|| format!("lecture du certificat {cert} et de la clé {key}"))?;
 
-            axum_server::bind_rustls(address, tls)
-                .handle(handle)
+            // Le guichet est **autour** de TLS : la place est prise avant la poignée de main, et
+            // le délai court sur ce qui est lu une fois déchiffré.
+            let mut server = axum_server::bind_rustls(address, tls)
+                .map(|tls| Gate::new(tls, limits))
+                .handle(handle);
+            gate::hold_headers_to(server.http_builder(), limits);
+            server
                 .serve(app.into_make_service())
                 .await
                 .context("service HTTPS")
         }
-        _ => axum_server::bind(address)
-            .handle(handle)
-            .serve(app.into_make_service())
-            .await
-            .context("service HTTP"),
+        None => {
+            let mut server = axum_server::bind(address)
+                .map(|plain| Gate::new(plain, limits))
+                .handle(handle);
+            gate::hold_headers_to(server.http_builder(), limits);
+            server
+                .serve(app.into_make_service())
+                .await
+                .context("service HTTP")
+        }
     }
 }
 

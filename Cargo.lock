@@ -5028,6 +5028,7 @@ dependencies = [
  "clap",
  "directories",
  "getrandom 0.4.3",
+ "hyper-util",
  "lopdf",
  "mail-parser",
  "mailapi",
