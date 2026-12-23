@@ -263,7 +263,11 @@ fn pair_words(reference: &[Word], view: &[Word]) -> (Vec<Option<usize>>, Vec<usi
         words
             .iter()
             .enumerate()
-            .flat_map(|(at, word)| letters(&word.text).map(move |c| (c, at)).collect::<Vec<_>>())
+            .flat_map(|(at, word)| {
+                letters(&word.text)
+                    .map(move |c| (c, at))
+                    .collect::<Vec<_>>()
+            })
             .unzip()
     };
     let ((ra, rw), (va, vw)) = (spell(reference), spell(view));
@@ -321,7 +325,10 @@ fn runs(words: &[Word]) -> Vec<(usize, usize)> {
 
 fn hull(words: &[Word]) -> Area {
     let left = words.iter().map(|it| it.area.x).fold(f64::MAX, f64::min);
-    let right = words.iter().map(|it| it.area.right()).fold(f64::MIN, f64::max);
+    let right = words
+        .iter()
+        .map(|it| it.area.right())
+        .fold(f64::MIN, f64::max);
     Area {
         x: left,
         w: right - left,
@@ -385,7 +392,9 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
         };
         shift = ours.area.y - word.area.y;
         let outside = !ours.look.seen;
-        if outside || ours.look.contrast < FAINT && word.look.contrast >= READABLE {
+        // Un point seul a trop peu de pixels pour juger de son contraste.
+        let judged = word.text.chars().any(char::is_alphanumeric);
+        if outside || judged && ours.look.contrast < FAINT && word.look.contrast >= READABLE {
             marks.unreadable += 1;
             let _ = writeln!(notes, "ILLISIBLE {} en {}", word.text, place(ours.area));
         } else if word.look.seen && far(word.look.ground, ours.look.ground) > 24 {
@@ -417,12 +426,17 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
         .enumerate()
         .filter_map(|(at, it)| Some((at, (*it)?)))
         .collect();
+    let moved = |r: usize, v: usize| {
+        let (a, b) = (reference.words[r].area, view.words[v].area);
+        (a.x - b.x).abs() > 3.0 || (a.y - b.y).abs() > 3.0
+    };
     for (k, &(ra, va)) in kept.iter().enumerate() {
         for &(rb, vb) in &kept[k + 1..] {
             if va != vb
                 && view.words[va].area.overlap(view.words[vb].area) > 0.25
                 && reference.words[ra].area.overlap(reference.words[rb].area) < 0.1
                 && view.words[va].look.contrast >= FAINT
+                && (moved(ra, va) || moved(rb, vb))
             {
                 marks.overlapped += 1;
                 let _ = writeln!(
@@ -466,7 +480,10 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
             b.x + b.w / 2.0 - a.x - a.w / 2.0,
             b.right() - a.right(),
         ];
-        let off = shifts.into_iter().min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap();
+        let off = shifts
+            .into_iter()
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap();
         marks.edge = marks.edge.max(off.abs());
         if off.abs() > limits.edge {
             marks.edges += 1;
@@ -487,7 +504,12 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
             let beside = pa.level(a) || (a.y - pa.y).abs() < 4.0;
             if beside && !pb.level(b) && b.y >= pb.bottom() - 1.0 {
                 marks.stacked += 1;
-                let _ = writeln!(notes, "EMPILÉ {} en {}", reference.words[first].text, place(b));
+                let _ = writeln!(
+                    notes,
+                    "EMPILÉ {} en {}",
+                    reference.words[first].text,
+                    place(b)
+                );
             } else {
                 let off = (b.bottom() - pb.bottom()) - (a.bottom() - pa.bottom());
                 marks.gap = marks.gap.max(off.abs());
@@ -547,7 +569,13 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
         if !known.contains(&at) && block.area.w > 2.0 && block.area.h > 2.0 {
             marks.blocks += 1;
             marks.block = marks.block.max(100.0);
-            let _ = writeln!(notes, "BLOC ABSENT {} {:?} en {}", block.tag, block.color, place(block.area));
+            let _ = writeln!(
+                notes,
+                "BLOC ABSENT {} {:?} en {}",
+                block.tag,
+                block.color,
+                place(block.area)
+            );
         }
     }
 
@@ -567,7 +595,7 @@ fn compare(reference: &Side, view: &Side, limits: &Limits, notes: &mut String) -
         );
     }
     marks.overflow = (view.width - reference.width.max(800.0)).max(0.0);
-    marks.page = 100.0 * (view.height - reference.height) / reference.height.max(1.0);
+    marks.page = 100.0 * shift / reference.height.max(1.0);
     let _ = writeln!(
         notes,
         "PAGE {:.0}x{:.0} au lieu de {:.0}x{:.0}, dernier mot décalé de {shift:+.0}",
@@ -583,7 +611,8 @@ impl Marks {
 
     fn visible(&self, limits: &Limits) -> bool {
         self.grave()
-            || self.grounds + self.revealed + self.stacked + self.edges + self.gaps + self.blocks > 0
+            || self.grounds + self.revealed + self.stacked + self.edges + self.gaps + self.blocks
+                > 0
             || self.images > 0
             || self.overflow > 8.0
             || self.page.abs() > limits.page
@@ -753,7 +782,12 @@ fn main() {
         } else {
             "fidele"
         };
-        let _ = writeln!(lines, "{name}\t{verdict}\t{:.0}\t{}", marks.trouble(), marks.row());
+        let _ = writeln!(
+            lines,
+            "{name}\t{verdict}\t{:.0}\t{}",
+            marks.trouble(),
+            marks.row()
+        );
     }
     std::fs::write(output.join("mails.tsv"), lines).unwrap();
     print!("{table}");

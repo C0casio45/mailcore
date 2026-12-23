@@ -102,6 +102,8 @@ struct Placed {
     owner: NodeId,
     size: f32,
     line: usize,
+    /// La police n'a pas ce caractère : un carré vide se dessine.
+    absent: bool,
 }
 
 /// Les lignes du relevé.
@@ -191,10 +193,7 @@ impl Survey<'_> {
     fn line(&mut self, kind: &str, at: [f64; 4], detail: &str) {
         let [x, y, w, h] = at;
         if w > 0.0 && h > 0.0 {
-            let _ = writeln!(
-                self.out,
-                "{kind}\t{x:.2}\t{y:.2}\t{w:.2}\t{h:.2}\t{detail}"
-            );
+            let _ = writeln!(self.out, "{kind}\t{x:.2}\t{y:.2}\t{w:.2}\t{h:.2}\t{detail}");
         }
     }
 
@@ -238,8 +237,8 @@ impl Survey<'_> {
                 let (up, down) = (f64::from(metrics.ascent), f64::from(metrics.descent));
                 let mut x = None;
                 for cluster in run.visual_clusters() {
-                    let from = x
-                        .unwrap_or_else(|| f64::from(cluster.visual_offset().unwrap_or_default()));
+                    let from =
+                        x.unwrap_or_else(|| f64::from(cluster.visual_offset().unwrap_or_default()));
                     let to = from + f64::from(cluster.advance());
                     x = Some(to);
                     placed.push(Placed {
@@ -251,6 +250,7 @@ impl Survey<'_> {
                         owner: cluster.style().brush.id,
                         size: run.font_size(),
                         line: row,
+                        absent: cluster.glyphs().any(|it| it.id == 0),
                     });
                 }
             }
@@ -288,18 +288,35 @@ impl Survey<'_> {
 
     /// Un mot : un rectangle par ligne de texte où il se trouve.
     fn word(&mut self, text: &str, parts: &[&Placed]) {
-        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        let Some(first) = parts.first() else {
             return;
         };
-        let whole = text
-            .get(first.bytes.start..last.bytes.end)
-            .unwrap_or_default();
+        let whole: String = parts
+            .iter()
+            .map(|it| match it.absent {
+                true => "□",
+                false => text.get(it.bytes.clone()).unwrap_or_default(),
+            })
+            .collect();
         let color = colors(self.doc, first.owner)
             .map(|it| css(it.0))
             .unwrap_or_default();
         let detail = format!("{whole} {}px {color}", first.size);
         let mut kind = "mot";
-        for same in parts.chunk_by(|a, b| a.line == b.line) {
+        let mut pieces: Vec<&[&Placed]> = parts
+            .chunk_by(|a, b| {
+                // Dans une phrase aux deux sens de lecture, un mot peut être en deux morceaux.
+                let touch = (a.right - b.left).abs() < 1.0 || (b.right - a.left).abs() < 1.0;
+                a.line == b.line && touch
+            })
+            .collect();
+        // De gauche à droite, comme la référence.
+        pieces.sort_by(|a, b| {
+            (a[0].line, a[0].left)
+                .partial_cmp(&(b[0].line, b[0].left))
+                .expect("un nombre")
+        });
+        for same in pieces {
             let x = same.iter().map(|it| it.left).fold(f64::MAX, f64::min);
             let y = same.iter().map(|it| it.top).fold(f64::MAX, f64::min);
             let right = same.iter().map(|it| it.right).fold(f64::MIN, f64::max);
