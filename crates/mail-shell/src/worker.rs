@@ -380,10 +380,19 @@ impl Compose {
     /// signaler.
     #[must_use]
     pub fn recipients(field: &str) -> Vec<String> {
-        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom.
+        // L'adresse seule : un démon d'avant refuse tout ce qui porte un nom. Sauf avec un
+        // caractère de contrôle : en extraire une adresse enverrait à quelqu'un un champ que le
+        // démon aurait refusé.
         mailcore::addresses::split(field)
             .into_iter()
-            .map(|it| mailcore::addresses::one(it).1)
+            .map(|it| {
+                let it = it.trim();
+                if it.contains(char::is_control) {
+                    it.to_owned()
+                } else {
+                    mailcore::addresses::one(it).1
+                }
+            })
             .collect()
     }
 
@@ -456,7 +465,10 @@ pub enum Reply {
     Open(Box<Option<Opened>>),
     ///
     /// `of` : le message dont c'est le fil. On a pu en ouvrir un autre depuis.
-    Thread { of: i64, thread: Box<dto::Thread> },
+    Thread {
+        of: i64,
+        thread: Box<dto::Thread>,
+    },
     ///
     /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
     Search {
@@ -585,6 +597,8 @@ pub enum Reply {
     Changed,
     /// Le transport est revenu. Émis une fois, après un échec.
     Online,
+    /// Le service est trop ancien pour réunir les boîtes de réception.
+    HomeUnknown,
     /// Un appel refusé ou en échec. `what` nomme la demande, pour que l'interface sache quel
     /// état marquer en erreur.
     Failed {
@@ -634,12 +648,26 @@ pub struct Opened {
 }
 
 /// Ce que la coquille monte derrière elle.
-#[derive(Debug)]
 pub enum Backend {
     /// Le service dans le processus. Rien n'écoute, pas de jeton.
-    Embedded(maild::Service),
+    ///
+    /// Partagé avec `main`, qui l'arrête une fois la fenêtre fermée : voir `maild::Service::stop`.
+    Embedded(Arc<maild::Service>),
     /// Un démon déjà en place. Le jeton vient du trousseau du système.
     Remote { host: String, token: String },
+}
+
+impl std::fmt::Debug for Backend {
+    /// À la main : le dérivé écrirait le jeton du démon.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Embedded(_) => f.write_str("Embedded"),
+            Self::Remote { host, .. } => f
+                .debug_struct("Remote")
+                .field("host", host)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// La poignée que l'interface garde.
@@ -851,20 +879,12 @@ impl Link {
             Backend::Embedded(service) => {
                 // La poignée d'API est clonable et partage la même boîte derrière le même
                 // verrou : deux liens, un seul store, aucun état dupliqué.
-                let second = service.api.clone();
-                let mailbox = std::sync::Arc::clone(&service.mailbox);
-                (
-                    Self::Embedded {
-                        api: service.api,
-                        mailbox: service.mailbox,
-                        runtime: None,
-                    },
-                    Self::Embedded {
-                        api: second,
-                        mailbox,
-                        runtime: None,
-                    },
-                )
+                let link = || Self::Embedded {
+                    api: service.api.clone(),
+                    mailbox: Arc::clone(&service.mailbox),
+                    runtime: None,
+                };
+                (link(), link())
             }
             Backend::Remote { host, token } => (
                 Self::Remote {
@@ -1443,6 +1463,8 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
 
     let mut known: Option<String> = None;
     let mut down = false;
+    // Vrai dès que la révision connue est oubliée : ce qui a bougé depuis ne se verrait plus.
+    let mut missed = false;
 
     /// Signale une panne de transport, une seule fois par épisode.
     fn report(
@@ -1473,6 +1495,15 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
             None => match link.call(mailapi::method::STORE_REVISION, Value::Null) {
                 Outcome::Done(result) => match serde_json::from_value::<dto::Revision>(result) {
                     Ok(it) => {
+                        // Ici, et pas après `store.wait` : sur une boîte calme, l'interface
+                        // resterait « injoignable » le temps d'une attente entière.
+                        if std::mem::take(&mut down) && outbox.send(Reply::Online).is_err() {
+                            return;
+                        }
+                        if std::mem::take(&mut missed) && outbox.send(Reply::Changed).is_err() {
+                            return;
+                        }
+                        wake(context);
                         known = Some(it.revision.clone());
                         it.revision
                     }
@@ -1498,13 +1529,6 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
         let params = json!({"revision": revision, "timeout_ms": WAIT_MS});
         match link.call(mailapi::method::STORE_WAIT, params) {
             Outcome::Done(result) => {
-                if down {
-                    down = false;
-                    if outbox.send(Reply::Online).is_err() {
-                        return;
-                    }
-                    wake(context);
-                }
                 match serde_json::from_value::<dto::Change>(result) {
                     Ok(change) if change.changed => {
                         known = Some(change.revision);
@@ -1518,16 +1542,19 @@ fn subscribe(mut link: Link, outbox: &Sender<Reply>, context: &Arc<OnceLock<egui
                     Ok(_) => {}
                     Err(_) => {
                         known = None;
+                        missed = true;
                         std::thread::sleep(BACKOFF);
                     }
                 }
             }
             Outcome::Refused(_) | Outcome::Unknown(_) => {
                 known = None;
+                missed = true;
                 std::thread::sleep(BACKOFF);
             }
             Outcome::Down(message) => {
                 known = None;
+                missed = true;
                 if !report(outbox, context, &mut down, message) {
                     return;
                 }
@@ -1748,6 +1775,7 @@ fn serve(link: &mut Link, request: Request) -> Reply {
         Outcome::Done(result) => {
             decode(request, result).unwrap_or_else(|message| failed(message, false))
         }
+        Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
         Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
     }
@@ -1825,7 +1853,9 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
                     };
                 }
             }
-            Outcome::Refused(_) | Outcome::Unknown(_) => {}
+            Outcome::Unknown(_) => {}
+            // Un refus passager : l'interface la redemande, et le dit s'il se répète.
+            Outcome::Refused(_) => return Reply::Folders(folders),
             // Une panne ne dit rien de ce que le service sait faire.
             down => return failed(down, "page illisible"),
         }
@@ -2932,7 +2962,7 @@ mod tests {
         );
         let (requests, inbox) = std::sync::mpsc::channel();
         let (outbox, replies) = std::sync::mpsc::channel();
-        let (link, _other) = Link::pair(super::Backend::Embedded(service));
+        let (link, _other) = Link::pair(super::Backend::Embedded(service.into()));
         let serving = std::thread::spawn(move || {
             super::interactive(link, &fetcher, &inbox, &outbox, &std::sync::Arc::default());
         });
@@ -2957,6 +2987,37 @@ mod tests {
         serving.join().unwrap();
     }
 
+    /// `main` garde le service pour l'arrêter fenêtre fermée : les fils le tiennent encore, et une
+    /// lecture en route aboutit.
+    #[test]
+    fn the_service_kept_aside_stops_under_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap().join("s");
+        let service: std::sync::Arc<_> =
+            maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled())
+                .unwrap()
+                .into();
+        let backend = super::Backend::Embedded(std::sync::Arc::clone(&service));
+        let worker = Worker::start(backend, std::sync::Arc::default());
+        let (stopped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            service.stop();
+            stopped.send(()).unwrap();
+        });
+        done.recv_timeout(PATIENCE).unwrap();
+        worker.ask(Request::Folders);
+        let reply = worker.replies.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(reply, Reply::Folders(_)), "{reply:?}");
+    }
+
+    #[test]
+    fn a_backend_never_writes_its_token() {
+        let (host, token) = ("exemple.invalid".to_owned(), TOKEN.to_owned());
+        let written = format!("{:?}", super::Backend::Remote { host, token });
+        assert!(written.contains("exemple.invalid"), "{written}");
+        assert!(!written.contains(TOKEN), "{written}");
+    }
+
     #[test]
     fn the_worker_hands_parts_over_on_their_own_channel() {
         let dir = tempfile::tempdir().unwrap();
@@ -2964,7 +3025,8 @@ mod tests {
         let id = message_with_parts(&root);
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
-        let worker = Worker::start(super::Backend::Embedded(service), std::sync::Arc::default());
+        let backend = super::Backend::Embedded(service.into());
+        let worker = Worker::start(backend, std::sync::Arc::default());
         worker.ask(Request::FetchPart(preview(id, 2)));
         let started = std::time::Instant::now();
         let found = loop {
@@ -3119,6 +3181,169 @@ mod tests {
             assert!(matches!(it.outcome, Outcome::Saved(_)), "{it:?}");
         }
         service.stop();
+    }
+
+    /// « Enregistrer » une pièce jamais lue commence par la lire, sous la forme d'un aperçu.
+    #[test]
+    fn leaving_a_message_does_not_stop_a_piece_being_read() {
+        let (host, _) = mute();
+        let token = TOKEN.to_owned();
+        let (outbox, fetched) = std::sync::mpsc::channel();
+        let fetcher = Fetcher::new(
+            Origin::Remote { host, token },
+            std::sync::Arc::default(),
+            outbox,
+            || None,
+            || {},
+        );
+        fetcher.ask(preview(1, 0));
+        fetcher.cancel(1, None);
+        let quiet = fetched.recv_timeout(std::time::Duration::from_millis(700));
+        assert!(quiet.is_err(), "arrêtée sans un mot : {quiet:?}");
+        // Le contrôle : nommée, elle s'arrête.
+        fetcher.cancel(1, Some(0));
+        assert_eq!(fetched.recv_timeout(PATIENCE).unwrap().part, Some(0));
+    }
+
+    /// Un démon qui répond à chaque méthode par ce que rend `answer` : `result` ou `error`.
+    fn answering(answer: impl Fn(&str) -> serde_json::Value + Send + 'static) -> Link {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            loop {
+                let (mut size, mut line) = (0, String::new());
+                while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = it.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).unwrap();
+                let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return;
+                };
+                let mut said = answer(call["method"].as_str().unwrap());
+                said["jsonrpc"] = "2.0".into();
+                said["id"] = call["id"].clone();
+                let body = said.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream
+                    .get_mut()
+                    .write_all((head + &body).as_bytes())
+                    .unwrap();
+            }
+        });
+        Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        }
+    }
+
+    /// Seul « méthode inconnue » dit que le service est trop ancien pour réunir les boîtes.
+    #[test]
+    fn only_a_service_that_does_not_know_the_method_loses_the_joined_inbox() {
+        for (code, ancient) in [(-32_601, true), (-32_603, false), (-32_602, false)] {
+            let mut link = answering(move |method| {
+                let inbox = |id: i64| {
+                    serde_json::json!({"id": id, "account": format!("compte-{id}"),
+                        "account_id": id, "path": "INBOX", "kind": "inbox", "total": 1, "unread": 0})
+                };
+                match method {
+                    "folders.list" => serde_json::json!({"result": [inbox(4), inbox(6)]}),
+                    "messages.inbox" => {
+                        serde_json::json!({"error": {"code": code, "message": "non"}})
+                    }
+                    _ => serde_json::json!({"result": {"rows": [], "next": null, "revision": ""}}),
+                }
+            });
+            let page = Request::Page {
+                folder: super::HOME,
+                after: None,
+                limit: 10,
+            };
+            match super::serve(&mut link, page) {
+                Reply::HomeUnknown => assert!(ancient, "{code}"),
+                Reply::Failed {
+                    what: "page",
+                    transport: false,
+                    ..
+                } => assert!(!ancient, "{code}"),
+                other => panic!("{other:?}"),
+            }
+            match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {
+                Reply::Bootstrap { folder: 4, .. } => assert!(ancient, "{code}"),
+                Reply::Folders(found) => assert!(!ancient && found.len() == 2, "{code}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Un démon qui dit la révision 1, coupe, puis dit la révision 2 et ne bouge plus.
+    #[test]
+    fn what_moved_during_an_outage_is_announced_when_the_service_returns() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut cut = false;
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                loop {
+                    let mut size = 0;
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                        if let Some(it) = line.to_lowercase().strip_prefix("content-length:") {
+                            size = it.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; size];
+                    stream.read_exact(&mut body).unwrap();
+                    let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        break;
+                    };
+                    if call["method"] == "store.wait" {
+                        // La première attente se coupe ; la seconde n'aura jamais de réponse.
+                        if std::mem::replace(&mut cut, true) {
+                            held.push(stream);
+                        }
+                        break;
+                    }
+                    let revision = if cut { "2" } else { "1" };
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": call["id"],
+                        "result": {"revision": revision}})
+                    .to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream
+                        .get_mut()
+                        .write_all((head + &body).as_bytes())
+                        .unwrap();
+                }
+            }
+        });
+        let link = Link::Remote {
+            host,
+            token: TOKEN.to_owned(),
+            client: None,
+        };
+        let (outbox, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || super::subscribe(link, &outbox, &std::sync::Arc::default()));
+        let next = || replies.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(
+            next(),
+            Ok(Reply::Failed {
+                transport: true,
+                ..
+            })
+        ));
+        // Tout de suite, pas au bout d'une attente ; et ce qui a bougé se relit.
+        assert!(matches!(next(), Ok(Reply::Online)));
+        assert!(matches!(next(), Ok(Reply::Changed)));
     }
 
     #[test]

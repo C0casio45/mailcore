@@ -278,10 +278,10 @@ mod tests {
     use super::super::answers::{Played, written};
     use super::*;
     use crate::fetching::{Outcome, Reason};
-    use crate::worker::{Reply, Request};
-    use mailapi::dto;
     use crate::parts::Ask;
     use crate::settle::tests::{click, place, texts_of};
+    use crate::worker::{Reply, Request};
+    use mailapi::dto;
 
     struct Window {
         shell: Shell,
@@ -461,7 +461,13 @@ mod tests {
             id: Some(id),
         };
         // Une ligne de plus, tapée pendant que l'enregistrement voyageait : elle compte aussi.
-        window.shell.compose.as_mut().unwrap().text.push_str(", quatre");
+        window
+            .shell
+            .compose
+            .as_mut()
+            .unwrap()
+            .text
+            .push_str(", quatre");
         service.says.send(saved(9)).unwrap();
         assert!(!window.wait().closed);
         window.wait();
@@ -524,8 +530,14 @@ mod tests {
         // On reste : le message est toujours là, une seule fois.
         assert!(!window.press("Annuler").closed);
         assert!(!window.shell.is_closing());
-        assert_eq!(window.shell.compose.as_ref().unwrap().text, "trois paragraphes");
-        assert!(window.shell.unsaved.is_empty(), "le même message, deux fois");
+        assert_eq!(
+            window.shell.compose.as_ref().unwrap().text,
+            "trois paragraphes"
+        );
+        assert!(
+            window.shell.unsaved.is_empty(),
+            "le même message, deux fois"
+        );
         // On part quand même.
         window.close();
         assert!(window.press("Fermer quand même").closed);
@@ -575,7 +587,11 @@ mod tests {
                 // Il croyait l'avoir envoyé : partir sans un mot serait lui mentir.
                 window.wait();
                 let drawn = window.wait();
-                assert!(!drawn.closed && drawn.says("n'est pas parti"), "{:?}", drawn.texts);
+                assert!(
+                    !drawn.closed && drawn.says("n'est pas parti"),
+                    "{:?}",
+                    drawn.texts
+                );
             }
         }
     }

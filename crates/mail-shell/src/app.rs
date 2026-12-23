@@ -327,6 +327,8 @@ pub struct Shell {
     chosen: bool,
     /// Pas de nouvelle page avant cet instant : la dernière a échoué par le réseau.
     page_retry: Option<Instant>,
+    /// Pourquoi le service a refusé la dernière page. Elle ne se redemande que sur un geste.
+    page_refused: Option<String>,
     /// Les pages dont le lecteur doit défiler à la prochaine image.
     reader_scroll: f32,
 
@@ -739,6 +741,7 @@ impl Shell {
             bootstrapped: false,
             chosen: false,
             page_retry: None,
+            page_refused: None,
             reader_scroll: 0.0,
             selected: None,
             message: None,
@@ -829,7 +832,9 @@ impl Shell {
     fn without_home(&mut self) {
         self.home_unknown = true;
         self.home = None;
-        if let Some(id) = self.first_folder() {
+        if self.current == Some(HOME)
+            && let Some(id) = self.first_folder()
+        {
             self.open_folder(id);
         }
     }
@@ -888,6 +893,7 @@ impl Shell {
         // La page d'un autre dossier peut voyager encore : elle sera jetée, celle-ci se demande.
         self.loading_page = false;
         self.page_retry = None;
+        self.page_refused = None;
         self.rows.clear();
         self.cursor = None;
         self.exhausted = false;
@@ -1014,7 +1020,11 @@ impl Shell {
         let Some(folder) = self.current else {
             return;
         };
-        if self.loading_page || self.exhausted || self.results.is_some() {
+        if self.loading_page
+            || self.exhausted
+            || self.results.is_some()
+            || self.page_refused.is_some()
+        {
             return;
         }
         // Une page que le réseau a refusée le serait encore à l'image suivante.
@@ -1134,6 +1144,13 @@ impl Shell {
                 }
                 Reply::Folders(folders) => {
                     self.know_folders(folders);
+                    // Le premier écran n'a eu que les dossiers : la liste du cache se relit.
+                    if !std::mem::replace(&mut self.bootstrapped, true)
+                        && !self.chosen
+                        && let Some(id) = self.current
+                    {
+                        self.reload_folder(id);
+                    }
                     // À la première liste, ouvrir la boîte de réception : sans ça, la
                     // première image serait un panneau de dossiers et un vide.
                     if self.current.is_none()
@@ -1152,6 +1169,7 @@ impl Shell {
                     // s'ajouter.
                     if self.refreshing_head && after.is_none() && self.current == Some(folder) {
                         self.refreshing_head = false;
+                        self.page_refused = None;
                         self.merge_head(page.rows, page.next);
                         self.reload_if_stale(folder);
                         continue;
@@ -1163,6 +1181,7 @@ impl Shell {
                     // mais d'un autre curseur l'est aussi — c'est ce second cas qui trouait la
                     // liste quand un import rechargeait le dossier en cours de pagination.
                     if self.current == Some(folder) && self.cursor == after {
+                        self.page_refused = None;
                         // Une première page est le haut de la liste, jamais sa suite.
                         if after.is_none() {
                             self.rows.clear();
@@ -1565,9 +1584,11 @@ impl Shell {
                         self.bench_state.changed_while_scrolling += 1;
                     }
                 }
+                Reply::HomeUnknown => self.without_home(),
                 Reply::Online => {
                     self.offline = None;
                     self.page_retry = None;
+                    self.page_refused = None;
                     self.ask_what_never_came();
                     // Ce que la panne a empêché de ranger, et ce qu'elle a empêché de savoir.
                     self.save_the_unsaved();
@@ -1593,21 +1614,18 @@ impl Shell {
                         }
                     }
                     if what == "page" {
-                        self.loading_page = false;
+                        let awaited = std::mem::take(&mut self.loading_page);
                         self.refreshing_head = false;
                         self.head_stale = false;
                         if transport {
                             // Le service revenu la redemande ; ce délai couvre une coupure que
                             // personne d'autre n'aurait vue finir.
                             self.page_retry = Some(Instant::now() + PAGE_RETRY);
-                        } else {
-                            // Refusée, elle le serait encore : la redemander à chaque image serait
-                            // une boucle. Rouvrir le dossier la redemande.
-                            self.exhausted = true;
-                            if self.current == Some(HOME) {
-                                self.without_home();
-                                continue;
-                            }
+                        } else if awaited {
+                            // La redemander à chaque image serait une boucle : la liste le dit, à
+                            // la place des lignes qui manquent, et porte le geste.
+                            self.page_refused = Some(message);
+                            continue;
                         }
                     }
                     if what == "message" {
@@ -1661,8 +1679,9 @@ impl Shell {
                         if let Some(editor) = &mut self.editor {
                             editor.saving = false;
                         }
-                        self.closing
-                            .failed(format!("La signature n'a pas pu être enregistrée — {message}"));
+                        self.closing.failed(format!(
+                            "La signature n'a pas pu être enregistrée — {message}"
+                        ));
                         self.say(
                             theme::Tone::Failed,
                             format!("Signature non enregistrée — {message}"),
@@ -4232,6 +4251,22 @@ impl Shell {
         // **Un état vide qui dit quelque chose.** Une recherche sans résultat laissait une zone
         // blanche et « 0 messages » en gris dans un coin : impossible de distinguer « rien
         // trouvé » de « pas encore répondu ».
+        if self.results.is_none()
+            && let Some(why) = self.page_refused.clone()
+        {
+            let text = format!("La liste n'a pas pu être lue : {why}");
+            let text = egui::RichText::new(text).color(theme::warn(ui.ctx()));
+            ui.add(egui::Label::new(text).wrap());
+            if ui.button("Réessayer").clicked() {
+                self.page_refused = None;
+                self.request_page();
+            }
+            ui.add_space(8.0);
+            if loaded == 0 {
+                return;
+            }
+        }
+
         if total == 0 && self.searching.is_none() && !self.loading_page {
             if self.results.is_some() {
                 empty_state(
