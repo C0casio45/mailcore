@@ -291,7 +291,6 @@ struct Entry {
 }
 
 impl Entry {
-    /// L'instantané, avec les compteurs relus dans la poignée vivante.
     /// Une entrée neuve, en file.
     fn queued(id: u64, kind: Kind, draft: Option<Draft>) -> Self {
         Self {
@@ -311,6 +310,7 @@ impl Entry {
         }
     }
 
+    /// L'instantané, avec les compteurs relus dans la poignée vivante.
     fn read(&self) -> Snapshot {
         let mut snapshot = self.snapshot.clone();
         if let Some(progress) = &self.progress {
@@ -1476,8 +1476,8 @@ fn pushed(left: mailcore::store::filters::Leftovers) -> String {
 /// journal d'un client. Le nom d'hôte et l'identifiant restent donc côté démon
 /// (`docs/PRIVACY.md` §8), et le client reçoit de quoi agir sans recevoir de quoi profiler.
 ///
-/// Quand **tous** les dossiers à lire de **tous** les comptes joints ont échoué — disque plein, le cas
-/// ordinaire —, rien n'a été reçu non plus : [`Synced::barren`], et le job finit en échec.
+/// Quand **tous** les dossiers de **tous** les comptes joints ont échoué, aucun n'étant déjà à jour,
+/// rien n'a été reçu non plus : [`Synced::barren`], et le job finit en échec.
 fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
     let mut fates = Vec::new();
     let said = sync_each(store, only, progress, &mut |account, how| {
@@ -1490,21 +1490,27 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
 fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
     let mut again = Vec::new();
     let mut sound = Vec::new();
-    // Un seul compte relevé suffit : « rien n'a pu être relevé » serait faux.
+    // Un seul compte relevé suffit : « rien n'a pu être relevé » serait faux. Un dossier sauté l'est
+    // aussi : le serveur vient de dire qu'il n'a rien de neuf. Sans lui, un dossier refusé pour
+    // toujours ferait échouer chaque synchronisation d'une boîte calme.
     let (mut fruitless, mut fruitful) = (false, false);
     for &(account, how) in fates {
         let account = Some(account);
         match how {
             How::Retryable => again.push((account, Missed::Account)),
             How::Final => {}
-            How::Reached { tried, failed } => {
+            How::Reached {
+                folders,
+                skipped,
+                failed,
+            } => {
                 sound.push((account, Missed::Account));
                 if failed == 0 {
                     sound.push((account, Missed::Folders));
                 } else {
                     again.push((account, Missed::Folders));
                 }
-                if failed > 0 && failed >= tried {
+                if failed > 0 && skipped == 0 && failed >= folders {
                     fruitless = true;
                 } else {
                     fruitful = true;
@@ -1542,8 +1548,24 @@ enum How {
     Retryable,
     /// Pas joint, et insister ferait bloquer le compte : un mot de passe refusé.
     Final,
-    /// Joint : combien de dossiers étaient à lire, combien ont échoué.
-    Reached { tried: usize, failed: usize },
+    /// Joint : combien de dossiers a le compte, combien sont sautés car déjà à jour, combien ont
+    /// échoué.
+    Reached {
+        folders: usize,
+        skipped: usize,
+        failed: usize,
+    },
+}
+
+impl How {
+    /// Le sort d'un compte joint, d'après son bilan.
+    const fn reached(report: &mailsync::AccountReport) -> Self {
+        Self::Reached {
+            folders: report.folders,
+            skipped: report.skipped,
+            failed: report.failures.len(),
+        }
+    }
 }
 
 /// Le sort d'un compte qui n'a pas pu être joint.
@@ -1633,13 +1655,7 @@ fn sync_each(
         match mailsync::sync_account(store, account, credential, progress) {
             Ok(report) => {
                 if !report.cancelled {
-                    tell(
-                        account.id.0,
-                        How::Reached {
-                            tried: report.folders.saturating_sub(report.skipped),
-                            failed: report.failures.len(),
-                        },
-                    );
+                    tell(account.id.0, How::reached(&report));
                 }
                 total.folders += report.folders;
                 total.skipped += report.skipped;
@@ -1867,7 +1883,11 @@ mod tests {
 
     #[test]
     fn one_account_whose_folders_all_failed_does_not_hide_what_another_received() {
-        let reached = |tried, failed| How::Reached { tried, failed };
+        let reached = |folders, failed| How::Reached {
+            folders,
+            skipped: 0,
+            failed,
+        };
         let barren = |fates: &[(i64, How)]| weigh(Ok(String::new()), fates).barren;
         assert!(barren(&[(1, reached(3, 3))]));
         assert!(barren(&[(1, reached(3, 3)), (2, reached(1, 1))]));
@@ -1880,6 +1900,24 @@ mod tests {
         // Celui qui a échoué est repris quand même, et lui seul.
         let synced = weigh(Ok(String::new()), &[(1, reached(5, 0)), (2, reached(1, 1))]);
         assert_eq!(synced.again, [(Some(2), Missed::Folders)]);
+    }
+
+    #[test]
+    fn a_folder_always_refused_does_not_fail_a_mailbox_that_is_up_to_date() {
+        // Trente dossiers, vingt-neuf sautés, un refusé : la boîte est à jour, à un dossier près.
+        let report = |skipped, failures: usize| mailsync::AccountReport {
+            folders: 30,
+            skipped,
+            failures: vec!["refusé".to_owned(); failures],
+            ..Default::default()
+        };
+        let weighed = |report: &_| weigh(Ok(String::new()), &[(4, How::reached(report))]);
+        let synced = weighed(&report(29, 1));
+        assert!(!synced.barren, "« rien n'a pu être relevé » est faux");
+        // Le dossier est repris quand même.
+        assert_eq!(synced.again, [(Some(4), Missed::Folders)]);
+        // Le contrôle inverse : aucun sauté, aucun relevé.
+        assert!(weighed(&report(0, 30)).barren);
     }
 
     #[test]
