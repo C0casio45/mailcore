@@ -5,20 +5,21 @@
 //! une fois ceux du processus épuisés, le démon ne peut plus ouvrir ni connexion IMAP, ni SMTP, ni
 //! fichier. Deux bornes, donc :
 //!
-//! - **un délai pour dire quelque chose** ([`Limits::head`]), sur les premiers en-têtes seulement.
-//!   Le corps n'en a pas : à ce stade le jeton est vérifié, et une pièce de 25 Mo sur une liaison
-//!   lente est honnête. Entre deux requêtes le délai est bien plus long ([`Limits::idle`]) : une
-//!   coquille garde sa connexion pendant qu'on lit un message ;
+//! - **un délai pour montrer le jeton** ([`Limits::head`]), depuis l'ouverture. Une requête refusée,
+//!   ou un fichier du front servi sans jeton, ne l'arrête pas : sinon un inconnu garderait sa place
+//!   une heure pour un seul `401`. Une fois le jeton vu, il ne court plus — ni sur un corps, une
+//!   pièce de 25 Mo sur une liaison lente étant honnête, ni entre deux requêtes, où le délai est
+//!   bien plus long ([`Limits::idle`]) : une coquille garde sa connexion pendant qu'on lit ;
 //! - **un plafond de connexions simultanées** ([`Limits::connections`]). Au-delà, une connexion est
 //!   refermée aussitôt : la faire attendre garderait le descripteur qu'il s'agit d'épargner.
 //!
 //! ## Pourquoi le délai est à deux endroits
 //!
 //! `hyper` n'a qu'une minuterie pour les en-têtes HTTP/1, et elle court aussi entre deux requêtes :
-//! elle tient [`Limits::idle`]. Et avant lui, `hyper-util` lit jusqu'à vingt-quatre octets pour
-//! savoir s'il a affaire à HTTP/2, **sans aucun délai** : une connexion muette, ou qui n'envoie que
-//! `P`, n'atteint jamais celui de `hyper`. [`Timed`] tient donc [`Limits::head`], de l'ouverture à la
-//! fin des premiers en-têtes.
+//! elle tient [`Limits::idle`]. Il n'en a aucune pour les vingt-quatre premiers octets, où
+//! `hyper-util` cherche HTTP/2, ni pour une connexion HTTP/2 qui répond aux pings sans rien demander.
+//! [`Timed`] tient donc [`Limits::head`] sous le protocole, quel qu'il soit, jusqu'à ce que
+//! [`Shown`] dise que le jeton est passé.
 
 use std::future::Future;
 use std::io;
@@ -28,17 +29,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Extension;
+use axum::middleware::AddExtension;
 use axum_server::accept::Accept;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
+use tower_layer::Layer as _;
 
 /// Les bornes.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Pour envoyer ses premiers en-têtes complets, depuis l'ouverture.
+    /// Pour envoyer une première requête avec le bon jeton, depuis l'ouverture.
     pub head: Duration,
     /// Pour envoyer les suivants, depuis la réponse précédente.
     pub idle: Duration,
@@ -73,7 +77,7 @@ pub fn hold_headers_to(builder: &mut Builder<TokioExecutor>, limits: Limits) {
         .keep_alive_timeout(limits.head);
 }
 
-/// Un accepteur qui prend une place avant d'accepter, et surveille le début de la connexion.
+/// Un accepteur qui prend une place avant d'accepter, et surveille la connexion jusqu'à son jeton.
 #[derive(Debug, Clone)]
 pub struct Gate<A> {
     inner: A,
@@ -102,7 +106,7 @@ where
     A::Future: Send + 'static,
 {
     type Stream = Timed<A::Stream>;
-    type Service = A::Service;
+    type Service = AddExtension<A::Service, Shown>;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
@@ -123,65 +127,47 @@ where
         let head = self.head;
         Box::pin(async move {
             let (stream, service) = accepting.await?;
-            Ok((Timed::new(stream, head, place), service))
+            let shown = Shown::default();
+            let service = Extension(shown.clone()).layer(service);
+            Ok((Timed::new(stream, head, shown, place), service))
         })
     }
 }
 
-/// Ce par quoi commence une connexion HTTP/2 — RFC 9113 §3.4.
-const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// Le jeton a-t-il été vu sur cette connexion ? Posé dans chaque requête, confirmé par
+/// `http::require_token`.
+#[derive(Debug, Clone, Default)]
+pub struct Shown(Arc<AtomicBool>);
 
-/// Une connexion qui doit se déclarer dans le délai, et qui rend sa place en se fermant.
-///
-/// Le délai tombe quand des en-têtes complets sont passés — une ligne vide — ou la préface HTTP/2
-/// **entière**, qui contient elle aussi une ligne vide avant sa fin : `hyper` a alors choisi son
-/// protocole, et ses propres délais prennent la suite.
+impl Shown {
+    /// Cette connexion a présenté le bon jeton.
+    pub fn confirm(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn is_confirmed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Une connexion qui doit montrer son jeton dans le délai, et qui rend sa place en se fermant.
 #[derive(Debug)]
 pub struct Timed<S> {
     stream: S,
-    /// Combien d'octets de la préface sont déjà passés ; `None` si ce n'en est pas une.
-    preface: Option<usize>,
-    /// Fins de ligne de suite. `None` tant qu'il n'est passé que des lignes vides, qui ne sont pas
-    /// une fin d'en-têtes.
-    ends: Option<u8>,
+    shown: Shown,
+    /// `None` une fois le jeton vu.
     deadline: Option<Pin<Box<Sleep>>>,
     _place: OwnedSemaphorePermit,
 }
 
 impl<S> Timed<S> {
-    fn new(stream: S, head: Duration, place: OwnedSemaphorePermit) -> Self {
+    fn new(stream: S, head: Duration, shown: Shown, place: OwnedSemaphorePermit) -> Self {
         Self {
             stream,
-            preface: Some(0),
-            ends: None,
+            shown,
             deadline: Some(Box::pin(tokio::time::sleep(head))),
             _place: place,
         }
-    }
-}
-
-impl<S> Timed<S> {
-    /// Suit ce qui vient d'être lu. Vrai si la connexion s'est déclarée.
-    fn declared(&mut self, new: &[u8]) -> bool {
-        for &byte in new {
-            self.preface = self
-                .preface
-                .filter(|&at| PREFACE.get(at) == Some(&byte))
-                .map(|at| at + 1);
-            self.ends = match (byte, self.ends) {
-                (b'\r', ends) => ends,
-                (b'\n', ends) => ends.map(|it| it + 1),
-                _ => Some(0),
-            };
-            let declared = match self.preface {
-                Some(at) => at == PREFACE.len(),
-                None => self.ends >= Some(2),
-            };
-            if declared {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -192,17 +178,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let before = buffer.filled().len();
         let read = Pin::new(&mut this.stream).poll_read(cx, buffer);
-        let Some(deadline) = this.deadline.as_mut() else {
-            return read;
-        };
-        if read.is_pending() {
-            if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-            }
-        } else if this.declared(&buffer.filled()[before..]) {
+        if this.shown.is_confirmed() {
             this.deadline = None;
+        }
+        if let Some(deadline) = this.deadline.as_mut()
+            && read.is_pending()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
         read
     }
@@ -243,9 +227,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
 mod tests {
     use super::{Gate, Limits, hold_headers_to};
     use axum::Router;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum_server::accept::DefaultAcceptor;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -253,8 +238,9 @@ mod tests {
     /// La borne d'un test qui échoue, jamais celle de ce qu'il mesure.
     const PATIENCE: Duration = Duration::from_secs(60);
 
-    /// Un serveur monté comme `http::serve`, sur les bornes données. `/lent` répond après le double
-    /// du délai des en-têtes.
+    /// Un serveur monté comme `http::serve`, sur les bornes données et derrière le même contrôle du
+    /// jeton. `/lent` répond après le double du délai ; `/ouvert` ne demande pas de jeton, comme les
+    /// fichiers du front.
     async fn server(limits: Limits) -> SocketAddr {
         let app = Router::new()
             .route("/echo", post(|body: String| async move { body }))
@@ -264,7 +250,12 @@ mod tests {
                     tokio::time::sleep(limits.head * 2).await;
                     "enfin"
                 }),
-            );
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new("jeton".to_owned()),
+                crate::api::http::require_token,
+            ))
+            .route("/ouvert", get(|| async { "ouvert" }));
         let handle = axum_server::Handle::new();
         let mut server = axum_server::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .map(|plain: DefaultAcceptor| Gate::new(plain, limits))
@@ -276,7 +267,7 @@ mod tests {
 
     fn quick() -> Limits {
         Limits {
-            head: Duration::from_millis(300),
+            head: Duration::from_secs(1),
             idle: PATIENCE * 10,
             connections: 64,
         }
@@ -310,7 +301,64 @@ mod tests {
         }
     }
 
-    const ECHO: &[u8] = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok";
+    const ECHO: &[u8] = b"POST /echo HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer jeton\r\nContent-Length: 2\r\n\r\nok";
+
+    #[tokio::test]
+    async fn a_connection_that_never_shows_the_token_does_not_keep_its_place() {
+        // Servie ou refusée, elle se tait ensuite. `hyper` la garderait une heure.
+        let address = server(quick()).await;
+        for (request, status) in [
+            (
+                "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+                "401",
+            ),
+            (
+                "POST /echo HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer faux\r\nContent-Length: 0\r\n\r\n",
+                "401",
+            ),
+            ("GET /ouvert HTTP/1.1\r\nHost: x\r\n\r\n", "200"),
+        ] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut said = [0; 512];
+            let read = stream.read(&mut said).await.unwrap();
+            let said = String::from_utf8_lossy(&said[..read]);
+            assert!(said.starts_with(&format!("HTTP/1.1 {status}")), "{said}");
+            assert!(closed(&mut stream).await, "gardée après {request:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http2_connection_that_only_answers_pings_does_not_keep_its_place() {
+        let address = server(quick()).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        // Lit des trames et acquitte chaque ping, jusqu'à la fermeture.
+        let answering = async {
+            let mut head = [0; 9];
+            while stream.read_exact(&mut head).await.is_ok() {
+                let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                let mut payload = vec![0; usize::try_from(length).unwrap()];
+                if stream.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                if head[3] == 6 && head[4] == 0 {
+                    let mut pong = vec![0, 0, 8, 6, 1, 0, 0, 0, 0];
+                    pong.extend_from_slice(&payload);
+                    if stream.write_all(&pong).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        assert!(
+            tokio::time::timeout(PATIENCE, answering).await.is_ok(),
+            "gardée tant qu'elle répond aux pings"
+        );
+    }
 
     #[tokio::test]
     async fn a_client_that_pauses_between_two_requests_keeps_its_connection() {
@@ -320,7 +368,7 @@ mod tests {
         for _ in 0..2 {
             stream.write_all(ECHO).await.unwrap();
             assert_ne!(stream.read(&mut [0; 512]).await.unwrap(), 0, "refermée");
-            // On lit un message pendant plus longtemps que le délai des premiers en-têtes.
+            // On lit un message pendant plus longtemps que le délai du jeton.
             tokio::time::sleep(limits.head * 3).await;
         }
 
@@ -343,7 +391,7 @@ mod tests {
         // Des en-têtes complets, puis un corps qui se fait attendre plus que le délai.
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream
-            .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 4\r\n\r\nle")
+            .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer jeton\r\nConnection: close\r\nContent-Length: 4\r\n\r\nle")
             .await
             .unwrap();
         tokio::time::sleep(limits.head * 3).await;
@@ -359,7 +407,7 @@ mod tests {
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream
             .write_all(
-                b"POST /lent HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                b"POST /lent HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer jeton\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             )
             .await
             .unwrap();
@@ -384,10 +432,7 @@ mod tests {
         for _ in 0..2 {
             let mut stream = TcpStream::connect(address).await.unwrap();
             // Servie une fois : la place est bien prise, pas seulement demandée.
-            stream
-                .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
+            stream.write_all(ECHO).await.unwrap();
             assert_ne!(stream.read(&mut [0; 512]).await.unwrap(), 0);
             held.push(stream);
         }
@@ -402,9 +447,7 @@ mod tests {
         let served = tokio::time::timeout(PATIENCE, async {
             loop {
                 let mut stream = TcpStream::connect(address).await.unwrap();
-                let asked = stream
-                    .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
-                    .await;
+                let asked = stream.write_all(ECHO).await;
                 let mut said = [0; 512];
                 if asked.is_ok() && stream.read(&mut said).await.is_ok_and(|it| it > 0) {
                     return;

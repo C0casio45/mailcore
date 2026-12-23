@@ -38,7 +38,7 @@ use mailmcp::MailServer;
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
-use crate::api::gate::{self, Gate};
+use crate::api::gate::{self, Gate, Shown};
 use crate::api::jsonrpc::Api;
 use crate::config::Config;
 
@@ -346,8 +346,8 @@ async fn handle_api(State(api): State<Api>, body: String) -> Response {
 /// Refuse toute requête qui ne porte pas le bon jeton.
 ///
 /// Placée devant les deux services : une requête non authentifiée n'atteint jamais le code
-/// qui lit du courrier.
-async fn require_token(
+/// qui lit du courrier. Le bon jeton vaut pour la connexion : voir [`Shown`].
+pub(super) async fn require_token(
     State(expected): State<Arc<String>>,
     headers: HeaderMap,
     request: axum::extract::Request,
@@ -364,6 +364,9 @@ async fn require_token(
         // journal d'échecs ne doit pas devenir un journal de secrets.
         tracing::warn!("requête refusée : jeton absent ou invalide");
         return Err(StatusCode::UNAUTHORIZED);
+    }
+    if let Some(shown) = request.extensions().get::<Shown>() {
+        shown.confirm();
     }
     Ok(next.run(request).await)
 }
