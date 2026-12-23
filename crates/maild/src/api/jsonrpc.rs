@@ -4044,7 +4044,10 @@ mod tests {
                 .unwrap()
         );
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": false, "draft": null, "missing": []}));
+        assert_eq!(
+            back,
+            json!({"cancelled": false, "draft": null, "missing": []})
+        );
         assert!(
             store.drafts().unwrap().is_empty(),
             "il partirait, et resterait à écrire"
@@ -4071,7 +4074,10 @@ mod tests {
             )
             .unwrap();
         let back = call(&api, "outbox.cancel", json!({"id": id.0})).await;
-        assert_eq!(back, json!({"cancelled": true, "draft": null, "missing": []}));
+        assert_eq!(
+            back,
+            json!({"cancelled": true, "draft": null, "missing": []})
+        );
         assert!(store.outbox().unwrap().is_empty());
     }
 
@@ -4133,7 +4139,10 @@ mod tests {
         // Le numéro qu'il aura n'annule rien ; un autre message, lui, s'annule sans attendre le disque.
         let next = first.as_i64().unwrap() + 1;
         let early = call(&api, "outbox.cancel", json!({"id": next})).await;
-        assert_eq!(early, json!({"cancelled": false, "draft": null, "missing": []}));
+        assert_eq!(
+            early,
+            json!({"cancelled": false, "draft": null, "missing": []})
+        );
         let other = call(&api, "outbox.cancel", json!({"id": first})).await;
         assert_eq!(other["draft"]["body"], "premier");
         assert!(!sending.is_finished());

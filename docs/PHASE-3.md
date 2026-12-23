@@ -3023,6 +3023,10 @@ message : elle ne sait pas s'il est en file. S'il y était et qu'on l'annule ens
 d'envoi », le service en refait un brouillon à côté de celui de la fenêtre. Il peut donc y avoir deux
 brouillons du même message. Rien n'est perdu et rien n'est parti ; il faut en supprimer un.
 
+*Complété le 2026-12-23.* Pendant que le service écrit encore le contenu, `outbox.list` montre l'envoi
+« EN PRÉPARATION », depuis sa mémoire : « regardez la boîte d'envoi avant de renvoyer » disait vrai trop tôt.
+Un service arrêté à cet instant n'a rien mis en file.
+
 #### Ce qui reste ouvert
 
 **`mail search` n'affiche aucun identifiant**, alors que `mail source --id` documente

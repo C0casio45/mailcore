@@ -458,11 +458,12 @@ pub struct Shell {
     sending: Option<Compose>,
     /// Le dernier mis en file, avec sa ligne : de quoi le rouvrir s'il est annulé.
     last_sent: Option<(i64, Compose)>,
-    /// Les envois annulés pendant qu'un envoi est en vol, et si le service en a rendu le message.
+    /// Les envois annulés pendant qu'un envoi est en vol, et la rédaction revenue si le service en a
+    /// rendu le message.
     ///
     /// L'envoi a son propre fil : sa ligne se voit dans la file, donc s'annule, avant que sa réponse
     /// n'arrive. Celle-ci annoncerait alors un message en file, et effacerait la seule copie de l'autre.
-    undone: Vec<(i64, bool)>,
+    undone: Vec<(i64, Option<u64>)>,
     /// Les pièces qu'un message annulé n'a pas pu reprendre, par brouillon. Rouvert plus tard, il
     /// partirait sans elles et sans un mot.
     lacking: std::collections::HashMap<i64, Vec<String>>,
@@ -1721,11 +1722,19 @@ impl Shell {
                         // Annulé, il n'est plus en file : un brouillon resté ne dira pas qu'il l'est.
                         self.delete_draft(id, undone.is_none());
                     }
-                    if let Some((_, known)) = undone {
+                    if let Some(&(_, back)) = undone {
                         // Annulé avant cette réponse : rien ne partira, donc rien à annoncer.
-                        let back = self.sending.take().filter(|_| !known);
-                        if let Some(back) = back {
-                            self.bring_back(back, false);
+                        match (self.sending.take(), back) {
+                            // Revenue sans qu'on sache encore que c'était ce message : sa place aussi.
+                            (Some(sent), Some(back)) => {
+                                if let Some(back) = self.written_by(back) {
+                                    back.under = sent.under;
+                                }
+                            }
+                            (Some(sent), None) => {
+                                self.bring_back(sent, false);
+                            }
+                            (None, _) => {}
                         }
                         self.worker.ask(Request::Outbox);
                         self.worker.ask(Request::Drafts { opening: None });
@@ -1979,13 +1988,14 @@ impl Shell {
         self.called_off.push(id);
         let known = draft.is_some();
         let under = kept.as_ref().and_then(|(_, it)| it.under);
-        if kept.is_none() && self.flight.is_sending() {
-            self.undone.push((id, known));
-        }
+        let early = kept.is_none() && self.flight.is_sending();
         let back = draft
             .map(|it| self.reopened(it))
             .or_else(|| kept.map(|(_, it)| it));
         let Some(mut back) = back else {
+            if early {
+                self.undone.push((id, None));
+            }
             self.say(
                 theme::Tone::Attention,
                 "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
@@ -1995,15 +2005,19 @@ impl Shell {
         };
         // Une réponse revient sous son message.
         back.under = under;
-        self.bring_back(back, known);
+        let window = self.bring_back(back, known);
+        if early {
+            self.undone.push((id, Some(window)));
+        }
     }
 
     /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
-    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte.
-    fn bring_back(&mut self, mut back: Compose, known: bool) {
+    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte. Rend sa fenêtre.
+    fn bring_back(&mut self, mut back: Compose, known: bool) -> u64 {
         self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
-        back.window = self.flight.open();
+        let window = self.flight.open();
+        back.window = window;
         if !known {
             back.draft = None;
         }
@@ -2026,6 +2040,7 @@ impl Shell {
             None => (theme::Tone::Done, String::new()),
         };
         self.say(tone, format!("Envoi annulé : le message est {place}{end}."));
+        window
     }
 
     /// La fenêtre de rédaction d'un brouillon rangé.

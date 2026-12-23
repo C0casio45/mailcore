@@ -551,3 +551,38 @@ fn a_file_dropped_on_a_leaving_message_is_refused_aloud() {
         }
     }
 }
+
+/// L'annulation répond avant l'envoi, qui a son fil : le service a rendu le message sans dire à quoi il
+/// répondait, et la réponse s'ouvrait en plein volet.
+#[test]
+fn an_answer_cancelled_before_it_is_queued_comes_back_under_its_message() {
+    for same in [true, false] {
+        let mut desk = Desk::new();
+        desk.it.shell.start_reply(false);
+        let compose = desk.it.shell.compose.take().unwrap();
+        desk.it.shell.flight.send(compose.window, None);
+        desk.it.shell.sending = Some(compose);
+        let draft: dto::Draft = serde_json::from_value(serde_json::json!({
+            "id": 8, "account": 1, "to": "b@exemple.invalid", "cc": "", "bcc": "", "subject": "",
+            "body": "rendu", "in_reply_to": null, "references": [], "sign": true,
+            "attachments": [], "updated_at": 1, "label": "",
+        }))
+        .unwrap();
+        desk.it.say(Reply::Cancelled {
+            // Un autre envoi, plus ancien : celui qui part n'a rien à lui prêter.
+            id: if same { 3 } else { 2 },
+            cancelled: true,
+            draft: Some(Box::new(draft)),
+            missing: Vec::new(),
+        });
+        assert_eq!(desk.compose().text, "rendu");
+        desk.it.say(Reply::Queued(Box::new(dto::Queued {
+            id: 3,
+            size: 1,
+            recipients: Vec::new(),
+            hold: 10,
+        })));
+        assert_eq!(desk.compose().text, "rendu");
+        assert_eq!(desk.it.shell.writes_under(), same);
+    }
+}
