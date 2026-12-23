@@ -1580,17 +1580,24 @@ fn original_text(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Option<Vec<
 ///
 /// La même règle que [`invitation_of`], sans le second parse : voir [`parts_of`].
 fn invitation_in(parsed: &mail_parser::Message<'_>) -> Option<mailcal::Invitation> {
-    parts_of(parsed)
-        .into_iter()
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| mailcal::read(&text))
-        .find(|invitation| invitation.is_readable() || !invitation.gaps.is_empty())
+    let mut first = None;
+    for text in parts_of(parsed) {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let read = mailcal::read(&text);
+        if read.is_readable() {
+            return Some(read);
+        }
+        first.get_or_insert(read);
+    }
+    first
 }
 
 /// L'invitation d'un message, s'il en porte une.
 ///
-/// La **première** pièce qui dit quelque chose — lisible, ou dont les manques sont nommés : Google envoie la même invitation deux fois — en ligne et en
-/// pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
+/// La **première** pièce lisible, à défaut la première tout court, qui nomme ses manques : Google
+/// envoie la même invitation deux fois — en ligne et en pièce jointe — et afficher deux fois le même rendez-vous serait une erreur d'affichage plus
 /// visible que l'absence.
 ///
 /// La lecture elle-même est `mailcal::read`, qui ne peut pas échouer : une invitation de
@@ -1768,6 +1775,38 @@ mod tests {
         // La pièce est bien vue **hors** des pièces jointes : c'est le cas qui décide du
         // parcours.
         assert_eq!(crate::calendar_parts(raw).len(), 1);
+    }
+
+    #[test]
+    fn a_calendar_part_without_an_appointment_does_not_hide_the_good_one() {
+        let message = |parts: &[&str]| {
+            let parts: String = parts
+                .iter()
+                .map(|it| {
+                    format!(
+                        "--f\r\nContent-Type: text/calendar\r\n\r\n\
+                         BEGIN:VCALENDAR\r\n{it}END:VCALENDAR\r\n"
+                    )
+                })
+                .collect();
+            format!(
+                "Subject: point\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n{parts}--f--\r\n"
+            )
+        };
+        let read = |parts: &[&str]| {
+            crate::invitation_of(message(parts).as_bytes()).unwrap_or_else(|| panic!("absente"))
+        };
+        let empty = "METHOD:PUBLISH\r\n";
+        let event = |title: &str| {
+            format!("BEGIN:VEVENT\r\nSUMMARY:{title}\r\nDTSTART:20260910T120000Z\r\nEND:VEVENT\r\n")
+        };
+        let found = read(&[empty, &event("bon"), &event("second")]);
+        assert_eq!(found.summary.as_deref(), Some("bon"));
+        // Sans aucune lisible, la première dit ce qui lui manque.
+        let found = read(&[empty, "METHOD:REQUEST\r\n"]);
+        assert_eq!(found.gaps, [mailcal::Gap::NoEvent]);
+        assert_eq!(found.method, mailcal::Method::Publish);
     }
 
     #[test]

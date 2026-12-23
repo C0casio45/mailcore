@@ -141,10 +141,11 @@ impl Person {
     #[must_use]
     pub fn parse(property: &Property) -> Self {
         let raw = property.value.trim();
+        // Un schéma d'URI ignore la casse : `Mailto:` s'écrit aussi.
         let address = raw
-            .strip_prefix("mailto:")
-            .or_else(|| raw.strip_prefix("MAILTO:"))
-            .map(str::trim)
+            .split_once(':')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("mailto"))
+            .map(|(_, address)| address.trim())
             .filter(|it| it.contains('@'))
             .map(str::to_owned);
         let name = property
@@ -223,6 +224,10 @@ pub enum Gap {
         /// La valeur telle qu'écrite.
         value: String,
     },
+    /// La fin est écrite avant le début, ou la durée est négative.
+    EndsBeforeStart,
+    /// Plus de liens que `MAX_URLS` : les autres ne sont pas rendus.
+    TooManyUrls,
     /// Le fichier a été tronqué à la lecture : voir [`crate::ics::MAX_LINES`].
     Truncated,
 }
@@ -249,6 +254,8 @@ impl Gap {
             | Self::UnreadableZone { .. }
             | Self::FloatingTime { .. }
             | Self::NoEnd
+            | Self::EndsBeforeStart
+            | Self::TooManyUrls
             | Self::UnreadableDuration { .. } => false,
         }
     }
@@ -286,6 +293,11 @@ impl std::fmt::Display for Gap {
             Self::UnreadableDuration { value } => {
                 write!(f, "la durée est illisible : « {value} »")
             }
+            Self::EndsBeforeStart => write!(f, "la fin précède le début"),
+            Self::TooManyUrls => write!(
+                f,
+                "l'invitation porte trop de liens : seuls les {MAX_URLS} premiers sont montrés"
+            ),
             Self::Truncated => write!(f, "la pièce est trop longue : elle a été tronquée"),
         }
     }
@@ -374,7 +386,25 @@ impl Invitation {
     pub fn is_readable(&self) -> bool {
         self.start.is_some()
     }
+
+    /// Le dernier jour d'un rendez-vous sur la journée entière, **quand ce n'est pas le premier**.
+    ///
+    /// RFC 5545 §3.6.1 : le `DTEND` d'une date est exclu. Le rendez-vous du 10 s'écrit
+    /// « du 10 au 11 », et l'afficher tel quel le montre sur deux jours.
+    #[must_use]
+    pub fn last_day(&self) -> Option<Civil> {
+        let start = self.start.as_ref().filter(|it| it.is_all_day())?;
+        let end = self.end.as_ref()?;
+        let excluded = if end.is_all_day() { 86_400 } else { 0 };
+        let last = civil_from_unix(end.wall.as_unix_utc() - excluded);
+        let day = |it: &Civil| (it.year, it.month, it.day);
+        (day(&last) > day(&start.wall)).then_some(last)
+    }
 }
+
+/// Combien de liens une invitation rend au plus. Une vraie en porte quelques-uns ; une description
+/// qui n'est faite que de liens en porte des centaines de milliers, et chacun serait dessiné.
+const MAX_URLS: usize = 50;
 
 /// Lit une pièce `text/calendar`.
 ///
@@ -506,6 +536,11 @@ pub fn read(text: &str) -> Invitation {
     if end.is_none() && events > 0 && start.is_some() {
         gaps.push(Gap::NoEnd);
     }
+    if let (Some(start), Some(end)) = (&start, &end)
+        && precedes(end, start)
+    {
+        gaps.push(Gap::EndsBeforeStart);
+    }
 
     // Les URL que la description porte sont relevées aussi : c'est là que les producteurs
     // mettent le lien de visioconférence, et c'est ce que l'utilisateur cherche.
@@ -516,6 +551,10 @@ pub fn read(text: &str) -> Invitation {
     // minutes sur une description qui n'est faite que de liens.
     let mut seen = std::collections::HashSet::new();
     urls.retain(|url| seen.insert(url.clone()));
+    if urls.len() > MAX_URLS {
+        urls.truncate(MAX_URLS);
+        gaps.push(Gap::TooManyUrls);
+    }
 
     let recurrence_id = recurrence_raw
         .as_ref()
@@ -605,6 +644,21 @@ fn moment(property: &Property, zones: &[Timezone], gaps: &mut Vec<Gap>) -> Optio
             })
         }
     }
+}
+
+/// Vrai si `end` vient sûrement avant `start`. Faux quand rien ne permet de les comparer.
+fn precedes(end: &Moment, start: &Moment) -> bool {
+    if end.is_all_day() == start.is_all_day()
+        && let (Some(end), Some(start)) = (end.unix, start.unix)
+    {
+        return end < start;
+    }
+    if end.zone == start.zone {
+        return end.wall < start.wall;
+    }
+    // Une date et une heure : seul le jour se compare.
+    let day = |it: &Moment| (it.wall.year, it.wall.month, it.wall.day);
+    (end.is_all_day() || start.is_all_day()) && day(end) < day(start)
 }
 
 /// Décale un instant d'une durée, en gardant son fuseau et son heure murale d'accord.
@@ -920,7 +974,10 @@ fn parse_byday(value: &str) -> Option<(i32, u32)> {
     let rank = if rank.is_empty() {
         1
     } else {
-        rank.parse::<i32>().ok()?
+        // Un mois n'a ni sixième dimanche ni dimanche de rang zéro.
+        rank.parse::<i32>()
+            .ok()
+            .filter(|it| (-5..=5).contains(it) && *it != 0)?
     };
     Some((rank, weekday))
 }
@@ -961,7 +1018,7 @@ fn is_web_url(value: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{Answer, Gap, Method, read};
+    use super::{Answer, Gap, Invitation, MAX_URLS, Method, read};
     use crate::time::Zone;
 
     /// Une invitation de la forme que le corpus porte le plus : Exchange, un fuseau nommé à la
@@ -1207,6 +1264,9 @@ mod tests {
             "RRULE:FREQ=MONTHLY;BYMONTH=3;BYDAY=-1SU",
             "RRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=3;BYDAY=-1SU",
             "RRULE:FREQ=YEARLY",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=0SU",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=6SU",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-2000000000SU",
         ] {
             let (offset, gaps) = offset_of(&odd(rule), "20260710T090000");
             assert_eq!(offset, None, "{rule}");
@@ -1432,6 +1492,102 @@ mod tests {
         assert_eq!(start.zone, Zone::AllDay);
         assert!(it.has_instant(), "une journée entière se place à sa date");
         assert!(it.gaps.is_empty(), "{:?}", it.gaps);
+    }
+
+    /// Un rendez-vous réduit à ses dates.
+    fn dated(dates: &str) -> Invitation {
+        read(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{dates}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+        ))
+    }
+
+    #[test]
+    fn the_last_day_is_the_one_before_the_written_end() {
+        for (dates, last) in [
+            (
+                "DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260911",
+                None,
+            ),
+            (
+                "DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260910",
+                None,
+            ),
+            ("DTSTART;VALUE=DATE:20260910\r\nDURATION:P1D", None),
+            ("DTSTART;VALUE=DATE:20260910", None),
+            (
+                "DTSTART;VALUE=DATE:20260227\r\nDTEND;VALUE=DATE:20260301",
+                Some((2, 28)),
+            ),
+            // Une fin qui a une heure n'est pas exclue.
+            (
+                "DTSTART;VALUE=DATE:20260910\r\nDTEND:20260911T100000Z",
+                Some((9, 11)),
+            ),
+            ("DTSTART:20260910T100000Z\r\nDTEND:20260912T100000Z", None),
+        ] {
+            let found = dated(dates).last_day().map(|it| (it.month, it.day));
+            assert_eq!(found, last, "{dates}");
+        }
+    }
+
+    #[test]
+    fn an_end_before_the_start_is_said_and_nothing_else_is() {
+        for (dates, said) in [
+            ("DTSTART:20260910T100000Z\r\nDTEND:20260910T090000Z", true),
+            ("DTSTART:20260910T100000Z\r\nDURATION:-PT15M", true),
+            ("DTSTART:20260910T100000\r\nDTEND:20260910T090000", true),
+            (
+                "DTSTART;VALUE=DATE:20260910\r\nDTEND;VALUE=DATE:20260909",
+                true,
+            ),
+            (
+                "DTSTART:20260910T100000Z\r\nDTEND;VALUE=DATE:20260909",
+                true,
+            ),
+            (
+                "DTSTART:20260910T100000Z\r\nDTEND;VALUE=DATE:20260910",
+                false,
+            ),
+            ("DTSTART:20260910T100000Z\r\nDTEND:20260910T100000Z", false),
+            ("DTSTART:20260910T100000Z\r\nDTEND:20260910T110000Z", false),
+            // Deux fuseaux que rien ne relie : aucune des deux heures ne vient avant l'autre.
+            ("DTSTART:20260910T100000Z\r\nDTEND:20260910T090000", false),
+        ] {
+            let it = dated(dates);
+            assert_eq!(it.gaps.contains(&Gap::EndsBeforeStart), said, "{dates}");
+            assert!(it.is_readable() && !it.gaps.iter().any(Gap::is_refusal));
+        }
+    }
+
+    #[test]
+    fn the_scheme_of_an_address_ignores_case() {
+        for scheme in ["mailto", "MAILTO", "Mailto"] {
+            let it = dated(&format!(
+                "DTSTART:20260910T100000Z\r\nORGANIZER:{scheme}:a@exemple.invalid"
+            ));
+            let organizer = it.organizer.unwrap();
+            assert_eq!(organizer.address.as_deref(), Some("a@exemple.invalid"));
+            assert_eq!(organizer.name, None);
+        }
+        // Un autre schéma n'est pas une adresse, même avec une arobase.
+        let it = dated("DTSTART:20260910T100000Z\r\nORGANIZER:sip:a@exemple.invalid");
+        assert_eq!(it.organizer.unwrap().address, None);
+    }
+
+    #[test]
+    fn a_flood_of_links_is_cut_and_said() {
+        let links = |count: usize| {
+            let text: String = (0..count)
+                .map(|n| format!("https://a.invalid/{n} "))
+                .collect();
+            dated(&format!("DTSTART:20260910T100000Z\r\nDESCRIPTION:{text}"))
+        };
+        let it = links(MAX_URLS + 1);
+        assert_eq!(it.urls.len(), MAX_URLS);
+        assert!(it.gaps.contains(&Gap::TooManyUrls));
+        let it = links(MAX_URLS);
+        assert_eq!(it.urls.len(), MAX_URLS);
+        assert!(!it.gaps.contains(&Gap::TooManyUrls));
     }
 
     #[test]
@@ -1687,7 +1843,7 @@ mod tests {
         let started = std::time::Instant::now();
         let it = read(&text);
         // L'ordre de rencontre est gardé, et un lien donné deux fois ne compte qu'une.
-        assert_eq!(it.urls.len(), 100_000);
+        assert_eq!(it.urls.len(), MAX_URLS);
         assert!(it.urls[0].ends_with("000001") && it.urls[1].ends_with("000000"));
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
