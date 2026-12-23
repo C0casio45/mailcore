@@ -61,9 +61,17 @@ fn operator_label(operator: Operator) -> &'static str {
 /// Un dossier où ranger : son numéro, et son nom à l'écran.
 type Target = (i64, String);
 
+/// Ce qu'une saisie désigne : collée d'un message, « Marie <marie@exemple.fr> » est une adresse.
+fn meant(value: &str) -> String {
+    match mailcore::addresses::one(value) {
+        (Some(_), address) if address.contains('@') => address,
+        _ => value.trim().to_owned(),
+    }
+}
+
 /// La comparaison qu'une saisie appelle. Le formulaire simple ne la demande pas, il dit laquelle.
 fn deduced(value: &str) -> Operator {
-    let value = value.trim();
+    let value = meant(value);
     if value.starts_with('@') {
         Operator::EndsWith
     } else if value.contains('@') && !value.contains(char::is_whitespace) {
@@ -739,7 +747,13 @@ impl Page {
                 .on_disabled_hover_text("Choisissez le dossier où ranger.")
                 .clicked()
             {
-                *outcome = Outcome::Save(Box::new(form.clone()));
+                let mut form = form.clone();
+                if !self.detailed
+                    && let Some(it) = form.conditions.first_mut()
+                {
+                    it.value = meant(&it.value);
+                }
+                *outcome = Outcome::Save(Box::new(form));
             }
             if ui.add(crate::theme::link(ui, "Annuler")).clicked() {
                 close = true;
@@ -913,11 +927,11 @@ fn simple(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) -> bool {
         form.sender_changed(&before);
     }
     ui.add_space(4.0);
-    let typed = value.trim();
+    let typed = meant(&value);
     if !typed.is_empty() {
         // La comparaison n'est pas demandée, donc elle se dit.
-        ui.weak(match deduced(typed) {
-            Operator::Is => "Seulement le courrier de cette adresse.".to_owned(),
+        ui.weak(match deduced(&typed) {
+            Operator::Is => format!("Seulement le courrier de « {typed} »."),
             Operator::EndsWith => format!("Toutes les adresses qui finissent par « {typed} »."),
             Operator::Contains => {
                 format!("Tout expéditeur dont le nom ou l'adresse contient « {typed} ».")
@@ -1527,7 +1541,7 @@ mod tests {
             (
                 "marie@exemple.fr",
                 Operator::Is,
-                "Seulement le courrier de cette adresse",
+                "Seulement le courrier de « marie@exemple.fr »",
             ),
             (
                 "@exemple.fr",
@@ -1537,8 +1551,8 @@ mod tests {
             ("Gazette", Operator::Contains, "contient « Gazette »"),
             (
                 "Marie <marie@exemple.fr>",
-                Operator::Contains,
-                "contient « Marie",
+                Operator::Is,
+                "Seulement le courrier de « marie@exemple.fr »",
             ),
         ] {
             let mut page = listing(Vec::new());
@@ -1552,6 +1566,7 @@ mod tests {
                 panic!("rien d'enregistré");
             };
             assert_eq!(saved.conditions[0].operator, operator);
+            assert_eq!(saved.conditions[0].value, meant(typed));
             assert_eq!((saved.name.as_str(), saved.target), (typed, Some(2)));
         }
         // Un nom choisi ne suit pas.
