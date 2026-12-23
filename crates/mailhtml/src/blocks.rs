@@ -1075,22 +1075,27 @@ mod tests {
     #[test]
     fn a_huge_attribute_value_stays_linear() {
         // Le premier tokeniseur était quadratique : 200 Ko de `alt` contenant le nom cherché
-        // prenaient 204 ms, et le coût quadruplait à chaque doublement. Ici, deux tailles et un
-        // rapport qui doit rester proche de deux — la borne est large pour ne pas dépendre de la
-        // machine, mais un retour au comportement quadratique la dépasserait de loin.
+        // prenaient 204 ms, et le coût quadruplait à chaque doublement. Ici, une valeur huit
+        // fois plus longue : huit fois le temps d'un passage, soixante-quatre fois celui d'un retour
+        // au comportement quadratique. La borne est entre les deux.
+        //
+        // Le plus court de cinq relevés, jamais un seul : quelques millisecondes se font doubler par
+        // n'importe quel autre programme — 2 ms puis 43 ms, le 2026-12-23, sur une machine pleine.
         let modest = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(8_000));
-        let double = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(16_000));
+        let long = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(64_000));
+        let time = |html: &str| {
+            let start = std::time::Instant::now();
+            let _ = blocks(html);
+            start.elapsed()
+        };
+        let (mut first, mut second) = (time(&modest), time(&long));
+        for _ in 0..4 {
+            first = first.min(time(&modest));
+            second = second.min(time(&long));
+        }
 
-        let start = std::time::Instant::now();
-        let _ = blocks(&modest);
-        let first = start.elapsed();
-        let start = std::time::Instant::now();
-        let _ = blocks(&double);
-        let second = start.elapsed();
-
-        // Le doublement de la taille ne doit pas multiplier le temps par plus de six.
         assert!(
-            second < first.saturating_mul(6) + std::time::Duration::from_millis(5),
+            second < first.saturating_mul(24),
             "temps non linéaire : {first:?} puis {second:?}"
         );
     }
