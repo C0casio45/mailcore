@@ -568,6 +568,8 @@ struct ThenBusy {
     held: std::time::Duration,
     release: Option<std::sync::mpsc::Receiver<()>>,
     writer: Option<std::thread::JoinHandle<()>>,
+    /// Dit que la base est prise, et que la remise rend la main.
+    busy: std::sync::mpsc::Sender<()>,
 }
 
 impl Transport for ThenBusy {
@@ -593,6 +595,7 @@ impl Transport for ThenBusy {
             drop(writer);
         }));
         wait.recv().unwrap();
+        let _ = self.busy.send(());
         Ok(())
     }
 }
@@ -607,6 +610,7 @@ fn a_database_busy_after_the_servers_acceptance_still_ends_as_sent() {
     let (store, id) = queued(&root);
     let job = store.outgoing(id).unwrap().unwrap();
     let (hold, release) = std::sync::mpsc::channel::<()>();
+    let (busy, is_busy) = std::sync::mpsc::channel();
     let mut transport = ThenBusy {
         wired: Wired {
             port: server.port,
@@ -616,20 +620,20 @@ fn a_database_busy_after_the_servers_acceptance_still_ends_as_sent() {
         held: std::time::Duration::from_secs(250),
         release: Some(release),
         writer: None,
+        busy,
     };
 
-    let (watched, accepting) = (&root, &server);
+    let watched = &root;
     let started = std::time::Instant::now();
     let outcome = std::thread::scope(|scope| {
         let watch = scope.spawn(move || {
             // Pendant l'attente, la ligne est « en cours » et ne se tranche pas.
             let seen = Store::open_reader(watched).unwrap();
-            let patience = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            while accepting.accepted().is_empty() && std::time::Instant::now() < patience {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            // Compté depuis l'accord du serveur, au-delà des cinq secondes que SQLite attend seul.
-            std::thread::sleep(std::time::Duration::from_millis(5_600));
+            is_busy
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap();
+            // Compté depuis la prise de la base, au-delà des cinq secondes que SQLite attend seul.
+            std::thread::sleep(std::time::Duration::from_secs(7));
             let line = seen.in_flight().unwrap();
             // La base n'est lâchée qu'une fois la ligne relue, si tard que ce fil se réveille.
             drop(hold);
@@ -666,6 +670,7 @@ fn a_stop_does_not_wait_for_ever_on_a_busy_database() {
         held: std::time::Duration::from_secs(900),
         release: Some(release),
         writer: None,
+        busy: std::sync::mpsc::channel().0,
     };
 
     let started = std::time::Instant::now();
