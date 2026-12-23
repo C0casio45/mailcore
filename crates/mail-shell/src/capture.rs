@@ -85,6 +85,14 @@ pub enum Staged {
     Menu,
     /// Un message vient d'être mis en file.
     Sent,
+    /// Un message vient d'être archivé.
+    Filed,
+    /// Le choix d'un dossier est ouvert.
+    Choosing,
+    /// Le service est trop ancien pour ranger.
+    Outdated,
+    /// La liste a été refusée.
+    Refused,
 }
 
 impl Staged {
@@ -96,6 +104,10 @@ impl Staged {
             "column" => Self::Column,
             "menu" => Self::Menu,
             "sent" => Self::Sent,
+            "filed" => Self::Filed,
+            "choosing" => Self::Choosing,
+            "outdated" => Self::Outdated,
+            "refused" => Self::Refused,
             _ => return None,
         })
     }
@@ -373,6 +385,7 @@ impl Shell {
                     if capture.plan.sender {
                         self.pretend_accounts();
                     }
+                    self.stage_opened(capture.plan.staged, ctx);
                     Step::Settle(Instant::now())
                 }
             },
@@ -524,6 +537,32 @@ impl Shell {
                 );
                 self.cancellable = Some(0);
             }
+            Staged::Refused => {
+                self.rows.clear();
+                self.page_refused = Some("la base est occupée".to_owned());
+            }
+            // Une fois le message ouvert : voir `stage_opened`.
+            Staged::Filed | Staged::Choosing | Staged::Outdated => {}
+        }
+    }
+
+    /// Les états qui portent sur le message ouvert. La boîte jetable n'est chez aucun fournisseur :
+    /// un vrai geste y serait refusé.
+    fn stage_opened(&mut self, staged: Option<Staged>, ctx: &egui::Context) {
+        match staged {
+            Some(Staged::Filed) => {
+                self.say(
+                    crate::theme::Tone::Done,
+                    "Archivé : Rapport du 21 décembre : peintures finies, parquet demain",
+                );
+                self.offer = Some(super::moving::Offer::Undo {
+                    gesture: 0,
+                    hold: 10,
+                });
+            }
+            Some(Staged::Choosing) => self.move_aimed(ctx),
+            Some(Staged::Outdated) => self.pretend_outdated(),
+            _ => {}
         }
     }
 

@@ -187,6 +187,13 @@ fn accounts_series() -> Vec<Shot> {
         shot("a6-large", "message:1").sized("1920x1000"),
         shot("a7-large-accueil", "list").sized("1920x1000"),
         shot("a8-boite-d-envoi", "outbox"),
+        shot("b0-archive-annuler", "message:4").staged("filed"),
+        shot("b1-choisir-un-dossier", "message:1").staged("choosing"),
+        shot("b2-service-ancien", "message:1").staged("outdated"),
+        shot("b3-liste-refusee", "list").staged("refused"),
+        shot("b4-sombre-choisir", "message:1")
+            .staged("choosing")
+            .dark(),
     ];
     shots
         .into_iter()

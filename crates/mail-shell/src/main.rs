@@ -57,10 +57,6 @@ mod clock;
 mod drafting;
 mod failure;
 mod fetching;
-#[allow(
-    dead_code,
-    reason = "l'écran des gestes, qui s'en sert, n'est pas encore écrit"
-)]
 mod filing;
 mod filters;
 mod gesture;

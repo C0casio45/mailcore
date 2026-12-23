@@ -213,7 +213,6 @@ pub enum Request {
     /// encore, sauf ses enregistrements.
     CancelPart { id: i64, part: Option<usize> },
     /// Un geste sur des messages — ranger, annuler — ou les déplacements à montrer.
-    #[allow(dead_code, reason = "construite par l'écran, pas encore écrit")]
     Moves(crate::filing::Ask),
     /// Les brouillons connus.
     ///

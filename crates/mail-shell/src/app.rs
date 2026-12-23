@@ -47,6 +47,10 @@ mod rows;
 #[path = "list.rs"]
 mod list;
 
+/// Archiver, mettre à la corbeille, déplacer, annuler. Voir [`moving`].
+#[path = "moving.rs"]
+mod moving;
+
 /// La colonne de gauche.
 #[path = "column.rs"]
 mod column;
@@ -183,11 +187,15 @@ const SETTINGS_WINDOW: &str = "mailcore-settings";
 const FILTERS_WINDOW: &str = "mailcore-filters";
 
 /// Les touches, telles que le menu les montre.
-const SHORTCUTS: [(&str, &str); 15] = [
+const SHORTCUTS: [(&str, &str); 19] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
     ("Page préc., suiv.", "Faire défiler le message"),
     ("Entrée", "Ouvrir le message choisi"),
     ("/", "Rechercher"),
+    ("E", "Archiver"),
+    ("Suppr", "Mettre à la corbeille"),
+    ("D", "Déplacer"),
+    ("Ctrl Z", "Annuler le dernier rangement"),
     ("C", "Écrire"),
     ("R", "Répondre"),
     ("A", "Répondre à tous"),
@@ -291,6 +299,10 @@ pub struct Shell {
     opening: bool,
     /// Le numéro de la dernière demande d'ouverture. Voir [`Request::Open`].
     open_ask: u64,
+    /// Les gestes de rangement en cours, et de quoi les annuler.
+    moving: moving::Moving,
+    /// Le bouton de la phrase du bas, quand elle en a un.
+    offer: Option<moving::Offer>,
     /// Depuis quand le lecteur montre autre chose que le message choisi.
     behind: Option<Instant>,
     open_error: Option<String>,
@@ -754,6 +766,8 @@ impl Shell {
             body_shown: BODY_STEP,
             opening: false,
             open_ask: 0,
+            moving: moving::Moving::default(),
+            offer: None,
             behind: None,
             open_error: None,
             images_shown: false,
@@ -829,6 +843,7 @@ impl Shell {
         self.status = Some((tone, text.into()));
         self.said_at = Some(Instant::now());
         self.cancellable = None;
+        self.offer = None;
     }
 
     /// Le dossier courant, s'il est connu.
@@ -1075,12 +1090,27 @@ impl Shell {
 
     /// Ouvre un message.
     fn open_message(&mut self, id: i64, with_images: bool) {
+        self.moving.no_longer_quiet();
+        self.show_message(id, with_images);
+        self.mark_opened(id);
+    }
+
+    /// Ouvre un message que personne n'a demandé : le suivant de celui qu'on range. Il ne devient lu
+    /// que si on le regarde. Voir [`moving`].
+    fn open_quietly(&mut self, id: i64) {
+        self.show_message(id, false);
+        self.moving.opened_alone(id);
+    }
+
+    fn show_message(&mut self, id: i64, with_images: bool) {
         self.selected = Some(id);
         self.reader_front = true;
         self.open_error = None;
         self.images_shown = with_images;
         self.ask_open(id, with_images);
+    }
 
+    fn mark_opened(&mut self, id: i64) {
         // **Marquer lu, dans le dossier ouvert.** Les drapeaux appartiennent à la référence,
         // pas au message : le même contenu peut être non lu ailleurs, et c'est celui qu'on
         // regarde qui devient lu.
@@ -1141,6 +1171,7 @@ impl Shell {
                     let empty = folders.is_empty();
                     self.know_folders(folders);
                     self.bootstrapped = true;
+                    self.ask_attention();
                     // Un dossier choisi entre-temps, sur la liste du cache, est ce qu'on veut voir.
                     if self.chosen {
                         continue;
@@ -1197,8 +1228,11 @@ impl Shell {
                 Reply::Page {
                     folder,
                     after,
-                    page,
+                    mut page,
                 } => {
+                    // Un geste en cours a déjà retiré ces lignes : la page a pu être lue avant lui.
+                    page.rows
+                        .retain(|it| !self.moving.hides(Some(folder), it.id));
                     // Une page de rafraîchissement de tête : `after` est vide et on l'avait
                     // demandée. Elle ne suit pas le curseur, donc elle se fusionne au lieu de
                     // s'ajouter.
@@ -1349,7 +1383,8 @@ impl Shell {
                     if self.bench_state.phase == Phase::Probing {
                         self.probe.search = Some("servi");
                     }
-                    let results = *results;
+                    let mut results = *results;
+                    results.rows.retain(|it| !self.moving.hides(None, it.id));
                     // Le sens démarrait : la même recherche est refaite dans une seconde, tant que
                     // la saisie n'a pas changé — trente fois au plus, le temps d'un chargement lent.
                     let starting = results
@@ -1416,8 +1451,7 @@ impl Shell {
                         account: filter.account,
                     });
                 }
-                // L'écran des gestes n'est pas encore écrit : personne ne les demande.
-                Reply::Moves(_) => {}
+                Reply::Moves(answer) => self.absorb_moves(answer),
                 Reply::FilterDeleted { account, deleted } => {
                     if let Some(page) = &mut self.filters {
                         page.busy = false;
@@ -1883,6 +1917,9 @@ impl Shell {
         // Et les brouillons : un autre client — la CLI, un modèle — peut en avoir écrit un, et le
         // compteur doit le dire sans qu'on clique.
         self.worker.ask(Request::Drafts { opening: None });
+        // Un rangement avance, ou se fait refuser : c'est aussi ce qui permet de l'annuler.
+        self.ask_attention();
+        self.ask_undo();
         // Et le sens : une moisson apporte du courrier à vectoriser, et la passe de fond pose ses
         // drapeaux dans le store. C'est ce qui fait voir un rattrapage qui commence ; la relève des
         // tâches le suit ensuite jusqu'au bout.
@@ -1933,6 +1970,11 @@ impl Shell {
         self.save_the_unsaved();
         self.signatures_asked.clear();
         self.worker.ask(Request::Outbox);
+        // Un geste coupé en route : seul le service sait s'il est écrit.
+        if std::mem::take(&mut self.moving.stale) {
+            self.ask_attention();
+            self.reread();
+        }
     }
 
     /// Écrit le cache de lecture, si le mode le demande et si l'écriture précédente est loin.
@@ -2072,6 +2114,7 @@ impl eframe::App for Shell {
         self.poll_jobs(&ctx);
         self.retry_semantic(&ctx);
         self.ask_details_once();
+        self.follow_moves(&ctx);
 
         if let Some(message) = self.fatal.clone() {
             fatal(root, &message);
@@ -2540,6 +2583,7 @@ impl Shell {
             window: self.flight.open(),
             ..Compose::default()
         };
+        self.read_now();
         self.park_compose();
         self.compose = Some(next);
     }
@@ -2608,6 +2652,7 @@ impl Shell {
             }
         }
 
+        self.read_now();
         self.park_compose();
         self.compose = Some(next);
     }
@@ -3735,6 +3780,7 @@ impl Shell {
 
     /// Le contenu de l'activité, section par section.
     fn activity_body(&mut self, ui: &mut egui::Ui) {
+        self.attention_body(ui);
         section(ui, "Tâches");
         if self.jobs.is_empty() {
             ui.weak("Aucune tâche depuis le démarrage du service.");
@@ -3956,6 +4002,7 @@ impl Shell {
     /// du geste. Une ligne qui n'est pas chargée ne se retourne pas : on ne sait pas dans quel
     /// sens, et deviner pourrait faire l'inverse de ce qui est affiché.
     fn toggle_read(&mut self, id: i64) {
+        self.moving.no_longer_quiet();
         let Some(folder) = self.markable_folder(id) else {
             return;
         };
@@ -4256,6 +4303,26 @@ impl Shell {
                 plain && input.key_pressed(UNREAD_KEY),
             )
         });
+
+        // **Une répétition ne range rien** : « Suppr » maintenue viderait la boîte.
+        let fresh = |wanted: egui::Key| {
+            ctx.input(|input| {
+                input.events.iter().any(|it| {
+                    matches!(it, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                        if *key == wanted && !modifiers.any())
+                })
+            })
+        };
+        if fresh(moving::ARCHIVE_KEY) {
+            self.file_aimed(moving::Goal::Archive);
+        } else if fresh(moving::TRASH_KEY) {
+            self.file_aimed(moving::Goal::Trash);
+        } else if fresh(moving::MOVE_KEY) {
+            self.move_aimed(ctx);
+        }
+        if ctx.input_mut(|it| it.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo_last();
+        }
 
         if search {
             self.focus_search = true;
@@ -6082,8 +6149,8 @@ mod tests {
         let mut said = String::new();
         for _ in 0..2 {
             let texts = screen.frame(0.01, Vec::new(), |ui| {
-                shell.message_actions(ui);
-                shell.reader_pane(ui);
+                ui.horizontal(|ui| shell.message_actions(ui));
+                shell.reading_zone(ui);
             });
             said = texts.into_iter().map(|it| it.0 + "\n").collect();
         }
@@ -6228,7 +6295,7 @@ mod tests {
             said.contains("Le second") && said.contains("Ouverture…"),
             "{said}"
         );
-        for old in ["Le premier", "corps", "Répondre", "Non lu"] {
+        for old in ["Le premier", "corps", "Répondre à", "Non lu"] {
             assert!(!said.contains(old), "{old} : {said}");
         }
         // Et les touches ne visent pas l'ancien.
@@ -6236,7 +6303,7 @@ mod tests {
         assert!(shell.compose.is_none());
         // Il arrive : le lecteur est à lui, et le compte repart de zéro.
         shell.message.as_mut().unwrap().row.id = 2;
-        assert!(reader_says(&mut shell).contains("Répondre"));
+        assert!(reader_says(&mut shell).contains("Répondre à"));
         assert!(shell.behind.is_none());
     }
 
