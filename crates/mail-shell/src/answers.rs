@@ -733,6 +733,140 @@ fn a_draft_kept_while_its_message_leaves_goes_with_it() {
     assert!(deleted(&it).is_empty());
 }
 
+fn in_queue() -> Reply {
+    Reply::Queued(Box::new(dto::Queued {
+        id: 3,
+        size: 1,
+        recipients: Vec::new(),
+        hold: 10,
+    }))
+}
+
+/// Le message de la fenêtre 1 part, et sa fenêtre est fermée.
+fn leaving(draft: Option<i64>) -> Played {
+    let mut it = Played::new();
+    it.shell.flight.send(1, draft);
+    it.shell.sending = Some(written("parti", draft, 1));
+    it.shell.flight.save(1);
+    it
+}
+
+fn deletions(it: &Played) -> Vec<i64> {
+    let asked = it.take().into_iter().filter_map(|it| match it {
+        Request::DeleteDraft { id } => Some(id),
+        _ => None,
+    });
+    asked.collect()
+}
+
+#[test]
+fn a_message_on_its_way_is_not_reopened_from_the_drafts() {
+    // Rouvert, il n'attendrait qu'un clic pour partir une seconde fois.
+    for draft in [None, Some(9)] {
+        let mut it = leaving(draft);
+        let id = Some(9);
+        it.say(Reply::Saved { window: 1, id });
+        it.take();
+        it.shell.drafts = vec![listed(9, "parti")];
+        click_draft(&mut it.shell, "Brouillon 9");
+        it.answer_drafts(&[listed(9, "parti")]);
+        assert!(it.shell.compose.is_none(), "rouvert pendant qu'il part");
+
+        // En file, et sa suppression pas encore faite.
+        it.say(in_queue());
+        assert_eq!(deletions(&it), [9]);
+        click_draft(&mut it.shell, "Brouillon 9");
+        it.answer_drafts(&[listed(9, "parti")]);
+        assert!(it.shell.compose.is_none(), "rouvert alors qu'il est parti");
+    }
+
+    // Le contrôle : refusé, il se rouvre.
+    let mut it = leaving(None);
+    let id = Some(9);
+    it.say(Reply::Saved { window: 1, id });
+    it.say(Reply::Failed {
+        what: "envoi",
+        message: "refusé".to_owned(),
+        transport: false,
+    });
+    it.take();
+    it.shell.drafts = vec![listed(9, "parti")];
+    click_draft(&mut it.shell, "Brouillon 9");
+    it.answer_drafts(&[listed(9, "parti")]);
+    assert_eq!(it.shell.compose.as_ref().unwrap().text, "parti");
+}
+
+#[test]
+fn a_message_in_the_queue_leaves_no_copy_to_send_again() {
+    // Le brouillon n'a pas pu se ranger ; l'envoi, lui, est passé. Avant ou après lui.
+    for (transport, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut it = leaving(None);
+        let refused = Reply::SaveFailed {
+            draft: Box::new(written("parti", None, 1)),
+            message: "coupé".to_owned(),
+            transport,
+        };
+        if before {
+            it.say(refused);
+            it.say(in_queue());
+        } else {
+            it.say(in_queue());
+            it.say(refused);
+        }
+        assert!(it.shell.compose.is_none(), "{transport} {before}");
+        assert!(it.shell.unsaved.is_empty(), "{transport} {before}");
+    }
+    // Le contrôle : sans mise en file, c'est le seul exemplaire.
+    let mut it = leaving(None);
+    it.say(Reply::SaveFailed {
+        draft: Box::new(written("parti", None, 1)),
+        message: "coupé".to_owned(),
+        transport: true,
+    });
+    assert_eq!(it.shell.unsaved.len(), 1);
+    it.shell.reopen_unsaved(0);
+    assert!(it.shell.compose.is_none(), "rouvert pendant qu'il part");
+    assert_eq!(it.shell.unsaved.len(), 1);
+}
+
+#[test]
+fn a_draft_thrown_away_during_the_send_is_not_deleted_twice() {
+    // Le store redonne le numéro d'un brouillon supprimé : la seconde suppression, à la mise en
+    // file, emporterait celui qu'on a écrit entre-temps.
+    let mut it = leaving(Some(9));
+    let id = Some(9);
+    it.say(Reply::Saved { window: 1, id });
+    it.shell.delete_draft(9, false);
+    it.say(Reply::DraftDeleted { id: 9 });
+    it.take();
+    it.say(in_queue());
+    assert!(deletions(&it).is_empty());
+}
+
+#[test]
+fn a_sent_draft_that_could_not_be_deleted_is_said() {
+    let mut it = leaving(Some(9));
+    it.say(in_queue());
+    it.say(Reply::DraftKept {
+        id: 9,
+        message: "coupé".to_owned(),
+        transport: true,
+    });
+    assert!(
+        it.shell
+            .status
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("ne le renvoyez pas")
+    );
+    assert_eq!(it.shell.cancellable, Some(3), "l'envoi s'annule encore");
+    // Une seule demande : la première a pu aboutir sans le dire.
+    assert_eq!(deletions(&it), [9]);
+    it.say(Reply::Online);
+    assert!(deletions(&it).is_empty());
+}
+
 #[test]
 fn however_long_the_service_takes_a_message_is_sent_once() {
     // Un disque saturé a fait attendre la mise en file quarante-quatre secondes. Pendant ce temps,

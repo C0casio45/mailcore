@@ -1444,13 +1444,43 @@ impl Shell {
                     {
                         let fresh = self.drafts.iter().find(|it| it.id == wanted.id).cloned();
                         match fresh {
-                            Some(draft) => self.replace_compose(draft),
-                            None => self.say(
+                            Some(draft) if self.flight.is_leaving(draft.id) => {
+                                self.say_leaving();
+                            }
+                            Some(draft) if !self.flight.is_being_deleted(draft.id) => {
+                                self.replace_compose(draft);
+                            }
+                            _ => self.say(
                                 theme::Tone::Attention,
                                 "Ce brouillon n'existe plus : il a été envoyé ou jeté ailleurs.",
                             ),
                         }
                     }
+                }
+                Reply::DraftDeleted { id } => {
+                    self.flight.deleted(id);
+                }
+                Reply::DraftKept {
+                    id,
+                    message,
+                    transport,
+                } => {
+                    if transport {
+                        self.offline = Some(message.clone());
+                    }
+                    // Pas de seconde demande d'ici : la première a pu aboutir sans le dire, et ce
+                    // numéro serait alors celui d'un autre brouillon.
+                    let said = if self.flight.deleted(id) {
+                        format!(
+                            "Ce message est en file, mais son brouillon est resté : ne le renvoyez \
+                             pas, supprimez-le — {message}"
+                        )
+                    } else {
+                        format!("Brouillon non supprimé — {message}")
+                    };
+                    self.closing.failed(said.clone());
+                    // Sans passer par `say` : le bouton « Annuler » de l'envoi reste.
+                    self.status = Some((theme::Tone::Failed, said));
                 }
                 Reply::Saved { window, id } => {
                     self.flight.saved(window);
@@ -1460,7 +1490,7 @@ impl Shell {
                         // Rangé pendant que l'envoi voyageait, et l'envoi est passé : le laisser
                         // ferait réapparaître dans les brouillons un message qui est parti.
                         if let Some(id) = id {
-                            self.worker.ask(Request::DeleteDraft { id });
+                            self.delete_draft(id, true);
                         }
                     } else if let Some(compose) =
                         crate::drafting::addressed(&mut self.compose, window)
@@ -1478,10 +1508,15 @@ impl Shell {
                     transport,
                 } => {
                     self.flight.saved(draft.window);
-                    self.closing.not_stored(&draft, &message);
                     if transport {
                         self.offline = Some(message.clone());
                     }
+                    if self.flight.was_sent(draft.window) {
+                        // Le message est en file : il n'y a plus rien à sauver, et le rouvrir le
+                        // ferait envoyer deux fois.
+                        continue;
+                    }
+                    self.closing.not_stored(&draft, &message);
                     if crate::drafting::addressed(&mut self.compose, draft.window).is_some() {
                         // Il est encore à l'écran : c'est lui, le message, pas cette copie.
                         self.say(
@@ -1532,6 +1567,8 @@ impl Shell {
                     // Seule la fenêtre **de ce message** se ferme : on a pu en ouvrir une autre
                     // pendant qu'il voyageait.
                     let closed = self.compose.take_if(|it| Some(it.window) == window);
+                    // Ni la copie que le service n'avait pas prise pendant ce temps.
+                    self.unsaved.retain(|it| Some(it.window) != window);
                     // Le brouillon de ce message n'a plus de raison d'être : il est en file, et
                     // le laisser ferait réapparaître dans les brouillons un message qui est
                     // parti. Supprimé **après** la mise en file et jamais avant : si l'envoi
@@ -1545,7 +1582,7 @@ impl Shell {
                     useless.sort_unstable();
                     useless.dedup();
                     for id in useless {
-                        self.worker.ask(Request::DeleteDraft { id });
+                        self.delete_draft(id, true);
                     }
                     // **Le délai vient du service, jamais d'une constante d'ici.** Écrire
                     // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
@@ -1700,6 +1737,7 @@ impl Shell {
                         // garde ici est la plus récente.
                         let id = wanted.id;
                         match self.unsaved.iter().position(|it| it.draft == id) {
+                            _ if self.flight.is_leaving(id) => self.say_leaving(),
                             Some(at) => self.reopen_unsaved(at),
                             None => self.replace_compose(wanted),
                         }
@@ -2571,7 +2609,7 @@ impl Shell {
             {
                 compose.draft = None;
             }
-            self.worker.ask(Request::DeleteDraft { id });
+            self.delete_draft(id, false);
             self.worker.ask(Request::Drafts { opening: None });
         }
     }
@@ -2588,7 +2626,11 @@ impl Shell {
 
     /// Rouvre un brouillon que le service n'a pas pris.
     fn reopen_unsaved(&mut self, at: usize) {
-        if at >= self.unsaved.len() {
+        let Some(asked) = self.unsaved.get(at) else {
+            return;
+        };
+        if self.flight.sends(asked.window) {
+            self.say_leaving();
             return;
         }
         let mut next = self.unsaved.remove(at);
@@ -2692,6 +2734,20 @@ impl Shell {
     fn save_draft(&mut self, draft: Compose) {
         self.flight.save(draft.window);
         self.worker.ask(Request::SaveDraft(Box::new(draft)));
+    }
+
+    /// Demande la suppression d'un brouillon ; `sent` quand son message est en file. **Le seul
+    /// endroit qui la demande** : la fermeture de l'application l'attend aussi.
+    fn delete_draft(&mut self, id: i64, sent: bool) {
+        self.flight.delete(id, sent);
+        self.worker.ask(Request::DeleteDraft { id });
+    }
+
+    fn say_leaving(&mut self) {
+        self.say(
+            theme::Tone::Attention,
+            "Ce message est en train de partir : il ne se rouvre pas.",
+        );
     }
 
     /// Redonne au service ce qu'il n'avait pas pu prendre.

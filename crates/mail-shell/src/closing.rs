@@ -151,6 +151,8 @@ impl Shell {
             (self.flight.is_sending(), "l'envoi d'un message"),
             (self.flight.is_cancelling(), "l'annulation d'un envoi"),
             (messages, "le message en cours d'écriture"),
+            // Laissé là, le brouillon d'un message en file le ferait envoyer deux fois.
+            (self.flight.is_deleting(), "la suppression d'un brouillon"),
             (
                 self.editor.as_ref().is_some_and(|it| it.saving),
                 "la signature",
@@ -592,6 +594,47 @@ mod tests {
                     "{:?}",
                     drawn.texts
                 );
+            }
+        }
+    }
+
+    /// Fermée entre la mise en file et la suppression du brouillon : la demande mourait dans le
+    /// canal, et le message parti attendait dans les brouillons d'être envoyé de nouveau.
+    #[test]
+    fn the_draft_of_a_sent_message_is_deleted_before_the_window_goes() {
+        for deleted in [true, false] {
+            let (mut window, service) = writing("à envoyer");
+            window.shell.compose = Some(written("à envoyer", Some(9), 1));
+            window.shell.flight.send(1, Some(9));
+            assert!(window.close().cancelled);
+            let queued = Reply::Queued(Box::new(dto::Queued {
+                id: 3,
+                size: 1,
+                recipients: Vec::new(),
+                hold: 0,
+            }));
+            service.says.send(queued).unwrap();
+            for _ in 0..3 {
+                assert!(!window.wait().closed, "le brouillon est encore là");
+            }
+            assert!(window.wait().says("la suppression d'un brouillon"));
+            let reply = if deleted {
+                Reply::DraftDeleted { id: 9 }
+            } else {
+                Reply::DraftKept {
+                    id: 9,
+                    message: "disque plein".to_owned(),
+                    transport: false,
+                }
+            };
+            service.says.send(reply).unwrap();
+            if deleted {
+                assert!(window.wait().closed || window.wait().closed);
+            } else {
+                window.wait();
+                window.wait();
+                let drawn = window.wait();
+                assert!(!drawn.closed && drawn.says("ne le renvoyez pas"));
             }
         }
     }

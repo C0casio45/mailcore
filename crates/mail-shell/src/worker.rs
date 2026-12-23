@@ -557,6 +557,16 @@ pub enum Reply {
         message: String,
         transport: bool,
     },
+    /// Un brouillon est supprimé, ou n'existait déjà plus.
+    DraftDeleted {
+        id: i64,
+    },
+    /// Un brouillon n'a pas pu être supprimé.
+    DraftKept {
+        id: i64,
+        message: String,
+        transport: bool,
+    },
     /// Les filtres d'un compte, dans l'ordre.
     Filters {
         account: i64,
@@ -1381,6 +1391,9 @@ fn is_broken(reply: &Reply) -> bool {
         } | Reply::SaveFailed {
             transport: true,
             ..
+        } | Reply::DraftKept {
+            transport: true,
+            ..
         } | Reply::Moves(crate::filing::Answer::Failed {
             transport: true,
             ..
@@ -1793,6 +1806,10 @@ fn serve(link: &mut Link, request: Request) -> Reply {
             Request::SaveDraft(it) => (None, Some(it.clone())),
             _ => (None, None),
         };
+        let deleting = match &request {
+            Request::DeleteDraft { id } => Some(*id),
+            _ => None,
+        };
         move |message: String, transport: bool| match (window, draft) {
             (Some(window), _) => Reply::AttachFailed {
                 window,
@@ -1804,10 +1821,17 @@ fn serve(link: &mut Link, request: Request) -> Reply {
                 message,
                 transport,
             },
-            (None, None) => Reply::Failed {
-                what,
-                message,
-                transport,
+            (None, None) => match deleting {
+                Some(id) => Reply::DraftKept {
+                    id,
+                    message,
+                    transport,
+                },
+                None => Reply::Failed {
+                    what,
+                    message,
+                    transport,
+                },
             },
         }
     };
@@ -2268,7 +2292,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         }
         // Un accusé, pas une valeur : ce qui intéresse l'interface est que la liste a changé,
         // et le `Changed` de l'abonnement le dira.
-        Request::DeleteDraft { .. } => Reply::Acknowledged,
+        Request::DeleteDraft { id } => Reply::DraftDeleted { id },
         Request::Send(_) => Reply::Queued(Box::new(from(result)?)),
         // Les deux rendent la signature **telle que le store la rend**, et pas celle qui a été
         // envoyée : c'est ce qui fait qu'un document vide revient à `None` sans que l'interface

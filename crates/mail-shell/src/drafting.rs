@@ -31,6 +31,9 @@ pub struct InFlight {
     /// Les brouillons de ce message rangés **pendant** son envoi, qui a son propre fil : la réponse
     /// de l'enregistrement peut arriver la première.
     kept: Vec<i64>,
+    /// Les brouillons dont la suppression est demandée et pas encore confirmée ; vrai quand leur
+    /// message est en file.
+    deleting: Vec<(i64, bool)>,
     /// Les fenêtres dont le message est en file.
     queued: Vec<u64>,
     /// Les annulations d'envoi demandées et pas encore tranchées.
@@ -95,6 +98,41 @@ impl InFlight {
         if self.sends(window) {
             self.kept.extend(draft);
         }
+    }
+
+    /// La suppression de ce brouillon est demandée. **Il n'est plus celui du message qui part** : le
+    /// store redonne le numéro d'un brouillon supprimé, et l'envoi confirmé effacerait le suivant.
+    pub fn delete(&mut self, draft: i64, sent: bool) {
+        self.kept.retain(|it| *it != draft);
+        if let Some((_, held)) = &mut self.sending {
+            held.take_if(|it| *it == draft);
+        }
+        self.deleting.push((draft, sent));
+    }
+
+    /// La suppression est faite, ou refusée. Vrai si le message de ce brouillon est en file.
+    pub fn deleted(&mut self, draft: i64) -> bool {
+        let at = self.deleting.iter().position(|it| it.0 == draft);
+        at.is_some_and(|at| self.deleting.remove(at).1)
+    }
+
+    /// Vrai tant qu'une suppression n'est pas confirmée : l'application ne se ferme pas.
+    #[must_use]
+    pub fn is_deleting(&self) -> bool {
+        !self.deleting.is_empty()
+    }
+
+    /// Vrai si le message de ce brouillon part. Rouvert, il partirait deux fois.
+    #[must_use]
+    pub fn is_leaving(&self, draft: Option<i64>) -> bool {
+        let held = self.sending.and_then(|(_, held)| held);
+        draft.is_some_and(|id| held == Some(id) || self.kept.contains(&id))
+    }
+
+    /// Vrai si ce brouillon est en train de disparaître.
+    #[must_use]
+    pub fn is_being_deleted(&self, draft: Option<i64>) -> bool {
+        draft.is_some_and(|id| self.deleting.iter().any(|it| it.0 == id))
     }
 
     /// Les brouillons retenus par [`InFlight::keep`], une fois l'envoi en file.
