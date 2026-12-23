@@ -775,6 +775,29 @@ fn a_signature_that_could_not_be_written_can_be_tried_again() {
     assert!(!it.shell.editor.as_ref().unwrap().saving);
 }
 
+/// Le nom de l'expéditeur vient de lui : il n'ajoute personne, et l'envoi ne voit que son adresse.
+#[test]
+fn a_hostile_sender_name_answers_to_one_address() {
+    for name in [
+        "Paul, pirate@exemple.invalid",
+        "Paul \"le grand\"",
+        "<pirate@exemple.invalid>",
+        "Paul\r\nBcc: pirate@exemple.invalid",
+        "Pa\u{202e}ul",
+    ] {
+        let mut it = Played::new();
+        it.shell.message.as_mut().unwrap().row.from_name = Some(name.to_owned());
+        it.shell.start_reply(false);
+        let to = it.shell.compose.take().unwrap().to;
+        assert_eq!(
+            Compose::recipients(&to),
+            ["a@exemple.fr"],
+            "{name:?} : {to}"
+        );
+        assert!(!to.contains(char::is_control), "{to:?}");
+    }
+}
+
 /// Une réponse suit `Reply-To`, et le dit quand il n'est pas l'expéditeur.
 #[test]
 fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {

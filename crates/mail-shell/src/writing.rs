@@ -128,7 +128,11 @@ fn plain(text: &mut String, ink: egui::Color32) -> egui::TextEdit<'_> {
 /// ressemble à une adresse s'efface devant la vraie.
 fn person(mailbox: &str) -> (bool, String) {
     let (name, address) = addresses::one(mailbox);
-    let honest = |it: &String| !it.contains('@') && !it.contains(char::is_control);
+    let honest = |it: &String| {
+        // Un nom vient d'un tiers : ce qui ne se voit pas, ou retourne la ligne, le disqualifie.
+        let tricky = |c: char| c == '@' || c.is_control() || mailapi::filename::is_invisible(c);
+        !it.contains(tricky)
+    };
     match name.filter(honest) {
         Some(name) => (true, name),
         None => (false, address),

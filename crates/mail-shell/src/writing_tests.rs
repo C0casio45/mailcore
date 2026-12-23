@@ -153,16 +153,18 @@ fn a_recipient_reads_as_a_name_and_a_click_gives_the_address_back() {
     let texts = desk.click(shown);
     assert!(says(&texts, entire), "{texts:?}");
     assert_eq!(desk.it.shell.compose.as_ref().unwrap().to, entire);
-    // Le contrôle : un nom qui se fait passer pour une adresse laisse voir la vraie.
-    let mut desk = Desk::new();
-    let mut draft = written("bonjour", None, 5);
-    draft.to = "\"banque@exemple.fr\" <voleur@ailleurs.fr>".to_owned();
-    desk.it.shell.compose = Some(draft);
-    let texts = desk.play_still();
-    assert!(
-        texts.iter().any(|it| it.0.contains("voleur@ailleurs.fr")),
-        "{texts:?}"
-    );
+    // Le contrôle : un nom qui trompe laisse voir la vraie adresse.
+    for name in ["\"banque@exemple.fr\"", "Ban\u{202e}euq", "Ban\u{200b}que"] {
+        let mut desk = Desk::new();
+        let mut draft = written("bonjour", None, 5);
+        draft.to = format!("{name} <voleur@ailleurs.fr>");
+        desk.it.shell.compose = Some(draft);
+        let texts = desk.play_still();
+        assert!(
+            texts.iter().any(|it| it.0.contains("voleur@ailleurs.fr")),
+            "{texts:?}"
+        );
+    }
 }
 
 #[test]
