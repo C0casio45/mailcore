@@ -896,6 +896,8 @@ enum Link {
         /// aucune capacité nouvelle n'est donnée à personne. En distant, ce sont les octets qui
         /// partent : voir [`Link::stage`].
         mailbox: std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>,
+        /// Les profils Thunderbird que ce lancement a le droit de lire : aucun pendant une capture.
+        profiles: Vec<camino::Utf8PathBuf>,
         /// Créé à la première utilisation, sur le fil qui s'en sert : `handle_message` est
         /// `async` et `store.wait` a besoin d'une horloge.
         runtime: Option<tokio::runtime::Runtime>,
@@ -920,6 +922,7 @@ impl Link {
                 let link = || Self::Embedded {
                     api: service.api.clone(),
                     mailbox: Arc::clone(&service.mailbox),
+                    profiles: service.jobs.sources().paths().to_vec(),
                     runtime: None,
                 };
                 (link(), link())
@@ -1770,7 +1773,7 @@ fn local_account_work(link: &mut Link, request: &Request) -> Option<Reply> {
         Request::KnownAccounts => Reply::KnownAccounts(match link {
             // Rien n'y serait déclaré : la question ne se pose pas.
             Link::Remote { .. } => Vec::new(),
-            Link::Embedded { .. } => maild::config::thunderbird_mailboxes()
+            Link::Embedded { profiles, .. } => maild::config::thunderbird_mailboxes(profiles)
                 .into_iter()
                 .map(crate::settings::Known::from)
                 .collect(),
@@ -2370,6 +2373,44 @@ mod tests {
             token: "pas-un-vrai-jeton".to_owned(),
             client: None,
         }
+    }
+
+    /// Le chiffrement de l'envoi se lit, il ne se devine pas ; le port vide suit le chiffrement.
+    #[test]
+    fn a_sending_server_is_written_as_told() {
+        let form = |security: &str, port: &str| SubmissionForm {
+            account: 0,
+            host: " envoi.exemple.fr ".to_owned(),
+            port: port.to_owned(),
+            security: security.to_owned(),
+        };
+        let written = |security: &str, port: &str| {
+            super::submission_server(
+                &form(security, port),
+                "marie@exemple.fr",
+                mailcore::AuthKind::Password,
+            )
+        };
+        for (security, port, expected) in [
+            ("tls", "", 465),
+            ("starttls", "", 587),
+            ("starttls", "2525", 2525),
+        ] {
+            let it = written(security, port).unwrap();
+            assert_eq!((it.host.as_str(), it.port), ("envoi.exemple.fr", expected));
+            assert_eq!(it.security.as_str(), security);
+            assert_eq!(it.username, "marie@exemple.fr");
+        }
+        for (security, port) in [("", ""), ("none", ""), ("tls", "abc")] {
+            assert!(written(security, port).is_err(), "{security} {port}");
+        }
+    }
+
+    /// À distance, rien ne se déclare d'ici : le Thunderbird de cet ordinateur n'est pas lu.
+    #[test]
+    fn a_remote_window_does_not_read_thunderbird() {
+        let said = super::local_account_work(&mut remote(), &Request::KnownAccounts);
+        assert!(matches!(said, Some(Reply::KnownAccounts(it)) if it.is_empty()));
     }
 
     #[test]

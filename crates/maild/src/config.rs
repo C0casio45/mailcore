@@ -259,12 +259,12 @@ pub fn discover_profiles() -> Vec<Utf8PathBuf> {
 
 pub use mailimport::prefs::{Endpoint, Mailbox};
 
-/// Les comptes que le Thunderbird de cet ordinateur connaît, pour ne pas les faire retaper. Lecture
+/// Les comptes que ces profils Thunderbird connaissent, pour ne pas les faire retaper. Lecture
 /// seule, et aucun secret n'en sort.
 #[must_use]
-pub fn thunderbird_mailboxes() -> Vec<Mailbox> {
+pub fn thunderbird_mailboxes(profiles: &[Utf8PathBuf]) -> Vec<Mailbox> {
     let mut found = Vec::new();
-    for profile in discover_profiles() {
+    for profile in profiles {
         for it in mailimport::prefs::mailboxes(profile.as_std_path()) {
             if !found.contains(&it) {
                 found.push(it);
@@ -273,10 +273,35 @@ pub fn thunderbird_mailboxes() -> Vec<Mailbox> {
     }
     found
 }
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Deux profils qui nomment le même compte n'en proposent qu'un, et un profil illisible n'en cache
+    /// aucun.
+    #[test]
+    fn the_same_mailbox_in_two_profiles_is_offered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let prefs = r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.chorale.invalid");
+user_pref("mail.server.server1.userName", "dominique@chorale.invalid");
+"#;
+        let profiles = ["un", "absent", "deux"].map(|it| root.join(it));
+        for it in [&profiles[0], &profiles[2]] {
+            std::fs::create_dir(it).unwrap();
+            std::fs::write(it.join("prefs.js"), prefs).unwrap();
+        }
+        let found = thunderbird_mailboxes(&profiles);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].address, "dominique@chorale.invalid");
+        assert!(thunderbird_mailboxes(&[]).is_empty());
+    }
     use std::net::{IpAddr, Ipv4Addr};
 
     fn config(listen: Listen, token: Option<&str>) -> Config {
