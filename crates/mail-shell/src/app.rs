@@ -1782,7 +1782,8 @@ impl Shell {
         let Some(mut back) = back else {
             self.say(
                 theme::Tone::Attention,
-                "Envoi annulé : le message ne partira pas. Son contenu n'a pas pu être relu.",
+                "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
+                 n'est pas dans les brouillons.",
             );
             return;
         };
@@ -6843,6 +6844,22 @@ mod tests {
         )));
         shell.selected = Some(1);
         shell
+    }
+
+    #[test]
+    fn a_cancelled_send_that_cannot_be_given_back_says_so() {
+        let mut shell = reading();
+        shell.cancelled(7, true, None);
+        let (_, said) = shell.status.clone().unwrap();
+        assert!(
+            said.contains("ne partira pas") && said.contains("pas pu être rendu"),
+            "{said}"
+        );
+        assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
+        // Le contrôle : trop tard ne promet pas que rien ne part.
+        shell.cancelled(7, false, None);
+        let (_, said) = shell.status.clone().unwrap();
+        assert!(!said.contains("ne partira pas"), "{said}");
     }
 
     /// Les textes du lecteur, tel qu'il se dessine maintenant.

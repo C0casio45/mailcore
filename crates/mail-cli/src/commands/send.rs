@@ -771,7 +771,7 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
         "{}",
         match recalled {
             mailcore::Recalled::Draft(_) => "Il est revenu dans les brouillons.",
-            _ => "Son contenu n'a pas pu être relu : il n'est pas dans les brouillons.",
+            _ => "Son texte n'a pas pu être rendu : il n'est pas dans les brouillons.",
         }
     );
     Ok(())
