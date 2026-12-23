@@ -243,6 +243,126 @@ fn a_gesture_past_its_hold_leaves_exactly_once() {
     intact(&server, &ALL, 3);
 }
 
+/// Un filtre qui range dans les archives tout ce qui parle de « devis ».
+fn filter(store: &Store) -> mailcore::store::filters::FilterId {
+    use mailcore::store::filters::{Condition, Field, FilterSpec, Operator};
+    store
+        .save_filter(
+            None,
+            &FilterSpec {
+                account: account(store),
+                name: "devis".to_owned(),
+                enabled: true,
+                match_all: true,
+                conditions: vec![Condition {
+                    field: Field::Subject,
+                    operator: Operator::Contains,
+                    value: "devis".to_owned(),
+                }],
+                target: folder(store, "Archives"),
+            },
+            now(),
+        )
+        .unwrap()
+        .id
+}
+
+/// La réception reçoit un « devis » de plus, que le filtre vise. Le store garde son repère.
+fn a_quote_arrives(store: &Store) -> Server {
+    // La première vue d'une boîte pose son repère et ne range rien.
+    assert_eq!(
+        mailcore::filters::update(store, None, now())
+            .unwrap()
+            .staged,
+        0
+    );
+    let mut config = boxes(Config::with_inbox().with_move());
+    config.mailboxes[0]
+        .messages
+        .push(Message::simple(4, "devis neuf"));
+    let server = Server::start(config).unwrap();
+    sync(&server, store).unwrap();
+    server
+}
+
+/// Le témoin commun des deux tests qui suivent : sans geste, ce message partait aux archives.
+#[test]
+fn without_a_gesture_the_filter_takes_the_arrival() {
+    let [config, _] = both();
+    let (_server, _dir, store) = world(config);
+    filter(&store);
+    let server = a_quote_arrives(&store);
+    let stats = mailcore::filters::update(&store, None, now()).unwrap();
+    assert_eq!(stats.staged, 1);
+    sync(&server, &store).unwrap();
+    assert_eq!(on_server(&server, "Archives"), ["devis neuf"]);
+}
+
+#[test]
+fn a_filter_that_wants_a_held_message_leaves_it_to_the_gesture() {
+    let [config, _] = both();
+    let (_server, _dir, store) = world(config);
+    let id = filter(&store);
+    let server = a_quote_arrives(&store);
+    file(&store, "devis neuf", Role::Trash, now());
+    let held = store.all_moves().unwrap();
+
+    // Pendant la retenue : la passe des arrivées, puis le filtre appliqué à la main.
+    assert_eq!(
+        mailcore::filters::update(&store, None, now())
+            .unwrap()
+            .staged,
+        0
+    );
+    let applied =
+        mailcore::filters::apply_now(&store, id, false, now(), &mailcore::Progress::new()).unwrap();
+    assert_eq!(
+        applied.staged, 1,
+        "« devis », le témoin que le filtre travaille"
+    );
+    let rows = store.all_moves().unwrap();
+    assert!(
+        rows.contains(&held[0]),
+        "la ligne du geste a changé : {rows:?}"
+    );
+
+    // Le filtre part, le geste attend encore son heure.
+    sync(&server, &store).unwrap();
+    assert_eq!(on_server(&server, "Archives"), ["devis"]);
+    assert!(on_server(&server, "INBOX").contains(&"devis neuf".to_owned()));
+
+    // La retenue passée, c'est la cible du geste.
+    file(&store, "devis neuf", Role::Trash, now() - HOLD);
+    sync(&server, &store).unwrap();
+    assert_eq!(on_server(&server, "Corbeille"), ["devis neuf"]);
+    intact(&server, &ALL, 4);
+}
+
+#[test]
+fn a_filter_does_not_take_what_an_undone_gesture_kept() {
+    let [config, _] = both();
+    let (_server, _dir, store) = world(config);
+    filter(&store);
+    let server = a_quote_arrives(&store);
+    let filed = file(&store, "devis neuf", Role::Trash, now());
+    // Une passe pendant la retenue, une autre après l'annulation : ni l'une ni l'autre.
+    for undone in [false, true] {
+        if undone {
+            assert_eq!(undo(&store, &filed).restored.len(), 1);
+        }
+        assert_eq!(
+            mailcore::filters::update(&store, None, now())
+                .unwrap()
+                .staged,
+            0
+        );
+    }
+    sync(&server, &store).unwrap();
+    assert_eq!(changes(&server), Vec::<String>::new());
+    assert!(listed(&store, "INBOX").contains(&"devis neuf".to_owned()));
+    intact(&server, &ALL, 4);
+}
+
 // --- après ------------------------------------------------------------------------------------
 
 #[test]

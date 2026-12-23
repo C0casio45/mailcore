@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 
 use crate::blobread::header_block;
 use crate::error::{Error, Result};
-use crate::model::{AccountId, BlobHash, MessageId};
+use crate::model::{AccountId, BlobHash, FolderId, MessageId};
 use crate::store::Store;
 use crate::store::blobs::BlobStore;
 use crate::store::filters::{
     Candidate, Field, Filter, FilterId, FilterOutcome, FilterSpec, Operator,
 };
-use crate::store::moves::{Destination, MoveRequest};
+use crate::store::moves::{Destination, MovePlan, MoveRequest};
 
 /// Les candidats lus d'un coup : assez pour ne pas multiplier les requêtes, assez peu pour qu'une
 /// boîte renumérotée ne charge pas des milliers de lignes.
@@ -111,61 +111,17 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
             .into_iter()
             .filter(|it| it.enabled && it.target.is_some())
             .collect();
-        let needs_recipients = filters
-            .iter()
-            .any(|it| it.conditions.iter().any(|c| c.field == Field::Recipients));
-
-        let mut examined: Vec<MessageId> = Vec::new();
-        let mut wanted: BTreeMap<FilterId, Vec<MessageId>> = BTreeMap::new();
-        let mut cursor = after;
-        loop {
-            let batch = store.filter_candidates(inbox.folder, cursor, upto, BATCH, true)?;
-            let Some(last) = batch.last() else {
-                break;
-            };
-            cursor = last.uid;
-            for candidate in &batch {
-                examined.push(candidate.message);
-                if filters.is_empty() {
-                    continue;
-                }
-                let recipients = if needs_recipients {
-                    recipients_of(store.blobs(), candidate.blob)
-                } else {
-                    None
-                };
-                if let Some(filter) = filters
-                    .iter()
-                    .find(|it| matches(it, candidate, recipients.as_deref()))
-                {
-                    wanted.entry(filter.id).or_default().push(candidate.message);
-                }
-            }
-            if batch.len() < BATCH {
-                break;
-            }
-        }
-
-        let mut outcomes = Vec::with_capacity(wanted.len());
-        for (id, messages) in &wanted {
-            let Some(filter) = filters.iter().find(|it| it.id == *id) else {
-                continue;
-            };
-            let outcome = stage(store, filter, inbox.folder, messages, now, false)?;
-            stats.staged += outcome.staged;
-            stats.refused += u64::try_from(outcome.refused.len()).unwrap_or(u64::MAX);
-            outcomes.push(FilterOutcome {
-                filter: *id,
-                moved: outcome.staged,
-                refused: u64::try_from(outcome.refused.len()).unwrap_or(u64::MAX),
-                last_refusal: outcome.refused.last().map(|it| it.1.clone()),
-            });
+        let read = read_arrivals(store, &filters, inbox.folder, after, upto)?;
+        let outcomes = stage_arrivals(store, &filters, inbox.folder, &read, now)?;
+        for outcome in &outcomes {
+            stats.staged += outcome.moved;
+            stats.refused += outcome.refused;
         }
         if outcomes.iter().any(|it| it.moved > 0) && !stats.accounts.contains(&inbox.account) {
             stats.accounts.push(inbox.account);
         }
-        stats.examined += u64::try_from(examined.len()).unwrap_or(u64::MAX);
-        store.finish_filtering(inbox.folder, &examined, upto, validity, &outcomes)?;
+        stats.examined += u64::try_from(read.examined.len()).unwrap_or(u64::MAX);
+        store.finish_filtering(inbox.folder, &read.examined, upto, validity, &outcomes)?;
     }
     if stats.examined > 0 || stats.started > 0 {
         tracing::info!(
@@ -177,6 +133,83 @@ pub fn update(store: &Store, account: Option<AccountId>, now: i64) -> Result<Fil
         );
     }
     Ok(stats)
+}
+
+/// Ce qu'une passe a lu d'une boîte de réception, avant d'écrire quoi que ce soit.
+struct Arrivals {
+    examined: Vec<MessageId>,
+    wanted: BTreeMap<FilterId, Vec<MessageId>>,
+}
+
+/// Lit les arrivées d'UID dans `]after, upto]`, et le filtre qui prend chacune.
+fn read_arrivals(
+    store: &Store,
+    filters: &[Filter],
+    inbox: FolderId,
+    after: u32,
+    upto: u32,
+) -> Result<Arrivals> {
+    let needs_recipients = filters
+        .iter()
+        .any(|it| it.conditions.iter().any(|c| c.field == Field::Recipients));
+    let mut examined: Vec<MessageId> = Vec::new();
+    let mut wanted: BTreeMap<FilterId, Vec<MessageId>> = BTreeMap::new();
+    let mut cursor = after;
+    loop {
+        let batch = store.filter_candidates(inbox, cursor, upto, BATCH, true)?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        cursor = last.uid;
+        for candidate in &batch {
+            examined.push(candidate.message);
+            if filters.is_empty() {
+                continue;
+            }
+            let recipients = if needs_recipients {
+                recipients_of(store.blobs(), candidate.blob)
+            } else {
+                None
+            };
+            if let Some(filter) = filters
+                .iter()
+                .find(|it| matches(it, candidate, recipients.as_deref()))
+            {
+                wanted.entry(filter.id).or_default().push(candidate.message);
+            }
+        }
+        if batch.len() < BATCH {
+            break;
+        }
+    }
+    Ok(Arrivals { examined, wanted })
+}
+
+/// Demande les déplacements d'une lecture. L'utilisateur a pu agir depuis : son geste gagne, qu'il
+/// tienne encore ou qu'il l'ait annulé ([`Store::request_arrival_moves`]).
+fn stage_arrivals(
+    store: &Store,
+    filters: &[Filter],
+    inbox: FolderId,
+    read: &Arrivals,
+    now: i64,
+) -> Result<Vec<FilterOutcome>> {
+    let mut outcomes = Vec::with_capacity(read.wanted.len());
+    for (id, messages) in &read.wanted {
+        let Some(filter) = filters.iter().find(|it| it.id == *id) else {
+            continue;
+        };
+        let outcome = stage(filter, inbox, messages, |request| {
+            store.request_arrival_moves(request, now)
+        })?;
+        outcomes.push(FilterOutcome {
+            filter: *id,
+            moved: outcome.staged,
+            refused: u64::try_from(outcome.refused.len()).unwrap_or(u64::MAX),
+            last_refusal: outcome.refused.last().map(|it| it.1.clone()),
+        });
+    }
+    Ok(outcomes)
 }
 
 /// Applique un filtre à **toute** la boîte de réception de son compte, examinée ou non — le geste
@@ -213,7 +246,9 @@ pub fn apply_now(
     let Some((inbox, matched)) = matching(store, &filter, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(store, &filter, inbox, &matched, now, dry_run)?;
+    let outcome = stage(&filter, inbox, &matched, |request| {
+        store.request_moves(request, now, dry_run)
+    })?;
     if !dry_run {
         store.record_filter_outcomes(&[FilterOutcome {
             filter: id,
@@ -272,7 +307,9 @@ pub fn count_draft(
     let Some((inbox, matched)) = matching(store, &draft, progress)? else {
         return Ok(Applied::default());
     };
-    let outcome = stage(store, &draft, inbox, &matched, now, true)?;
+    let outcome = stage(&draft, inbox, &matched, |request| {
+        store.request_moves(request, now, true)
+    })?;
     Ok(Applied {
         matched: u64::try_from(matched.len()).unwrap_or(u64::MAX),
         ..outcome
@@ -286,7 +323,7 @@ fn matching(
     store: &Store,
     filter: &Filter,
     progress: &crate::Progress,
-) -> Result<Option<(crate::model::FolderId, Vec<MessageId>)>> {
+) -> Result<Option<(FolderId, Vec<MessageId>)>> {
     let inboxes = store.inboxes_to_filter(Some(filter.account))?;
     let [inbox] = inboxes.as_slice() else {
         return Err(Error::FilterRefused {
@@ -338,12 +375,10 @@ fn matching(
 /// plus dans le compte, par exemple — devient un refus de chaque message, pas une erreur : la
 /// passe continue pour les autres filtres et les autres comptes.
 fn stage(
-    store: &Store,
     filter: &Filter,
-    inbox: crate::model::FolderId,
+    inbox: FolderId,
     messages: &[MessageId],
-    now: i64,
-    dry_run: bool,
+    ask: impl FnOnce(&MoveRequest<'_>) -> Result<MovePlan>,
 ) -> Result<Applied> {
     let Some(target) = filter.target else {
         return Ok(Applied::default());
@@ -355,7 +390,7 @@ fn stage(
         to: Destination::Folder(target),
         filter: Some(filter.id),
     };
-    match store.request_moves(&request, now, dry_run) {
+    match ask(&request) {
         Ok(plan) => Ok(Applied {
             matched: 0,
             staged: u64::try_from(plan.staged.len()).unwrap_or(u64::MAX),
@@ -464,6 +499,10 @@ fn recipients_in(head: &[u8]) -> Option<Recipients> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+#[path = "filters_race_tests.rs"]
+mod race;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

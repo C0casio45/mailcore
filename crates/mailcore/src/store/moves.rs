@@ -431,13 +431,56 @@ impl Store {
             let tx = self.connection().unchecked_transaction()?;
             return plan_moves(&tx, request);
         }
+        let tx = self.immediate_moves()?;
+        Self::write_moves(tx, request, now)
+    }
+
+    /// Demande le déplacement d'**arrivées**, pour un filtre : comme [`Self::request_moves`], sans
+    /// les messages examinés depuis que la passe a lu la boîte.
+    ///
+    /// Un geste annulé pendant ce temps ne laisse aucune ligne pour l'arrêter : seul reste le
+    /// drapeau que l'annulation a posé, et il se relit ici, dans la transaction qui écrit. Un
+    /// filtre appliqué **à la main** ne passe pas par là : il vise aussi ce qui a été examiné.
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::request_moves`].
+    pub fn request_arrival_moves(&self, request: &MoveRequest<'_>, now: i64) -> Result<MovePlan> {
+        let tx = self.immediate_moves()?;
+        let mut messages = Vec::with_capacity(request.messages.len());
+        {
+            let mut fresh = tx.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND filtered = 0)",
+            )?;
+            for message in request.messages {
+                if fresh.query_row(params![message.0], |row| row.get(0))? {
+                    messages.push(*message);
+                }
+            }
+        }
+        let request = MoveRequest {
+            messages: &messages,
+            ..request.clone()
+        };
+        Self::write_moves(tx, &request, now)
+    }
+
+    fn immediate_moves(&self) -> Result<rusqlite::Transaction<'_>> {
         // **Immédiate** : la planification lit, puis l'écriture écrit. Une transaction différée
         // échouerait en `SQLITE_BUSY` au passage de la lecture à l'écriture si un autre processus
         // validait entre les deux — la coquille et `mail move` sur le même store.
-        let tx = rusqlite::Transaction::new_unchecked(
+        Ok(rusqlite::Transaction::new_unchecked(
             self.connection(),
             TransactionBehavior::Immediate,
-        )?;
+        )?)
+    }
+
+    /// Planifie, écrit et valide : la fin commune des deux demandes.
+    fn write_moves(
+        tx: rusqlite::Transaction<'_>,
+        request: &MoveRequest<'_>,
+        now: i64,
+    ) -> Result<MovePlan> {
         let plan = plan_moves(&tx, request)?;
         let plan = stage(&tx, plan, now, request.filter)?;
         tx.commit()?;
