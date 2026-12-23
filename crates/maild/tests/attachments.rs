@@ -11,7 +11,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use lopdf::{Document, Object, Stream, StringFormat, dictionary};
@@ -637,9 +637,14 @@ fn the_remarks_of_an_interrupted_pass_are_still_owed_to_the_index() {
     let activity = Activity::default();
     let child = Mutex::new(None);
     let holder = activity.clone();
-    // Assez pour que le message lu soit validé — une validation toutes les deux secondes.
+    // La recherche arrive une fois le message lu **validé**, ce que seule la base dit : une durée
+    // fixe tombait sur une machine chargée. La borne n'est là que pour un test qui échoue.
+    let seen = Store::open(&root).unwrap();
     let search = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(3_500));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while seen.message_pdfs(read).unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         holder.hold()
     });
     let passed = extractor.pass(

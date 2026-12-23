@@ -936,11 +936,14 @@ mod loop_tests {
     /// boucle sur une boîte tranquille durerait le délai par défaut du serveur de test.
     fn connect(server: &Server) -> mailsync::Client<TcpStream> {
         let stream = TcpStream::connect(server.address()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        // Le délai court se pose **après** l'authentification : une machine chargée met plus de deux
+        // cents millisecondes à y répondre, et ce n'est pas ce que ces tests mesurent.
+        let socket = stream.try_clone().unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
         client
     }
 
@@ -1343,11 +1346,14 @@ mod courtesy_tests {
         let jobs = Jobs::start(mailbox, root, Sources::default());
 
         let stream = TcpStream::connect(server.address()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        // Le délai court se pose **après** l'authentification : une machine chargée met plus de deux
+        // cents millisecondes à y répondre, et ce n'est pas ce que ces tests mesurent.
+        let socket = stream.try_clone().unwrap();
         let mut client = mailsync::Client::greet(stream).unwrap();
         client.login("marie@exemple.fr", "secret").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let watcher_stop = Arc::clone(&stop);
