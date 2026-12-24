@@ -1861,20 +1861,23 @@ pub(crate) mod tests {
     /// de ceux du message, et le type y reste changé.
     #[test]
     fn a_closed_type_quoted_in_an_encoded_text_leaves_it_decoded() {
+        let joined = "Content-Type: message/rfc822\r\n\r\n";
         let raw = format!(
             "Subject: s\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
              --O\r\nContent-Type: multipart/mixed; boundary=P\r\n\r\n--P\r\n\r\nx\r\n--P--\r\n\
              --O\r\nContent-Type: text/plain; charset=utf-8\r\n\
              Content-Transfer-Encoding: quoted-printable\r\n\r\n\
-             caf=C3=A9 :\r\n--P\r\n{ENCODED}\r\n\r\n{}\r\n--O--\r\n",
-            quoted(&without_boundaries(12_000))
+             caf=C3=A9 :\r\n--P\r\n{joined}la suite du texte\r\n\
+             --O\r\n{}Subject: au fond\r\n\r\nx\r\n--O--\r\n",
+            joined.repeat(MAX_NESTED + 10)
         );
-        let (message, expected) = (read(&raw), alone(&raw));
-        assert_eq!(message.parts.len(), expected.parts.len());
-        let text = |it: &Message<'_>| it.parts.last().unwrap().text_contents().unwrap().to_owned();
-        let (shown, whole) = (text(&message), text(&expected));
-        assert!(shown.starts_with("café :\r\n--P\r\nContent-Type: messagx/rfc822"));
-        assert!(shown == whole.replacen("message/rfc822", "messagx/rfc822", 1));
+        let message = read(&raw);
+        // Les messages joints sans fin sont refermés, et celui que le texte cite avec eux.
+        assert!(matches!(message.parts[4].body, PartType::Binary(_)));
+        assert_eq!(
+            message.parts[3].text_contents().unwrap(),
+            format!("café :\r\n--P\r\n{joined}la suite du texte").replace("message", "messagx")
+        );
     }
 
     /// Ce que l'analyseur relirait sans fin, à toutes les places d'un message, sous toutes les fins :
