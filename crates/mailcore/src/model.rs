@@ -301,7 +301,8 @@ pub struct SyncState {
     pub remote_name: Vec<u8>,
     /// `UIDVALIDITY`. Un changement invalide tous les UID du dossier.
     pub uidvalidity: Option<u32>,
-    /// `UIDNEXT` au dernier passage : au-dessus, c'est du nouveau.
+    /// Tout ce que le serveur avait en dessous est acquis : son `UIDNEXT` au dernier passage, ou le
+    /// premier message qu'il n'a pas rendu.
     pub uidnext: Option<u32>,
     /// `HIGHESTMODSEQ` de `CONDSTORE`, quand le serveur le donne.
     pub highest_modseq: Option<u64>,

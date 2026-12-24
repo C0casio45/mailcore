@@ -209,15 +209,13 @@ fn a_body_that_never_comes_is_said_and_asked_again_alone() {
     );
     assert!(report.failures.is_empty(), "{:?}", report.failures);
 
-    // Redemandé dès le passage suivant, lui et lui seul ; puis de loin en loin.
+    // Redemandé dès le passage suivant, avec un seul message connu pour savoir si le serveur rend
+    // encore quelque chose ; puis de loin en loin.
     let still = Server::start(faulty).unwrap();
     assert_eq!(sync(&still, &store).missing, [("INBOX".to_owned(), 1)]);
     let asked = bodies_asked(&still);
-    assert!((1..=2).contains(&asked.len()), "{asked:?}");
-    assert!(
-        asked.iter().all(|it| it.starts_with("UID FETCH 2 ")),
-        "{asked:?}"
-    );
+    let alone = asked.iter().filter(|it| it.starts_with("UID FETCH 2 "));
+    assert_eq!((alone.count(), asked.len()), (1, 2), "{asked:?}");
 
     assert_eq!(sync(&still, &store).skipped, 1);
     assert_eq!(bodies_asked(&still).len(), asked.len());
@@ -292,7 +290,8 @@ fn a_missing_message_deleted_since_is_forgotten_and_the_folder_is_up_to_date_aga
     );
     assert_eq!(report.missing, [("INBOX".to_owned(), 1)]);
     let state = |store: &Store| store.sync_state(folder(store, "INBOX")).unwrap();
-    assert_eq!(state(&store).uidnext, Some(4));
+    // La base s'arrête au manquant : elle ne compte pas sur la liste des refusés.
+    assert_eq!(state(&store).uidnext, Some(2));
 
     let server = Server::start(inbox(Config::with_inbox(), 1_000, without)).unwrap();
     let report = sync(&server, &store);

@@ -5,9 +5,21 @@
 //! une relève commence par ce qui n'a jamais été demandé seul, et les refusés reviennent de loin en
 //! loin.
 //!
-//! Dans un fichier à côté de la base, pour servir aussi à `mail sync`, un processus par relève. **Le
-//! perdre ne coûte qu'une relecture** : `EXISTS` ne tombe plus juste, le balayage retrouve les absents.
-//! Il est donc lu avec indulgence, et une écriture ratée n'arrête rien. Des numéros, aucun nom.
+//! ## La base ne compte jamais sur ce fichier
+//!
+//! Il est à côté d'elle, pour servir aussi à `mail sync`, un processus par relève. Il peut donc se perdre,
+//! ne pas s'écrire, dater d'une autre sauvegarde, ou perdre des lignes entre deux processus. `folders.uidnext`
+//! s'arrête pour cela au premier message manquant, refusé ou pas encore demandé : tout ce qui est en
+//! dessous est acquis, **sans rien lire d'autre**. Le compte d'`EXISTS` n'y suffirait pas : un manquant
+//! oublié et une suppression ailleurs le font tomber juste.
+//!
+//! Le fichier dit seulement jusqu'où aller plus vite : « avec **ces copies-là**, tout ce que le serveur a
+//! sous tel numéro est là, ou dans la liste ». Les copies sont désignées par une empreinte. Si la base en a
+//! d'autres, la phrase ne vaut plus, et le dossier est relu une fois depuis son premier manquant. Les
+//! lignes de messages, elles, restent bonnes : au pire, l'une retarde une question d'un jour.
+//!
+//! L'ordre entre ce fichier et la base est donc libre, et une écriture ratée n'arrête rien. Des
+//! numéros, aucun nom.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,6 +27,8 @@ use std::sync::Mutex;
 
 use camino::Utf8PathBuf;
 use mailcore::{FolderId, Store};
+
+use crate::error::Result;
 
 const FILE: &str = "refused.txt";
 
@@ -34,27 +48,56 @@ pub(crate) struct Refused {
     folder: i64,
     validity: Option<u32>,
     entries: BTreeMap<u32, Entry>,
-    changed: bool,
+    /// Tout ce que le serveur a sous ce numéro est dans la base ou dans la liste. `None` : on ne sait pas.
+    reached: Option<u32>,
 }
 
 impl Refused {
     /// Ceux d'une autre validité ne désignent plus rien : ils ne sont pas repris.
-    pub(crate) fn load(store: &Store, folder: FolderId, validity: Option<u32>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Une lecture du store. Le fichier, lui, n'est jamais une erreur.
+    pub(crate) fn load(store: &Store, folder: FolderId, validity: Option<u32>) -> Result<Self> {
         let path = store.root().join(FILE);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let entries = text
-            .lines()
-            .filter_map(parse)
-            .filter(|it| it.0 == folder.0 && Some(it.1) == validity)
-            .map(|(_, _, uid, entry)| (uid, entry))
-            .collect();
-        Self {
+        let mut entries = BTreeMap::new();
+        let mut said = None;
+        for (_, at, line) in text.lines().filter_map(parse).filter(|it| it.0 == folder.0) {
+            match line {
+                _ if Some(at) != validity => {}
+                Line::Entry(uid, entry) => {
+                    entries.insert(uid, entry);
+                }
+                Line::Reached(reached, copies) => said = Some((reached, copies)),
+            }
+        }
+        let reached = match said {
+            Some((reached, copies)) if copies == fingerprint(store, folder)? => Some(reached),
+            _ => None,
+        };
+        Ok(Self {
             path,
             folder: folder.0,
             validity,
             entries,
-            changed: false,
-        }
+            reached,
+        })
+    }
+
+    /// Le témoin d'où repartir : celui de la base, ou plus loin si la liste dit ce qui manque avant.
+    /// Un dossier jamais fini n'en a pas, quoi que dise le fichier.
+    pub(crate) fn resume(&self, uidnext: Option<u32>) -> Option<u32> {
+        uidnext.map(|it| it.max(self.reached.unwrap_or(0)))
+    }
+
+    /// Un passage est allé au bout : tout ce qui est sous `uidnext` a été demandé.
+    pub(crate) fn settle(&mut self, uidnext: Option<u32>) {
+        self.reached = uidnext;
+    }
+
+    pub(crate) fn lowest(&self) -> Option<u32> {
+        self.entries.first_key_value().map(|it| *it.0)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -83,7 +126,7 @@ impl Refused {
         due.into_iter().map(|it| it.1).collect()
     }
 
-    /// Demandé seul, et pas rendu. Une fois de plus dès la relève suivante — une panne passagère ne
+    /// Demandé seul, et pas rendu, par un serveur qui en rend d'autres. Une fois de plus dès la relève suivante — une panne passagère ne
     /// doit pas retarder un message —, puis après une heure, deux, quatre, jusqu'à un jour.
     pub(crate) fn refuse(&mut self, uid: u32, now: i64) {
         let tries = self
@@ -104,41 +147,52 @@ impl Refused {
 
     fn put(&mut self, uid: u32, tries: u32, next: i64) {
         self.entries.insert(uid, Entry { tries, next });
-        self.changed = true;
+    }
+
+    /// Pas rendu, mais rien ne l'est : c'est le serveur, pas lui. Il reste dû, après les autres.
+    pub(crate) fn postpone(&mut self, uid: u32, now: i64) {
+        if let Some(it) = self.entries.get_mut(&uid) {
+            it.next = now;
+        }
     }
 
     /// Ne garde que ceux-là : les autres sont arrivés, ou le serveur ne les a plus.
     pub(crate) fn retain(&mut self, keep: impl Fn(u32) -> bool) {
-        let before = self.entries.len();
         self.entries.retain(|uid, _| keep(*uid));
-        self.changed |= self.entries.len() != before;
     }
 
-    /// Écrit ce qui a changé. Sans validité, aucun numéro ne tient d'une relève à l'autre.
-    pub(crate) fn save(&mut self) {
+    /// Écrit la liste si elle a changé. Sans validité, aucun numéro ne tient d'une relève à l'autre.
+    ///
+    /// # Errors
+    ///
+    /// Une lecture du store. Une écriture ratée se journalise.
+    pub(crate) fn save(&self, store: &Store) -> Result<()> {
         static ONE_WRITER: Mutex<()> = Mutex::new(());
         let Some(validity) = self.validity else {
-            return;
+            return Ok(());
         };
-        if !std::mem::take(&mut self.changed) {
-            return;
-        }
         let _guard = ONE_WRITER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = std::fs::read_to_string(&self.path).unwrap_or_default();
         let mut text = String::new();
-        for line in std::fs::read_to_string(&self.path)
-            .unwrap_or_default()
-            .lines()
-        {
+        for line in old.lines() {
             if parse(line).is_some_and(|it| it.0 != self.folder) {
                 text.push_str(line);
                 text.push('\n');
             }
         }
-        for (uid, Entry { tries, next }) in &self.entries {
+        // Rien ne manque : le témoin de la base dit tout, et le fichier n'a rien à ajouter.
+        if let Some(reached) = self.reached.filter(|_| !self.entries.is_empty()) {
+            let copies = fingerprint(store, FolderId(self.folder))?;
             // Écrire dans une chaîne ne peut pas échouer.
+            let _ = writeln!(text, "{} {validity} {reached} {copies:016x}", self.folder);
+        }
+        for (uid, Entry { tries, next }) in &self.entries {
             let _ = writeln!(text, "{} {validity} {uid} {tries} {next}", self.folder);
+        }
+        if text == old {
+            return Ok(());
         }
         let written = if text.is_empty() {
             match std::fs::remove_file(&self.path) {
@@ -154,21 +208,44 @@ impl Refused {
         if let Err(source) = written {
             tracing::warn!(folder = self.folder, erreur = ?source.kind(), "messages refusés non retenus");
         }
+        Ok(())
     }
 }
 
-/// `dossier validité uid essais échéance`.
-fn parse(line: &str) -> Option<(i64, u32, u32, Entry)> {
+/// Quelles copies la base a dans ce dossier. Une seule de plus, de moins ou d'autre la change.
+fn fingerprint(store: &Store, folder: FolderId) -> Result<u64> {
+    let uids = store.known_uids(folder)?;
+    // FNV-1a : stable d'une version à l'autre, et personne n'a intérêt à la tromper.
+    Ok(uids.iter().fold(0xcbf2_9ce4_8422_2325, |hash, uid| {
+        (hash ^ u64::from(*uid)).wrapping_mul(0x0100_0000_01b3)
+    }))
+}
+
+enum Line {
+    /// Jusqu'où tout a été demandé, et l'empreinte des copies pour lesquelles c'est vrai.
+    Reached(u32, u64),
+    Entry(u32, Entry),
+}
+
+/// `dossier validité témoin empreinte`, ou `dossier validité uid essais échéance`.
+fn parse(line: &str) -> Option<(i64, u32, Line)> {
     let mut words = line.split(' ');
     let folder = words.next()?.parse().ok()?;
     let validity = words.next()?.parse().ok()?;
     let uid = words.next()?.parse().ok()?;
-    let tries = words.next()?.parse().ok()?;
-    let next = words.next()?.parse().ok()?;
-    words
-        .next()
-        .is_none()
-        .then_some((folder, validity, uid, Entry { tries, next }))
+    let fourth = words.next()?;
+    let line = match (words.next(), words.next()) {
+        (None, _) => Line::Reached(uid, u64::from_str_radix(fourth, 16).ok()?),
+        (Some(next), None) => Line::Entry(
+            uid,
+            Entry {
+                tries: fourth.parse().ok()?,
+                next: next.parse().ok()?,
+            },
+        ),
+        _ => return None,
+    };
+    Some((folder, validity, line))
 }
 
 #[cfg(test)]
@@ -185,7 +262,7 @@ mod tests {
     #[test]
     fn a_refused_message_is_asked_less_and_less_but_never_forgotten() {
         let (_dir, store) = store();
-        let mut it = Refused::load(&store, FolderId(1), Some(7));
+        let mut it = Refused::load(&store, FolderId(1), Some(7)).unwrap();
         let mut now = 1_000;
         let mut waits = Vec::new();
         for _ in 0..9 {
@@ -205,18 +282,22 @@ mod tests {
     fn the_list_is_kept_by_folder_and_by_validity() {
         let (_dir, store) = store();
         for folder in [1, 2] {
-            let mut it = Refused::load(&store, FolderId(folder), Some(7));
+            let mut it = Refused::load(&store, FolderId(folder), Some(7)).unwrap();
             it.refuse(5, 10);
             it.too_big(9, 10);
-            it.save();
+            it.settle(Some(12));
+            it.save(&store).unwrap();
         }
-        let read = |folder, validity| Refused::load(&store, FolderId(folder), validity);
+        let read = |folder, validity| Refused::load(&store, FolderId(folder), validity).unwrap();
+        assert_eq!(read(1, Some(7)).resume(Some(5)), Some(12));
+        assert_eq!(read(1, Some(8)).resume(Some(5)), Some(5));
+        assert_eq!(read(1, Some(7)).resume(None), None);
         assert_eq!((read(1, Some(7)).len(), read(2, Some(7)).len()), (2, 2));
         assert_eq!(read(1, Some(7)).due(10), [5]);
         assert_eq!(read(1, Some(8)).len() + read(1, None).len(), 0);
         let mut one = read(1, Some(7));
         one.retain(|_| false);
-        one.save();
+        one.save(&store).unwrap();
         assert_eq!((read(1, Some(7)).len(), read(2, Some(7)).len()), (0, 2));
 
         // Un fichier abîmé ne fait perdre que lui-même.

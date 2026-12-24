@@ -221,7 +221,11 @@ pub fn plan(
         if remote_modseq < local_modseq {
             return (Plan::Rescan { new_from }, None);
         }
-        let nothing_new = remote.uidnext.is_none_or(|it| it <= new_from);
+        // Un serveur qui n'annonce pas d'`UIDNEXT` n'en laisse un chez nous que s'il manque un message.
+        let nothing_new = match remote.uidnext {
+            Some(next) => next <= new_from,
+            None => local.uidnext.is_none(),
+        };
         if remote_modseq == local_modseq && nothing_new {
             return (Plan::UpToDate, None);
         }
@@ -602,7 +606,8 @@ pub fn sync_account_over<S: Read + Write>(
                 );
                 report.skipped += 1;
                 // Sauté, et pourtant incomplet : ça se dit à chaque passage.
-                let lacking = Refused::load(store, folder.folder, state.uidvalidity).len();
+                let lacking =
+                    Refused::load(store, folder.folder, state.uidvalidity).map_or(0, |it| it.len());
                 if lacking > 0 {
                     report.missing.push((folder.path.clone(), lacking));
                 }
@@ -802,8 +807,12 @@ fn up_to_date(
     }
 
     let local = store.sync_state(folder.folder)?;
-    let (plan, _) = plan(&local, remote, enabled.condstore);
-    let refused = Refused::load(store, folder.folder, local.uidvalidity);
+    let refused = Refused::load(store, folder.folder, local.uidvalidity)?;
+    let resumed = SyncState {
+        uidnext: refused.resume(local.uidnext),
+        ..local.clone()
+    };
+    let (plan, _) = plan(&resumed, remote, enabled.condstore);
     let held = store.copies_in(folder.folder)? + refused.len() as u64;
     if plan != Plan::UpToDate || u64::from(remote.exists) != held || !refused.due(now()).is_empty()
     {
@@ -1171,7 +1180,7 @@ fn resync<S: Read + Write>(
     progress: &Progress,
     carried: &mut Carried,
 ) -> Result<Report> {
-    let local = store.sync_state(folder)?;
+    let mut local = store.sync_state(folder)?;
 
     // **Le chemin `QRESYNC`.** Il demande l'`UIDVALIDITY` et le `MODSEQ` qu'on connaît déjà ;
     // sans eux il n'y a rien à reprendre, et un `EXAMINE` nu est la bonne commande.
@@ -1185,6 +1194,11 @@ fn resync<S: Read + Write>(
         Some(resynced) => resynced.selected.clone(),
         None => client.examine(mailbox)?,
     };
+    let refused = Refused::load(store, folder, remote.uidvalidity)?;
+    if remote.uidvalidity == local.uidvalidity {
+        // La base s'arrête au premier manquant ; la liste, si elle vaut pour cette base, va plus loin.
+        local.uidnext = refused.resume(local.uidnext);
+    }
     let (plan, reason) = plan(&local, &remote, enabled.condstore);
 
     // **Le serveur a-t-il vraiment honoré le paramètre ?** S'il a ignoré notre `UIDVALIDITY`,
@@ -1218,7 +1232,7 @@ fn resync<S: Read + Write>(
             full: plan == Plan::Full,
             ..Report::default()
         },
-        refused: Refused::load(store, folder, remote.uidvalidity),
+        refused,
         untried: Vec::new(),
     };
 
@@ -1556,16 +1570,16 @@ fn resync<S: Read + Write>(
         Some(last) => store.highest_uid(folder)?.is_none_or(|it| it < last),
         None => false,
     };
+    let untried = bodies.untried.iter().copied().min();
+    bodies.refused.settle(least(remote.uidnext, untried));
+    bodies.refused.save(store)?;
     let state = SyncState {
         remote_name: mailbox.to_vec(),
         uidvalidity: remote.uidvalidity,
-        // **Jamais au-delà d'un message qu'on n'a pas demandé** : `UIDNEXT` veut dire « tout ce qui
-        // est en dessous est acquis », ou retenu comme refusé. Le passage suivant repart du premier
-        // jamais essayé, et ce qui est déjà là n'est pas redemandé.
-        uidnext: match (remote.uidnext, bodies.untried.iter().min()) {
-            (Some(next), Some(first)) => Some(next.min(*first)),
-            (next, _) => next,
-        },
+        // **Jamais au-delà d'un message qu'on n'a pas**, refusé ou pas encore demandé : `UIDNEXT` veut
+        // dire « tout ce qui est en dessous est acquis », et la base doit le dire vrai toute seule. C'est
+        // `refused` qui évite de repartir de si loin au passage suivant, quand il est là et qu'il vaut.
+        uidnext: least(remote.uidnext, least(untried, bodies.refused.lowest())),
         highest_modseq: remote.highest_modseq,
         synced_at: if tail_missing {
             local.synced_at
@@ -1578,7 +1592,6 @@ fn resync<S: Read + Write>(
     writer.set_sync_state(folder, &state)?;
     writer.commit()?;
 
-    bodies.refused.save();
     bodies.report.missing = bodies.missing();
     let report = bodies.report;
     if report.missing > 0 {
@@ -1655,6 +1668,9 @@ const ISOLATING_LIMIT: usize = 1_000;
 /// qu'on sait illisible ne retarde pas ce qu'on n'a jamais demandé.
 const RETRIES: usize = 20;
 
+/// Parmi combien de messages connus on choisit le plus petit — voir [`Bodies::serves_a_known_one`].
+const WITNESSES: usize = 20;
+
 /// Le téléchargement des corps d'un dossier : ce qui est arrivé, et ce qui manque.
 struct Bodies {
     folder: FolderId,
@@ -1698,8 +1714,8 @@ impl Bodies {
         progress: &Progress,
     ) -> Result<bool> {
         let done = self.fetch_all(client, store, wanted, announced, progress);
-        self.refused.save();
-        done
+        let saved = self.refused.save(store);
+        done.and_then(|it| saved.map(|()| it))
     }
 
     fn fetch_all<S: Read + Write>(
@@ -1843,8 +1859,8 @@ impl Bodies {
         let known: HashSet<u32> = store.known_uids(self.folder)?.into_iter().collect();
         self.refused.retain(|uid| !known.contains(&uid));
         let done = self.retry_each(client, store, due, progress);
-        self.refused.save();
-        done
+        let saved = self.refused.save(store);
+        done.and_then(|it| saved.map(|()| it))
     }
 
     fn retry_each<S: Read + Write>(
@@ -1862,6 +1878,7 @@ impl Bodies {
         let there: HashMap<u32, Option<u64>> = sizes(client, due)?.into_iter().collect();
         self.refused
             .retain(|uid| !due.contains(&uid) || there.contains_key(&uid));
+        let mut again = Vec::new();
         for uid in due {
             let Some(size) = there.get(uid) else {
                 continue;
@@ -1874,11 +1891,50 @@ impl Bodies {
             } else if self.ask(client, store, vec![*uid])?.is_empty() {
                 self.refused.retain(|it| it != *uid);
             } else {
-                self.refused.refuse(*uid, now());
+                again.push(*uid);
+            }
+        }
+        // **On n'attend plus longtemps que si le serveur rend autre chose.** Une boîte verrouillée refuse
+        // tout pendant plusieurs relèves : la compter contre chaque message ferait attendre une heure, ou
+        // un jour, une arrivée que le serveur rendrait dès son retour.
+        if !again.is_empty() {
+            let answers = self.report.fetched > 0 || self.serves_a_known_one(client, store)?;
+            for uid in again {
+                if answers {
+                    self.refused.refuse(uid, now());
+                } else {
+                    self.refused.postpone(uid, now());
+                }
             }
         }
         Ok(true)
     }
+
+    /// Le serveur rend-il encore un message qu'on a déjà ? Rien d'autre n'est venu dans ce passage, et
+    /// c'est ce qui distingue un message illisible d'une boîte qui ne rend rien. Le plus petit des
+    /// derniers arrivés est demandé, et jeté. Sans message connu, on ne sait pas : non.
+    fn serves_a_known_one<S: Read + Write>(
+        &self,
+        client: &mut Client<S>,
+        store: &Store,
+    ) -> Result<bool> {
+        let mut known = store.known_uids(self.folder)?;
+        let last = known.split_off(known.len().saturating_sub(WITNESSES));
+        let limit = client.message_limit() as u64;
+        let smallest = sizes(client, &last)?
+            .into_iter()
+            .filter_map(|(uid, size)| size.filter(|it| *it <= limit).map(|it| (it, uid)))
+            .min();
+        match smallest {
+            Some((_, uid)) => Ok(!ask_bodies(client, self.folder, &[uid])?.is_empty()),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Le plus petit des numéros connus.
+fn least(one: Option<u32>, other: Option<u32>) -> Option<u32> {
+    one.into_iter().chain(other).min()
 }
 
 /// Les deux moitiés d'un groupe, la récente au-dessus : `pop` prend le dernier.
@@ -2366,6 +2422,22 @@ mod tests {
                 new_from: 4
             }
         );
+    }
+
+    #[test]
+    fn a_server_without_uidnext_is_read_again_while_a_message_is_missing() {
+        // Lui n'en donne pas : celui qu'on a est le numéro d'un message manquant.
+        let remote = remote(Some(1000), None, Some(3));
+        let (missing, _) = plan(&local(Some(1000), Some(4), Some(3)), &remote, true);
+        assert_eq!(
+            missing,
+            Plan::Incremental {
+                since: 3,
+                new_from: 4
+            }
+        );
+        let (complete, _) = plan(&local(Some(1000), None, Some(3)), &remote, true);
+        assert_eq!(complete, Plan::UpToDate);
     }
 
     #[test]

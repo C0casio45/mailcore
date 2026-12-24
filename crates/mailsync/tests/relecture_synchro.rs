@@ -215,6 +215,26 @@ fn sent(server: &Server, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Les refusés sont tous à redemander, comme si un jour avait passé.
+fn all_due(store: &Store) {
+    let Ok(text) = std::fs::read_to_string(list(store)) else {
+        return;
+    };
+    let text: String = text
+        .lines()
+        .map(|it| match it.split(' ').count() {
+            5 => format!("{} 0\n", it.rsplit_once(' ').unwrap().0),
+            _ => format!("{it}\n"),
+        })
+        .collect();
+    std::fs::write(list(store), text).unwrap();
+}
+
+/// Le fichier des refusés.
+fn list(store: &Store) -> camino::Utf8PathBuf {
+    store.root().join("refused.txt")
+}
+
 // --- des messages illisibles ---------------------------------------------------------------------
 
 /// Une réception de `count` messages, dont ceux de `bad` sont refusés.
@@ -235,17 +255,6 @@ fn refusing(count: u32, bad: std::ops::RangeInclusive<u32>) -> Server {
 fn bodies(server: &Server) -> usize {
     let asked = sent(server, "UID FETCH");
     asked.iter().filter(|it| it.contains(BODIES)).count()
-}
-
-/// Les refusés sont tous à redemander, comme si un jour avait passé.
-fn a_day_later(dir: &tempfile::TempDir) {
-    let path = dir.path().join("refused.txt");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let text: String = text
-        .lines()
-        .map(|it| format!("{} 0\n", it.rsplit_once(' ').unwrap().0))
-        .collect();
-    std::fs::write(path, text).unwrap();
 }
 
 #[test]
@@ -273,7 +282,7 @@ fn unreadable_messages_never_hold_back_an_arrival_and_every_pass_moves_on() {
             let server = refusing(201, 1..=bad);
             sync(&server, &store);
             // La borne : une série de refus, et les refusés d'avant.
-            assert!(bodies(&server) <= 2 + 40 + 20, "{}", bodies(&server));
+            assert!(bodies(&server) <= 2 + 40 + 20 + 1, "{}", bodies(&server));
         }
     }
 }
@@ -286,8 +295,9 @@ fn every_pass_moves_on_even_when_nothing_readable_is_in_reach() {
     for pass in 0..12 {
         let server = refusing(100, 11..=100);
         sync(&server, &store);
-        let refused = std::fs::read_to_string(store.root().join("refused.txt")).unwrap();
-        let now_left = 100 - refused.lines().count() - subjects(&store, "INBOX").len();
+        let refused = std::fs::read_to_string(list(&store)).unwrap();
+        // Une ligne dit jusqu'où tout a été demandé ; les autres, un message chacune.
+        let now_left = 101 - refused.lines().count() - subjects(&store, "INBOX").len();
         assert!(now_left < left, "passage {pass} : rien d'appris");
         left = now_left;
         if left == 0 {
@@ -317,7 +327,7 @@ fn one_message_that_never_comes_costs_nothing_until_it_is_asked_again() {
                 })
             }
         };
-        let (dir, store) = empty_store();
+        let (_dir, store) = empty_store();
         let pass = |server: &Server| run(stream(server), Some(2_000), &store).unwrap();
         // Refusé une fois, il est redemandé une fois au passage suivant ; puis plus rien.
         for _ in 0..2 {
@@ -344,11 +354,12 @@ fn one_message_that_never_comes_costs_nothing_until_it_is_asked_again() {
         );
 
         // Il n'est pas oublié : le jour venu, il est redemandé, lui seul, et il arrive s'il est guéri.
-        a_day_later(&dir);
+        all_due(&store);
         let server = Server::start(config(&inbox)).unwrap();
         assert_eq!(pass(&server).skipped, 1, "gros={big}");
-        assert_eq!(bodies(&server), usize::from(!big));
-        a_day_later(&dir);
+        // Et un message connu, pour savoir si c'est lui ou le serveur qui ne répond pas.
+        assert_eq!(bodies(&server), if big { 0 } else { 2 });
+        all_due(&store);
         let healed = world(Config::with_inbox(), 1_000, numbered(501, 0));
         let healed = Server::start(healed).unwrap();
         assert!(pass(&healed).missing.is_empty());
@@ -557,6 +568,8 @@ struct World {
     shape: usize,
     /// Un filtre range dans les archives les arrivées dont le sujet porte un 1, un 6 ou un 8.
     filtered: bool,
+    /// 0 : rien. 1 : des corps refusés au hasard. 2 : en plus, `refused.txt` perdu de temps en temps.
+    odd: usize,
 }
 
 impl World {
@@ -576,6 +589,7 @@ impl World {
             validity: 10_000,
             shape,
             filtered: false,
+            odd: 0,
         };
         for _ in 0..5 {
             it.arrive();
@@ -801,6 +815,19 @@ impl World {
         } else {
             self.trace.push("passage".to_owned());
         }
+        if self.odd > 0 {
+            for _ in 0..self.dice.roll(4) {
+                let uid = 1 + u32::try_from(self.dice.roll(30)).unwrap();
+                self.trace.push(format!("corps refusé : {uid}"));
+                let text = "illisible".to_owned();
+                config = config.with_fault(Fault::RefusesFetchOf { uid, text });
+            }
+        }
+        if self.odd == 2 && self.dice.roll(3) == 0 {
+            let lost = std::fs::remove_file(list(store)).is_ok();
+            self.trace.push(format!("refused.txt perdu={lost}"));
+        }
+        let fault = fault || self.odd > 0;
         let server = Server::start(config).unwrap();
         let outcome = run(stream(&server), None, store);
         for (at, name) in BOXES.iter().enumerate() {
@@ -919,11 +946,23 @@ fn play(
     faults: bool,
     lose: bool,
 ) -> std::result::Result<(), String> {
+    play_odd(seed, shape, renumbers, faults, lose, 0)
+}
+
+fn play_odd(
+    seed: u64,
+    shape: usize,
+    renumbers: bool,
+    faults: bool,
+    lose: bool,
+    odd: usize,
+) -> std::result::Result<(), String> {
     let mut world = World::new(seed, shape);
+    world.odd = odd;
     let (_dir, store) = empty_store();
     let mut go = || -> std::result::Result<(), String> {
         world.pass(&store, false)?;
-        if seed.is_multiple_of(2) {
+        if odd == 0 && seed.is_multiple_of(2) {
             filter(&store);
             world.filtered = true;
             mailcore::filters::update(&store, None, now()).unwrap();
@@ -945,7 +984,9 @@ fn play(
             let uid = mailbox.messages[0].uid;
             *mailbox = mailbox.clone().expunge(uid);
         }
+        world.odd = 0;
         for _ in 0..4 {
+            all_due(&store);
             world.pass(&store, false)?;
         }
         // Sans `CONDSTORE`, rien ne dit au client qu'un dossier n'a pas bougé : il relit toujours.
@@ -1033,4 +1074,407 @@ fn filter(store: &Store) {
         target: folder(store, "Archives"),
     };
     store.save_filter(None, &spec, now()).unwrap();
+}
+
+// --- la liste des refusés, perdue, abîmée ou d'une autre sauvegarde -------------------------------
+
+fn odd_worlds(odd: usize) -> usize {
+    let count = std::env::var("RELECTURE_MONDES").map_or(3, |it| it.parse().unwrap());
+    let mut wrong = 0;
+    for shape in 0..6 {
+        for seed in 0..count {
+            // Sans renumérotation : une supprimée pendant celle-ci laisse un fantôme connu, sans rapport.
+            let outcome = play_odd(seed * 977 + 13, shape, false, seed % 2 == 0, false, odd);
+            if let Err(error) = outcome {
+                println!("ÉCART refus={odd} {error}");
+                wrong += 1;
+            }
+        }
+    }
+    println!("refus={odd} : {} mondes, {wrong} en écart", count * 6);
+    wrong
+}
+
+#[test]
+fn random_worlds_with_refused_bodies() {
+    assert_eq!(odd_worlds(1), 0);
+}
+
+#[test]
+fn random_worlds_with_a_lost_list() {
+    assert_eq!(odd_worlds(2), 0);
+}
+
+/// Coupée n'importe où, avec des refusés : rien n'est oublié, sans attendre une échéance.
+#[test]
+fn a_cut_anywhere_with_refused_messages_forgets_nothing() {
+    let bad = |config: Config| {
+        (131..=150).fold(config, |config, uid| {
+            let text = "illisible".to_owned();
+            config.with_fault(Fault::RefusesFetchOf { uid, text })
+        })
+    };
+    for first in [true, false] {
+        for after in (2_000..90_000).step_by(4_000) {
+            let (_dir, store) = empty_store();
+            let start = |count| bad(world(Config::with_inbox(), 1_000, numbered(count, 0)));
+            if !first {
+                let small = world(Config::with_inbox(), 1_000, numbered(20, 0));
+                sync(&Server::start(small).unwrap(), &store);
+            }
+            let cut = start(250).with_fault(Fault::ClosesAfter { after });
+            let _ = run(stream(&Server::start(cut).unwrap()), None, &store);
+            for _ in 0..4 {
+                sync(&Server::start(start(250)).unwrap(), &store);
+            }
+            let have = subjects(&store, "INBOX").len();
+            assert_eq!(have, 230, "première={first} coupée à {after}");
+        }
+    }
+}
+
+/// Une liste abîmée, ou héritée d'un autre dossier au même numéro et à la même validité.
+#[test]
+fn a_damaged_or_inherited_list() {
+    let far = now() + 80_000;
+    let inherited: String = (1..=10)
+        .map(|uid| format!("F 1000 {uid} 6 {far}\n"))
+        .collect();
+    for (name, text) in [
+        ("héritée", inherited.into_bytes()),
+        ("octets", vec![0xff; 500]),
+        ("coupée", b"F 1000 3".to_vec()),
+        (
+            "extrêmes",
+            format!(
+                "F 1000 3 {} {}\nF 1000 4 0 {}\nF 1000 4294967295 1 0\nF 1000 0 1 {far}\n",
+                u32::MAX,
+                i64::MAX,
+                i64::MIN
+            )
+            .into_bytes(),
+        ),
+        (
+            "doublons",
+            format!("F 1000 3 1 {far}\r\nF 1000 3 1 {far}\nF 1000 3 1 {far}\n").into_bytes(),
+        ),
+        (
+            "inconnus",
+            format!("F 1000 700 1 {far}\nF 1000 701 1 {far}\n").into_bytes(),
+        ),
+    ] {
+        for known in [false, true] {
+            let (_model, model) = empty_store();
+            let server =
+                Server::start(world(Config::with_inbox(), 1_000, numbered(10, 0))).unwrap();
+            sync(&server, &model);
+            let id = folder(&model, "INBOX").0.to_string();
+            let (_dir, store) = empty_store();
+            if known {
+                sync(&server, &store);
+            }
+            let bytes: Vec<u8> = text
+                .iter()
+                .flat_map(|it| {
+                    if *it == b'F' {
+                        id.clone().into_bytes()
+                    } else {
+                        vec![*it]
+                    }
+                })
+                .collect();
+            std::fs::write(store.root().join("refused.txt"), bytes).unwrap();
+            sync(&server, &store);
+            all_due(&store);
+            sync(&server, &store);
+            assert_eq!(subjects(&store, "INBOX").len(), 10, "{name}");
+            assert_eq!(sync(&server, &store).skipped, 2, "{name}");
+        }
+    }
+}
+
+/// La réserve : un déplacement déjà commencé, puis un second geste annulé pendant la remoisson.
+#[test]
+fn an_older_move_and_a_second_gesture_undone_during_a_renumbering() {
+    for started in [true, false] {
+        let (dir, store) = empty_store();
+        let zone = |mut it: Config| {
+            it.mailboxes.push(Mailbox::new("Zone", 8, Vec::new()));
+            it
+        };
+        let first = zone(world(Config::with_inbox(), 1_000, numbered(150, 0)));
+        sync(&Server::start(first.clone()).unwrap(), &store);
+        let id = id_of(&store, "INBOX", "m002");
+        let inbox = folder(&store, "INBOX");
+        let file = |store: &Store, to: Target, when| {
+            let filed = store.file_messages(&[(id, Origin::Folder(inbox))], &to, when, HOLD);
+            filed.unwrap()
+        };
+        let when = if started { now() - HOLD } else { now() + 30 };
+        file(&store, Target::Role(Role::Archive), when);
+        let mut second = zone(world(Config::with_inbox(), 2_000, numbered(150, 500)));
+        if started {
+            let command = "UID COPY".to_owned();
+            let server =
+                Server::start(first.with_fault(Fault::CutAfterExecuting { command })).unwrap();
+            let _ = run(stream(&server), None, &store);
+            second.mailboxes[1] = server.mailbox("Archives").unwrap();
+        }
+        let server = Server::start(second).unwrap();
+        let other = reopen(&dir);
+        sync_with(&server, &store, "UID FETCH 601", || {
+            let filed = file(&other, Target::Folder(folder(&other, "Zone")), now() + 30);
+            other.undo_moves(&filed.receipt, now()).unwrap();
+        });
+        for _ in 0..3 {
+            sync(&server, &store);
+        }
+        let count = |name: &str| {
+            let all = held(&server, name);
+            all.iter().filter(|it| it.0 == "m002").count()
+        };
+        assert_eq!(count("INBOX") + count("Archives") + count("Zone"), 1);
+    }
+}
+
+/// Un serveur qui refuse toutes les marques : l'état local tient, le reste suit, et tout se règle après.
+#[test]
+fn a_mark_never_accepted() {
+    for config in [
+        Config::without_condstore as fn() -> Config,
+        Config::with_inbox,
+        Config::with_qresync,
+    ] {
+        let (_dir, store) = empty_store();
+        let mut state = world(config(), 1_000, numbered(3, 0));
+        sync(&Server::start(state.clone()).unwrap(), &store);
+        let inbox = folder(&store, "INBOX");
+        let id = id_of(&store, "INBOX", "m002");
+        store.mark_seen(id, inbox, now()).unwrap();
+        // Ailleurs : lu, puis non lu, avec une étoile ; et un autre message lu.
+        for seen in [true, false, false] {
+            let box_ = &mut state.mailboxes[0];
+            let modseq = box_.highest_modseq() + 1;
+            box_.messages[1].flags = vec!["\\Flagged".to_owned()];
+            if seen {
+                box_.messages[1].flags.push("\\Seen".to_owned());
+            }
+            box_.messages[1].modseq = modseq;
+            box_.messages[2].flags = vec!["\\Seen".to_owned()];
+            box_.messages[2].modseq = modseq;
+            let command = "UID STORE".to_owned();
+            let server =
+                Server::start(state.clone().with_fault(Fault::RefusesCommand { command })).unwrap();
+            sync(&server, &store);
+            let page = store.page(inbox, None, 10).unwrap();
+            let it = page.iter().find(|it| it.id == id).unwrap();
+            assert!(
+                it.flags.contains(MessageFlags::FLAGGED) && it.flags.contains(MessageFlags::SEEN)
+            );
+            assert!(shown(&store, "INBOX")[2].1);
+        }
+        let server = Server::start(state).unwrap();
+        sync(&server, &store);
+        sync(&server, &store);
+        assert_eq!(store.pending_seen_count().unwrap(), 0);
+        assert_eq!(shown(&store, "INBOX"), held(&server, "INBOX"));
+    }
+}
+
+/// Des façons d'avoir une liste qui ne dit pas l'état de la base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// Rien de perdu : le contrôle.
+    No,
+    Removed,
+    /// Elle ne peut plus s'écrire du tout.
+    Unwritable,
+    /// Un autre processus a réécrit la sienne par-dessus, plus ancienne.
+    Older,
+    /// La base est revenue d'une sauvegarde, pas la liste.
+    BaseRestored,
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for it in std::fs::read_dir(from).unwrap() {
+        let it = it.unwrap();
+        let target = to.join(it.file_name());
+        if it.file_type().unwrap().is_dir() {
+            copy_tree(&it.path(), &target);
+        } else {
+            std::fs::copy(it.path(), target).unwrap();
+        }
+    }
+}
+
+/// Un autre client supprime un message dans le même intervalle : le compte du serveur tombe juste, et il
+/// ne peut pas servir à trouver le manquant.
+#[test]
+fn a_lost_list_and_one_deletion_hide_nothing() {
+    for (name, config) in [
+        (
+            "sans CONDSTORE",
+            Config::without_condstore as fn() -> Config,
+        ),
+        ("CONDSTORE", Config::with_inbox),
+        ("QRESYNC", Config::with_qresync),
+    ] {
+        for lost in [
+            Lost::No,
+            Lost::Removed,
+            Lost::Unwritable,
+            Lost::Older,
+            Lost::BaseRestored,
+        ] {
+            for deleted in [true, false] {
+                let case = format!("{name}, {lost:?}, suppression={deleted}");
+                let start = |count, bad: &[u32]| {
+                    let config = world(config(), 1_000, numbered(count, 0));
+                    bad.iter().fold(config, |it, uid| {
+                        let text = "illisible".to_owned();
+                        it.with_fault(Fault::RefusesFetchOf { uid: *uid, text })
+                    })
+                };
+                let pass = |store: &Store, config: Config| {
+                    sync(&Server::start(config).unwrap(), store);
+                };
+                let (dir, store) = empty_store();
+                // Le 2 manque ; puis il arrive, et le 8 manque.
+                pass(&store, start(6, &[2]));
+                let older = std::fs::read(list(&store)).unwrap();
+                pass(&store, start(10, &[8]));
+                assert_eq!(subjects(&store, "INBOX").len(), 9, "{case}");
+                let (kept, store) = match lost {
+                    Lost::No => (dir, store),
+                    Lost::Removed => {
+                        std::fs::remove_file(list(&store)).unwrap();
+                        (dir, store)
+                    }
+                    Lost::Unwritable => {
+                        std::fs::remove_file(list(&store)).unwrap();
+                        std::fs::create_dir(list(&store)).unwrap();
+                        (dir, store)
+                    }
+                    Lost::Older => {
+                        std::fs::write(list(&store), older).unwrap();
+                        (dir, store)
+                    }
+                    Lost::BaseRestored => {
+                        drop(store);
+                        let saved = tempfile::tempdir().unwrap();
+                        copy_tree(dir.path(), saved.path());
+                        // Ensuite, le 8 arrive, et le 11 manque.
+                        let store = reopen(&dir);
+                        pass(&store, start(11, &[11]));
+                        assert_eq!(subjects(&store, "INBOX").len(), 10);
+                        std::fs::copy(list(&store), saved.path().join("refused.txt")).unwrap();
+                        let store = reopen(&saved);
+                        (saved, store)
+                    }
+                };
+                let count = if lost == Lost::BaseRestored { 11 } else { 10 };
+                let mut healed = start(count, &[]);
+                if deleted {
+                    healed.mailboxes[0] = healed.mailboxes[0].clone().expunge(3);
+                }
+                all_due(&store);
+                let server = Server::start(healed).unwrap();
+                let report = sync(&server, &store);
+                assert_eq!(shown(&store, "INBOX"), held(&server, "INBOX"), "{case}");
+                assert!(report.missing.is_empty(), "{case}");
+                // Une relecture, pas une par relève.
+                if name != "sans CONDSTORE" {
+                    assert_eq!(sync(&server, &store).skipped, 2, "{case}");
+                }
+                drop(kept);
+            }
+        }
+    }
+}
+
+/// Le message manque toujours, et la liste s'est perdue : une relecture du dossier, puis plus rien.
+#[test]
+fn a_lost_list_costs_one_reading_and_one_that_cannot_be_written_hides_no_arrival() {
+    let (_dir, store) = empty_store();
+    for _ in 0..2 {
+        sync(&refusing(10, 8..=8), &store);
+    }
+    assert_eq!(sync(&refusing(10, 8..=8), &store).skipped, 2);
+    std::fs::remove_file(list(&store)).unwrap();
+    let server = refusing(10, 8..=8);
+    sync(&server, &store);
+    // Depuis le manquant, pas depuis le début.
+    assert_eq!(sent(&server, "UID FETCH 8:*").len(), 1);
+    assert!(sent(&server, "UID FETCH 1:* (UID)").is_empty());
+    sync(&refusing(10, 8..=8), &store);
+    assert_eq!(sync(&refusing(10, 8..=8), &store).skipped, 2);
+
+    std::fs::remove_file(list(&store)).unwrap();
+    std::fs::create_dir(list(&store)).unwrap();
+    for count in 11..15 {
+        let report = sync(&refusing(count, 8..=8), &store);
+        assert_eq!(report.missing, [("INBOX".to_owned(), 1)]);
+        assert_eq!(subjects(&store, "INBOX").len(), count as usize - 1);
+    }
+    sync(&refusing(14, 99..=99), &store);
+    assert_eq!(subjects(&store, "INBOX").len(), 14);
+}
+
+/// Un autre processus écrit la liste pendant ce passage-ci, sans les lignes de ce dossier : tout ce qu'il
+/// peut faire perdre est du temps.
+#[test]
+fn a_list_overwritten_during_a_pass_hides_nothing() {
+    for at in ["EXAMINE", BODIES, "LOGOUT"] {
+        let (_dir, store) = empty_store();
+        sync(&refusing(6, 2..=2), &store);
+        let older = std::fs::read(list(&store)).unwrap();
+        let path = list(&store);
+        let hook = || std::fs::write(&path, &older).unwrap();
+        if at == "LOGOUT" {
+            sync(&refusing(10, 8..=8), &store);
+            hook();
+        } else {
+            sync_with(&refusing(10, 8..=8), &store, at, hook);
+        }
+        let mut healed = world(Config::with_inbox(), 1_000, numbered(10, 0));
+        healed.mailboxes[0] = healed.mailboxes[0].clone().expunge(3);
+        let server = Server::start(healed).unwrap();
+        all_due(&store);
+        sync(&server, &store);
+        assert_eq!(shown(&store, "INBOX"), held(&server, "INBOX"), "{at}");
+    }
+}
+
+// --- une panne passagère -------------------------------------------------------------------------
+
+/// Le serveur refuse tout pendant plusieurs relèves : au retour, l'arrivée est là tout de suite.
+#[test]
+fn an_outage_never_delays_an_arrival() {
+    for passes in 0..6 {
+        let (_dir, store) = empty_store();
+        sync(&refusing(20, 99..=99), &store);
+        for _ in 0..passes {
+            sync(&refusing(21, 1..=21), &store);
+        }
+        sync(&refusing(21, 99..=99), &store);
+        assert_eq!(subjects(&store, "INBOX").len(), 21, "{passes} relèves");
+    }
+}
+
+/// Le contrôle : les autres arrivent, et lui non. C'est lui, et il se redemande de moins en moins.
+#[test]
+fn a_message_refused_while_others_come_waits_longer_each_time() {
+    let (_dir, store) = empty_store();
+    sync(&refusing(20, 5..=5), &store);
+    sync(&refusing(21, 5..=5), &store);
+    let server = refusing(22, 5..=5);
+    sync(&server, &store);
+    assert!(
+        !sent(&server, "UID FETCH")
+            .iter()
+            .any(|it| it.starts_with("UID FETCH 5 ")),
+        "redemandé trop tôt"
+    );
+    assert_eq!(subjects(&store, "INBOX").len(), 21);
 }
