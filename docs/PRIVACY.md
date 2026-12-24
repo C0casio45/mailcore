@@ -290,6 +290,24 @@ Deux propriétés de la vue elle-même, qui sont des règles et non des détails
   la vise vient du message. Le `\r` d'une fin de ligne est la seule exception, et un `\r` seul
   est échappé comme les autres.
 
+### Une citation reprend ce que l'écran montre — 2026-12-24
+
+Un message porte souvent deux corps, et rien n'oblige l'expéditeur à y écrire la même chose. Un HTML
+porte aussi des éléments que personne ne voit. La réponse et le transfert reprenaient la partie
+texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
+
+- **L'écran fait foi.** S'il montre du HTML, le corps en texte — la citation, le transfert,
+  `messages.get`, l'outil `get_message` — se tire de ce HTML assaini, par une seule fonction
+  (`mailhtml::visible::text`). Un message en texte seul est rendu tel qu'écrit.
+- **Ce qui n'est pas dessiné n'y est pas** : `display:none`, une opacité presque nulle, un texte de
+  moins de quatre pixels, une ligne poussée hors de la page.
+- **Ce n'est pas une garantie contre toute mise en page.** Un texte peut encore être recouvert par une
+  boîte, ou rejeté loin plus bas. Un texte de la couleur de son fond, lui, est cité parce que le rendu
+  le rend lisible.
+- **La recherche ne change pas.** L'index lit toujours les deux corps, parties cachées comprises : elle
+  peut donc trouver un message par un mot que l'écran ne montre pas. La vue « texte seul » de la
+  coquille montre elle aussi le texte caché.
+
 ## 7. Réseau, au niveau du démon
 
 - Aucune télémétrie. Aucun rapport de plantage sortant. Aucune vérification de
@@ -383,6 +401,10 @@ Ce que ça ajoute comme obligations :
 - **Fail closed.** Un démon configuré pour écouter sur une interface non locale sans
   jeton **refuse de démarrer**. Pas d'avertissement dans un journal que personne ne
   lit : une mauvaise configuration doit empêcher le service de tourner.
+- **Un second jeton, facultatif, pour un modèle** — depuis le 2026-12-24. Le jeton du démon ouvre tout,
+  l'envoi compris. `MAILCORE_MCP_TOKEN` n'ouvre que `/mcp`, donc la lecture : ni l'API, ni les pièces,
+  ni un dépôt. Trop court ou égal au premier, le démon refuse de démarrer. Sans lui, `/mcp` s'ouvre
+  avec le jeton du démon, comme avant. Aucun des deux n'est écrit dans un journal ou une erreur.
 - **Joindre un fichier envoie ses octets au démon, et rien d'autre de la machine.** Ni son chemin, ni
   son nom avant l'envoi du message. Le dépôt n'a lieu que sur un geste — déposer le fichier sur la
   fenêtre —, il suit le même tunnel et le même jeton que le reste, et une pièce retirée du brouillon
@@ -471,7 +493,7 @@ lecture est donc faite à part, et voici ce qui la tient.
 - **Aucun document décodé sur disque.** Les octets d'une pièce vivent en mémoire le temps de sa
   lecture. Le texte vit dans `index.sqlite` (`message_pdfs`, compressé, plafonné), et il part avec
   son message.
-- **Le jeton du démon n'est plus hérité par aucun enfant** — ni l'extracteur, ni la passe des
+- **Aucun jeton du démon n'est hérité par un enfant** — ni l'extracteur, ni la passe des
   vecteurs, ni la recherche par le sens. Aucun n'en a l'usage, et une faille dans un analyseur ne
   doit pas trouver de quoi parler à l'API.
 - **Le journal.** Les deux bibliothèques PDF y sont muettes : leurs avertissements citent des
@@ -612,6 +634,10 @@ des pièces lui arrivent tels que l'expéditeur les a écrits.
 
 - **C'est dit partout où du texte reçu sort** : les instructions du serveur, la description de chaque
   outil qui en rend, et un champ `origin` à côté du corps. Un test le vérifie sur la liste des outils.
+- **Il lit ce que l'écran montre** (§6 bis) : une consigne cachée dans le HTML, ou écrite dans la seule
+  partie texte, ne lui arrive plus par `get_message`.
+- **Il peut n'avoir que la lecture** : avec le second jeton du démon (§8), un modèle détourné ne peut
+  ni envoyer ni déplacer par mailcore. Avec le jeton du démon, il le peut.
 - **Cela réduit le risque et ne le ferme pas.** Rien n'oblige un modèle à suivre cette phrase. Donner
   cette boîte à un agent qui sait aussi écrire, envoyer ou naviguer reste un choix à faire en le
   sachant.
