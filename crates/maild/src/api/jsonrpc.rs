@@ -1486,7 +1486,7 @@ impl Api {
                 let reread = started.reread();
                 let mut missing = reread.missing().to_vec();
                 if reread.is_partial() {
-                    missing.push(dto::PARTLY_READ.to_owned());
+                    missing.push(mailapi::dto::PARTLY_READ.to_owned());
                 }
 
                 let guard = held(mailbox);
