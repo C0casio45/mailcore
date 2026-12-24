@@ -1856,6 +1856,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// Un texte encodé qui citait un type refermé reste **décodé** : ses octets ne sont plus à la place
+    /// de ceux du message, et le type y reste changé.
+    #[test]
+    fn a_closed_type_quoted_in_an_encoded_text_leaves_it_decoded() {
+        let raw = format!(
+            "Subject: s\r\nContent-Type: multipart/mixed; boundary=O\r\n\r\n\
+             --O\r\nContent-Type: multipart/mixed; boundary=P\r\n\r\n--P\r\n\r\nx\r\n--P--\r\n\
+             --O\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+             caf=C3=A9 :\r\n--P\r\n{ENCODED}\r\n\r\n{}\r\n--O--\r\n",
+            quoted(&without_boundaries(12_000))
+        );
+        let (message, expected) = (read(&raw), alone(&raw));
+        assert_eq!(message.parts.len(), expected.parts.len());
+        let text = |it: &Message<'_>| it.parts.last().unwrap().text_contents().unwrap().to_owned();
+        let (shown, whole) = (text(&message), text(&expected));
+        assert!(shown.starts_with("café :\r\n--P\r\nContent-Type: messagx/rfc822"));
+        assert!(shown == whole.replacen("message/rfc822", "messagx/rfc822", 1));
+    }
+
     /// Ce que l'analyseur relirait sans fin, à toutes les places d'un message, sous toutes les fins :
     /// quoi qu'il reçoive, son travail reste sous le compte. C'est un compte, pas une durée.
     #[test]
