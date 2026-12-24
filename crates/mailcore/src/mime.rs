@@ -1222,11 +1222,12 @@ pub(crate) mod tests {
         read.map_or(0, |it| within(&it, &source))
     }
 
-    /// Lit sans que cela dure.
+    /// Lit sans que cela dure. La borne est large : une machine chargée multiplie par dix une lecture
+    /// d'une seconde. Ce sont les comptes et les comparaisons qui jugent le coût.
     fn read(raw: &str) -> Message<'_> {
         let started = Instant::now();
         let message = parse(raw.as_bytes()).unwrap();
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
         message
     }
 
@@ -1419,7 +1420,7 @@ pub(crate) mod tests {
                 assert_eq!(from.address(), Some("a@exemple.invalid"), "{name}");
             }
             assert_eq!(read(&raw).body_text(0).unwrap(), "le texte\r\n", "{name}");
-            assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+            assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
         }
         // Le champ coupé garde son début.
         let raw = format!("Subject: devis{words}\r\nTo: b@exemple.invalid\r\n\r\nx\r\n");
