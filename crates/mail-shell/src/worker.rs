@@ -3033,9 +3033,12 @@ pub(crate) mod tests {
             matches!(&gone, Reply::Open { ask: 4, found } if found.is_none()),
             "{gone:?}"
         );
+        // Le service peut encore répondre un instant à une connexion ouverte : c'est le jeton, sur une
+        // connexion neuve, qui fait refuser.
         stopping.graceful_shutdown(Some(std::time::Duration::ZERO));
-        if let Link::Remote { token, .. } = &mut link {
+        if let Link::Remote { token, client, .. } = &mut link {
             *token = "faux".to_owned();
+            *client = None;
         }
         let refused = serve(&mut link, open(id, 5));
         assert!(
