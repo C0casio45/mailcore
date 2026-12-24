@@ -1104,7 +1104,6 @@ fn over_marks(text: &[u8], left: &mut usize) -> Option<usize> {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use std::cell::RefCell;
-    use std::time::Instant;
 
     use super::*;
 
