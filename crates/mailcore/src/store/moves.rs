@@ -2476,6 +2476,59 @@ mod tests {
         assert!(f.store.all_moves().unwrap().is_empty());
     }
 
+    /// Annulées pendant la remoisson : l'une ne revient pas ; l'autre, que le serveur a déjà copiée,
+    /// revient finir. Aucune n'est dite rendue avant.
+    #[test]
+    fn an_undo_during_a_renumbering_holds_except_for_what_the_push_had_begun() {
+        use crate::store::filing::{Place, Receipt};
+
+        let f = fixture();
+        let to = request(&f, &f.messages[..2], Destination::Trash);
+        f.store.request_moves(&to, 10, false).unwrap();
+        let rows = f.store.all_moves().unwrap();
+        f.store
+            .claim_moves(&rows[1..], MoveState::Copying, None, 11)
+            .unwrap();
+        let receipt: Vec<Receipt> = rows
+            .iter()
+            .map(|row| Receipt {
+                place: Place {
+                    message: row.message,
+                    folder: row.folder,
+                },
+                to: row.target.clone(),
+                copies: 1,
+            })
+            .collect();
+
+        let carried = f.store.pending_moves_by_message(f.inbox).unwrap();
+        let writer = f.store.writer().unwrap();
+        writer.forget_copies(f.inbox).unwrap();
+        let state = SyncState {
+            uidvalidity: Some(1_001),
+            ..SyncState::default()
+        };
+        writer.set_sync_state(f.inbox, &state).unwrap();
+        for (uid, message) in [(2, f.messages[0]), (10, f.messages[1])] {
+            let copy = RemoteCopy {
+                folder: f.inbox,
+                uid,
+                message,
+                flags: MessageFlags::empty(),
+                modseq: None,
+            };
+            writer.record_copy(&copy).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let undone = f.store.undo_moves(&receipt, 12).unwrap();
+        assert_eq!((undone.busy.len(), undone.restored.len()), (2, 0));
+        assert_eq!(f.store.reattach_moves(f.inbox, &carried).unwrap(), 1);
+        let after = f.store.all_moves().unwrap();
+        assert_eq!(after[0].message, f.messages[1]);
+        assert_eq!(after[0].state, MoveState::Copying);
+    }
+
     #[test]
     fn intents_survive_a_renumbering_by_message_with_their_state() {
         let f = fixture();

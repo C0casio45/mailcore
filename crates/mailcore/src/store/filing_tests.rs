@@ -54,6 +54,7 @@ impl World {
                 &SyncState {
                     remote_name: path.as_bytes().to_vec(),
                     uidvalidity: Some(1_000 + u32::try_from(id.0).unwrap()),
+                    synced_at: Some(NOW),
                     ..SyncState::default()
                 },
             )

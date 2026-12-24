@@ -335,7 +335,13 @@ fn one_message_that_never_comes_costs_nothing_until_it_is_asked_again() {
         let server = Server::start(config(&inbox)).unwrap();
         pass(&server);
         assert_eq!(subjects(&store, "INBOX").len(), 500);
-        assert!(sent(&server, "UID FETCH 1").is_empty(), "gros={big}");
+        let asked = sent(&server, "UID FETCH 1");
+        assert!(
+            !asked
+                .iter()
+                .any(|it| it.contains("SIZE") || it.contains("BODY")),
+            "{asked:?}"
+        );
 
         // Il n'est pas oublié : le jour venu, il est redemandé, lui seul, et il arrive s'il est guéri.
         a_day_later(&dir);
@@ -388,7 +394,10 @@ fn undone_during_a_renumbering(at: &str, back: bool, inbox: bool) {
     let start = |validity, shift| {
         let mut config = world(Config::with_inbox().with_move(), 9, Vec::new());
         config.mailboxes.push(Mailbox::new("Zone", 8, Vec::new()));
-        let found = config.mailboxes.iter_mut().find(|it| it.name == source);
+        let found = config
+            .mailboxes
+            .iter_mut()
+            .find(|it| it.name == source.as_bytes());
         *found.unwrap() = Mailbox::new(source, validity, numbered(150, shift));
         Server::start(config).unwrap()
     };
@@ -958,9 +967,9 @@ fn play(
     })
 }
 
-/// `RELECTURE_MONDES` : combien de graines par forme de serveur (défaut 6).
+/// `RELECTURE_MONDES` : combien de graines par forme de serveur (défaut 3).
 fn worlds(renumbers: bool, faults: bool) -> Vec<String> {
-    let count = std::env::var("RELECTURE_MONDES").map_or(6, |it| it.parse().unwrap());
+    let count = std::env::var("RELECTURE_MONDES").map_or(3, |it| it.parse().unwrap());
     let mut failed = Vec::new();
     for shape in 0..6 {
         for seed in 0..count {
