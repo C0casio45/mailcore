@@ -1325,6 +1325,16 @@ mod tests {
         assert!(!is_invisible('\u{fe0f}'), "un nom de personne en porte un");
         // Un cœur en couleur est un nom honnête ; le même sélecteur seul ou répété ne l'est pas.
         assert!(!hides_characters(Some("merci \u{2764}\u{fe0f}.png")));
+        for name in ["1\u{fe0f}\u{20e3} Programme.pdf", "\u{845b}\u{e0100}城.pdf"] {
+            assert!(!hides_characters(Some(name)), "{name:?}");
+        }
+        for name in [
+            "1\u{fe0f}.pdf",
+            "a\u{e0100}.pdf",
+            "\u{845b}\u{e0100}\u{e0100}.pdf",
+        ] {
+            assert!(hides_characters(Some(name)), "{name:?}");
+        }
         for name in [
             "a\u{fe0f}.png",
             "\u{fe0f}.png",

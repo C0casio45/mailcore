@@ -157,17 +157,31 @@ pub fn is_reserved(name: &str) -> bool {
 /// le dire, parce qu'un nom honnête n'en a pas.
 ///
 /// Sauf un : le sélecteur qui met un signe en couleur — « ❤️ » en porte un. Juste après un caractère
-/// qui se voit, il ne cache rien ; seul, ou répété, si.
+/// qui se voit, il ne cache rien ; seul, ou répété, si. De même pour la touche « 1️⃣ », et pour le
+/// sélecteur qui choisit la forme d'un idéogramme dans un nom japonais.
 pub fn hides_characters(name: Option<&str>) -> bool {
-    let mut seen = false;
-    name.is_some_and(|it| {
-        it.chars().any(|c| {
-            let blank = hides_in_a_file_name(c);
-            let hides = blank && !(seen && c == EMOJI);
-            seen = !blank && !c.is_ascii() && !c.is_whitespace();
-            hides
-        })
-    })
+    let Some(name) = name else {
+        return false;
+    };
+    let mut before = None;
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
+        let blank = hides_in_a_file_name(c);
+        let chosen = before.is_some_and(|it: char| match c {
+            EMOJI if it.is_ascii() => rest.peek() == Some(&'\u{20e3}'),
+            EMOJI => !it.is_whitespace(),
+            '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}' => matches!(
+                it,
+                '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'
+            ),
+            _ => false,
+        });
+        if blank && !chosen {
+            return true;
+        }
+        before = (!blank).then_some(c);
+    }
+    false
 }
 
 /// Le sélecteur qui met en couleur le signe qui le précède.
