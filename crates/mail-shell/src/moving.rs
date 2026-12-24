@@ -217,7 +217,8 @@ pub(super) struct Moving {
     /// Le choix est à montrer sans qu'on ait cliqué.
     reopen: bool,
     quiet: Option<Quiet>,
-    /// Le service ne connaît pas ces gestes, et ne les connaîtra pas avant d'être mis à jour.
+    /// Le service ne connaît pas ces gestes, et ne les connaîtra pas avant d'être mis à jour : réexaminé
+    /// à son retour, par [`Self::may_know_again`].
     outdated: bool,
     /// Une coupure pendant un geste : la liste est à relire au retour du service.
     pub(super) stale: bool,
@@ -233,6 +234,12 @@ impl Moving {
             .iter()
             .flat_map(|it| &it.taken)
             .any(|it| it.id == id && (folder.is_none() || it.shown.folder == folder))
+    }
+
+    /// Le service est revenu, peut-être mis à jour. Vrai s'il ne connaissait pas ces gestes : le lui
+    /// redemander dira ce qu'il en est.
+    pub(super) fn may_know_again(&mut self) -> bool {
+        std::mem::take(&mut self.outdated)
     }
 
     pub(super) fn is_choosing(&self) -> bool {
@@ -976,7 +983,10 @@ impl Shell {
                 let see = if cut {
                     "La liste sera relue à son retour.".to_owned()
                 } else {
-                    format!("Regardez dans {} avant de recommencer.", gesture.goal.place())
+                    format!(
+                        "Regardez dans {} avant de recommencer.",
+                        gesture.goal.place()
+                    )
                 };
                 format!("{cause} : on ne sait pas si {what} {done}. {see}")
             }
@@ -998,7 +1008,9 @@ impl Shell {
                 if !cut {
                     self.ask_attention();
                 }
-                format!("{cause} : on ne sait pas si c'est fait. Regardez dans Paramètres, « Entretien ».")
+                format!(
+                    "{cause} : on ne sait pas si c'est fait. Regardez dans Paramètres, « Entretien »."
+                )
             }
         };
         if !cut {
@@ -1010,7 +1022,11 @@ impl Shell {
 
     /// Un geste sans reçu : ses lignes reviennent dans la liste.
     fn came_back(&mut self, number: u64) -> Option<Gesture> {
-        let at = self.moving.asked.iter().position(|it| it.number == number)?;
+        let at = self
+            .moving
+            .asked
+            .iter()
+            .position(|it| it.number == number)?;
         let gesture = self.moving.asked.remove(at);
         self.give_back(&gesture.taken);
         Some(gesture)
@@ -1941,7 +1957,10 @@ pub(super) mod tests {
         let ask = moves(&it).remove(0);
         it.say(unread(ask));
         let told = said(&it);
-        assert!(told.contains("on ne sait pas si « Sujet 2 » a été rangé"), "{told}");
+        assert!(
+            told.contains("on ne sait pas si « Sujet 2 » a été rangé"),
+            "{told}"
+        );
         assert!(told.contains("Regardez dans l'archive"), "{told}");
         assert!(!told.contains("Pas rangé"), "{told}");
         assert_eq!(it.shell.offline, None, "il a répondu");

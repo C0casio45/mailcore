@@ -194,6 +194,10 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
+/// Sans cette phrase, il manquerait une partie du courrier sans qu'on sache pourquoi.
+const NO_HOME: &str = "Le service mailcore doit être mis à jour pour réunir vos boîtes de \
+                       réception. En attendant, ouvrez-les une par une.";
+
 /// Les touches, telles que le menu les montre.
 const SHORTCUTS: [(&str, &str); 20] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
@@ -888,14 +892,18 @@ impl Shell {
         self.folders.iter().find(|it| it.id == id)
     }
 
-    /// Le service ne sait pas réunir les boîtes : on ouvre la première, et on n'en parle plus.
+    /// Le service ne sait pas réunir les boîtes : on ouvre la première, on le dit **une fois**, et on
+    /// n'en parle plus.
     fn without_home(&mut self) {
-        self.home_unknown = true;
+        let news = !std::mem::replace(&mut self.home_unknown, true);
         self.home = None;
         if self.current == Some(HOME)
             && let Some(id) = self.first_folder()
         {
             self.open_folder(id);
+        }
+        if news {
+            self.say(theme::Tone::Attention, NO_HOME);
         }
     }
 
@@ -1205,7 +1213,11 @@ impl Shell {
                     // page. Rien à enchaîner, donc rien à attendre une image de plus.
                     // Plusieurs boîtes, et le premier écran n'en montre qu'une : le service est trop
                     // ancien pour les réunir. Ne pas proposer ce qui échouerait.
-                    self.home_unknown = folder != HOME && crate::worker::inboxes(&folders) > 1;
+                    let unknown = folder != HOME && crate::worker::inboxes(&folders) > 1;
+                    if unknown && !self.home_unknown {
+                        self.say(theme::Tone::Attention, NO_HOME);
+                    }
+                    self.home_unknown = unknown;
                     let empty = folders.is_empty();
                     self.know_folders(folders);
                     self.bootstrapped = true;
@@ -1793,7 +1805,17 @@ impl Shell {
                 }
                 Reply::HomeUnknown => self.without_home(),
                 Reply::Unsure { what } => self.unsure(what, crate::filing::UNREAD),
+                Reply::HomeKnown => {
+                    // L'accueil se propose à nouveau, sans rien changer à ce qu'on regarde.
+                    self.home_unknown = false;
+                    let folders = std::mem::take(&mut self.folders);
+                    self.know_folders(folders);
+                }
                 Reply::Online => {
+                    // Mis à jour entre-temps, il n'est plus celui qui s'était présenté.
+                    if self.hello.is_some() {
+                        self.worker.ask(Request::Hello);
+                    }
                     self.back_online();
                 }
                 Reply::Failed {
@@ -2159,9 +2181,27 @@ impl Shell {
         self.signatures_asked.clear();
         self.worker.ask(Request::Outbox);
         // Un geste coupé en route : seul le service sait s'il est écrit.
-        if std::mem::take(&mut self.moving.stale) {
+        let stale = std::mem::take(&mut self.moving.stale);
+        if self.moving.may_know_again() || stale {
             self.ask_attention();
+        }
+        if stale {
             self.reread();
+        }
+        self.ask_what_it_did_not_know();
+    }
+
+    /// Le service qui revient est peut-être plus récent que celui qui est parti : ce qu'il ne savait
+    /// pas faire se redemande, une fois et sans rien dire. S'il ne sait toujours pas, sa réponse remet
+    /// chaque chose où elle était.
+    fn ask_what_it_did_not_know(&mut self) {
+        self.parts.server_is_back();
+        if std::mem::take(&mut self.background_unsupported) {
+            self.worker.ask(Request::SemanticStatus);
+        }
+        // Pas supposé : proposé puis refusé au clic, l'accueil fermerait ce qu'on lit.
+        if self.home_unknown {
+            self.worker.ask(Request::JoinedInbox);
         }
     }
 

@@ -133,7 +133,8 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::Changed
         | Reply::Online
         | Reply::Unsure { .. }
-        | Reply::HomeUnknown => {}
+        | Reply::HomeUnknown
+        | Reply::HomeKnown => {}
     }
     it
 }

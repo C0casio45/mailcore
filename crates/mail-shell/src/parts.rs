@@ -365,8 +365,8 @@ pub struct Parts {
     /// qu'avancer, donc la réponse d'une pièce quittée n'est jamais prise pour celle de la
     /// suivante.
     page: PiecePage,
-    /// Le démon ne sait pas rendre d'octets. Vaut pour toute la session : c'est lui qui est
-    /// ancien, pas la pièce.
+    /// Le démon ne sait pas rendre d'octets. Vaut pour tous les messages — c'est lui qui est ancien,
+    /// pas la pièce — et jusqu'à ce qu'il revienne : voir [`Self::server_is_back`].
     outdated: bool,
     orphans: Vec<Orphan>,
     /// Les enregistrements demandés et pas finis, message par message : on peut en être parti.
@@ -908,6 +908,16 @@ impl Parts {
             part,
             name: (*name).to_owned(),
         }));
+    }
+
+    /// Le démon s'est coupé puis revient, peut-être mis à jour : la prochaine pièce demandée le dira.
+    pub fn server_is_back(&mut self) {
+        self.outdated = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.outdated
     }
 
     fn server_is_outdated(&mut self) {
@@ -2159,6 +2169,10 @@ pub(crate) mod tests {
         parts.thumbs_from = None;
         egui::__run_test_ui(|ui| parts.pump(ui.ctx()));
         assert!(parts.take_asks().is_empty());
+        // Revenu mis à jour, il se redemande.
+        parts.server_is_back();
+        parts.save(0);
+        assert!(!parts.take_asks().is_empty());
     }
 
     /// Le défaut du 2026-12-22 : seul le dernier fichier écrit se lisait.

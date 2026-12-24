@@ -127,6 +127,9 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// Le service sait-il maintenant réunir les boîtes ? Rend [`Reply::HomeKnown`] ou
+    /// [`Reply::HomeUnknown`], et ne touche pas à la liste affichée.
+    JoinedInbox,
     /// Ouvrir un message. `remote_images` n'est vrai que si l'utilisateur l'a demandé.
     ///
     /// `ask` : le numéro de la demande, rendu par **toutes** ses réponses. Il ne va pas au service.
@@ -642,6 +645,8 @@ pub enum Reply {
     Online,
     /// Le service est trop ancien pour réunir les boîtes de réception.
     HomeUnknown,
+    /// Il sait les réunir : la réponse à [`Request::JoinedInbox`].
+    HomeKnown,
     /// Le service a répondu à un envoi ou à son annulation, et sa réponse ne se lit pas : **ni fait, ni
     /// raté**. `what` est celui de [`Reply::Failed`].
     Unsure {
@@ -1936,6 +1941,7 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     let (what, method, params) = describe(&request);
     // Le service a répondu, donc il a pu faire : dire « échec » inviterait à envoyer deux fois.
     let unsure = matches!(request, Request::Send(_) | Request::Cancel { .. });
+    let joined = matches!(request, Request::JoinedInbox);
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
         // brouillon refusé revient à l'interface, qui en tient sinon le seul exemplaire perdu.
@@ -1996,6 +2002,8 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
             }
         }),
         Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
+        // Un refus passager vient d'un service qui connaît la méthode.
+        Outcome::Refused(_) if joined => Reply::HomeKnown,
         Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
     }
@@ -2133,6 +2141,10 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         } => {
             let (method, params) = page_call(*folder, after.as_deref(), *limit);
             ("page", method, params)
+        }
+        Request::JoinedInbox => {
+            let (method, params) = page_call(HOME, None, 1);
+            ("accueil", method, params)
         }
         Request::Open {
             id, remote_images, ..
@@ -2341,6 +2353,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             after,
             page: Box::new(from(result)?),
         },
+        Request::JoinedInbox => Reply::HomeKnown,
         Request::Open { ask, .. } => {
             // Le découpage du corps se fait **ici**, sur ce fil : voir `Opened`.
             let message: Option<dto::Message> = from(result)?;
@@ -3741,9 +3754,8 @@ pub(crate) mod tests {
             assert!(said, "{request:?} : {reply:?}");
 
             // Le contrôle : un refus reste un refus, rien n'a été fait.
-            let mut link = answering(
-                |_| serde_json::json!({"error": {"code": -32_602, "message": "non"}}),
-            );
+            let mut link =
+                answering(|_| serde_json::json!({"error": {"code": -32_602, "message": "non"}}));
             let reply = super::serve(&mut link, request.clone());
             let refused = matches!(
                 reply,
@@ -3789,6 +3801,11 @@ pub(crate) mod tests {
                     transport: false,
                     ..
                 } => assert!(!ancient, "{code}"),
+                other => panic!("{other:?}"),
+            }
+            match super::serve(&mut link, Request::JoinedInbox) {
+                Reply::HomeUnknown => assert!(ancient, "{code}"),
+                Reply::HomeKnown => assert!(!ancient, "{code}"),
                 other => panic!("{other:?}"),
             }
             match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {
