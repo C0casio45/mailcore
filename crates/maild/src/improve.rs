@@ -34,6 +34,10 @@ impl std::fmt::Debug for Improver {
     }
 }
 
+/// Ce qu'un essai regarde de la passe : ce qui est fait, et si l'arrêt est demandé.
+#[cfg(test)]
+pub(crate) type Watch = Box<dyn Fn(u64, &AtomicBool) + Send>;
+
 /// Ce dont le fil a besoin.
 struct Work {
     root: Utf8PathBuf,
@@ -42,6 +46,9 @@ struct Work {
     jobs: Jobs,
     activity: Activity,
     stop: Arc<AtomicBool>,
+    /// Appelé avant chaque message, avec le nombre de ceux qui sont faits : un essai y retient la passe.
+    #[cfg(test)]
+    watch: Option<Watch>,
 }
 
 impl Improver {
@@ -54,14 +61,44 @@ impl Improver {
         activity: Activity,
         delay: Duration,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let work = Work {
-            root: root.to_owned(),
-            mailbox: Arc::downgrade(mailbox),
-            jobs,
-            activity,
-            stop: Arc::clone(&stop),
-        };
+        Self::launch(
+            Work {
+                root: root.to_owned(),
+                mailbox: Arc::downgrade(mailbox),
+                jobs,
+                activity,
+                stop: Arc::default(),
+                #[cfg(test)]
+                watch: None,
+            },
+            delay,
+        )
+    }
+
+    /// [`Self::start`] sans délai, sous les yeux d'un essai.
+    #[cfg(test)]
+    pub(crate) fn start_watched(
+        root: &Utf8Path,
+        mailbox: &Arc<Mutex<Mailbox>>,
+        jobs: Jobs,
+        activity: Activity,
+        watch: Watch,
+    ) -> Self {
+        Self::launch(
+            Work {
+                root: root.to_owned(),
+                mailbox: Arc::downgrade(mailbox),
+                jobs,
+                activity,
+                stop: Arc::default(),
+                watch: Some(watch),
+            },
+            Duration::ZERO,
+        )
+    }
+
+    fn launch(work: Work, delay: Duration) -> Self {
+        let stop = Arc::clone(&work.stop);
         let spawned = std::thread::Builder::new()
             .name("mailcore-index-forme".to_owned())
             .spawn(move || {
@@ -161,12 +198,18 @@ impl Work {
         if !wanted(&store).map_err(|error| error.to_string())? {
             return Ok(true);
         }
+        let progress = Progress::new();
         let pace = Pace {
             busy: &|| self.activity.jobs() > 0,
-            stop: &|| self.stopped(),
+            stop: &|| {
+                #[cfg(test)]
+                if let Some(watch) = &self.watch {
+                    watch(progress.done(), &self.stop);
+                }
+                self.stopped()
+            },
             free: &free_space,
         };
-        let progress = Progress::new();
         match advance(&store, &progress, &pace).map_err(|error| error.to_string())? {
             Pass::Ready => self.finish(&store),
             Pass::Interrupted | Pass::Busy => Ok(false),

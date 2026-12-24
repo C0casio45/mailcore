@@ -489,31 +489,34 @@ mod tests {
 
     #[test]
     fn stopping_in_the_middle_keeps_what_was_built() {
-        let (_dir, store) = former_store(4_000);
+        const DONE: u64 = 100;
+        let (_dir, store) = former_store(400);
         let (mailbox, jobs, activity) = serve(store.root());
-        // Arrêté de plus en plus tard, jusqu'à ce qu'une passe ait eu le temps d'écrire.
-        let mut patience = std::time::Duration::from_millis(300);
-        let kept = loop {
-            let improver = crate::improve::Improver::start(
-                store.root(),
-                &mailbox,
-                jobs.clone(),
-                activity.clone(),
-                std::time::Duration::ZERO,
-            );
-            std::thread::sleep(patience);
-            drop(improver);
-            let kept = mailcore::index::open_existing_in(&store.search_dir())
-                .and_then(|(index, _)| mailcore::index::Searcher::open(&index))
-                .map_or(0, |it| it.document_count());
-            if kept > 0 {
-                break kept;
-            }
-            assert!(patience.as_secs() < 100, "tout est à refaire");
-            patience *= 2;
-        };
-        // L'arrêt n'a pas attendu la fin de la passe, et ce qui était fait est gardé.
-        assert!(kept < 3_900, "{kept} : la passe est allée au bout");
+        // La passe s'annonce au centième message et l'y attend : l'arrêt tombe au milieu, quelle que
+        // soit la vitesse de la machine.
+        let (reached, at_the_middle) = std::sync::mpsc::channel();
+        let improver = crate::improve::Improver::start_watched(
+            store.root(),
+            &mailbox,
+            jobs,
+            activity,
+            Box::new(move |done, stop| {
+                if done == DONE && reached.send(()).is_ok() {
+                    until("jamais arrêté", || {
+                        stop.load(std::sync::atomic::Ordering::SeqCst)
+                    });
+                }
+            }),
+        );
+        at_the_middle.recv().unwrap();
+        drop(improver);
+
+        // L'arrêt n'a pas attendu la fin de la passe, et tout ce qui était fait est gardé.
+        let (index, _) = mailcore::index::open_existing_in(&store.search_dir()).unwrap();
+        let kept = mailcore::index::Searcher::open(&index)
+            .unwrap()
+            .document_count();
+        assert_eq!(kept, DONE);
         assert!(mailcore::index::pending(&store));
     }
 

@@ -471,9 +471,22 @@ fn frame(json: &str) -> Vec<u8> {
     out
 }
 
-/// Le numéro de la demande, lu dans son début ; 1 s'il n'y est pas.
-fn asked_seq(start: &[u8]) -> u64 {
-    String::from_utf8_lossy(start)
+/// L'en-tête de la demande, lu en entier : le parent écrit sa longueur puis son texte, et une seule
+/// lecture pouvait ne rendre que la longueur. Le numéro manquait alors à la réponse.
+fn header(input: &mut impl Read) -> Vec<u8> {
+    let mut len = [0; 4];
+    let mut json = Vec::new();
+    if input.read_exact(&mut len).is_ok() {
+        let _ = input
+            .take(u64::from(u32::from_le_bytes(len)))
+            .read_to_end(&mut json);
+    }
+    json
+}
+
+/// Le numéro de la demande, lu dans son en-tête ; 1 s'il n'y est pas.
+fn asked_seq(header: &[u8]) -> u64 {
+    String::from_utf8_lossy(header)
         .split_once("\"seq\":")
         .and_then(|(_, rest)| {
             rest.split(|it: char| !it.is_ascii_digit())
@@ -485,10 +498,8 @@ fn asked_seq(start: &[u8]) -> u64 {
 }
 
 fn lie_as(lie: &str) {
-    // La demande n'est lue qu'en partie : assez pour que le parent attende une réponse.
-    let mut start = [0_u8; 64];
-    let _ = std::io::stdin().read(&mut start);
-    let seq = asked_seq(&start);
+    // Seul l'en-tête est lu, jamais le corps : assez pour que le parent attende une réponse.
+    let seq = asked_seq(&header(&mut std::io::stdin().lock()));
     let rendered = |seq: u64, width: u32, height: u32, links: &str| {
         frame(&format!(
             r#"{{"Rendered":{{"seq":{seq},"width":{width},"height":{height},"links":[{links}],"images_missing":0,"images_remote":0,"truncated":false}}}}"#

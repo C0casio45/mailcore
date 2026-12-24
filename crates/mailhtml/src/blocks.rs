@@ -1072,32 +1072,50 @@ mod tests {
         assert!(matches!(image[0].kind, Kind::Image { source: None, .. }));
     }
 
+    /// Combien de fois une valeur huit fois plus longue coûte plus que huit valeurs courtes.
+    ///
+    /// Les deux documents ont le même poids, donc la même place dans les caches : un passage unique
+    /// rend un, un coût quadratique rend huit, et la vitesse de la machine n'y entre pas. Le plus
+    /// petit rapport de plusieurs paires, et l'arrêt dès qu'il tranche : une machine chargée allonge
+    /// un relevé, elle n'en raccourcit aucun de façon à cacher un coût quadratique vingt fois.
+    fn growth(scan: impl Fn(&str)) -> f64 {
+        let image = |times: usize| format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(times));
+        let (short, long) = (image(300).repeat(8), image(2_400));
+        let time = |html: &str| {
+            let start = std::time::Instant::now();
+            scan(html);
+            start.elapsed()
+        };
+        let (mut first, mut second) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        let mut ratio = f64::MAX;
+        for _ in 0..20 {
+            first = first.min(time(&short));
+            second = second.min(time(&long));
+            ratio = second.as_secs_f64() / first.as_secs_f64();
+            if ratio < 2.0 {
+                break;
+            }
+        }
+        ratio
+    }
+
     #[test]
     fn a_huge_attribute_value_stays_linear() {
         // Le premier tokeniseur était quadratique : 200 Ko de `alt` contenant le nom cherché
-        // prenaient 204 ms, et le coût quadruplait à chaque doublement. Ici, une valeur huit
-        // fois plus longue : huit fois le temps d'un passage, soixante-quatre fois celui d'un retour
-        // au comportement quadratique. La borne est entre les deux.
-        //
-        // Le plus court de cinq relevés, jamais un seul : quelques millisecondes se font doubler par
-        // n'importe quel autre programme — 2 ms puis 43 ms, le 2026-12-23, sur une machine pleine.
-        let modest = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(8_000));
-        let long = format!(r#"<img alt="{}" src="cid:x">"#, "srcsrc".repeat(64_000));
-        let time = |html: &str| {
-            let start = std::time::Instant::now();
-            let _ = blocks(html);
-            start.elapsed()
-        };
-        let (mut first, mut second) = (time(&modest), time(&long));
-        for _ in 0..4 {
-            first = first.min(time(&modest));
-            second = second.min(time(&long));
-        }
+        // prenaient 204 ms, et le coût quadruplait à chaque doublement.
+        let linear = growth(|html| drop(std::hint::black_box(blocks(html))));
+        assert!(linear < 3.0, "temps non linéaire : {linear}");
 
-        assert!(
-            second < first.saturating_mul(24),
-            "temps non linéaire : {first:?} puis {second:?}"
-        );
+        // Le contrôle : ce tokeniseur-là, qui abaissait la casse de tout le reste à chaque nom trouvé.
+        let former = growth(|html| {
+            for tag in html.split_inclusive('>') {
+                let mut rest = tag;
+                while let Some(at) = std::hint::black_box(rest.to_ascii_lowercase()).find("src") {
+                    rest = &rest[at + 3..];
+                }
+            }
+        });
+        assert!(former > 5.0, "un coût quadratique passerait : {former}");
     }
 
     #[test]
