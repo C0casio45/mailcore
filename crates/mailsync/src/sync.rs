@@ -1837,6 +1837,9 @@ impl Bodies {
         due: &[u32],
         progress: &Progress,
     ) -> Result<bool> {
+        if self.refused.len() == 0 {
+            return Ok(true);
+        }
         let known: HashSet<u32> = store.known_uids(self.folder)?.into_iter().collect();
         self.refused.retain(|uid| !known.contains(&uid));
         let done = self.retry_each(client, store, due, progress);
