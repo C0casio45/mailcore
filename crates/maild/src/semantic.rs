@@ -937,9 +937,11 @@ fn spawn(
     held: crate::jobs::Held,
 ) -> Result<Running, Unavailable> {
     let mut command = Command::new(program);
-    // Sans le jeton du démon, comme tous les enfants : voir `crate::vectors::command`.
+    // Sans les jetons du démon, comme tous les enfants : voir `crate::vectors::command`.
+    for secret in crate::config::SECRET_VARS {
+        command.env_remove(secret);
+    }
     command
-        .env_remove(crate::config::TOKEN_VAR)
         .arg(CHILD_FLAG)
         .arg(root.as_str())
         .stdin(Stdio::piped())

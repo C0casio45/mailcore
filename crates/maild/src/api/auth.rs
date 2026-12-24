@@ -12,6 +12,12 @@
 //! configuration doit empêcher le service de tourner, pas exposer une boîte mail en clair
 //! sur un réseau. C'est un test, pas une intention.
 //!
+//! ## Un second jeton, qui n'ouvre que `/mcp`
+//!
+//! Le jeton du démon ouvre toute l'API : lire, mais aussi envoyer et déplacer. Un modèle n'a
+//! besoin que des outils de lecture de `/mcp`. `MAILCORE_MCP_TOKEN`, facultatif, est accepté là et
+//! nulle part ailleurs ; sans lui, tout se passe comme avant.
+//!
 //! ## Détails qui comptent au moment de l'écrire
 //!
 //! - Comparaison du jeton en temps constant. Un `==` sur des `String` fuit la longueur du

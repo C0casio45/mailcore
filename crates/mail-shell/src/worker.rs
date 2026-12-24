@@ -2707,6 +2707,7 @@ pub(crate) mod tests {
             store: root.to_owned(),
             listen: maild::config::Listen::Tcp(address),
             token: Some(TOKEN.to_owned()),
+            mcp_token: None,
             tls_cert: None,
             tls_key: None,
             allow_plaintext: false,

@@ -92,6 +92,11 @@ fn daemon() -> (tempfile::TempDir, SocketAddr, String, Daemon) {
 /// Le « front » est un `index.html` d'une ligne : ce qu'on teste est le comportement du
 /// serveur de fichiers, pas le contenu de l'application.
 fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
+    daemon_with(ui, None)
+}
+
+/// Comme [`daemon_with_ui`], avec un second jeton pour `/mcp` s'il est donné.
+fn daemon_with(ui: bool, mcp: Option<&str>) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
     let dir = tempfile::tempdir().unwrap();
     let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
 
@@ -216,6 +221,7 @@ fn daemon_with_ui(ui: bool) -> (tempfile::TempDir, SocketAddr, String, Daemon) {
             std::process::Command::new(env!("CARGO_BIN_EXE_maild"))
                 .args(&arguments)
                 .env("MAILCORE_TOKEN", &token)
+                .env("MAILCORE_MCP_TOKEN", mcp.unwrap_or_default())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -310,6 +316,87 @@ fn both_surfaces_answer_on_the_same_port() {
     // jeton — donc tout sauf 401.
     assert_ne!(mcp.status, 401, "/mcp a refusé un jeton valide");
     assert_ne!(mcp.status, 404, "/mcp n'est pas monté");
+}
+
+/// Le second jeton lit par `/mcp`, et n'ouvre rien d'autre : ni l'API, ni un dépôt, ni une pièce.
+#[test]
+fn the_token_of_mcp_opens_mcp_and_nothing_else() {
+    const READER: &str = "un-second-jeton-pour-le-modele-et-lui-seul";
+    let (dir, address, token, _daemon) = daemon_with(true, Some(READER));
+    let id = message_with_parts(dir.path());
+    let hello = rpc("server.hello", "null");
+    let tools = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    // `rmcp` refuse ce qui n'ouvre pas de session, mais c'est lui qui répond : la couche est passée.
+    for bearer in [READER, &token] {
+        let status = post(address, "/mcp", Some(bearer), tools).status;
+        assert!(status != 401 && status != 404, "{status}");
+    }
+    assert_eq!(post(address, "/mcp", None, tools).status, 401);
+    let wrong = "un-second-jeton-pour-le-modele-et-lui-sexl";
+    assert_eq!(post(address, "/mcp", Some(wrong), tools).status, 401);
+
+    for path in ["/api", "/api/", "//api", "/mcp/../api", "/mcp/%2e%2e/api"] {
+        let answer = post(address, path, Some(READER), &hello);
+        assert_ne!(answer.status, 200, "{path}");
+        assert!(
+            !answer.body.contains("mailcore"),
+            "{path} : {}",
+            answer.body
+        );
+    }
+    assert_eq!(post(address, "/api", Some(READER), &hello).status, 401);
+    assert_eq!(deposit(address, Some(READER), 3, b"abc").status, 401);
+    let part = mailapi::part_path(id, 1);
+    let (head, _) = get_raw(address, &part, Some(READER));
+    assert!(head.starts_with("http/1.1 401"), "{head}");
+    // Le contrôle : le jeton du démon, lui, ouvre les trois.
+    assert_eq!(post(address, "/api", Some(&token), &hello).status, 200);
+    assert_eq!(deposit(address, Some(&token), 3, b"abc").status, 200);
+    let (head, _) = get_raw(address, &part, Some(&token));
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+
+    // Une connexion qui a montré le jeton du modèle n'en sait pas plus à la requête suivante.
+    let mut stream = TcpStream::connect(address).unwrap();
+    for (path, body, last) in [("/mcp", tools, "keep-alive"), ("/api", &hello, "close")] {
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {READER}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {last}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw);
+    let statuses: Vec<&str> = raw
+        .split("HTTP/1.1 ")
+        .skip(1)
+        .filter_map(|it| it.split_whitespace().next())
+        .collect();
+    assert_eq!(statuses.len(), 2, "{raw}");
+    assert!(statuses[0] != "401" && statuses[1] == "401", "{statuses:?}");
+}
+
+/// Sans second jeton — absent, ou vide comme dans un `compose.yaml` —, rien ne change.
+#[test]
+fn without_a_second_token_only_the_daemon_token_opens_mcp() {
+    let (_dir, address, token, _daemon) = daemon();
+    let tools = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    assert_ne!(post(address, "/mcp", Some(&token), tools).status, 401);
+    for bearer in [
+        None,
+        Some(""),
+        Some("autre-jeton-de-la-bonne-longueur-ou-pas"),
+    ] {
+        assert_eq!(
+            post(address, "/mcp", bearer, tools).status,
+            401,
+            "{bearer:?}"
+        );
+    }
+    assert_eq!(post(address, "/inconnu", None, tools).status, 401);
 }
 
 #[test]

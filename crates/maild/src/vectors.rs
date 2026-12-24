@@ -1144,12 +1144,14 @@ fn spawn_and_wait(
 /// La commande qui relance l'exécutable en enfant de fond — la passe des vecteurs, l'extracteur
 /// PDF —, en priorité minimale.
 ///
-/// **Sans le jeton du démon** (`MAILCORE_TOKEN`), depuis le 2026-10-20 : un enfant n'en a aucun
+/// **Sans les jetons du démon** (`config::SECRET_VARS`), depuis le 2026-10-20 : un enfant n'en a aucun
 /// usage, et l'extracteur lit des octets choisis par un inconnu — une faille dans son analyseur ne
 /// doit pas trouver de quoi parler à l'API.
 pub(crate) fn command(program: &std::path::Path, flag: &str, root: &Utf8Path) -> Command {
     let mut command = idle_command(program, flag, root);
-    command.env_remove(crate::config::TOKEN_VAR);
+    for secret in crate::config::SECRET_VARS {
+        command.env_remove(secret);
+    }
     command
 }
 
@@ -1223,12 +1225,14 @@ mod tests {
             crate::attachments::CHILD_FLAG,
             camino::Utf8Path::new("racine"),
         );
-        assert!(
-            command
-                .get_envs()
-                .any(|(name, value)| name == crate::config::TOKEN_VAR && value.is_none()),
-            "le jeton n'est pas retiré"
-        );
+        for secret in ["MAILCORE_TOKEN", "MAILCORE_MCP_TOKEN"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == secret && value.is_none()),
+                "{secret} n'est pas retiré"
+            );
+        }
     }
 
     #[test]
