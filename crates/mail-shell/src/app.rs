@@ -4482,13 +4482,11 @@ fn header(
     }
     // Un expéditeur connu et une réponse qui part ailleurs : le ressort de bien des hameçonnages,
     // et le fonctionnement ordinaire d'une liste. On le dit, sans juger.
-    if let Some(message) = message.filter(|it| answers_elsewhere(it)) {
+    let asked = message.map(answers_of).filter(Answers::elsewhere);
+    if let Some(asked) = asked {
         ui.add_space(4.0);
         // Les adresses seules : le nom que le message leur donne peut en imiter une autre.
-        let text = format!(
-            "Les réponses iront à {}",
-            answer_addresses(message).join(", ")
-        );
+        let text = format!("Les réponses iront à {}", asked.said());
         let text = egui::RichText::new(text).size(SECONDARY_TEXT);
         ui.add(egui::Label::new(text.color(theme::warn(ui.ctx()))).wrap());
     }
@@ -4496,21 +4494,75 @@ fn header(
 
 /// Le message demande une réponse ailleurs que chez son expéditeur.
 fn answers_elsewhere(message: &dto::Message) -> bool {
-    let from = &message.row.from;
-    let other = |it: &String| !it.eq_ignore_ascii_case(from);
-    answer_addresses(message).iter().any(other)
+    answers_of(message).elsewhere()
 }
 
 /// Où le message demande que la réponse aille, sans les noms qu'il y met.
-fn answer_addresses(message: &dto::Message) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for mailbox in &message.reply_to {
-        let address = addresses::one(mailbox).1;
-        if !out.iter().any(|it| addresses::same_mailbox(it, &address)) {
-            out.push(address);
+struct Answers<'a> {
+    from: &'a str,
+    /// Les premières, chacune une fois.
+    to: Vec<String>,
+    /// Il en reste, qu'on n'a pas lues.
+    more: bool,
+}
+
+fn answers_of(message: &dto::Message) -> Answers<'_> {
+    Answers::read(&message.row.from, message.reply_to.iter())
+}
+
+impl<'a> Answers<'a> {
+    /// Se recompose à chaque image, et un `Reply-To` peut porter cent mille adresses : on n'en lit que
+    /// les premières. **Ce qui n'est pas lu se dit** — l'adresse qu'on n'attend pas peut s'y cacher.
+    fn read<'m>(from: &'a str, mut asked: impl Iterator<Item = &'m String>) -> Self {
+        let mut to: Vec<String> = Vec::new();
+        for mailbox in asked.by_ref().take(ANSWERS_READ) {
+            let address = addresses::one(mailbox).1;
+            if !to.iter().any(|it| addresses::same_mailbox(it, &address)) {
+                to.push(address);
+            }
+        }
+        let more = asked.next().is_some();
+        Self { from, to, more }
+    }
+
+    /// Celle qu'on n'attend pas, parmi les lues.
+    fn unexpected(&self) -> Option<&String> {
+        self.to
+            .iter()
+            .find(|it| !it.eq_ignore_ascii_case(self.from))
+    }
+
+    fn elsewhere(&self) -> bool {
+        self.more || self.unexpected().is_some()
+    }
+
+    fn said(&self) -> String {
+        let shown = self.to.iter().take(ANSWERS_SHOWN);
+        let shown: Vec<_> = shown.map(|it| elide_address(it, ADDRESS_MAX)).collect();
+        let shown = shown.join(", ");
+        match self.to.len().saturating_sub(ANSWERS_SHOWN) {
+            _ if self.more => format!("{shown} et à beaucoup d'autres adresses"),
+            0 => shown,
+            rest => format!(
+                "{shown} et à {}",
+                plural(rest, "autre adresse", "autres adresses")
+            ),
         }
     }
-    out
+
+    /// Le bouton du pied : celle qu'on n'attend pas d'abord, la réponse part à toutes.
+    fn briefly(&self) -> String {
+        let Some(it) = self.unexpected() else {
+            return "plusieurs adresses".to_owned();
+        };
+        let shown = elide_address(it, 60);
+        match self.to.len() {
+            _ if self.more => format!("{shown} et beaucoup d'autres adresses"),
+            1 => shown,
+            2 => format!("{shown} et une autre adresse"),
+            many => format!("{shown} et {} autres adresses", many - 1),
+        }
+    }
 }
 
 /// L'adresse d'un compte, pour s'y reconnaître.
@@ -4581,27 +4633,36 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::N
 /// Notre adresse se cherche parmi les premiers seulement : la ligne se recompose à chaque image, et
 /// un envoi peut porter cent mille destinataires. Au-delà, « vous » se trouve en dépliant.
 fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, String) {
-    let mut people: Vec<(bool, String, &str)> = to
+    let mut people: Vec<(Option<String>, &String)> = to
         .iter()
         .take(RECIPIENTS_READ)
         .map(|it| {
-            let (name, address) = addresses::one(it);
-            match names.own(&address) {
-                Some(account) if names.several() => (false, format!("vous ({account})"), &**it),
-                Some(_) => (false, "vous".to_owned(), &**it),
-                None => {
-                    // Ce nom vient du message : il ne peut pas se faire passer pour nous.
-                    let shown = mailapi::sender::shown(name.as_deref(), &address);
-                    (true, elide(shown, ADDRESS_MAX), &**it)
-                }
-            }
+            let you = match names.own(&addresses::one(it).1) {
+                Some(account) if names.several() => Some(format!("vous ({account})")),
+                Some(_) => Some("vous".to_owned()),
+                None => None,
+            };
+            (you, it)
         })
         .collect();
-    people.sort_by_key(|it| it.0);
+    people.sort_by_key(|it| it.0.is_none());
     let all = people.len() <= RECIPIENTS_SHOWN;
     people.truncate(RECIPIENTS_SHOWN);
-    let full: Vec<_> = people.iter().map(|it| rows::start(it.2, 10_000)).collect();
-    let mut line: Vec<&str> = people.iter().map(|it| it.1.as_str()).collect();
+    let people: Vec<(String, &str)> = people
+        .into_iter()
+        .map(|(you, it)| {
+            let shown = you.unwrap_or_else(|| {
+                // Ce nom vient du message : il ne peut pas se faire passer pour nous.
+                let (name, address) = addresses::one(it);
+                let name = name.as_deref().map(|it| rows::start(it, rows::LONGEST));
+                let shown = mailapi::sender::shown(name.as_deref(), &address);
+                elide(shown, ADDRESS_MAX)
+            });
+            (shown, &**it)
+        })
+        .collect();
+    let full: Vec<_> = people.iter().map(|it| rows::start(it.1, 10_000)).collect();
+    let mut line: Vec<&str> = people.iter().map(|it| it.0.as_str()).collect();
     // « a, b et c » quand tout le monde y est ; « a, b, c » quand « +N autres » suit.
     let last = line.pop().filter(|_| all && !line.is_empty());
     let line = match last {
@@ -4610,7 +4671,7 @@ fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, Strin
             "à {}",
             people
                 .iter()
-                .map(|it| it.1.as_str())
+                .map(|it| it.0.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -5103,8 +5164,13 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
 /// quand un nom existe. Les deux, donc — sauf quand le nom **est** l'adresse, cas fréquent des
 /// serveurs qui n'envoient pas de `CN`.
 fn who(person: &dto::Participant) -> String {
-    let address = person.address.as_deref();
-    let name = honest_name(person.name.as_deref(), address.unwrap_or_default());
+    let start = |it: &'_ Option<String>| -> Option<String> {
+        it.as_deref()
+            .map(|it| rows::start(it, rows::LONGEST).into_owned())
+    };
+    let (name, address) = (start(&person.name), start(&person.address));
+    let address = address.as_deref();
+    let name = honest_name(name.as_deref(), address.unwrap_or_default());
     match (name, address) {
         (Some(name), Some(address)) => format!("{name} <{address}>"),
         (Some(name), None) => name.to_owned(),
@@ -5688,6 +5754,55 @@ mod tests {
             let texts = frame(Vec::new(), &message, open);
             assert!(laid(&texts) < 3 * rows::LONGEST, "{}", laid(&texts));
         }
+    }
+
+    /// Un `Reply-To` de cent mille adresses se lit à chaque image. Compté en adresses lues, pas en durée.
+    #[test]
+    fn an_endless_reply_to_is_read_only_at_its_start_and_says_so() {
+        const FROM: &str = "a@exemple.invalid";
+        let mut message = opened(FROM, None, &[], "corps");
+        message.reply_to = (0..100_000)
+            .map(|it| format!("\"Un nom\" <b{it}@exemple.invalid>"))
+            .collect();
+        let read = std::cell::Cell::new(0);
+        let asked = message
+            .reply_to
+            .iter()
+            .inspect(|_| read.set(read.get() + 1));
+        let answers = Answers::read(FROM, asked);
+        assert_eq!(read.get(), ANSWERS_READ + 1);
+        assert!(answers.elsewhere());
+        assert_eq!(
+            answers.briefly(),
+            "b0@exemple.invalid et beaucoup d'autres adresses"
+        );
+        let said = answers.said();
+        assert!(said.starts_with("b0@exemple.invalid, b1@exemple.invalid, "));
+        assert!(said.ends_with(" et à beaucoup d'autres adresses"), "{said}");
+        assert!(said.len() < 400, "{said}");
+
+        // Cachée derrière l'expéditeur répété, une autre adresse n'est pas passée sous silence.
+        message.reply_to = vec![FROM.to_owned(); 5_000];
+        message.reply_to.push("pirate@ailleurs.invalid".to_owned());
+        assert!(answers_elsewhere(&message));
+        assert_eq!(super::answers_of(&message).briefly(), "plusieurs adresses");
+        // Le contrôle : l'expéditeur seul, répété, ne se dit pas.
+        message.reply_to.truncate(ANSWERS_READ);
+        assert!(!answers_elsewhere(&message));
+
+        // Toutes lues : le compte est exact, et une adresse démesurée garde sa fin.
+        message.reply_to = (0..15).map(|it| format!("c{it}@exemple.invalid")).collect();
+        message.reply_to[0] = format!("{}@pirate.invalid", "x".repeat(1_000_000));
+        let said = super::answers_of(&message).said();
+        assert!(
+            said.ends_with(", c9@exemple.invalid et à 5 autres adresses"),
+            "{said}"
+        );
+        assert!(
+            said.contains("…") && said.contains("@pirate.invalid, c1@"),
+            "{said}"
+        );
+        assert!(said.len() < 500);
     }
 
     /// Ce qu'on transfère d'une foule est coupé, et le dit.
@@ -6384,6 +6499,12 @@ mod tests {
         );
         assert!(said("UTC+1, fuseau Romance Standard Time"));
         assert!(said("a@atelier.invalid") && said("Claire <a@atelier.invalid>"));
+        // Un nom sans fin ne se met en page que là où il se voit.
+        let long = dto::Participant {
+            name: Some("n".repeat(1_000_000)),
+            ..person("")
+        };
+        assert!(who(&long).chars().count() < rows::LONGEST + 100);
     }
 
     /// Une source, telle que `messages.source` la rend.
@@ -6571,6 +6692,9 @@ const RECIPIENTS_HEIGHT: f32 = 120.0;
 const RECIPIENTS_CROWD: usize = 200;
 /// Combien de destinataires la ligne repliée lit, à chaque image.
 const RECIPIENTS_READ: usize = 1_000;
+/// Combien d'adresses de réponse se lisent à chaque image, et combien s'écrivent dans l'en-tête.
+const ANSWERS_READ: usize = 100;
+const ANSWERS_SHOWN: usize = 10;
 const ADDRESS_MAX: usize = 120;
 
 /// Les gestes à une touche. Une seule définition, lue par le clavier et écrite sur les boutons.

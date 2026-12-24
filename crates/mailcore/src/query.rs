@@ -1971,7 +1971,9 @@ mod tests {
         assert_eq!(opened.body, "Voici");
         assert_eq!(opened.attachments.len(), 1);
 
-        assert!(!given.is_empty(), "lu sans passer par `mime`");
+        // L'ouverture, puis le corps : une lecture de plus, ou de moins, passe ailleurs.
+        let whole = given.iter().filter(|it| it.len() == raw.len());
+        assert_eq!(whole.count(), 2);
         let work: usize = given.iter().map(|it| work_on(it)).sum();
         let bound = 100 * raw.len();
         assert!(work < bound, "{work}");

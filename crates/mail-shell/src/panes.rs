@@ -320,20 +320,13 @@ impl Shell {
             return None;
         }
         // L'adresse, quand la réponse irait ailleurs qu'à l'expéditeur : son nom mentirait.
-        if super::answers_elsewhere(message) {
-            let to = super::answer_addresses(message);
-            // Celle qu'on n'attend pas d'abord : la réponse part à toutes.
-            let from = &message.row.from;
-            let unexpected = to.iter().find(|it| !it.eq_ignore_ascii_case(from))?;
-            let shown = elide_address(unexpected, 60);
-            return Some(match to.len() {
-                1 => shown,
-                2 => format!("{shown} et une autre adresse"),
-                many => format!("{shown} et {} autres adresses", many - 1),
-            });
+        let asked = super::answers_of(message);
+        if asked.elsewhere() {
+            return Some(asked.briefly());
         }
         let row = &message.row;
-        let name = mailapi::sender::honest_name(row.from_name.as_deref(), &row.from);
+        let short = super::rows::short(row);
+        let name = mailapi::sender::honest_name(short.from_name.as_deref(), &short.from);
         Some(name.map_or_else(|| elide_address(&row.from, 60), |it| elide(it, 60)))
     }
 
