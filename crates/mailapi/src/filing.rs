@@ -4,8 +4,9 @@
 //! Des **méthodes neuves** plutôt que des champs de plus aux anciennes : un service d'avant répond
 //! « méthode inconnue » et ne fait rien. Un champ de plus, il l'ignorerait en répondant « fait ».
 //!
-//! Les demandes refusent tout champ inconnu, pour la même raison dans l'autre sens. Une réponse n'a
-//! que des champs obligatoires là où une absence mentirait.
+//! Les demandes refusent tout champ inconnu, pour la même raison dans l'autre sens. Une réponse, elle,
+//! **les ignore** — les refuser ferait dire « pas rangé » d'un rangement fait — et n'a que des champs
+//! obligatoires là où une absence mentirait. Un reçu est les deux : voir [`Receipt`].
 
 use mailcore::store::filing as store;
 use mailcore::store::moves::MoveTarget;
@@ -105,6 +106,7 @@ pub struct FileParams {
 #[serde(deny_unknown_fields)]
 pub struct UndoParams {
     /// Ce qu'il faut annuler.
+    #[serde(deserialize_with = "strict_receipt")]
     pub receipt: Vec<Receipt>,
 }
 
@@ -128,8 +130,10 @@ pub enum FiledTo {
 }
 
 /// Ce qui est pris, et de quoi l'annuler.
+///
+/// Rendu par `messages.file`, il laisse passer un champ qu'il ne connaît pas ; renvoyé à `moves.undo`,
+/// il le refuse, comme toute demande.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Receipt {
     /// Le message.
     pub message: i64,
@@ -139,6 +143,27 @@ pub struct Receipt {
     pub to: FiledTo,
     /// Combien de copies partent.
     pub copies: u32,
+}
+
+/// Le reçu d'une demande : le même, sans rien d'inconnu.
+fn strict_receipt<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Receipt>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        message: i64,
+        folder: i64,
+        to: FiledTo,
+        copies: u32,
+    }
+    let read = Vec::<Strict>::deserialize(from)?.into_iter();
+    Ok(read
+        .map(|it| Receipt {
+            message: it.message,
+            folder: it.folder,
+            to: it.to,
+            copies: it.copies,
+        })
+        .collect())
 }
 
 /// Un message dans un dossier.
@@ -447,6 +472,38 @@ mod tests {
             serde_json::from_value::<FileParams>(json!({"items": [], "to": {"folder": 1}}))
                 .is_err()
         );
+    }
+
+    /// Un service plus récent ajoute un champ partout : ce qui est fait se lit comme fait.
+    #[test]
+    fn a_field_added_later_does_not_hide_what_was_done() {
+        let place = json!({"message": 1, "folder": 5, "neuf": 1});
+        let refusal =
+            json!({"message": 2, "folder": 5, "code": "neuf", "reason": "non", "neuf": 1});
+        let receipt = json!({
+            "message": 1, "folder": 5, "to": {"folder": 9}, "copies": 1, "neuf": {"a": 1},
+        });
+        let filed: Filed = serde_json::from_value(json!({
+            "hold": 7, "receipt": [receipt], "refused": [refusal],
+            "undecided": [{"account": 1, "role": "archive", "candidates": [], "messages": [3],
+                "reason": "laquelle", "neuf": 1}],
+            "elsewhere": [place], "jobs": [], "neuf": 1,
+        }))
+        .unwrap();
+        assert_eq!(filed.receipt[0].message, 1);
+        let undone: Undone = serde_json::from_value(json!({
+            "restored": [place], "returning": [], "busy": [], "unseen": [], "superseded": [],
+            "copy_may_exist": [], "refused": [refusal], "jobs": [], "neuf": 1,
+        }))
+        .unwrap();
+        assert_eq!(undone.restored.len(), 1);
+
+        // Ce que ce client renvoie est ce que le service attend ; une demande, elle, reste stricte.
+        let sent = json!(UndoParams {
+            receipt: filed.receipt
+        });
+        assert!(serde_json::from_value::<UndoParams>(sent).is_ok());
+        assert!(serde_json::from_value::<UndoParams>(json!({"receipt": [receipt]})).is_err());
     }
 
     #[test]
