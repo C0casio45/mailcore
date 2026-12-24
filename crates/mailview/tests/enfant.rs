@@ -531,6 +531,7 @@ fn lie_as(lie: &str) {
         "jeton" => {
             // Répond « abîmée » quand l'environnement est propre, « format » sinon.
             let leaked = std::env::var_os("MAILCORE_TOKEN").is_some()
+                || std::env::var_os("MAILCORE_MCP_TOKEN").is_some()
                 || std::env::var_os(ENV_ROLE).is_some();
             let failure = if leaked { "Format" } else { "Corrupt" };
             frame(&format!(
@@ -709,6 +710,7 @@ fn the_environment_is_not_inherited() {
     let run = std::process::Command::new(std::env::current_exe().unwrap())
         .env(ENV_ROLE, "1")
         .env("MAILCORE_TOKEN", "secret")
+        .env("MAILCORE_MCP_TOKEN", "secret")
         .status()
         .unwrap();
     assert!(

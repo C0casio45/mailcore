@@ -71,7 +71,7 @@ pub fn clean(name: &str) -> String {
             if !kept.ends_with(' ') {
                 kept.push(' ');
             }
-        } else if is_invisible(c) {
+        } else if hides_in_a_file_name(c) {
             // Retiré, pas remplacé : il ne se voyait pas.
         } else if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
             kept.push('_');
@@ -155,8 +155,39 @@ pub fn is_reserved(name: &str) -> bool {
 
 /// Vrai si le nom reçu portait des caractères invisibles : [`safe_file_name`] les retire, et il faut
 /// le dire, parce qu'un nom honnête n'en a pas.
+///
+/// Sauf un : le sélecteur qui met un signe en couleur — « ❤️ » en porte un. Juste après un caractère
+/// qui se voit, il ne cache rien ; seul, ou répété, si.
 pub fn hides_characters(name: Option<&str>) -> bool {
-    name.is_some_and(|it| it.chars().any(is_invisible))
+    let mut seen = false;
+    name.is_some_and(|it| {
+        it.chars().any(|c| {
+            let blank = hides_in_a_file_name(c);
+            let hides = blank && !(seen && c == EMOJI);
+            seen = !blank && !c.is_ascii() && !c.is_whitespace();
+            hides
+        })
+    })
+}
+
+/// Le sélecteur qui met en couleur le signe qui le précède.
+const EMOJI: char = '\u{fe0f}';
+
+/// Ce qui ne se voit pas dans un nom de **fichier** : plus large que [`is_invisible`], qui juge aussi
+/// le nom d'une personne, où « Léa ❤️ » ne cache rien.
+const fn hides_in_a_file_name(c: char) -> bool {
+    is_invisible(c)
+        || matches!(
+            c,
+            // Des voyelles khmères et des sélecteurs mongols, sans dessin à eux seuls.
+            '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                // Le motif braille vide : un blanc que `is_whitespace` ne connaît pas.
+                | '\u{2800}'
+                | '\u{fe00}'..=EMOJI
+                | '\u{e0100}'..='\u{e01ef}'
+        )
 }
 
 /// Un caractère qui ne se voit pas, sens d'écriture compris.

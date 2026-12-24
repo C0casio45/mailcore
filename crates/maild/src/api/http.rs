@@ -82,8 +82,9 @@ pub type Handle = axum_server::Handle<SocketAddr>;
 /// minutes par construction — ne retient pas l'arrêt. Son client se reconnecte.
 pub const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Sert MCP et l'API JSON-RPC en HTTP, sur le même port et derrière le même jeton, jusqu'à ce que
-/// `handle` demande l'arrêt.
+/// Sert MCP et l'API JSON-RPC en HTTP, sur le même port, jusqu'à ce que `handle` demande l'arrêt.
+///
+/// Le jeton du démon ouvre tout. Celui de `/mcp`, s'il y en a un, n'ouvre que `/mcp`.
 ///
 /// # Errors
 ///
@@ -106,8 +107,16 @@ pub async fn serve(
         .clone()
         .context("jeton absent : la validation aurait dû refuser ce démarrage")?;
 
-    let protected = Router::new()
+    // Chaque jeton a son routeur, avec sa propre couche : ce qu'un jeton ouvre se lit dans le
+    // montage, jamais dans une comparaison de chemins. Une route ajoutée à `protected` exige donc
+    // le jeton entier.
+    let readers = Accepted::new([Some(token.clone()), config.mcp_token.clone()]);
+    let mcp = Router::new()
         .nest_service(MCP_PATH, service)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(readers, require_token));
+
+    let protected = Router::new()
         .route(API_PATH, post(handle_api))
         .route(mailapi::ATTACHMENTS_PATH, post(handle_deposit))
         .route(PART_ROUTE, get(handle_part))
@@ -116,9 +125,12 @@ pub async fn serve(
         // Posée en dernier, donc exécutée en premier : une requête non authentifiée
         // n'atteint ni `/mcp` ni `/api`.
         .layer(middleware::from_fn_with_state(
-            Arc::new(token),
+            Accepted::new([Some(token)]),
             require_token,
         ));
+    // Dans cet ordre : le repli gardé est celui de `protected`, donc un chemin inconnu exige le
+    // jeton entier.
+    let protected = mcp.merge(protected);
 
     // Le front, s'il est fourni. **Hors de la couche de jeton, et c'est nécessaire** : un
     // navigateur qui ouvre un onglet ne peut pas poser d'en-tête `Authorization` sur la
@@ -343,12 +355,38 @@ async fn handle_api(State(api): State<Api>, body: String) -> Response {
     }
 }
 
+/// Les jetons qu'une couche accepte.
+///
+/// Sans `Debug` : rien ne doit pouvoir les écrire.
+#[derive(Clone)]
+pub(super) struct Accepted(Arc<[String]>);
+
+impl Accepted {
+    pub(super) fn new(tokens: impl IntoIterator<Item = Option<String>>) -> Self {
+        // Un jeton vide serait celui d'une requête qui n'en montre aucun.
+        Self(
+            tokens
+                .into_iter()
+                .flatten()
+                .filter(|it| !it.is_empty())
+                .collect(),
+        )
+    }
+
+    /// Tous sont comparés, même après avoir trouvé : le temps ne dit pas lequel a servi.
+    fn holds(&self, presented: &str) -> bool {
+        self.0.iter().fold(false, |found, it| {
+            constant_time_eq(presented.as_bytes(), it.as_bytes()) | found
+        })
+    }
+}
+
 /// Refuse toute requête qui ne porte pas le bon jeton.
 ///
 /// Placée devant les deux services : une requête non authentifiée n'atteint jamais le code
 /// qui lit du courrier. Le bon jeton vaut pour la connexion : voir [`Shown`].
 pub(super) async fn require_token(
-    State(expected): State<Arc<String>>,
+    State(accepted): State<Accepted>,
     headers: HeaderMap,
     request: axum::extract::Request,
     next: Next,
@@ -359,7 +397,7 @@ pub(super) async fn require_token(
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
 
-    if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+    if !accepted.holds(presented) {
         // Ni le jeton présenté, ni le corps de la requête, ni l'adresse du client : un
         // journal d'échecs ne doit pas devenir un journal de secrets.
         tracing::warn!("requête refusée : jeton absent ou invalide");
@@ -399,6 +437,14 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secre"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn only_the_given_tokens_are_accepted_and_never_an_empty_one() {
+        let both = Accepted::new([Some("un".to_owned()), Some("deux".to_owned())]);
+        assert!(both.holds("un") && both.holds("deux"));
+        assert!(!both.holds("trois") && !both.holds(""));
+        assert!(!Accepted::new([Some(String::new()), None]).holds(""));
     }
 
     #[test]

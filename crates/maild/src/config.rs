@@ -16,6 +16,15 @@ use camino::{Utf8Path, Utf8PathBuf};
 /// La variable d'environnement qui porte le jeton porteur.
 pub const TOKEN_VAR: &str = "MAILCORE_TOKEN";
 
+/// La variable du **second jeton**, facultatif : il n'ouvre que `/mcp`.
+///
+/// Pour un modèle, qui n'a besoin que de lire : le jeton de [`TOKEN_VAR`] ouvre aussi `/api`, donc
+/// l'envoi et le déplacement. Absente ou vide, rien ne change.
+pub const MCP_TOKEN_VAR: &str = "MAILCORE_MCP_TOKEN";
+
+/// Les variables qui portent un secret : aucun processus enfant n'en hérite.
+pub const SECRET_VARS: [&str; 2] = [TOKEN_VAR, MCP_TOKEN_VAR];
+
 /// Longueur minimale acceptée pour un jeton.
 ///
 /// 32 caractères : un secret plus court se devine. Le démon en génère un de cette taille
@@ -47,7 +56,9 @@ impl Listen {
 }
 
 /// Configuration résolue du démon.
-#[derive(Debug, Clone)]
+///
+/// `Debug` est écrit à la main : dérivé, il afficherait les jetons.
+#[derive(Clone)]
 pub struct Config {
     /// Racine du store.
     pub store: Utf8PathBuf,
@@ -55,6 +66,8 @@ pub struct Config {
     pub listen: Listen,
     /// Le jeton porteur, si un a été fourni.
     pub token: Option<String>,
+    /// Le jeton qui n'ouvre que `/mcp`, si un a été fourni. Voir [`MCP_TOKEN_VAR`].
+    pub mcp_token: Option<String>,
     /// Certificat TLS, au format PEM.
     pub tls_cert: Option<Utf8PathBuf>,
     /// Clé privée TLS, au format PEM.
@@ -87,6 +100,35 @@ pub struct Config {
     /// Servi **hors de la couche de jeton** : un navigateur ne peut pas authentifier sa
     /// première requête. Ce qui sort par là est notre propre JavaScript, jamais du courrier.
     pub ui_dir: Option<Utf8PathBuf>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Démonté sans `..` : un champ de plus ne se tait pas, il ne compile pas.
+        let Self {
+            store,
+            listen,
+            token,
+            mcp_token,
+            tls_cert,
+            tls_key,
+            allow_plaintext,
+            profiles,
+            ui_dir,
+        } = self;
+        let shown = |it: &Option<String>| if it.is_some() { "présent" } else { "absent" };
+        f.debug_struct("Config")
+            .field("store", store)
+            .field("listen", listen)
+            .field("token", &shown(token))
+            .field("mcp_token", &shown(mcp_token))
+            .field("tls_cert", tls_cert)
+            .field("tls_key", tls_key)
+            .field("allow_plaintext", allow_plaintext)
+            .field("profiles", profiles)
+            .field("ui_dir", ui_dir)
+            .finish()
+    }
 }
 
 impl Config {
@@ -136,6 +178,23 @@ impl Config {
             );
         }
 
+        if let Some(mcp) = &self.mcp_token {
+            if mcp.len() < MIN_TOKEN_LEN {
+                bail!(
+                    "{MCP_TOKEN_VAR} trop court : {} caractères, minimum {MIN_TOKEN_LEN}. \
+                     Un secret devinable ne protège rien.",
+                    mcp.len()
+                );
+            }
+            // Le même des deux côtés ouvrirait tout en laissant croire le contraire.
+            if self.token.as_ref() == Some(mcp) {
+                bail!(
+                    "{MCP_TOKEN_VAR} et {TOKEN_VAR} portent le même jeton : celui du modèle \
+                     ouvrirait toute l'API. Générer un second jeton avec `maild token`."
+                );
+            }
+        }
+
         // Le bouclage reste joignable par tout processus local, y compris un onglet de
         // navigateur ou un logiciel malveillant : le jeton y est donc exigé. TLS n'y ajoute
         // rien, puisque le trafic ne quitte pas la machine.
@@ -179,6 +238,13 @@ impl Config {
     #[must_use]
     pub fn token_from_env() -> Option<String> {
         std::env::var(TOKEN_VAR).ok().filter(|t| !t.is_empty())
+    }
+
+    /// Le jeton de `/mcp` lu depuis l'environnement. Vide vaut absent : c'est ce que rend un
+    /// `compose.yaml` dont la variable n'est pas posée.
+    #[must_use]
+    pub fn mcp_token_from_env() -> Option<String> {
+        std::env::var(MCP_TOKEN_VAR).ok().filter(|t| !t.is_empty())
     }
 }
 
@@ -372,6 +438,7 @@ user_pref("mail.server.server1.oauth2.refreshToken", "Fougere-73");
             store: Utf8PathBuf::from("store"),
             listen,
             token: token.map(str::to_owned),
+            mcp_token: None,
             tls_cert: None,
             tls_key: None,
             allow_plaintext: false,
@@ -396,6 +463,43 @@ user_pref("mail.server.server1.oauth2.refreshToken", "Fougere-73");
         // Le critère 10, dans sa forme la plus directe.
         let config = config(tcp([0, 0, 0, 0], 8080), None);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_second_token_is_optional_and_never_a_weak_or_a_shared_one() {
+        let with = |mcp: Option<&str>| Config {
+            mcp_token: mcp.map(str::to_owned),
+            ..config(tcp([127, 0, 0, 1], 8080), Some(GOOD_TOKEN))
+        };
+        let other = "ZYXWVTSRQPNMKJHGFEDCBA9876543210";
+        assert!(with(None).validate().is_ok());
+        assert!(with(Some(other)).validate().is_ok());
+        for refused in ["court-et-secret", GOOD_TOKEN] {
+            let said = format!("{:?}", with(Some(refused)).validate().unwrap_err());
+            assert!(said.contains(MCP_TOKEN_VAR), "{said}");
+            assert!(!said.contains(refused), "l'erreur porte le jeton");
+        }
+        // Il ne remplace pas le jeton du démon.
+        let alone = Config {
+            token: None,
+            ..with(Some(other))
+        };
+        assert!(alone.validate().is_err());
+    }
+
+    #[test]
+    fn the_configuration_never_prints_a_token() {
+        let config = Config {
+            mcp_token: Some("SECOND-SECRET".to_owned()),
+            ..config(tcp([127, 0, 0, 1], 8080), Some(GOOD_TOKEN))
+        };
+        for said in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!said.contains(GOOD_TOKEN) && !said.contains("SECOND-SECRET"));
+            assert!(
+                said.contains("mcp_token") && said.contains("présent"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

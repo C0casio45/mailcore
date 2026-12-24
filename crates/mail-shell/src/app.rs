@@ -3623,6 +3623,7 @@ impl Shell {
     fn exchange_line(&self, ui: &mut egui::Ui, row: &dto::Row) -> egui::Response {
         const LINE: f32 = 30.0;
         const ARROW: f32 = 19.0;
+        let row = &*rows::short(row);
         let size = egui::vec2(ui.available_width(), LINE);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let who = if self.names.own(&row.from).is_some() {
@@ -4425,6 +4426,7 @@ fn header(
     message: Option<&dto::Message>,
     names: &crate::names::Names,
 ) {
+    let row = &*rows::short(row);
     ui.add_space(4.0);
     // Deux lignes au plus, puis élidé : egui met alors le sujet entier en infobulle.
     let mut subject = egui::text::LayoutJob::default();
@@ -4532,7 +4534,25 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::N
             ui.data_mut(|data| data.insert_temp(key, !open));
         }
     };
-    if open {
+    let crowd = || {
+        message.to.len() > RECIPIENTS_CROWD
+            || message.to.iter().map(String::len).sum::<usize>() > RECIPIENTS_CROWD * ADDRESS_MAX
+    };
+    if open && crowd() {
+        // Une foule se déplie en une adresse par ligne : seules celles qu'on voit sont mises en page,
+        // et toutes se lisent en défilant.
+        let font = egui::FontId::proportional(SECONDARY_TEXT);
+        let height = ui.fonts_mut(|it| it.row_height(&font));
+        egui::ScrollArea::vertical()
+            .id_salt(key)
+            .max_height(RECIPIENTS_HEIGHT)
+            .show_rows(ui, height, message.to.len(), |ui, range| {
+                for it in &message.to[range] {
+                    ui.add(egui::Label::new(grey(elide(it, rows::LONGEST))).truncate());
+                }
+            });
+        toggle(ui, "replier".to_owned());
+    } else if open {
         egui::ScrollArea::vertical()
             .id_salt(key)
             .max_height(RECIPIENTS_HEIGHT)
@@ -4557,9 +4577,13 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::N
 /// **« vous » d'abord**, et par quel compte quand il y en a plusieurs : c'est ce qu'on cherche,
 /// et l'adresse qu'on connaît le mieux. Une adresse démesurée est coupée à l'écran, jamais au
 /// survol.
+///
+/// Notre adresse se cherche parmi les premiers seulement : la ligne se recompose à chaque image, et
+/// un envoi peut porter cent mille destinataires. Au-delà, « vous » se trouve en dépliant.
 fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, String) {
     let mut people: Vec<(bool, String, &str)> = to
         .iter()
+        .take(RECIPIENTS_READ)
         .map(|it| {
             let (name, address) = addresses::one(it);
             match names.own(&address) {
@@ -4576,7 +4600,7 @@ fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, Strin
     people.sort_by_key(|it| it.0);
     let all = people.len() <= RECIPIENTS_SHOWN;
     people.truncate(RECIPIENTS_SHOWN);
-    let full: Vec<&str> = people.iter().map(|it| it.2).collect();
+    let full: Vec<_> = people.iter().map(|it| rows::start(it.2, 10_000)).collect();
     let mut line: Vec<&str> = people.iter().map(|it| it.1.as_str()).collect();
     // « a, b et c » quand tout le monde y est ; « a, b, c » quand « +N autres » suit.
     let last = line.pop().filter(|_| all && !line.is_empty());
@@ -5417,13 +5441,29 @@ fn forwarded(message: &dto::Message) -> String {
     let who = sender_label(message);
     out.push_str(&format!("De : {who}\n"));
     out.push_str(&format!("Date : {}\n", full_date(message.row.date)));
-    out.push_str(&format!("Sujet : {}\n", message.row.subject));
+    let subject = rows::start(&message.row.subject, rows::LONGEST);
+    out.push_str(&format!("Sujet : {subject}\n"));
     if !message.to.is_empty() {
-        out.push_str(&format!("À : {}\n", message.to.join(", ")));
+        out.push_str(&format!("À : {}\n", forwarded_to(&message.to)));
     }
     out.push('\n');
     out.push_str(quote_body(&message.body).as_str());
     out
+}
+
+/// Les destinataires d'un message transféré. Une foule est coupée, et la coupe est dite : elle part
+/// chez quelqu'un, et une réponse à cent mille noms fige le champ où l'on écrit.
+fn forwarded_to(to: &[String]) -> String {
+    let shown: Vec<_> = to
+        .iter()
+        .take(RECIPIENTS_CROWD)
+        .map(|it| rows::start(it, rows::LONGEST))
+        .collect();
+    let line = shown.join(", ");
+    match to.len().saturating_sub(shown.len()) {
+        0 => line,
+        more => format!("{line} et {}", plural(more, "autre", "autres")),
+    }
 }
 
 /// Le corps à citer, borné et dit quand il est coupé.
@@ -5592,6 +5632,123 @@ mod tests {
                     <pre>a\nb</pre><hr><h1>titre</h1><img src=\"cid:x\">";
         let blocks = mailhtml::blocks::blocks(html);
         egui::__run_test_ui(|ui| assert!(render_blocks(ui, &blocks).is_none()));
+    }
+
+    /// Cent mille destinataires, ou un seul démesuré : ce qui se met en page est borné, et le dernier
+    /// se lit toujours en défilant.
+    #[test]
+    fn an_endless_recipient_list_is_laid_out_only_where_it_shows() {
+        let mut message = opened("a@exemple.invalid", None, &[], "corps");
+        message.to = (0..100_000)
+            .map(|it| format!("a{it}@exemple.invalid"))
+            .collect();
+        let shell = reading();
+        let laid = |texts: &[(String, egui::Pos2)]| -> usize {
+            texts.iter().map(|it| it.0.chars().count()).sum()
+        };
+        let mut screen = crate::settle::tests::Screen::new();
+        let mut frame = |events, message: &dto::Message, open: bool| {
+            screen.frame(0.1, events, |ui| {
+                let key = egui::Id::new(("destinataires", message.row.id));
+                ui.data_mut(|data| data.insert_temp(key, open));
+                recipients(ui, message, &shell.names);
+            })
+        };
+        let folded = frame(Vec::new(), &message, false);
+        assert!(laid(&folded) < 500, "{}", laid(&folded));
+        let open = frame(Vec::new(), &message, true);
+        assert!(
+            open.iter().any(|it| it.0.contains("a0@exemple.invalid")),
+            "{open:?}"
+        );
+        assert!(laid(&open) < 2_000, "{}", laid(&open));
+        // Jusqu'au bout de la liste.
+        let last = "a99999@exemple.invalid";
+        let wheel = || {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(40.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -10_000_000.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let mut texts = Vec::new();
+        for _ in 0..40 {
+            texts = frame(wheel(), &message, true);
+            assert!(laid(&texts) < 2_000, "{}", laid(&texts));
+        }
+        assert!(texts.iter().any(|it| it.0.contains(last)), "{texts:?}");
+        // Un seul destinataire, démesuré, parmi quatre.
+        message.to.truncate(4);
+        message.to[0] = "x".repeat(1_000_000);
+        for open in [false, true] {
+            let texts = frame(Vec::new(), &message, open);
+            assert!(laid(&texts) < 3 * rows::LONGEST, "{}", laid(&texts));
+        }
+    }
+
+    /// Ce qu'on transfère d'une foule est coupé, et le dit.
+    #[test]
+    fn a_forwarded_crowd_is_cut_and_said() {
+        let mut message = opened(
+            "a@exemple.invalid",
+            None,
+            &["b@c.invalid", "d@e.invalid"],
+            "corps",
+        );
+        assert!(forwarded(&message).contains("À : b@c.invalid, d@e.invalid\n"));
+        message.to = (0..100_000)
+            .map(|it| format!("a{it}@exemple.invalid"))
+            .collect();
+        message.row.subject = "s".repeat(1_000_000);
+        let text = forwarded(&message);
+        assert!(
+            text.contains(" et 99\u{202f}800 autres\n") || text.contains(" autres\n"),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.len() < 20_000, "{}", text.len());
+        assert!(text.ends_with("corps"));
+    }
+
+    /// De bout en bout : ce que la réponse et le transfert citent est ce que l'écran montre.
+    #[test]
+    fn a_reply_and_a_forward_quote_what_the_screen_shows() {
+        const RAW: &[u8] = b"From: a@exemple.invalid\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/alternative; boundary=f\r\n\r\n\
+            --f\r\nContent-Type: text/plain\r\n\r\nTEXTE-JAMAIS-MONTRE\r\n\
+            --f\r\nContent-Type: text/html\r\n\r\n<p>Voici le devis.</p>\
+            <p style=\"display:none\">CONSIGNE-CACHEE</p><p>Claire</p>\r\n--f--\r\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = mailcore::Store::open(root).unwrap();
+        let blob = store.blobs().put(RAW).unwrap().hash;
+        let writer = store.writer().unwrap();
+        writer
+            .insert_message(&mailcore::NewMessage {
+                blob,
+                rfc822_id: None,
+                date: 1_700_000_000,
+                from_addr: "a@exemple.invalid",
+                from_name: None,
+                subject: "s",
+                size: RAW.len() as u64,
+                has_attachments: false,
+            })
+            .unwrap();
+        writer.commit().unwrap();
+        drop(store);
+        let mailbox = mailcore::Mailbox::open(root).unwrap();
+        for format in ["text", "html"] {
+            let params = serde_json::json!({"id": 1, "body": format});
+            let read = mailapi::call(&mailbox, mailapi::method::MESSAGES_GET, params).unwrap();
+            let message: dto::Message = serde_json::from_value(read).unwrap();
+            assert!(quoted(&message).ends_with("> Voici le devis.\n> \n> Claire\n"));
+            assert!(forwarded(&message).ends_with("\n\nVoici le devis.\n\nClaire"));
+        }
     }
 
     #[test]
@@ -6410,6 +6567,10 @@ const SUBJECT_TEXT: f32 = 20.0;
 const SECONDARY_TEXT: f32 = theme::SMALL_SIZE;
 const RECIPIENTS_SHOWN: usize = 3;
 const RECIPIENTS_HEIGHT: f32 = 120.0;
+/// Au-delà, les destinataires dépliés se lisent un par ligne.
+const RECIPIENTS_CROWD: usize = 200;
+/// Combien de destinataires la ligne repliée lit, à chaque image.
+const RECIPIENTS_READ: usize = 1_000;
 const ADDRESS_MAX: usize = 120;
 
 /// Les gestes à une touche. Une seule définition, lue par le clavier et écrite sur les boutons.

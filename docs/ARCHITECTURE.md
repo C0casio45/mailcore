@@ -230,7 +230,7 @@ peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que li
 | `folders.list` | les dossiers de tous les comptes, avec compteurs |
 | `messages.page` | une page de liste, avec le curseur opaque de la suivante |
 | `messages.inbox` | la même, pour toutes les boîtes de réception réunies ; chaque ligne porte son dossier |
-| `messages.get` | un message ouvert : en-têtes, corps en texte, pièces jointes listées |
+| `messages.get` | un message ouvert : en-têtes, corps en texte — celui que l'écran montre —, pièces jointes listées |
 | `messages.thread` | le fil d'un message |
 | `messages.mark_read` / `messages.mark_unread` | marque un message, ici puis chez le serveur |
 | `messages.stage_part` | range une pièce reçue au magasin, pour la joindre à un autre message |
@@ -299,8 +299,9 @@ ses premiers en-têtes, une heure de repos entre deux requêtes, deux cent cinqu
 fois. Au-delà, une nouvelle est refermée aussitôt.
 
 En TCP, les deux protocoles cohabitent sur le même port — `/mcp` et `/api`, plus `/attachments`
-pour les octets d'un fichier à joindre — derrière la **même** couche de jeton. Un seul port ouvert est un seul port à protéger, et une seule
-surface d'authentification est une surface qui ne peut pas divergrer. En stdio il faut
+pour les octets d'un fichier à joindre — derrière la **même** fonction d'authentification. Le jeton du
+démon ouvre tout ; `MAILCORE_MCP_TOKEN`, facultatif, n'ouvre que `/mcp`. Chaque jeton a son routeur, et
+une route nouvelle exige le jeton du démon. En stdio il faut
 choisir (`maild stdio --protocol mcp|api`) : il n'y a qu'un flux d'entrée, et rien dans un
 message ne dirait auquel des deux protocoles il appartient.
 

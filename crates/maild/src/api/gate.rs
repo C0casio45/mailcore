@@ -230,7 +230,6 @@ mod tests {
     use axum::routing::{get, post};
     use axum_server::accept::DefaultAcceptor;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -252,7 +251,7 @@ mod tests {
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
-                Arc::new("jeton".to_owned()),
+                crate::api::http::Accepted::new([Some("jeton".to_owned())]),
                 crate::api::http::require_token,
             ))
             .route("/ouvert", get(|| async { "ouvert" }));

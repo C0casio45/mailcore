@@ -1346,6 +1346,8 @@ fn rects_of(doc: &BaseDocument, id: NodeId, scale: f64, width: u32, height: u32)
 mod tests {
     use super::*;
 
+    mod visible;
+
     fn page(html: &str) -> Page {
         Engine::default()
             .lay_out(html, Vec::new(), 400, 1.0)

@@ -111,7 +111,8 @@ enum Command {
     /// Sert MCP **et** l'API JSON-RPC en HTTP, sur le même port.
     ///
     /// Exige un jeton dans `MAILCORE_TOKEN`, et TLS hors bouclage. Refuse de démarrer
-    /// autrement — c'est un fail closed, pas un avertissement.
+    /// autrement — c'est un fail closed, pas un avertissement. `MAILCORE_MCP_TOKEN`, facultatif,
+    /// est un second jeton qui n'ouvre que `/mcp` : pour un modèle, qui n'a besoin que de lire.
     Http {
         /// Adresse d'écoute.
         #[arg(long, default_value = "127.0.0.1:7847")]
@@ -270,6 +271,7 @@ fn resolve(requested: Requested) -> Result<Config> {
         store,
         listen: requested.listen,
         token: Config::token_from_env(),
+        mcp_token: Config::mcp_token_from_env(),
         tls_cert: requested.tls_cert,
         tls_key: requested.tls_key,
         allow_plaintext: requested.allow_plaintext,
@@ -295,6 +297,14 @@ fn check(requested: Requested) -> Result<()> {
             "présent"
         } else {
             "absent — sans objet pour la socket locale"
+        }
+    );
+    println!(
+        "Jeton MCP   {}",
+        if config.mcp_token.is_some() {
+            "présent — n'ouvre que /mcp"
+        } else {
+            "absent — /mcp s'ouvre avec le jeton du démon"
         }
     );
     println!(

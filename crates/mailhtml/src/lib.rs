@@ -26,6 +26,7 @@ pub mod rich;
 pub mod sanitize;
 pub mod text;
 pub mod trackers;
+pub mod visible;
 
 pub use bounds::within as is_bounded;
 pub use csp::{MESSAGE_CSP, MESSAGE_SANDBOX};
