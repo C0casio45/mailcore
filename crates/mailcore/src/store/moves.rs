@@ -274,6 +274,10 @@ pub struct MovePlan {
 }
 
 /// Une intention relue **par message** avant une renumérotation du dossier source.
+///
+/// Pendant la remoisson elle ne vit qu'en mémoire, où une annulation ne peut pas la supprimer. `kept` est
+/// le compte des gestes de garde du message ([`KEEP_IN_INBOX`]) à la lecture : s'il a changé quand on la
+/// repose, l'utilisateur a annulé entre-temps, et elle ne revient pas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carried {
     message: MessageId,
@@ -285,6 +289,7 @@ pub struct Carried {
     witness: Option<Witness>,
     copied: Option<CopiedAs>,
     filter: Option<FilterId>,
+    kept: i64,
 }
 
 impl Carried {
@@ -327,6 +332,14 @@ const DUE: &str = "NOT (state = 'pending' AND asked_at > ?2 AND asked_at <= ?2 +
 pub(super) const KEEP_IN_INBOX: &str = "
     UPDATE messages SET filtered = max(filtered, 1) + 1
      WHERE id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND kind = 'inbox')";
+
+/// L'utilisateur annule un geste sur le message `?1` dans le dossier `?2`. Comme [`KEEP_IN_INBOX`], et
+/// aussi dans tout dossier **en cours de remoisson** : la ligne à supprimer est peut-être en mémoire
+/// chez celui qui moissonne, et ce compte est ce qui l'empêchera de la reposer — voir [`Carried`].
+pub(super) const UNDONE: &str = "
+    UPDATE messages SET filtered = max(filtered, 1) + 1
+     WHERE id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?2
+                                AND (kind = 'inbox' OR uidnext IS NULL AND synced_at IS NULL))";
 
 /// Les copies d'un message dans un dossier, avec l'état de leur ligne.
 ///
@@ -564,9 +577,17 @@ pub(super) fn cancel_row(tx: &rusqlite::Connection, id: MoveId) -> Result<Option
     let Some((state, message, folder)) = row else {
         return Ok(None);
     };
-    tx.prepare_cached(KEEP_IN_INBOX)?
+    tx.prepare_cached(UNDONE)?
         .execute(params![message, folder])?;
     MoveState::parse(&state).map(Some)
+}
+
+/// Le compte des gestes de garde d'un message. « Jamais examiné » et « examiné » y sont pareils : une
+/// passe de filtres n'est pas une annulation.
+fn kept(conn: &rusqlite::Connection, message: MessageId) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT max(filtered, 1) FROM messages WHERE id = ?1")?
+        .query_row(params![message.0], |row| row.get(0))?)
 }
 
 /// L'écriture du geste : chaque ligne planifiée est écrite ou **remplace** la précédente, sauf si
@@ -1366,6 +1387,7 @@ impl Store {
                 witness: row.witness,
                 copied: row.copied,
                 filter: row.filter,
+                kept: kept(self.connection(), row.message)?,
             });
         }
         Ok(carried)
@@ -1377,6 +1399,9 @@ impl Store {
     /// une ligne prise et remet une ligne libre à `pending`. Une ligne `copied` reste `copied` : son
     /// `copied_uid` désigne une copie de la **cible**, que la renumérotation de la source n'a pas
     /// touchée. Une ligne `moving` ou `copying` aussi : la poussée suivante demandera au serveur.
+    ///
+    /// Une intention **annulée pendant la remoisson** ne revient pas — sauf si la poussée l'avait
+    /// commencée : le serveur a peut-être déjà copié, et seule la poussée suivante peut le lui demander.
     ///
     /// Un message qui n'est pas revenu dans la source perd son geste, journalisé : il n'y a plus
     /// rien à déplacer. Le message qui a hérité de l'ancien UID n'est jamais touché.
@@ -1398,6 +1423,7 @@ impl Store {
         )?;
         let mut placed = 0;
         let mut lost = 0;
+        let mut undone = 0;
         {
             let mut uids = tx.prepare_cached(
                 "SELECT u.uid, f.uidvalidity FROM remote_uids u
@@ -1415,6 +1441,15 @@ impl Store {
                  ON CONFLICT (folder_id, uid) DO NOTHING",
             )?;
             for intent in carried {
+                let free = match intent.state {
+                    MoveState::Pending | MoveState::Refused => true,
+                    MoveState::Copied => intent.copied.is_none(),
+                    _ => false,
+                };
+                if free && kept(&tx, intent.message)? != intent.kept {
+                    undone += 1;
+                    continue;
+                }
                 let found: Vec<(u32, u32)> = uids
                     .query_map(params![folder.0, intent.message.0], |row| {
                         Ok((row.get(0)?, row.get(1)?))
@@ -1447,6 +1482,13 @@ impl Store {
             }
         }
         tx.commit()?;
+        if undone > 0 {
+            tracing::info!(
+                folder = folder.0,
+                lignes = undone,
+                "déplacements annulés pendant la remoisson"
+            );
+        }
         if lost > 0 {
             tracing::warn!(
                 folder = folder.0,

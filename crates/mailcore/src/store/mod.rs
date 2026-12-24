@@ -8,6 +8,7 @@
 //! ├── outbox.lock              verrou de remise — voir `outbox::DeliveryLock`
 //! ├── outbox.sending           la ligne que le détenteur du verrou remet — voir
 //! │                            `Store::in_flight`
+//! ├── refused.txt              messages que le serveur ne rend pas — voir `mailsync::refused`
 //! ├── moves.lock               verrou de poussée des déplacements — voir `moves::MovesLock`
 //! └── tmp/                    temporaires d'écriture, même volume que blobs/
 //! ```

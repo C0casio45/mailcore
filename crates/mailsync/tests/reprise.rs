@@ -186,7 +186,7 @@ fn a_body_omitted_once_arrives_whatever_the_server_said_instead() {
 
 #[test]
 fn a_body_that_never_comes_is_said_and_asked_again_alone() {
-    let (_dir, store) = empty_store();
+    let (dir, store) = empty_store();
     let messages = numbered(3, |n| n);
     let faulty =
         inbox(Config::with_inbox(), 1_000, messages.clone()).with_fault(Fault::OmitsBody {
@@ -209,7 +209,7 @@ fn a_body_that_never_comes_is_said_and_asked_again_alone() {
     );
     assert!(report.failures.is_empty(), "{:?}", report.failures);
 
-    // Tant qu'il manque : redemandé à chaque passage, un nombre borné de fois, lui et lui seul.
+    // Redemandé dès le passage suivant, lui et lui seul ; puis de loin en loin.
     let still = Server::start(faulty).unwrap();
     assert_eq!(sync(&still, &store).missing, [("INBOX".to_owned(), 1)]);
     let asked = bodies_asked(&still);
@@ -219,7 +219,14 @@ fn a_body_that_never_comes_is_said_and_asked_again_alone() {
         "{asked:?}"
     );
 
-    // Le serveur guérit.
+    assert_eq!(sync(&still, &store).skipped, 1);
+    assert_eq!(bodies_asked(&still).len(), asked.len());
+
+    // Le serveur guérit, et l'heure de redemander est venue.
+    let list = dir.path().join("refused.txt");
+    let text = std::fs::read_to_string(&list).unwrap();
+    let (kept, _) = text.trim_end().rsplit_once(' ').unwrap();
+    std::fs::write(&list, format!("{kept} 0\n")).unwrap();
     let healed = Server::start(inbox(Config::with_inbox(), 1_000, messages)).unwrap();
     let report = sync(&healed, &store);
     assert_eq!(subjects(&store, "INBOX"), ["m001", "m002", "m003"]);
@@ -285,7 +292,7 @@ fn a_missing_message_deleted_since_is_forgotten_and_the_folder_is_up_to_date_aga
     );
     assert_eq!(report.missing, [("INBOX".to_owned(), 1)]);
     let state = |store: &Store| store.sync_state(folder(store, "INBOX")).unwrap();
-    assert_eq!(state(&store).uidnext, Some(2));
+    assert_eq!(state(&store).uidnext, Some(4));
 
     let server = Server::start(inbox(Config::with_inbox(), 1_000, without)).unwrap();
     let report = sync(&server, &store);
