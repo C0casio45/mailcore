@@ -2131,7 +2131,7 @@ mod tests {
                 "<p style='line-height:40px'>avant<br>ici <a style='background-color:#ff0000;{style}'>x</a><br>après"
             ))
         };
-        let mut plain = button("");
+        let plain = button("");
         let mut small = button("padding:2px 4px");
         let mut large = button("padding:22px 24px");
         let (narrow, wide) = (
