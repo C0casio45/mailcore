@@ -321,14 +321,20 @@ impl Shell {
         }
         // L'adresse, quand la réponse irait ailleurs qu'à l'expéditeur : son nom mentirait.
         if super::answers_elsewhere(message) {
-            let to = message.reply_to.first()?;
-            return Some(elide(&mailcore::addresses::one(to).1, 60));
+            let to = super::answer_addresses(message);
+            // Celle qu'on n'attend pas d'abord : la réponse part à toutes.
+            let from = &message.row.from;
+            let unexpected = to.iter().find(|it| !it.eq_ignore_ascii_case(from))?;
+            let shown = elide_address(unexpected, 60);
+            return Some(match to.len() {
+                1 => shown,
+                2 => format!("{shown} et une autre adresse"),
+                many => format!("{shown} et {} autres adresses", many - 1),
+            });
         }
-        let name = message.row.from_name.as_deref().map(str::trim);
-        let name = name
-            .filter(|it| !it.is_empty())
-            .unwrap_or(&message.row.from);
-        Some(elide(name, 60))
+        let row = &message.row;
+        let name = mailapi::sender::honest_name(row.from_name.as_deref(), &row.from);
+        Some(name.map_or_else(|| elide_address(&row.from, 60), |it| elide(it, 60)))
     }
 
     /// La zone du milieu : la liste, ou la vue qui prend sa place.

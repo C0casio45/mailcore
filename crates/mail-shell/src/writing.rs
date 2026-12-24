@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use camino::Utf8PathBuf;
+use mailapi::sender::honest_name;
 use mailapi::{dto, human};
 use mailcore::addresses;
 
@@ -128,13 +129,8 @@ fn plain(text: &mut String, ink: egui::Color32) -> egui::TextEdit<'_> {
 /// ressemble à une adresse s'efface devant la vraie.
 fn person(mailbox: &str) -> (bool, String) {
     let (name, address) = addresses::one(mailbox);
-    let honest = |it: &String| {
-        // Un nom vient d'un tiers : ce qui ne se voit pas, ou retourne la ligne, le disqualifie.
-        let tricky = |c: char| c == '@' || c.is_control() || mailapi::filename::is_invisible(c);
-        !it.contains(tricky)
-    };
-    match name.filter(honest) {
-        Some(name) => (true, name),
+    match honest_name(name.as_deref(), &address) {
+        Some(name) => (true, name.to_owned()),
         None => (false, address),
     }
 }
@@ -647,8 +643,8 @@ impl Shell {
         let label = match &others[..] {
             [] => return,
             [(name, address)] => {
-                let name = name.as_deref().map(str::trim).filter(|it| !it.is_empty());
-                format!("Ajouter {}", elide(name.unwrap_or(address), 24))
+                let name = mailapi::sender::shown(name.as_deref(), address);
+                format!("Ajouter {}", elide(name, 24))
             }
             many => format!("Ajouter les {} autres", many.len()),
         };

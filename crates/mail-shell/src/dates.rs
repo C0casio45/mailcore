@@ -11,6 +11,27 @@ const MOIS_COURTS: [&str; 12] = [
     "déc.",
 ];
 
+/// Les mois, en toutes lettres.
+const MOIS: [&str; 12] = [
+    "janvier",
+    "février",
+    "mars",
+    "avril",
+    "mai",
+    "juin",
+    "juillet",
+    "août",
+    "septembre",
+    "octobre",
+    "novembre",
+    "décembre",
+];
+
+/// Les jours, en toutes lettres, dimanche en tête.
+const JOURS_ENTIERS: [&str; 7] = [
+    "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+];
+
 /// Le jour de la semaine d'un nombre de jours depuis l'époque : 0 pour dimanche. Le
 /// 1er janvier 1970 était un jeudi.
 fn weekday(days: i64) -> usize {
@@ -103,20 +124,6 @@ pub(super) fn full_date(unix: i64) -> String {
 /// chez le destinataire, et « à 12:00 » pour un message reçu à 14:00 heure de Paris l'aurait
 /// trompé autant que l'utilisateur.
 pub(super) fn full_date_at(unix: i64, offset: i64) -> String {
-    const MOIS: [&str; 12] = [
-        "janvier",
-        "février",
-        "mars",
-        "avril",
-        "mai",
-        "juin",
-        "juillet",
-        "août",
-        "septembre",
-        "octobre",
-        "novembre",
-        "décembre",
-    ];
     if unix <= 0 {
         // 102 messages du corpus n'ont pas de date exploitable. Un tiret est plus honnête
         // qu'une date inventée à partir de zéro.
@@ -128,6 +135,141 @@ pub(super) fn full_date_at(unix: i64, offset: i64) -> String {
         .copied()
         .unwrap_or("");
     format!("{day} {mois} {year} à {hour:02}:{minute:02}")
+}
+
+/// Une heure murale d'invitation, telle que le service la rend : `AAAA-MM-JJ`, ou suivie de
+/// `HH:MM`. Rend les secondes qu'elle ferait en UTC, et si elle a une heure.
+///
+/// `None` pour tout ce qui n'est pas une date du calendrier : l'appelant montre alors le texte reçu.
+fn wall(text: &str) -> Option<(i64, bool)> {
+    let number = |it: &str, length: usize| {
+        let digits = it.len() == length && it.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| it.parse::<i64>().ok()).flatten()
+    };
+    let (date, time) = match text.split_once(' ') {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let mut parts = date.split('-');
+    let year = number(parts.next()?, 4)?;
+    let month = number(parts.next()?, 2)?;
+    let day = number(parts.next()?, 2)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    // Algorithme de Howard Hinnant, `days_from_civil`.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let yoe = shifted.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let mut unix = days * 86_400;
+    // Le 31 février se relit « 3 mars » : ce n'est pas une date.
+    let (y, m, d, ..) = civil(unix);
+    if (y, i64::from(m), i64::from(d)) != (year, month, day) {
+        return None;
+    }
+    if let Some(time) = time {
+        let (hour, minute) = time.split_once(':')?;
+        let (hour, minute) = (number(hour, 2)?, number(minute, 2)?);
+        if hour > 23 || minute > 59 {
+            return None;
+        }
+        unix += hour * 3_600 + minute * 60;
+    }
+    Some((unix, time.is_some()))
+}
+
+/// L'écart à l'UTC d'une heure murale, en secondes : l'instant que le service a calculé avec la
+/// `VTIMEZONE` du fichier le donne. Aucune base de fuseaux n'est consultée.
+pub(super) fn wall_offset(text: &str, unix: Option<i64>) -> Option<i64> {
+    let (wall, timed) = wall(text)?;
+    let offset = wall.checked_sub(unix?)?;
+    // Le service rend les minutes, l'instant porte les secondes.
+    let offset = offset.div_euclid(60) * 60 + if offset.rem_euclid(60) == 0 { 0 } else { 60 };
+    (timed && offset.abs() <= 16 * 3_600).then_some(offset)
+}
+
+/// `UTC`, `UTC+1`, `UTC−3:30`.
+fn offset_said(offset: i64) -> String {
+    let sign = if offset < 0 { '−' } else { '+' };
+    let minutes = offset.abs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "UTC".to_owned(),
+        (hours, 0) => format!("UTC{sign}{hours}"),
+        (hours, rest) => format!("UTC{sign}{hours}:{rest:02}"),
+    }
+}
+
+/// Quand un rendez-vous a lieu : « mercredi 30 décembre 2026, de 14:00 à 15:30 ».
+///
+/// Les heures sont celles du fichier, jamais converties. Quand la fin n'a pas le même écart à l'UTC
+/// que le début — un vol —, chaque heure porte le sien. Une date illisible est rendue telle quelle.
+pub(super) fn appointment_span(
+    start: &str,
+    end: Option<&str>,
+    instants: (Option<i64>, Option<i64>),
+) -> String {
+    let raw = || end.map_or_else(|| start.to_owned(), |end| format!("{start} → {end}"));
+    let Some((from, timed)) = wall(start) else {
+        return raw();
+    };
+    let day = |unix: i64| {
+        let (year, month, day, ..) = civil(unix);
+        let mois = usize::try_from(month.saturating_sub(1)).unwrap_or(0);
+        format!(
+            "{} {day} {} {year}",
+            JOURS_ENTIERS[weekday(unix.div_euclid(86_400))],
+            MOIS.get(mois).copied().unwrap_or("")
+        )
+    };
+    let offsets = (
+        wall_offset(start, instants.0),
+        end.and_then(|it| wall_offset(it, instants.1)),
+    );
+    let apart = matches!(offsets, (Some(a), Some(b)) if a != b);
+    let hour = |unix: i64, offset: Option<i64>| {
+        let (.., hour, minute) = civil(unix);
+        let zone = offset.filter(|_| apart).map(offset_said);
+        let zone = zone.map(|it| format!(" ({it})")).unwrap_or_default();
+        format!("{hour:02}:{minute:02}{zone}")
+    };
+    let until = match end.map(wall) {
+        None => None,
+        Some(Some((until, same))) if same == timed => Some(until),
+        Some(_) => return raw(),
+    };
+    match (until.filter(|it| *it != from || apart), timed) {
+        (None, false) => day(from),
+        (None, true) => format!("{} à {}", day(from), hour(from, offsets.0)),
+        (Some(until), false) => format!("du {} au {}", day(from), day(until)),
+        (Some(until), true) if from.div_euclid(86_400) == until.div_euclid(86_400) => format!(
+            "{}, de {} à {}",
+            day(from),
+            hour(from, offsets.0),
+            hour(until, offsets.1)
+        ),
+        (Some(until), true) => format!(
+            "du {} à {} au {} à {}",
+            day(from),
+            hour(from, offsets.0),
+            day(until),
+            hour(until, offsets.1)
+        ),
+    }
+}
+
+/// D'où les heures tiennent leur sens, sous elles : « UTC+1, fuseau Romance Standard Time ».
+///
+/// Le nom est celui du fichier, tel quel : c'est ce que l'organisateur a choisi, et aucune table ne
+/// le traduit ici. L'écart, lui, se lit sans la connaître.
+pub(super) fn zone_said(zone: &str, all_day: bool, offset: Option<i64>) -> String {
+    match (zone, offset) {
+        ("UTC", _) => "heure UTC".to_owned(),
+        _ if all_day || zone == "heure locale" => zone.to_owned(),
+        (_, Some(offset)) => format!("{}, fuseau {zone}", offset_said(offset)),
+        (_, None) => format!("fuseau {zone}"),
+    }
 }
 
 /// Convertit des secondes Unix en date civile, **sans fuseau** : l'appelant ajoute le décalage
@@ -171,6 +313,111 @@ mod tests {
             full_date_at(1_789_041_600, 7_200),
             "10 septembre 2026 à 14:00"
         );
+    }
+
+    /// Mercredi 30 décembre 2026, 13:00 UTC.
+    const VISIT: i64 = 1_798_635_600;
+
+    #[test]
+    fn an_appointment_is_said_in_words() {
+        let none = (None, None);
+        let paris = (Some(VISIT), Some(VISIT + 5_400));
+        for (start, end, instants, said) in [
+            (
+                "2026-12-30 14:00",
+                Some("2026-12-30 15:30"),
+                paris,
+                "mercredi 30 décembre 2026, de 14:00 à 15:30",
+            ),
+            (
+                "2026-12-30 14:00",
+                None,
+                none,
+                "mercredi 30 décembre 2026 à 14:00",
+            ),
+            (
+                "2026-12-30 14:00",
+                Some("2026-12-30 14:00"),
+                none,
+                "mercredi 30 décembre 2026 à 14:00",
+            ),
+            (
+                "2026-12-31 22:00",
+                Some("2027-01-01 02:00"),
+                none,
+                "du jeudi 31 décembre 2026 à 22:00 au vendredi 1 janvier 2027 à 02:00",
+            ),
+            ("2028-02-29", None, none, "mardi 29 février 2028"),
+            (
+                "2026-12-30",
+                Some("2026-12-31"),
+                none,
+                "du mercredi 30 décembre 2026 au jeudi 31 décembre 2026",
+            ),
+            // Un vol : parti de Paris à 14:00, arrivé à Londres à 14:15, une heure et quart après.
+            (
+                "2026-12-30 14:00",
+                Some("2026-12-30 14:15"),
+                (Some(VISIT), Some(VISIT + 4_500)),
+                "mercredi 30 décembre 2026, de 14:00 (UTC+1) à 14:15 (UTC)",
+            ),
+        ] {
+            assert_eq!(appointment_span(start, end, instants), said);
+        }
+    }
+
+    /// Le fichier vient d'un tiers, et le service peut être d'une autre version.
+    #[test]
+    fn a_date_that_is_none_is_shown_as_it_came() {
+        for text in [
+            "",
+            "demain",
+            "2026-02-31",
+            "2026-13-01 10:00",
+            "2026-00-10",
+            "2026-12-30 24:00",
+            "2026-12-30 9:00",
+            "2026-12-30T14:00",
+            "2026-12-30-01",
+            "+026-12-30",
+            "9999999999999999999-01-01",
+        ] {
+            assert_eq!(appointment_span(text, None, (None, None)), text);
+            assert_eq!(wall_offset(text, Some(0)), None);
+        }
+        let mixed = appointment_span("2026-12-30 14:00", Some("demain"), (None, None));
+        assert_eq!(mixed, "2026-12-30 14:00 → demain");
+    }
+
+    #[test]
+    fn the_zone_is_said_with_the_offset_the_file_gives() {
+        let offset = |text, unix| wall_offset(text, Some(unix));
+        assert_eq!(offset("2026-12-30 14:00", VISIT), Some(3_600));
+        // L'instant porte des secondes que l'heure murale n'a pas.
+        assert_eq!(offset("2026-12-30 14:00", VISIT + 30), Some(3_600));
+        assert_eq!(offset("2026-12-30 09:30", VISIT), Some(-12_600));
+        assert_eq!(offset("2026-12-30 14:00", 0), None);
+        assert_eq!(offset("2026-12-30 14:00", i64::MIN), None);
+        for (zone, all_day, offset, said) in [
+            (
+                "Romance Standard Time",
+                false,
+                Some(3_600),
+                "UTC+1, fuseau Romance Standard Time",
+            ),
+            (
+                "Terre-Neuve",
+                false,
+                Some(-12_600),
+                "UTC−3:30, fuseau Terre-Neuve",
+            ),
+            ("Maison", false, None, "fuseau Maison"),
+            ("UTC", false, Some(0), "heure UTC"),
+            ("heure locale", false, None, "heure locale"),
+            ("journée entière", true, None, "journée entière"),
+        ] {
+            assert_eq!(zone_said(zone, all_day, offset), said);
+        }
     }
 
     #[test]

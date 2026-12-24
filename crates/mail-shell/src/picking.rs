@@ -173,7 +173,7 @@ impl Shell {
         let mut senders: Vec<(&str, usize)> = Vec::new();
         let mut rank = std::collections::HashMap::new();
         for row in picked {
-            let who = rows::sender(row);
+            let who = row.sender();
             let at = *rank.entry(who).or_insert_with(|| {
                 senders.push((who, 0));
                 senders.len() - 1
