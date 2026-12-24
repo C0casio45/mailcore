@@ -65,6 +65,7 @@ impl Address {
     /// - une adresse **sans `@`**, ou dont une des deux parties est vide ;
     /// - une adresse qui contient une **espace**, un chevron ou une virgule — trois caractères
     ///   qui changent le sens de la liste où elle sera écrite ;
+    /// - un **guillemet jamais refermé** : le début d'un nom cité, coupé à sa virgule ;
     /// - le **NUL**, qui tronque la chaîne dès qu'elle traverse une interface C.
     ///
     /// Ce qui n'est **pas** vérifié : que le domaine existe, ou que la boîte existe. Aucune des
@@ -116,6 +117,11 @@ impl Address {
         if domain.is_empty() || !domain.contains('.') {
             return refuse("adresse sans domaine exploitable après le `@`");
         }
+        // Le début d'un nom cité qu'un client a coupé à la virgule : ce qui suit la virgule vient du
+        // même nom, donc d'un tiers. Une partie locale citée, elle, referme ses guillemets.
+        if leaves_a_quote_open(local) || leaves_a_quote_open(domain) {
+            return refuse("adresse contenant un guillemet jamais refermé");
+        }
 
         let name = match name.map(str::trim).filter(|it| !it.is_empty()) {
             Some(name) if name.contains(['\r', '\n', '\0']) => {
@@ -157,6 +163,13 @@ impl Address {
                 reason: "plusieurs adresses là où une seule est attendue".to_owned(),
             });
         }
+        // Avant de séparer le nom de l'adresse : dans `"a <a@b.invalid>`, l'adresse est propre et le
+        // guillemet reste du côté du nom. Voir `parse`.
+        if leaves_a_quote_open(written) {
+            return Err(Error::Unsendable {
+                reason: "destinataire contenant un guillemet jamais refermé".to_owned(),
+            });
+        }
         let (name, address) = mailcore::addresses::one(written);
         Self::parse(&address, name.as_deref())
     }
@@ -177,6 +190,23 @@ impl Address {
             Some(name) => format!("{} <{}>", display_name(name), self.addr),
         }
     }
+}
+
+/// Vrai si un guillemet ouvert n'est jamais refermé. Un guillemet échappé n'en est pas un, comme pour
+/// [`mailcore::addresses::split`].
+fn leaves_a_quote_open(text: &str) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    for c in text.chars() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+    }
+    quoted
 }
 
 /// Encode une valeur d'en-tête si elle n'est pas ASCII imprimable — RFC 2047.
@@ -1149,6 +1179,50 @@ mod tests {
 
         let plain = Address::parse("a.b+c@sous.exemple.fr", None).unwrap();
         assert_eq!(plain.addr(), "a.b+c@sous.exemple.fr");
+    }
+
+    /// Un client d'avant découpe « Copie » à chaque virgule, sans voir les guillemets. Le nom, lui,
+    /// est choisi par un tiers : au moins un morceau doit être refusé, donc tout l'envoi.
+    #[test]
+    fn a_quoted_name_cut_at_its_commas_adds_nobody() {
+        for name in [
+            "a@b.invalid, pirate@exemple.invalid, Paul",
+            "a <a@b.invalid>, pirate@exemple.invalid, Paul",
+            "a <a@b.invalid>; pirate@exemple.invalid; Paul",
+            "\"a@b.invalid, pirate@exemple.invalid, Paul",
+            "\"a\" <a@b.invalid>, pirate@exemple.invalid, \"Paul",
+            "a\\ <a@b.invalid>, pirate@exemple.invalid, Paul\\",
+        ] {
+            let written = mailcore::addresses::write(Some(name), "paul@exemple.invalid");
+            let pieces: Vec<&str> = written.split([',', ';']).map(str::trim).collect();
+            assert_eq!(pieces.len(), 3, "{written}");
+            // Le contrôle : le pirate seul est une adresse comme une autre.
+            assert!(Address::mailbox(pieces[1]).is_ok(), "{written}");
+            assert!(Address::mailbox(pieces[0]).is_err(), "{written}");
+            // Entière, c'est une boîte et la bonne.
+            let whole = Address::mailbox(&written).unwrap();
+            assert_eq!(whole.addr(), "paul@exemple.invalid");
+        }
+    }
+
+    #[test]
+    fn a_quote_left_open_in_an_address_is_refused_and_a_closed_one_is_not() {
+        for bad in [
+            "\"a@b.invalid",
+            "a\"@b.invalid",
+            "\"a\\\"@b.invalid",
+            "\"a@b.invalid\"",
+            "a@b\".invalid",
+        ] {
+            assert!(Address::parse(bad, None).is_err(), "accepté : {bad}");
+        }
+        for good in ["\"a@b\"@exemple.invalid", "\"a\\\"b\"@exemple.invalid"] {
+            assert_eq!(Address::parse(good, None).unwrap().addr(), good);
+        }
+        // Dans un nom, un guillemet échappé est ordinaire.
+        let inches = Address::mailbox("\"5\\\" pouces\" <a@x.invalid>").unwrap();
+        assert_eq!(inches.addr(), "a@x.invalid");
+        assert!(Address::parse("a@x.invalid", Some("5\" pouces")).is_ok());
     }
 
     #[test]

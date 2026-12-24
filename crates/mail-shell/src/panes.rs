@@ -952,7 +952,7 @@ impl Shell {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use mailapi::dto;
 
     use super::super::answers::Played;
@@ -1233,7 +1233,7 @@ mod tests {
         assert!(it.shell.offline_since.is_none());
     }
 
-    fn hello() -> dto::Hello {
+    pub fn hello() -> dto::Hello {
         dto::Hello {
             server: "mailcore".to_owned(),
             version: String::new(),

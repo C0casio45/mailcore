@@ -128,11 +128,14 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::Signature { .. }
         | Reply::Queued(_)
         | Reply::Cancelled { .. }
+        | Reply::CancelGone { .. }
         | Reply::Acknowledged
         | Reply::Started
         | Reply::Changed
         | Reply::Online
-        | Reply::HomeUnknown => {}
+        | Reply::Unsure { .. }
+        | Reply::HomeUnknown
+        | Reply::HomeKnown => {}
     }
     it
 }

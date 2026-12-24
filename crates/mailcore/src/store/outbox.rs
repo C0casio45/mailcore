@@ -806,6 +806,24 @@ impl Store {
             .transpose()
     }
 
+    /// Vrai si cette ligne **a été** dans la file et n'y est plus : annulée, ou retirée une fois finie.
+    ///
+    /// Un numéro jamais donné ne compte pas : c'est celui d'un message qui s'enregistre encore, et
+    /// qui va arriver.
+    ///
+    /// # Errors
+    ///
+    /// Si la lecture échoue.
+    pub fn outgoing_is_gone(&self, id: OutboxId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT ?1 > 0
+                AND ?1 <= IFNULL((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)
+                AND NOT EXISTS (SELECT 1 FROM outbox WHERE id = ?1)",
+            params![id.0],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Toute la file, du plus ancien au plus récent. Pour l'interface et pour `mail doctor`.
     ///
     /// # Errors

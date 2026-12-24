@@ -217,7 +217,8 @@ pub(super) struct Moving {
     /// Le choix est à montrer sans qu'on ait cliqué.
     reopen: bool,
     quiet: Option<Quiet>,
-    /// Le service ne connaît pas ces gestes, et ne les connaîtra pas avant d'être mis à jour.
+    /// Le service ne connaît pas ces gestes, et ne les connaîtra pas avant d'être mis à jour : réexaminé
+    /// à son retour, par [`Self::may_know_again`].
     outdated: bool,
     /// Une coupure pendant un geste : la liste est à relire au retour du service.
     pub(super) stale: bool,
@@ -233,6 +234,12 @@ impl Moving {
             .iter()
             .flat_map(|it| &it.taken)
             .any(|it| it.id == id && (folder.is_none() || it.shown.folder == folder))
+    }
+
+    /// Le service est revenu, peut-être mis à jour. Vrai s'il ne connaissait pas ces gestes : le lui
+    /// redemander dira ce qu'il en est.
+    pub(super) fn may_know_again(&mut self) -> bool {
+        std::mem::take(&mut self.outdated)
     }
 
     pub(super) fn is_choosing(&self) -> bool {
@@ -784,8 +791,16 @@ impl Shell {
                 ask,
                 message,
                 transport,
+                unread,
                 outdated,
-            } => self.not_moved(*ask, &message, transport, outdated),
+            } => {
+                self.moving.outdated |= outdated;
+                if transport || unread {
+                    self.maybe_moved(*ask, &message, transport);
+                } else {
+                    self.not_moved(*ask, &message);
+                }
+            }
         }
     }
 
@@ -916,54 +931,25 @@ impl Shell {
         true
     }
 
-    fn not_moved(&mut self, ask: Ask, message: &str, transport: bool, outdated: bool) {
-        self.moving.outdated |= outdated;
-        if transport {
-            self.offline = Some(message.to_owned());
-            self.moving.stale = true;
-        }
+    /// Le service a dit non : rien n'a bougé.
+    fn not_moved(&mut self, ask: Ask, message: &str) {
         match ask {
             Ask::File { gesture, .. } => {
-                let Some(at) = self.moving.asked.iter().position(|it| it.number == gesture) else {
+                let Some(gesture) = self.came_back(gesture) else {
                     return;
                 };
-                let gesture = self.moving.asked.remove(at);
-                self.give_back(&gesture.taken);
-                if !transport {
-                    self.reread();
-                }
+                self.reread();
                 let subject = named(&gesture.taken);
-                let said = if transport {
-                    let (what, done) = match gesture.taken.len() {
-                        1 => (quoted(&gesture.taken), "a été rangé"),
-                        _ => (subject, "ont été rangés"),
-                    };
-                    format!(
-                        "Le service s'est coupé : on ne sait pas si {what} {done}. La liste sera \
-                         relue à son retour."
-                    )
-                } else {
-                    format!("Pas rangé : {subject}. {}", plain(message))
-                };
-                self.say(Tone::Failed, said);
+                self.say(
+                    Tone::Failed,
+                    format!("Pas rangé : {subject}. {}", plain(message)),
+                );
             }
             Ask::Undo { gesture, .. } => {
-                let Some(undoing) = self
-                    .moving
-                    .undoing
-                    .take_if(|it| it.gesture.number == gesture)
-                else {
+                if self.stop_undoing(gesture).is_none() {
                     return;
-                };
-                self.moving.done.push(undoing.gesture);
-                let said = if transport {
-                    "Le service s'est coupé : on ne sait pas si c'est annulé. La liste sera relue à \
-                     son retour."
-                        .to_owned()
-                } else {
-                    format!("Pas annulé. {}", plain(message))
-                };
-                self.say(Tone::Failed, said);
+                }
+                self.say(Tone::Failed, format!("Pas annulé. {}", plain(message)));
                 self.offer = Some(Offer::Undo { gesture, hold: 0 });
             }
             // Demandé sans qu'on ait cliqué : le bouton grisé, ou le bandeau, le disent déjà.
@@ -972,6 +958,89 @@ impl Shell {
                 self.say(Tone::Failed, plain(message).to_owned());
             }
         }
+    }
+
+    /// Coupé, ou répondu dans une forme inconnue : le service a peut-être fait ce qu'on demandait. La
+    /// liste relue le dira ; **rien n'est redemandé d'office**.
+    fn maybe_moved(&mut self, ask: Ask, message: &str, cut: bool) {
+        let cause = if cut {
+            self.offline = Some(message.to_owned());
+            self.moving.stale = true;
+            "Le service s'est coupé"
+        } else {
+            message
+        };
+        let mut offer = None;
+        let said = match ask {
+            Ask::File { gesture, .. } => {
+                let Some(gesture) = self.came_back(gesture) else {
+                    return;
+                };
+                let (what, done) = match gesture.taken.len() {
+                    1 => (quoted(&gesture.taken), "a été rangé"),
+                    _ => (named(&gesture.taken), "ont été rangés"),
+                };
+                let see = if cut {
+                    "La liste sera relue à son retour.".to_owned()
+                } else {
+                    format!(
+                        "Regardez dans {} avant de recommencer.",
+                        gesture.goal.place()
+                    )
+                };
+                format!("{cause} : on ne sait pas si {what} {done}. {see}")
+            }
+            Ask::Undo { gesture, .. } => {
+                let Some(what) = self.stop_undoing(gesture) else {
+                    return;
+                };
+                let see = if cut {
+                    offer = Some(Offer::Undo { gesture, hold: 0 });
+                    "La liste sera relue à son retour.".to_owned()
+                } else {
+                    format!("Regardez si {what} est de retour avant de recommencer.")
+                };
+                format!("{cause} : on ne sait pas si c'est annulé. {see}")
+            }
+            // Demandé sans qu'on ait cliqué : rien n'a pu être fait.
+            Ask::Attention => return,
+            Ask::Cancel { .. } | Ask::Retry { .. } => {
+                if !cut {
+                    self.ask_attention();
+                }
+                format!(
+                    "{cause} : on ne sait pas si c'est fait. Regardez dans Paramètres, « Entretien »."
+                )
+            }
+        };
+        if !cut {
+            self.reread();
+        }
+        self.say(Tone::Failed, said);
+        self.offer = offer;
+    }
+
+    /// Un geste sans reçu : ses lignes reviennent dans la liste.
+    fn came_back(&mut self, number: u64) -> Option<Gesture> {
+        let at = self
+            .moving
+            .asked
+            .iter()
+            .position(|it| it.number == number)?;
+        let gesture = self.moving.asked.remove(at);
+        self.give_back(&gesture.taken);
+        Some(gesture)
+    }
+
+    /// Une annulation sans réponse : le geste reste annulable. Rend ce qu'il avait pris.
+    fn stop_undoing(&mut self, number: u64) -> Option<String> {
+        let undoing = self
+            .moving
+            .undoing
+            .take_if(|it| it.gesture.number == number)?;
+        let what = quoted(&undoing.gesture.taken);
+        self.moving.done.push(undoing.gesture);
+        Some(what)
     }
 
     /// Ctrl+Z : le dernier geste. Un geste sans réponse s'annulera dès qu'elle arrive.
@@ -1724,8 +1793,14 @@ pub(super) mod tests {
             ask: Box::new(ask),
             message: "le motif".to_owned(),
             transport,
+            unread: false,
             outdated,
         })
+    }
+
+    /// La réponse à cette demande, quand elle ne se lit pas.
+    fn unread(ask: Ask) -> Reply {
+        Reply::Moves(ask.answer(crate::worker::Outcome::Done(serde_json::json!({"neuf": 1}))))
     }
 
     pub fn said(it: &Played) -> String {
@@ -1850,6 +1925,7 @@ pub(super) mod tests {
             ("le motif", Box::new(|ask| failed(ask, false, false))),
             ("le motif", Box::new(|ask| failed(ask, false, true))),
             ("on ne sait pas", Box::new(|ask| failed(ask, true, false))),
+            ("on ne sait pas", Box::new(unread)),
         ];
         for (words, reply) in cases {
             let mut it = played();
@@ -1871,6 +1947,53 @@ pub(super) mod tests {
                 "{words}"
             );
         }
+    }
+
+    /// Le service a peut-être fait ce qu'on demandait : le dire, dire où regarder, ne rien refaire.
+    #[test]
+    fn an_unreadable_answer_says_nobody_knows_and_where_to_look() {
+        let mut it = played();
+        it.shell.file_aimed(Goal::Archive);
+        let ask = moves(&it).remove(0);
+        it.say(unread(ask));
+        let told = said(&it);
+        assert!(
+            told.contains("on ne sait pas si « Sujet 2 » a été rangé"),
+            "{told}"
+        );
+        assert!(told.contains("Regardez dans l'archive"), "{told}");
+        assert!(!told.contains("Pas rangé"), "{told}");
+        assert_eq!(it.shell.offline, None, "il a répondu");
+        let asked = it.take();
+        assert!(
+            asked
+                .iter()
+                .any(|it| matches!(it, Request::Page { folder: INBOX, .. })),
+            "{asked:?}"
+        );
+        it.say(Reply::Online);
+        assert!(moves(&it).is_empty(), "redemandé d'office");
+
+        // L'annulation aussi, sans bouton pour recommencer ; Ctrl+Z reste possible.
+        let mut it = played();
+        it.shell.file_aimed(Goal::Archive);
+        it.say(filed(1, taken(2)));
+        moves(&it);
+        it.shell.undo_last();
+        let ask = moves(&it).remove(0);
+        it.say(unread(ask));
+        let told = said(&it);
+        assert!(told.contains("on ne sait pas si c'est annulé"), "{told}");
+        assert_eq!(it.shell.offer, None);
+        it.say(Reply::Changed);
+        assert!(moves(&it).is_empty(), "redemandé d'office");
+        it.shell.undo_last();
+        assert_eq!(moves(&it).len(), 1);
+
+        // Et les rangements à revoir.
+        let mut it = played();
+        it.say(unread(Ask::Retry { ids: vec![1] }));
+        assert!(said(&it).contains("« Entretien »"), "{}", said(&it));
     }
 
     #[test]

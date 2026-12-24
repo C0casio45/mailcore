@@ -49,12 +49,15 @@ impl Closing {
     }
 
     /// L'envoi en vol n'a pas abouti. Il croyait l'avoir envoyé : on ne part pas sans le dire.
-    pub(super) fn not_sent(&mut self, why: &str, lost_contact: bool) {
-        self.failed(if lost_contact {
-            "Le service s'est coupé pendant l'envoi : le message est peut-être en file.".to_owned()
-        } else {
-            format!("Le message n'est pas parti — {why}")
-        });
+    pub(super) fn not_sent(&mut self, why: &str) {
+        self.failed(format!("Le message n'est pas parti — {why}"));
+    }
+
+    /// L'envoi n'a pas de réponse lisible. `cause` dit pourquoi.
+    pub(super) fn maybe_sent(&mut self, cause: &str) {
+        self.failed(format!(
+            "{cause} pendant l'envoi : le message est peut-être en file."
+        ));
     }
 
     /// Un échec survenu depuis la demande : on ne part plus tout seul.
@@ -875,5 +878,73 @@ mod tests {
             "{:?}",
             drawn.texts
         );
+    }
+
+    /// « Annuler l'envoi », puis fermer aussitôt : la réponse arrive pendant qu'on attend. Partir sans un
+    /// mot laissait croire à une annulation qui n'avait pas eu lieu.
+    #[test]
+    fn a_cancel_that_did_not_work_holds_the_window_and_says_it() {
+        let back = || -> dto::Draft {
+            serde_json::from_value(serde_json::json!({
+                "id": 8, "account": 1, "to": "b@exemple.invalid", "cc": "", "bcc": "",
+                "subject": "", "body": "rendu", "in_reply_to": null, "references": [],
+                "sign": true, "attachments": [], "updated_at": 1, "label": "",
+            }))
+            .unwrap()
+        };
+        let answered = |cancelled, draft: Option<dto::Draft>, missing: &[&str]| Reply::Cancelled {
+            id: 3,
+            cancelled,
+            draft: draft.map(Box::new),
+            missing: missing.iter().map(|it| (*it).to_owned()).collect(),
+        };
+        let failed = |transport| Reply::Failed {
+            what: "annulation",
+            message: "coupé".to_owned(),
+            transport,
+        };
+        for (reply, words) in [
+            (answered(false, None, &[]), Some("Trop tard")),
+            (failed(true), Some("part peut-être quand même")),
+            (failed(false), Some("n'a pas pu être annulé")),
+            (
+                Reply::Unsure { what: "annulation" },
+                Some("part peut-être quand même"),
+            ),
+            (answered(true, None, &[]), Some("n'a pas pu être rendu")),
+            (
+                answered(true, Some(back()), &["devis.pdf"]),
+                Some("sans sa pièce devis.pdf"),
+            ),
+            (Reply::CancelGone { id: 3 }, Some("n'est plus en file")),
+            // Le contrôle : annulé et rendu entier, il n'y a rien à dire.
+            (answered(true, Some(back()), &[]), None),
+        ] {
+            let label = format!("{reply:?}");
+            let mut it = Played::new();
+            let shell = std::mem::replace(&mut it.shell, super::super::tests::reading());
+            let mut window = Window::new(shell);
+            window.shell.flight.cancel();
+            assert!(window.close().cancelled, "{label}");
+            it.says.send(reply).unwrap();
+            let mut drawn = window.wait();
+            let mut closed = drawn.closed;
+            for _ in 0..4 {
+                for request in it.take() {
+                    if let Request::SaveDraft(draft) = request {
+                        let window = draft.window;
+                        let id = Some(8);
+                        it.says.send(Reply::Saved { window, id }).unwrap();
+                    }
+                }
+                drawn = window.wait();
+                closed |= drawn.closed;
+            }
+            assert_eq!(closed, words.is_none(), "{label}");
+            if let Some(words) = words {
+                assert!(drawn.says(words), "{label} : {:?}", drawn.texts);
+                assert!(window.press("Fermer quand même").closed, "{label}");
+            }
+        }
     }
 }

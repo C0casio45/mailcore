@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mailapi::dispatch::SendParams;
 use mailapi::dto::{Outgoing, PREPARING};
 
-/// Ce que l'écran dit d'une telle ligne, et ce qu'une application d'avant montre aussi.
-const SAID: &str =
-    "Ce message s'enregistre avant d'entrer dans la file. Il partira : ne le renvoyez pas.";
+/// Ce que l'écran dit d'une telle ligne, et ce qu'une application d'avant montre aussi. **Aucune
+/// promesse** : l'envoi peut encore être refusé, et la ligne s'en irait sans rien laisser en file.
+const SAID: &str = "Ce message s'enregistre avant d'entrer dans la file. S'il est accepté, il \
+                    apparaîtra ici en file. Attendez avant de le renvoyer.";
 
 /// La liste, partagée par toutes les copies de l'API.
 #[derive(Debug, Clone, Default)]

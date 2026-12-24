@@ -127,6 +127,9 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// Le service sait-il maintenant réunir les boîtes ? Rend [`Reply::HomeKnown`] ou
+    /// [`Reply::HomeUnknown`], et ne touche pas à la liste affichée.
+    JoinedInbox,
     /// Ouvrir un message. `remote_images` n'est vrai que si l'utilisateur l'a demandé.
     ///
     /// `ask` : le numéro de la demande, rendu par **toutes** ses réponses. Il ne va pas au service.
@@ -632,6 +635,11 @@ pub enum Reply {
         /// Le nom des pièces que ce brouillon n'a plus.
         missing: Vec<String>,
     },
+    /// Une annulation n'a plus trouvé sa ligne : annulée ou retirée, d'ici ou d'un autre poste. Un démon
+    /// d'avant ne fait pas la différence, et rend [`Reply::Cancelled`].
+    CancelGone {
+        id: i64,
+    },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
     /// Une tâche de fond a été mise en file. L'interface la verra dans le prochain `jobs.list`.
@@ -642,6 +650,13 @@ pub enum Reply {
     Online,
     /// Le service est trop ancien pour réunir les boîtes de réception.
     HomeUnknown,
+    /// Il sait les réunir : la réponse à [`Request::JoinedInbox`].
+    HomeKnown,
+    /// Le service a répondu à un envoi ou à son annulation, et sa réponse ne se lit pas : **ni fait, ni
+    /// raté**. `what` est celui de [`Reply::Failed`].
+    Unsure {
+        what: &'static str,
+    },
     /// Un appel refusé ou en échec. `what` nomme la demande, pour que l'interface sache quel
     /// état marquer en erreur.
     Failed {
@@ -1929,6 +1944,9 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     }
 
     let (what, method, params) = describe(&request);
+    // Le service a répondu, donc il a pu faire : dire « échec » inviterait à envoyer deux fois.
+    let unsure = matches!(request, Request::Send(_) | Request::Cancel { .. });
+    let joined = matches!(request, Request::JoinedInbox);
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
         // brouillon refusé revient à l'interface, qui en tient sinon le seul exemplaire perdu.
@@ -1981,10 +1999,16 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     );
 
     match outcome {
-        Outcome::Done(result) => {
-            decode(request, result).unwrap_or_else(|message| failed(message, false))
-        }
+        Outcome::Done(result) => decode(request, result).unwrap_or_else(|message| {
+            if unsure {
+                Reply::Unsure { what }
+            } else {
+                failed(message, false)
+            }
+        }),
         Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
+        // Un refus passager vient d'un service qui connaît la méthode.
+        Outcome::Refused(_) if joined => Reply::HomeKnown,
         Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
     }
@@ -2122,6 +2146,10 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         } => {
             let (method, params) = page_call(*folder, after.as_deref(), *limit);
             ("page", method, params)
+        }
+        Request::JoinedInbox => {
+            let (method, params) = page_call(HOME, None, 1);
+            ("accueil", method, params)
         }
         Request::Open {
             id, remote_images, ..
@@ -2330,6 +2358,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             after,
             page: Box::new(from(result)?),
         },
+        Request::JoinedInbox => Reply::HomeKnown,
         Request::Open { ask, .. } => {
             // Le découpage du corps se fait **ici**, sur ce fil : voir `Opened`.
             let message: Option<dto::Message> = from(result)?;
@@ -2426,12 +2455,18 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 draft: Option<Box<dto::Draft>>,
                 #[serde(default)]
                 missing: Vec<String>,
+                #[serde(default)]
+                gone: bool,
             }
             let Cancelled {
                 cancelled,
                 draft,
                 missing,
+                gone,
             } = from(result)?;
+            if gone && !cancelled {
+                return Ok(Reply::CancelGone { id });
+            }
             Reply::Cancelled {
                 id,
                 cancelled,
@@ -3708,6 +3743,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Le service a répondu « fait » sous une forme inconnue : ce n'est ni un échec, ni une panne.
+    #[test]
+    fn an_unreadable_answer_to_a_send_is_neither_done_nor_failed() {
+        let compose = super::Compose {
+            account: 1,
+            to: "b@exemple.invalid".to_owned(),
+            ..super::Compose::default()
+        };
+        for request in [
+            Request::Send(Box::new(compose)),
+            Request::Cancel { id: 1 },
+            Request::Moves(archive_one(1)),
+        ] {
+            let mut link = answering(|_| serde_json::json!({"result": {"queued": "autrement"}}));
+            let reply = super::serve(&mut link, request.clone());
+            let said = match &reply {
+                Reply::Unsure { .. } => !matches!(request, Request::Moves(_)),
+                Reply::Moves(crate::filing::Answer::Failed {
+                    unread, transport, ..
+                }) => *unread && !*transport,
+                _ => false,
+            };
+            assert!(said, "{request:?} : {reply:?}");
+
+            // Le contrôle : un refus reste un refus, rien n'a été fait.
+            let mut link =
+                answering(|_| serde_json::json!({"error": {"code": -32_602, "message": "non"}}));
+            let reply = super::serve(&mut link, request.clone());
+            let refused = matches!(
+                reply,
+                Reply::Failed {
+                    transport: false,
+                    ..
+                } | Reply::Moves(crate::filing::Answer::Failed {
+                    unread: false,
+                    transport: false,
+                    ..
+                })
+            );
+            assert!(refused, "{request:?} : {reply:?}");
+        }
+    }
+
     /// Seul « méthode inconnue » dit que le service est trop ancien pour réunir les boîtes.
     #[test]
     fn only_a_service_that_does_not_know_the_method_loses_the_joined_inbox() {
@@ -3737,6 +3815,11 @@ pub(crate) mod tests {
                     transport: false,
                     ..
                 } => assert!(!ancient, "{code}"),
+                other => panic!("{other:?}"),
+            }
+            match super::serve(&mut link, Request::JoinedInbox) {
+                Reply::HomeUnknown => assert!(ancient, "{code}"),
+                Reply::HomeKnown => assert!(!ancient, "{code}"),
                 other => panic!("{other:?}"),
             }
             match super::serve(&mut link, Request::Bootstrap { limit: 10 }) {

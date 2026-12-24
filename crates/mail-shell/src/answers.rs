@@ -641,6 +641,133 @@ fn a_service_too_old_to_join_the_inboxes_opens_the_first_and_stops_proposing_it(
     assert!(it.shell.home.is_none());
 }
 
+fn told(it: &Played) -> &str {
+    it.shell.status.as_ref().map_or("", |it| it.1.as_str())
+}
+
+/// Au premier écran comme au premier clic : sans un mot, une partie du courrier manquerait.
+#[test]
+fn a_service_that_cannot_join_the_inboxes_says_so_once() {
+    let first = |folders: Vec<dto::Folder>, folder| Reply::Bootstrap {
+        folders,
+        folder,
+        page: page(&[1], None),
+    };
+    let two = || vec![folder(4, 1, "INBOX", 1), folder(6, 2, "INBOX", 1)];
+    let words = "réunir vos boîtes de réception";
+    let mut it = Played::new();
+    it.say(first(two(), 4));
+    assert!(told(&it).contains(words), "{}", told(&it));
+    assert_eq!(it.shell.current, Some(4));
+    it.shell.status = None;
+    it.say(Reply::HomeUnknown);
+    assert_eq!(told(&it), "", "redit");
+
+    let mut it = home_refused();
+    it.say(Reply::HomeUnknown);
+    assert!(told(&it).contains(words), "{}", told(&it));
+
+    // Le contrôle : une seule boîte, ou des boîtes réunies.
+    for reply in [first(vec![folder(4, 1, "INBOX", 1)], 4), first(two(), HOME)] {
+        let mut it = Played::new();
+        it.say(reply);
+        assert_eq!(told(&it), "");
+    }
+}
+
+/// Le service mis à jour pendant que l'application reste ouverte.
+#[test]
+fn what_an_old_service_could_not_do_is_asked_again_when_it_returns() {
+    use crate::filing::{Answer, Ask};
+    let outdated = || {
+        Reply::Moves(Answer::Failed {
+            ask: Box::new(Ask::Attention),
+            message: String::new(),
+            transport: false,
+            unread: false,
+            outdated: true,
+        })
+    };
+    let is_attention = |it: &Request| matches!(it, Request::Moves(Ask::Attention));
+    let is_status = |it: &Request| matches!(it, Request::SemanticStatus);
+    let is_joined = |it: &Request| matches!(it, Request::JoinedInbox);
+
+    let no_pieces = |it: &mut Played| {
+        let refused = crate::fetching::Outcome::Failed {
+            reason: crate::fetching::Reason::Outdated,
+            saving: true,
+            message: String::new(),
+        };
+        it.shell.parts.arrived(1, 0, refused);
+        assert!(it.shell.parts.is_outdated());
+    };
+
+    let mut it = home_refused();
+    it.say(Reply::HomeUnknown);
+    it.say(outdated());
+    no_pieces(&mut it);
+    it.say(failed("sens", false));
+    it.say(Reply::Page {
+        folder: 4,
+        after: None,
+        page: page(&[1, 2], None),
+    });
+    it.shell.selected = Some(1);
+    it.shell.hello = Some(super::panes::tests::hello());
+    it.take();
+    it.say(Reply::Changed);
+    let asked = it.take();
+    assert!(
+        !asked.iter().any(|it| is_attention(it) || is_status(it)),
+        "le contrôle : retenu comme trop ancien — {asked:?}"
+    );
+
+    // Revenu, il se présente et se fait redemander chaque chose.
+    for updated in [false, true] {
+        it.shell.status = None;
+        it.say(Reply::Online);
+        assert!(!it.shell.parts.is_outdated(), "pièces, {updated}");
+        let asked = it.take();
+        assert!(asked.iter().any(|it| matches!(it, Request::Hello)));
+        for (name, there) in [
+            ("rangement", asked.iter().any(is_attention)),
+            ("sens", asked.iter().any(is_status)),
+            ("accueil", asked.iter().any(is_joined)),
+        ] {
+            assert!(there, "{name}, {updated} : {asked:?}");
+        }
+        if updated {
+            it.say(Reply::Moves(Answer::Attention(Vec::new())));
+            it.say(Reply::HomeKnown);
+        } else {
+            // Toujours ancien : rien n'est proposé, et rien n'est redit.
+            it.say(outdated());
+            it.say(failed("sens", false));
+            it.say(Reply::HomeUnknown);
+            no_pieces(&mut it);
+            it.take();
+        }
+        assert_eq!(told(&it), "");
+        assert_eq!(it.shell.home.is_some(), updated);
+        // Ce qu'on regardait n'a pas bougé.
+        assert_eq!(it.shell.current, Some(4));
+        assert_eq!(it.shell.selected, Some(1));
+        assert_eq!(ids(&it.shell), [1, 2]);
+        it.take();
+        it.say(Reply::Changed);
+        let asked = it.take();
+        assert_eq!(asked.iter().any(is_attention), updated, "{asked:?}");
+        assert_eq!(asked.iter().any(is_status), updated, "{asked:?}");
+    }
+    // Rien de trop ancien : le retour ne redemande rien de tout ça.
+    it.say(Reply::Online);
+    let asked = it.take();
+    assert!(
+        !asked.iter().any(|it| is_status(it) || is_joined(it)),
+        "{asked:?}"
+    );
+}
+
 /// Le premier écran n'a eu que les dossiers : l'accueil se demande encore, une fois.
 #[test]
 fn a_first_screen_without_its_page_asks_for_the_joined_inbox() {
@@ -869,6 +996,48 @@ fn a_message_in_the_queue_leaves_no_copy_to_send_again() {
     it.shell.reopen_unsaved(0);
     assert!(it.shell.compose.is_none(), "rouvert pendant qu'il part");
     assert_eq!(it.shell.unsaved.len(), 1);
+}
+
+/// Le message est peut-être en file : « Envoi : réponse inattendue » invitait à l'envoyer deux fois.
+#[test]
+fn an_unreadable_answer_to_a_send_is_said_as_unknown_and_sends_nothing_again() {
+    let told = |it: &Played| it.shell.status.as_ref().unwrap().1.clone();
+    let mut it = leaving(None);
+    it.shell.compose = Some(written("trois paragraphes", None, 1));
+    it.shell.last_sent = None;
+    it.say(Reply::Unsure { what: "envoi" });
+    let said = told(&it);
+    assert!(said.contains("peut-être déjà en file"), "{said}");
+    assert!(
+        said.contains("« Boîte d'envoi » avant de le renvoyer"),
+        "{said}"
+    );
+    assert_eq!(it.shell.offline, None, "il a répondu");
+    // Rien d'écrit n'est perdu, et la fenêtre sert encore.
+    let open = it.shell.compose.as_ref().unwrap();
+    assert_eq!(open.text, "trois paragraphes");
+    assert!(!it.shell.flight.is_sending());
+    let mut asked = it.take();
+    it.say(Reply::Online);
+    it.say(Reply::Changed);
+    asked.extend(it.take());
+    assert!(asked.iter().any(|it| matches!(it, Request::Outbox)));
+    assert!(
+        !asked.iter().any(|it| matches!(it, Request::Send(_))),
+        "{asked:?}"
+    );
+
+    // Et son annulation.
+    let mut it = Played::new();
+    it.say(Reply::Unsure { what: "annulation" });
+    let said = told(&it);
+    assert!(said.contains("part peut-être quand même"), "{said}");
+    assert!(!it.shell.flight.is_cancelling());
+
+    // Le contrôle : un refus reste un refus.
+    let mut it = leaving(None);
+    it.say(failed("envoi", false));
+    assert!(told(&it).starts_with("Envoi : "), "{}", told(&it));
 }
 
 #[test]
@@ -1626,7 +1795,7 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
         serde_json::from_value(serde_json::json!({
             "id": -1, "account": 1, "sender": "", "recipients": ["b@exemple.invalid"],
             "state": state, "doubtful": false, "attempts": 0, "queued_at": 0,
-            "last_error": "ne le renvoyez pas", "resendable": false,
+            "last_error": "Attendez avant de le renvoyer.", "resendable": false,
         }))
         .unwrap()
     };
@@ -1641,7 +1810,9 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
         texts.join("\n")
     };
     let preparing = texts(dto::PREPARING);
-    assert!(preparing.contains("EN PRÉPARATION") && preparing.contains("ne le renvoyez pas"));
+    assert!(
+        preparing.contains("EN PRÉPARATION") && preparing.contains("Attendez avant de le renvoyer")
+    );
     let gestures = ["Annuler l'envoi", "Source"];
     assert!(
         !gestures.iter().any(|it| preparing.contains(it)),
@@ -1730,4 +1901,21 @@ fn a_second_cancel_does_not_say_that_the_message_is_leaving() {
     it.cancel();
     it.serve_the_rest();
     assert!(it.said().contains("Trop tard"), "{}", it.said());
+}
+
+/// Un autre poste l'a annulé d'abord : « Trop tard » ferait croire qu'il est parti.
+#[test]
+fn a_message_cancelled_from_elsewhere_is_not_said_to_be_leaving() {
+    let mut it = Real::new();
+    it.send_a_stored_draft("à relire");
+    it.serve_the_send();
+    let id = mailcore::OutboxId(it.it.shell.cancellable.unwrap());
+    it.store.recall_outgoing(id, 1).unwrap();
+    it.cancel();
+    it.serve_the_rest();
+    let said = it.said();
+    assert!(!said.contains("Trop tard"), "{said}");
+    assert!(said.contains("n'est plus en file"), "{said}");
+    assert!(!it.it.shell.flight.is_cancelling());
+    assert_eq!(it.bodies().len(), 1, "le brouillon rendu à l'autre poste");
 }

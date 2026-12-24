@@ -195,6 +195,10 @@ fn home_of(folders: &[dto::Folder]) -> Option<dto::Folder> {
     })
 }
 
+/// Sans cette phrase, il manquerait une partie du courrier sans qu'on sache pourquoi.
+const NO_HOME: &str = "Le service mailcore doit être mis à jour pour réunir vos boîtes de \
+                       réception. En attendant, ouvrez-les une par une.";
+
 /// Les touches, telles que le menu les montre.
 const SHORTCUTS: [(&str, &str); 20] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
@@ -889,14 +893,18 @@ impl Shell {
         self.folders.iter().find(|it| it.id == id)
     }
 
-    /// Le service ne sait pas réunir les boîtes : on ouvre la première, et on n'en parle plus.
+    /// Le service ne sait pas réunir les boîtes : on ouvre la première, on le dit **une fois**, et on
+    /// n'en parle plus.
     fn without_home(&mut self) {
-        self.home_unknown = true;
+        let news = !std::mem::replace(&mut self.home_unknown, true);
         self.home = None;
         if self.current == Some(HOME)
             && let Some(id) = self.first_folder()
         {
             self.open_folder(id);
+        }
+        if news {
+            self.say(theme::Tone::Attention, NO_HOME);
         }
     }
 
@@ -1206,7 +1214,11 @@ impl Shell {
                     // page. Rien à enchaîner, donc rien à attendre une image de plus.
                     // Plusieurs boîtes, et le premier écran n'en montre qu'une : le service est trop
                     // ancien pour les réunir. Ne pas proposer ce qui échouerait.
-                    self.home_unknown = folder != HOME && crate::worker::inboxes(&folders) > 1;
+                    let unknown = folder != HOME && crate::worker::inboxes(&folders) > 1;
+                    if unknown && !self.home_unknown {
+                        self.say(theme::Tone::Attention, NO_HOME);
+                    }
+                    self.home_unknown = unknown;
                     let empty = folders.is_empty();
                     self.know_folders(folders);
                     self.bootstrapped = true;
@@ -1775,6 +1787,7 @@ impl Shell {
                     }
                     self.cancelled(id, cancelled, draft.map(|it| *it));
                 }
+                Reply::CancelGone { id } => self.already_gone(id),
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1793,7 +1806,18 @@ impl Shell {
                     }
                 }
                 Reply::HomeUnknown => self.without_home(),
+                Reply::Unsure { what } => self.unsure(what, crate::filing::UNREAD),
+                Reply::HomeKnown => {
+                    // L'accueil se propose à nouveau, sans rien changer à ce qu'on regarde.
+                    self.home_unknown = false;
+                    let folders = std::mem::take(&mut self.folders);
+                    self.know_folders(folders);
+                }
                 Reply::Online => {
+                    // Mis à jour entre-temps, il n'est plus celui qui s'était présenté.
+                    if self.hello.is_some() {
+                        self.worker.ask(Request::Hello);
+                    }
                     self.back_online();
                 }
                 Reply::Failed {
@@ -1896,37 +1920,26 @@ impl Shell {
                         }
                     }
                     if what == "annulation" {
-                        self.flight.cancelled();
                         if transport {
                             // Le bandeau dirait « service injoignable », et pas que le message
                             // part peut-être quand même.
-                            self.say(
-                                theme::Tone::Failed,
-                                "Le service s'est coupé pendant l'annulation : le message part \
-                                 peut-être quand même. Regardez « Boîte d'envoi ».",
-                            );
+                            self.unsure(what, "Le service s'est coupé");
+                        } else {
+                            self.flight.cancelled();
+                            self.closing.failed(format!(
+                                "L'envoi n'a pas pu être annulé — {message}. Le message part \
+                                 peut-être quand même."
+                            ));
                         }
                     }
                     if what == "envoi" {
-                        self.sending = None;
-                        self.undone.clear();
-                        self.closing.not_sent(&message, transport);
-                        // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
-                        // n'est pas en file — une adresse mal écrite, un compte sans serveur
-                        // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
-                        // punir d'une faute de frappe.
-                        self.flight.refused();
                         // **Une coupure n'est pas un refus** : le service a pu mettre le message en
-                        // file et ne pas pouvoir le dire. « Renvoyez » ferait un doublon chez le
-                        // destinataire ; la file, elle, sait.
+                        // file et ne pas pouvoir le dire.
                         if transport {
-                            self.say(
-                                theme::Tone::Failed,
-                                "Le service s'est coupé pendant « Envoyer » : ce message est \
-                                 peut-être déjà en file. Regardez « Boîte d'envoi » avant de le \
-                                 renvoyer.",
-                            );
-                            self.worker.ask(Request::Outbox);
+                            self.unsure(what, "Le service s'est coupé");
+                        } else {
+                            self.closing.not_sent(&message);
+                            self.not_queued();
                         }
                     }
                     // **Une panne de transport n'entre pas dans la barre d'état** : le bandeau
@@ -1956,6 +1969,42 @@ impl Shell {
         }
     }
 
+    /// L'envoi en vol n'a pas mis le message en file, ou on n'en sait rien.
+    ///
+    /// **Le brouillon n'est pas fermé.** Un refus veut dire que le message n'est pas en file — une
+    /// adresse mal écrite, un compte sans serveur d'envoi — et jeter ce que l'utilisateur vient
+    /// d'écrire serait le punir d'une faute de frappe.
+    fn not_queued(&mut self) {
+        self.sending = None;
+        self.undone.clear();
+        self.flight.refused();
+    }
+
+    /// Un envoi, ou son annulation, dont on ne sait pas s'il est fait. « Renvoyez » ferait un doublon
+    /// chez le destinataire ; la file, elle, sait. **Rien n'est redemandé d'office.**
+    fn unsure(&mut self, what: &str, cause: &str) {
+        let said = if what == "annulation" {
+            self.flight.cancelled();
+            // Annulé, il est peut-être revenu là.
+            self.worker.ask(Request::Drafts { opening: None });
+            let said = format!(
+                "{cause} pendant l'annulation : le message part peut-être quand même. Regardez \
+                 « Boîte d'envoi »."
+            );
+            self.closing.failed(said.clone());
+            said
+        } else {
+            self.closing.maybe_sent(cause);
+            self.not_queued();
+            format!(
+                "{cause} pendant « Envoyer » : ce message est peut-être déjà en file. Regardez \
+                 « Boîte d'envoi » avant de le renvoyer."
+            )
+        };
+        self.say(theme::Tone::Failed, said);
+        self.worker.ask(Request::Outbox);
+    }
+
     /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.
     fn sent_while(&self) -> &'static str {
         if self.worker.is_remote() {
@@ -1980,10 +2029,7 @@ impl Shell {
         if !cancelled {
             // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
             // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
-            self.say(
-                theme::Tone::Attention,
-                "Trop tard : le message était déjà en cours de remise.",
-            );
+            self.say_even_closing("Trop tard : le message était déjà en cours de remise.");
             return;
         }
         self.called_off.push(id);
@@ -1997,8 +2043,7 @@ impl Shell {
             if early {
                 self.undone.push((id, None));
             }
-            self.say(
-                theme::Tone::Attention,
+            self.say_even_closing(
                 "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
                  n'est pas dans les brouillons.",
             );
@@ -2010,6 +2055,28 @@ impl Shell {
         if early {
             self.undone.push((id, Some(window)));
         }
+    }
+
+    /// La ligne à annuler n'est plus dans la file. Pas « trop tard » : rien ne dit qu'elle est partie.
+    fn already_gone(&mut self, id: i64) {
+        self.flight.cancelled();
+        self.worker.ask(Request::Outbox);
+        self.worker.ask(Request::Drafts { opening: None });
+        if self.called_off.contains(&id) {
+            // Annulé d'ici : la première réponse l'a dit.
+            return;
+        }
+        self.say_even_closing(
+            "Ce message n'est plus en file : il a déjà été annulé ou retiré, peut-être depuis un autre \
+             poste. Regardez dans les brouillons.",
+        );
+    }
+
+    /// Une annulation qui n'a pas donné ce qu'on attendait. Fermer aussitôt après « Annuler l'envoi »
+    /// attend cette réponse : sans la retenir, la fenêtre partirait avec la phrase.
+    fn say_even_closing(&mut self, said: &str) {
+        self.closing.failed(said.to_owned());
+        self.say(theme::Tone::Attention, said);
     }
 
     /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
@@ -2039,11 +2106,11 @@ impl Shell {
             }
             "dans les brouillons"
         };
-        let (tone, end) = match without {
-            Some(without) => (theme::Tone::Attention, format!(", {without}")),
-            None => (theme::Tone::Done, String::new()),
-        };
-        self.say(tone, format!("Envoi annulé : le message est {place}{end}."));
+        let said = format!("Envoi annulé : le message est {place}");
+        match without {
+            Some(without) => self.say_even_closing(&format!("{said}, {without}.")),
+            None => self.say(theme::Tone::Done, format!("{said}.")),
+        }
         window
     }
 
@@ -2143,9 +2210,27 @@ impl Shell {
         self.signatures_asked.clear();
         self.worker.ask(Request::Outbox);
         // Un geste coupé en route : seul le service sait s'il est écrit.
-        if std::mem::take(&mut self.moving.stale) {
+        let stale = std::mem::take(&mut self.moving.stale);
+        if self.moving.may_know_again() || stale {
             self.ask_attention();
+        }
+        if stale {
             self.reread();
+        }
+        self.ask_what_it_did_not_know();
+    }
+
+    /// Le service qui revient est peut-être plus récent que celui qui est parti : ce qu'il ne savait
+    /// pas faire se redemande, une fois et sans rien dire. S'il ne sait toujours pas, sa réponse remet
+    /// chaque chose où elle était.
+    fn ask_what_it_did_not_know(&mut self) {
+        self.parts.server_is_back();
+        if std::mem::take(&mut self.background_unsupported) {
+            self.worker.ask(Request::SemanticStatus);
+        }
+        // Pas supposé : proposé puis refusé au clic, l'accueil fermerait ce qu'on lit.
+        if self.home_unknown {
+            self.worker.ask(Request::JoinedInbox);
         }
     }
 
