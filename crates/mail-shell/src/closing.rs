@@ -49,12 +49,15 @@ impl Closing {
     }
 
     /// L'envoi en vol n'a pas abouti. Il croyait l'avoir envoyé : on ne part pas sans le dire.
-    pub(super) fn not_sent(&mut self, why: &str, lost_contact: bool) {
-        self.failed(if lost_contact {
-            "Le service s'est coupé pendant l'envoi : le message est peut-être en file.".to_owned()
-        } else {
-            format!("Le message n'est pas parti — {why}")
-        });
+    pub(super) fn not_sent(&mut self, why: &str) {
+        self.failed(format!("Le message n'est pas parti — {why}"));
+    }
+
+    /// L'envoi n'a pas de réponse lisible. `cause` dit pourquoi.
+    pub(super) fn maybe_sent(&mut self, cause: &str) {
+        self.failed(format!(
+            "{cause} pendant l'envoi : le message est peut-être en file."
+        ));
     }
 
     /// Un échec survenu depuis la demande : on ne part plus tout seul.

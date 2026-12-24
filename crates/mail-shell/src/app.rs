@@ -1792,6 +1792,7 @@ impl Shell {
                     }
                 }
                 Reply::HomeUnknown => self.without_home(),
+                Reply::Unsure { what } => self.unsure(what, crate::filing::UNREAD),
                 Reply::Online => {
                     self.back_online();
                 }
@@ -1895,37 +1896,22 @@ impl Shell {
                         }
                     }
                     if what == "annulation" {
-                        self.flight.cancelled();
                         if transport {
                             // Le bandeau dirait « service injoignable », et pas que le message
                             // part peut-être quand même.
-                            self.say(
-                                theme::Tone::Failed,
-                                "Le service s'est coupé pendant l'annulation : le message part \
-                                 peut-être quand même. Regardez « Boîte d'envoi ».",
-                            );
+                            self.unsure(what, "Le service s'est coupé");
+                        } else {
+                            self.flight.cancelled();
                         }
                     }
                     if what == "envoi" {
-                        self.sending = None;
-                        self.undone.clear();
-                        self.closing.not_sent(&message, transport);
-                        // **Le brouillon n'est pas fermé.** Un refus veut dire que le message
-                        // n'est pas en file — une adresse mal écrite, un compte sans serveur
-                        // d'envoi — et jeter ce que l'utilisateur vient d'écrire serait le
-                        // punir d'une faute de frappe.
-                        self.flight.refused();
                         // **Une coupure n'est pas un refus** : le service a pu mettre le message en
-                        // file et ne pas pouvoir le dire. « Renvoyez » ferait un doublon chez le
-                        // destinataire ; la file, elle, sait.
+                        // file et ne pas pouvoir le dire.
                         if transport {
-                            self.say(
-                                theme::Tone::Failed,
-                                "Le service s'est coupé pendant « Envoyer » : ce message est \
-                                 peut-être déjà en file. Regardez « Boîte d'envoi » avant de le \
-                                 renvoyer.",
-                            );
-                            self.worker.ask(Request::Outbox);
+                            self.unsure(what, "Le service s'est coupé");
+                        } else {
+                            self.closing.not_sent(&message);
+                            self.not_queued();
                         }
                     }
                     // **Une panne de transport n'entre pas dans la barre d'état** : le bandeau
@@ -1953,6 +1939,40 @@ impl Shell {
         if changed {
             self.store_changed();
         }
+    }
+
+    /// L'envoi en vol n'a pas mis le message en file, ou on n'en sait rien.
+    ///
+    /// **Le brouillon n'est pas fermé.** Un refus veut dire que le message n'est pas en file — une
+    /// adresse mal écrite, un compte sans serveur d'envoi — et jeter ce que l'utilisateur vient
+    /// d'écrire serait le punir d'une faute de frappe.
+    fn not_queued(&mut self) {
+        self.sending = None;
+        self.undone.clear();
+        self.flight.refused();
+    }
+
+    /// Un envoi, ou son annulation, dont on ne sait pas s'il est fait. « Renvoyez » ferait un doublon
+    /// chez le destinataire ; la file, elle, sait. **Rien n'est redemandé d'office.**
+    fn unsure(&mut self, what: &str, cause: &str) {
+        let said = if what == "annulation" {
+            self.flight.cancelled();
+            // Annulé, il est peut-être revenu là.
+            self.worker.ask(Request::Drafts { opening: None });
+            format!(
+                "{cause} pendant l'annulation : le message part peut-être quand même. Regardez \
+                 « Boîte d'envoi »."
+            )
+        } else {
+            self.closing.maybe_sent(cause);
+            self.not_queued();
+            format!(
+                "{cause} pendant « Envoyer » : ce message est peut-être déjà en file. Regardez \
+                 « Boîte d'envoi » avant de le renvoyer."
+            )
+        };
+        self.say(theme::Tone::Failed, said);
+        self.worker.ask(Request::Outbox);
     }
 
     /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.

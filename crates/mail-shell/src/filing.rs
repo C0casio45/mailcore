@@ -4,12 +4,13 @@
 //! ## Un échec n'est jamais un succès
 //!
 //! Une ligne ne quitte la liste que si elle est dans le reçu du service. Un service trop ancien, une
-//! réponse illisible, un transport coupé : [`Answer::Failed`], qui rend la demande entière.
+//! réponse illisible, un transport coupé : [`Answer::Failed`], qui rend la demande entière — et qui dit
+//! si c'est un refus, ou si **on ne sait pas**.
 //!
 //! ## Rien n'est renvoyé d'office
 //!
-//! Après une coupure, on ne sait pas si le service a écrit. L'interface relit sa liste ; et si
-//! l'utilisateur refait le geste, la même demande rend le même reçu.
+//! Après une coupure ou une réponse illisible, on ne sait pas si le service a écrit. L'interface relit
+//! sa liste ; et si l'utilisateur refait le geste, la même demande rend le même reçu.
 
 use mailapi::filing::{
     Attention, CancelledMany, FileParams, Filed, Receipt, RetriedMany, UndoParams, Undone,
@@ -22,6 +23,9 @@ use crate::worker::Outcome;
 /// Le service ne connaît pas ces méthodes, et n'a donc rien fait.
 pub const OUTDATED: &str =
     "Le service mailcore doit être mis à jour pour ranger le courrier. Rien n'a été déplacé.";
+
+/// Le service a répondu dans une forme que cette version ne connaît pas.
+pub const UNREAD: &str = "Le service mailcore a répondu autre chose que prévu";
 
 /// Ce que l'interface demande.
 #[derive(Debug, Clone)]
@@ -62,6 +66,8 @@ pub enum Answer {
         message: String,
         /// Le service n'a pas répondu : **on ne sait pas** s'il a écrit. Relire la liste.
         transport: bool,
+        /// Le service a répondu, et sa réponse ne se lit pas : **on ne sait pas** non plus.
+        unread: bool,
         /// Le service est trop ancien : inutile de réessayer.
         outdated: bool,
     },
@@ -90,12 +96,19 @@ impl Ask {
             ask: Box::new(ask),
             message,
             transport,
+            unread: false,
             outdated,
         };
         match outcome {
             Outcome::Done(value) => match self.decode(value) {
                 Ok(answer) => answer,
-                Err(source) => failed(self, format!("Réponse inattendue : {source}"), false, false),
+                Err(_) => Answer::Failed {
+                    ask: Box::new(self),
+                    message: UNREAD.to_owned(),
+                    transport: false,
+                    unread: true,
+                    outdated: false,
+                },
             },
             Outcome::Unknown(_) => failed(self, OUTDATED.to_owned(), false, true),
             Outcome::Refused(message) => failed(self, message, false, false),
@@ -157,26 +170,28 @@ mod tests {
     #[test]
     fn no_failure_ever_reads_as_done() {
         type Make = fn() -> Outcome;
-        let cases: [(Make, bool, bool); 6] = [
-            (|| Outcome::Unknown("x".to_owned()), false, true),
-            (|| Outcome::Refused("non".to_owned()), false, false),
-            (|| Outcome::Down("coupé".to_owned()), true, false),
-            // Ce qu'un service d'avant répondait à d'autres méthodes.
-            (|| Outcome::Done(Value::Null), false, false),
-            (|| Outcome::Done(json!(true)), false, false),
-            (|| Outcome::Done(json!({"staged": [1]})), false, false),
+        let cases: [(Make, bool, bool, bool); 6] = [
+            (|| Outcome::Unknown("x".to_owned()), false, true, false),
+            (|| Outcome::Refused("non".to_owned()), false, false, false),
+            (|| Outcome::Down("coupé".to_owned()), true, false, false),
+            // Ce qu'un service d'avant répondait à d'autres méthodes, ou un service d'après à
+            // celles-ci : il a répondu, donc il a pu ranger. Ni fait, ni refusé.
+            (|| Outcome::Done(Value::Null), false, false, true),
+            (|| Outcome::Done(json!(true)), false, false, true),
+            (|| Outcome::Done(json!({"staged": [1]})), false, false, true),
         ];
         for ask in asks() {
-            for (outcome, down, old) in cases {
+            for (outcome, down, old, odd) in cases {
                 let label = format!("{ask:?} / {:?}", outcome());
                 match ask.clone().answer(outcome()) {
                     Answer::Failed {
                         transport,
+                        unread,
                         outdated,
                         message,
                         ..
                     } => {
-                        assert_eq!((transport, outdated), (down, old), "{label}");
+                        assert_eq!((transport, outdated, unread), (down, old, odd), "{label}");
                         assert_eq!(message == OUTDATED, old, "{label}");
                     }
                     other => panic!("{label} : {other:?}"),

@@ -871,6 +871,45 @@ fn a_message_in_the_queue_leaves_no_copy_to_send_again() {
     assert_eq!(it.shell.unsaved.len(), 1);
 }
 
+/// Le message est peut-être en file : « Envoi : réponse inattendue » invitait à l'envoyer deux fois.
+#[test]
+fn an_unreadable_answer_to_a_send_is_said_as_unknown_and_sends_nothing_again() {
+    let told = |it: &Played| it.shell.status.as_ref().unwrap().1.clone();
+    let mut it = leaving(None);
+    it.shell.compose = Some(written("trois paragraphes", None, 1));
+    it.shell.last_sent = None;
+    it.say(Reply::Unsure { what: "envoi" });
+    let said = told(&it);
+    assert!(said.contains("peut-être déjà en file"), "{said}");
+    assert!(said.contains("« Boîte d'envoi » avant de le renvoyer"), "{said}");
+    assert_eq!(it.shell.offline, None, "il a répondu");
+    // Rien d'écrit n'est perdu, et la fenêtre sert encore.
+    let open = it.shell.compose.as_ref().unwrap();
+    assert_eq!(open.text, "trois paragraphes");
+    assert!(!it.shell.flight.is_sending());
+    let mut asked = it.take();
+    it.say(Reply::Online);
+    it.say(Reply::Changed);
+    asked.extend(it.take());
+    assert!(asked.iter().any(|it| matches!(it, Request::Outbox)));
+    assert!(
+        !asked.iter().any(|it| matches!(it, Request::Send(_))),
+        "{asked:?}"
+    );
+
+    // Et son annulation.
+    let mut it = Played::new();
+    it.say(Reply::Unsure { what: "annulation" });
+    let said = told(&it);
+    assert!(said.contains("part peut-être quand même"), "{said}");
+    assert!(!it.shell.flight.is_cancelling());
+
+    // Le contrôle : un refus reste un refus.
+    let mut it = leaving(None);
+    it.say(failed("envoi", false));
+    assert!(told(&it).starts_with("Envoi : "), "{}", told(&it));
+}
+
 #[test]
 fn a_draft_thrown_away_during_the_send_is_not_deleted_twice() {
     // Le store redonne le numéro d'un brouillon supprimé : la seconde suppression, à la mise en

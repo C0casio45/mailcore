@@ -642,6 +642,11 @@ pub enum Reply {
     Online,
     /// Le service est trop ancien pour réunir les boîtes de réception.
     HomeUnknown,
+    /// Le service a répondu à un envoi ou à son annulation, et sa réponse ne se lit pas : **ni fait, ni
+    /// raté**. `what` est celui de [`Reply::Failed`].
+    Unsure {
+        what: &'static str,
+    },
     /// Un appel refusé ou en échec. `what` nomme la demande, pour que l'interface sache quel
     /// état marquer en erreur.
     Failed {
@@ -1929,6 +1934,8 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     }
 
     let (what, method, params) = describe(&request);
+    // Le service a répondu, donc il a pu faire : dire « échec » inviterait à envoyer deux fois.
+    let unsure = matches!(request, Request::Send(_) | Request::Cancel { .. });
     let failed = {
         // Une pièce reprise d'un message reçu échoue pour sa fenêtre, comme un fichier déposé ; un
         // brouillon refusé revient à l'interface, qui en tient sinon le seul exemplaire perdu.
@@ -1981,9 +1988,13 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
     );
 
     match outcome {
-        Outcome::Done(result) => {
-            decode(request, result).unwrap_or_else(|message| failed(message, false))
-        }
+        Outcome::Done(result) => decode(request, result).unwrap_or_else(|message| {
+            if unsure {
+                Reply::Unsure { what }
+            } else {
+                failed(message, false)
+            }
+        }),
         Outcome::Unknown(_) if method == mailapi::method::MESSAGES_INBOX => Reply::HomeUnknown,
         Outcome::Refused(message) | Outcome::Unknown(message) => failed(message, false),
         Outcome::Down(message) => failed(message, true),
@@ -3702,6 +3713,50 @@ pub(crate) mod tests {
             host,
             token: TOKEN.to_owned(),
             client: None,
+        }
+    }
+
+    /// Le service a répondu « fait » sous une forme inconnue : ce n'est ni un échec, ni une panne.
+    #[test]
+    fn an_unreadable_answer_to_a_send_is_neither_done_nor_failed() {
+        let compose = super::Compose {
+            account: 1,
+            to: "b@exemple.invalid".to_owned(),
+            ..super::Compose::default()
+        };
+        for request in [
+            Request::Send(Box::new(compose)),
+            Request::Cancel { id: 1 },
+            Request::Moves(archive_one(1)),
+        ] {
+            let mut link = answering(|_| serde_json::json!({"result": {"queued": "autrement"}}));
+            let reply = super::serve(&mut link, request.clone());
+            let said = match &reply {
+                Reply::Unsure { .. } => !matches!(request, Request::Moves(_)),
+                Reply::Moves(crate::filing::Answer::Failed {
+                    unread, transport, ..
+                }) => *unread && !*transport,
+                _ => false,
+            };
+            assert!(said, "{request:?} : {reply:?}");
+
+            // Le contrôle : un refus reste un refus, rien n'a été fait.
+            let mut link = answering(
+                |_| serde_json::json!({"error": {"code": -32_602, "message": "non"}}),
+            );
+            let reply = super::serve(&mut link, request.clone());
+            let refused = matches!(
+                reply,
+                Reply::Failed {
+                    transport: false,
+                    ..
+                } | Reply::Moves(crate::filing::Answer::Failed {
+                    unread: false,
+                    transport: false,
+                    ..
+                })
+            );
+            assert!(refused, "{request:?} : {reply:?}");
         }
     }
 
