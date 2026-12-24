@@ -384,6 +384,72 @@ fn the_token_of_mcp_opens_mcp_and_nothing_else() {
     assert!(served.starts_with("HTTP/1.1 200"), "{served}");
 }
 
+/// Le même jeton, sur chaque méthode et sur des chemins faits pour tromper le routage ; puis des en-têtes
+/// qui le mêlent à celui du démon.
+#[test]
+fn the_token_of_mcp_is_refused_by_every_method_and_header() {
+    const READER: &str = "un-second-jeton-pour-le-modele-et-lui-seul";
+    let (_dir, address, token, _daemon) = daemon_with(false, Some(READER));
+    let status = |request: String| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw);
+        raw.split_whitespace().nth(1).unwrap_or("rien").to_owned()
+    };
+    let mut open = Vec::new();
+    for method in [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
+    ] {
+        for path in [
+            "/api",
+            "/api/",
+            "/attachments",
+            "/messages/1/parts/0",
+            "/",
+            "/mcpx",
+            "/MCP",
+            "/mcp%2f..%2fapi",
+            "/mcp;/api",
+            "/api?x=/mcp",
+            "/%6dcp/../api",
+            "http://localhost/api",
+            "/inconnu",
+        ] {
+            let found = status(format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {READER}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+            if found != "401" {
+                open.push(format!("{method} {path} : {found}"));
+            }
+        }
+    }
+    assert!(open.is_empty(), "{open:?}");
+    let hello = rpc("server.hello", "null");
+    let ask = |head: String| {
+        status(format!(
+            "POST /api HTTP/1.1\r\nHost: localhost\r\n{head}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{hello}",
+            hello.len()
+        ))
+    };
+    for head in [
+        format!("Authorization: bearer {READER}"),
+        format!("Authorization: Bearer  {READER}"),
+        format!("Authorization: Bearer {READER} "),
+        format!("Authorization: Bearer {READER}\r\nAuthorization: Bearer {token}"),
+        format!("Authorization: Bearer {READER},{token}"),
+    ] {
+        assert_eq!(ask(head.clone()), "401", "{head}");
+    }
+    assert_eq!(ask(format!("Authorization: Bearer {token}")), "200");
+}
+
 /// Lit une réponse HTTP, et elle seule : la connexion reste ouverte.
 fn read_one_answer(stream: &mut TcpStream) -> String {
     let mut raw = Vec::new();
