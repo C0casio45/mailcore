@@ -4479,9 +4479,8 @@ fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, Strin
                 Some(_) => (false, "vous".to_owned(), &**it),
                 None => {
                     // Ce nom vient du message : il ne peut pas se faire passer pour nous.
-                    let us = |it: &&str| it.to_lowercase().starts_with("vous");
-                    let name = honest_name(name.as_deref(), &address).filter(|it| !us(it));
-                    (true, elide(name.unwrap_or(&address), ADDRESS_MAX), &**it)
+                    let shown = mailapi::sender::shown(name.as_deref(), &address);
+                    (true, elide(shown, ADDRESS_MAX), &**it)
                 }
             }
         })
@@ -5564,6 +5563,14 @@ mod tests {
             line(&["vous (Atelier) <pirate@ailleurs.fr>"], &names),
             "à pirate@ailleurs.fr"
         );
+        for name in [
+            "\u{200b}vous",
+            "\"moi@atelier.fr\"",
+            "conseiller＠banque.invalid",
+        ] {
+            let to = format!("{name} <pirate@ailleurs.fr>");
+            assert_eq!(line(&[&to], &names), "à pirate@ailleurs.fr", "{name:?}");
+        }
         // Un seul compte : il n'y a pas à le nommer.
         let alone = crate::names::Names::of(&folders(1), &accounts[..1]);
         assert_eq!(line(&["moi@atelier.fr"], &alone), "à vous");

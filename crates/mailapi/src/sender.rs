@@ -8,15 +8,19 @@ use crate::filename::is_invisible;
 
 /// Le nom, s'il peut se lire à la place de l'adresse. `None` : il faut montrer l'adresse.
 ///
-/// Rien à montrer quand le nom est vide, ou qu'il est l'adresse elle-même. Et trois façons de
-/// tromper : le nom porte une **autre** adresse, un caractère qui ne se voit pas, ou un caractère
-/// qui retourne la lecture. Les liants du persan et des émojis sont laissés : ils y sont à leur
+/// Rien à montrer quand le nom est vide, ou qu'il est l'adresse elle-même. Et quatre façons de
+/// tromper : le nom porte une **autre** adresse, un caractère qui ne se voit pas, un caractère
+/// qui retourne la lecture, ou il se lit « Vous », le mot par lequel l'interface désigne le
+/// titulaire — que seule l'adresse d'un compte décide. Les liants du persan et des émojis sont laissés : ils y sont à leur
 /// place, et la recherche d'une adresse passe au travers.
 #[must_use]
 pub fn honest_name<'a>(name: Option<&'a str>, address: &str) -> Option<&'a str> {
     let name = name.map(str::trim).filter(|it| !it.is_empty())?;
     let joiner = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
     if name.contains(|c: char| c.is_control() || (is_invisible(c) && !joiner(c))) {
+        return None;
+    }
+    if says_you(name) {
         return None;
     }
     // Presque tous les noms s'arrêtent ici, et une liste le demande à chaque image.
@@ -53,6 +57,35 @@ fn plain(c: char) -> char {
         '\u{fe6b}' => '@',
         '\u{3002}' | '\u{ff61}' | '\u{2024}' | '\u{fe52}' => '.',
         _ => c,
+    }
+}
+
+/// Vrai si le nom se lit « vous » : ce mot en tête, comme dans « Vous (Atelier) », ou ces quatre
+/// lettres et rien d'autre.
+fn says_you(name: &str) -> bool {
+    const YOU: [char; 4] = ['v', 'o', 'u', 's'];
+    let read = |c: char| !is_invisible(c) && !is_hairline(c);
+    let letters = || name.chars().filter(|it| read(*it)).map(latin);
+    let mut first = letters().skip_while(|it| !it.is_alphanumeric());
+    let headed = YOU.iter().all(|it| first.next() == Some(*it))
+        && first.next().is_none_or(|it| !it.is_alphanumeric());
+    headed || letters().filter(|it| it.is_alphanumeric()).eq(YOU)
+}
+
+/// La lettre latine que l'œil voit, en minuscule, pour celles de « vous ».
+fn latin(c: char) -> char {
+    match plain(c).to_ascii_lowercase() {
+        // Cyrillique, grec, chiffre romain, petites capitales.
+        'ѵ' | 'Ѵ' | 'ν' | 'ⅴ' | 'Ⅴ' | 'ᴠ' => 'v',
+        'о' | 'О' | 'ο' | 'Ο' | 'ᴏ' => 'o',
+        'υ' | 'ᴜ' => 'u',
+        'ѕ' | 'Ѕ' | 'ꜱ' => 's',
+        // Les alphabets mathématiques : treize fois vingt-six capitales puis vingt-six minuscules.
+        it @ '\u{1d400}'..='\u{1d6a3}' => {
+            let rank = (u32::from(it) - 0x1d400) % 26;
+            char::from_u32(u32::from('a') + rank).unwrap_or(it)
+        }
+        it => it,
     }
 }
 
@@ -172,7 +205,29 @@ mod tests {
         "Banque\r\nconseiller",
     ];
 
-    const ORDINARY: [&str; 13] = [
+    /// Des noms qui se lisent comme le mot par lequel l'interface désigne le titulaire.
+    const YOU: [&str; 14] = [
+        "Vous",
+        "vous",
+        "  VOUS  ",
+        "Vous (Atelier)",
+        "« Vous »",
+        "Vous.",
+        "V o u s",
+        "\u{200d}Vous",
+        "Vo\u{200c}us",
+        "Vo\u{200b}us",
+        "Vo\u{200a}us",
+        "Ｖｏｕｓ",
+        // Un « о » et un « ѕ » cyrilliques.
+        "Vоuѕ",
+        "𝐕𝐨𝐮𝐬",
+    ];
+
+    const ORDINARY: [&str; 16] = [
+        "Voussoir",
+        "Chez Vous",
+        "Rendez-vous Atelier",
         "Claire Fontaine",
         "Durand, Éloïse",
         "\"Durand\"",
@@ -193,6 +248,16 @@ mod tests {
         for name in DECEPTIVE.iter().chain(&HIDDEN) {
             assert_eq!(shown(Some(name), REAL), REAL, "{name:?}");
         }
+    }
+
+    #[test]
+    fn nobody_is_called_you() {
+        for name in YOU {
+            assert_eq!(shown(Some(name), REAL), REAL, "{name:?}");
+        }
+        // Le contrôle : une comparaison naïve en laisse passer.
+        let naive = |it: &&&str| it.trim().eq_ignore_ascii_case("vous");
+        assert!(YOU.iter().filter(naive).count() < 5);
     }
 
     #[test]

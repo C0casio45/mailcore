@@ -1360,6 +1360,34 @@ fn the_exchange_lists_the_others_and_opens_them() {
     assert!(!says(&desk.play_still(), "Dans le même échange"));
 }
 
+/// « Vous » se décide sur l'adresse du compte. Le même mot, écrit par un inconnu, ne l'obtient pas.
+#[test]
+fn a_stranger_is_never_called_you_in_the_exchange() {
+    use super::writing::tests::{Desk, says};
+    let from = |id, address: &str, name: &str| dto::Row {
+        from: address.to_owned(),
+        from_name: Some(name.to_owned()),
+        ..row(id)
+    };
+    let mut desk = Desk::new();
+    desk.it.shell.accounts = vec![account(1, "moi@exemple.invalid")];
+    desk.it.shell.names = crate::names::Names::of(&[], &desk.it.shell.accounts);
+    for name in ["Vous", " vous ", "Vo\u{200b}us", "V o u s", "\u{200d}VOUS"] {
+        desk.it.shell.thread = vec![row(1), from(7, "x@voleur.invalid", name)];
+        let texts = desk.play_still();
+        assert!(says(&texts, "x@voleur.invalid"), "{name:?} : {texts:?}");
+        assert!(!says(&texts, name) && !says(&texts, "Vous"), "{name:?}");
+    }
+    // Le contrôle : le titulaire, quel que soit son nom, et un inconnu au nom ordinaire.
+    desk.it.shell.thread = vec![
+        row(1),
+        from(7, "Moi@Exemple.invalid", "Dominique"),
+        from(8, "c@fontaine.invalid", "Claire"),
+    ];
+    let texts = desk.play_still();
+    assert!(says(&texts, "Vous") && says(&texts, "Claire"), "{texts:?}");
+}
+
 #[test]
 fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
     let mut it = Played::new();
