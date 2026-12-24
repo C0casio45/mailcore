@@ -357,26 +357,60 @@ fn the_token_of_mcp_opens_mcp_and_nothing_else() {
     assert!(head.starts_with("http/1.1 200"), "{head}");
 
     // Une connexion qui a montré le jeton du modèle n'en sait pas plus à la requête suivante.
+    // Une vraie session, et chaque réponse lue jusqu'au bout avant la demande suivante : une demande
+    // refusée sans que son corps soit lu fermerait la connexion.
     let mut stream = TcpStream::connect(address).unwrap();
-    for (path, body, last) in [("/mcp", tools, "keep-alive"), ("/api", &hello, "close")] {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let mut ask = |path: &str, bearer: &str, body: &str| {
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {READER}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {last}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
-    }
+        read_one_answer(&mut stream)
+    };
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"essai","version":"1"}}}"#;
+    let session = ask("/mcp", READER, start);
+    assert!(session.starts_with("HTTP/1.1 200"), "{session}");
+    let refused = ask("/api", READER, &hello);
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    // Le contrôle : la même connexion, avec le jeton du démon.
+    let served = ask("/api", &token, &hello);
+    assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+}
+
+/// Lit une réponse HTTP, et elle seule : la connexion reste ouverte.
+fn read_one_answer(stream: &mut TcpStream) -> String {
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let raw = String::from_utf8_lossy(&raw);
-    let statuses: Vec<&str> = raw
-        .split("HTTP/1.1 ")
-        .skip(1)
-        .filter_map(|it| it.split_whitespace().next())
-        .collect();
-    assert_eq!(statuses.len(), 2, "{raw}");
-    assert!(statuses[0] != "401" && statuses[1] == "401", "{statuses:?}");
+    let mut byte = [0u8; 1];
+    loop {
+        let text = String::from_utf8_lossy(&raw);
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let head = head.to_ascii_lowercase();
+            let announced = head
+                .lines()
+                .find_map(|it| it.strip_prefix("content-length:"))
+                .and_then(|it| it.trim().parse::<usize>().ok());
+            let whole = match announced {
+                Some(length) => body.len() >= length,
+                None if head.contains("transfer-encoding: chunked") => {
+                    body == "0\r\n\r\n" || body.ends_with("\r\n0\r\n\r\n")
+                }
+                None => true,
+            };
+            if whole {
+                return text.into_owned();
+            }
+        }
+        let read = stream.read(&mut byte).unwrap();
+        assert_eq!(read, 1, "connexion fermée au milieu : {text}");
+        raw.push(byte[0]);
+    }
 }
 
 /// Sans second jeton — absent, ou vide comme dans un `compose.yaml` —, rien ne change.
