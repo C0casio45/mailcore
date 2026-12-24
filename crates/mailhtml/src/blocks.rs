@@ -530,18 +530,18 @@ impl Scanner {
 ///
 /// Distincte de celle de [`crate::text`], qui ne reconnaît que quatre noms et jette les
 /// attributs : ici il faut le nom exact, un `href` et un `alt`.
-struct Tag<'a> {
-    name: &'a str,
-    closing: bool,
+pub(crate) struct Tag<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) closing: bool,
     /// Offset du premier octet après le nom.
     attributes_start: usize,
     /// Offset juste après le `>`.
-    end: usize,
+    pub(crate) end: usize,
 }
 
 impl<'a> Tag<'a> {
     /// Reconnaît la balise qui commence au `<` en `start`, ou rend `None` si c'est du texte.
-    fn at(html: &'a str, start: usize) -> Option<Self> {
+    pub(crate) fn at(html: &'a str, start: usize) -> Option<Self> {
         let bytes = html.as_bytes();
         let after = start + 1;
         let next = *bytes.get(after)?;
@@ -594,7 +594,7 @@ impl<'a> Tag<'a> {
     }
 
     /// La tranche brute des attributs, sans le `>`.
-    fn attributes(&self, html: &'a str) -> &'a str {
+    pub(crate) fn attributes(&self, html: &'a str) -> &'a str {
         let end = self.end.saturating_sub(1).max(self.attributes_start);
         html.get(self.attributes_start..end).unwrap_or("")
     }
@@ -665,6 +665,12 @@ fn tag_end(html: &str, from: usize) -> usize {
 /// guillemets simples ou doubles. `ammonia` n'en produit qu'une, mais ce module ne doit pas se
 /// casser le jour où on lui donne autre chose.
 fn attribute(raw: &str, name: &str) -> Option<String> {
+    // Les entités sont décodées : `&amp;` dans une URL est un `&`.
+    raw_attribute(raw, name).map(crate::text::to_text)
+}
+
+/// La valeur d'[`attribute`], telle qu'elle est écrite.
+pub(crate) fn raw_attribute<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     let bytes = raw.as_bytes();
     let mut index = 0usize;
 
@@ -700,7 +706,7 @@ fn attribute(raw: &str, name: &str) -> Option<String> {
         if bytes.get(equals) != Some(&b'=') {
             // Attribut sans valeur. Il compte quand même comme présent.
             if found.eq_ignore_ascii_case(name) {
-                return Some(String::new());
+                return Some("");
             }
             continue;
         }
@@ -733,8 +739,7 @@ fn attribute(raw: &str, name: &str) -> Option<String> {
         index = next;
 
         if found.eq_ignore_ascii_case(name) {
-            // Les entités sont décodées : `&amp;` dans une URL est un `&`.
-            return Some(crate::text::to_text(value));
+            return Some(value);
         }
     }
     None

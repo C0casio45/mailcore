@@ -4,21 +4,26 @@
 //! se retrouvait blanc sur blanc. Rien ne dit plus ici ce qui a été retiré, donc le texte prend une
 //! couleur lisible — la sombre ou la claire, selon le fond qui reste.
 //!
-//! Seul un texte **presque confondu** avec son fond est touché : un gris pâle est un choix. Et ce
-//! que l'expéditeur a rendu trop petit ou trop plat pour être lu reste caché : c'est l'accroche
-//! que les boîtes de réception affichent, pas du texte perdu.
+//! Seul un texte **presque confondu** avec son fond est touché, son opacité comprise : un gris pâle est
+//! un choix. Et ce que l'expéditeur a rendu trop petit ou transparent pour être lu reste caché : c'est
+//! l'accroche que les boîtes de réception affichent, pas du texte perdu.
+//!
+//! **Ce qui reste caché ici doit l'être aussi pour `mailhtml::visible`**, qui dit quel texte se cite :
+//! sinon une réponse porterait des mots que personne n'a pu lire. Une boîte sans hauteur n'en est pas :
+//! l'assainisseur la rouvre, ou la retire.
 
 use blitz_dom::{BaseDocument, CopyStyleGetters as _, NodeId};
 use style::properties::ComputedValues;
 use style::values::generics::font::GenericLineHeight;
-use style::values::generics::length::{GenericMaxSize, GenericSize};
 
 /// Au-dessous, on ne lit pas. `#eee` sur blanc vaut 1,16, `#ddd` 1,36.
 const LEAST: f32 = 1.2;
 const DARK: [f32; 3] = [0.12, 0.12, 0.12];
 const LIGHT: [f32; 3] = [1.0, 1.0, 1.0];
-/// En pixels CSS : une police ou une boîte plus petite est faite pour ne pas se voir.
+/// En pixels CSS : une police ou un interligne plus petit est fait pour ne pas se voir.
 const TINY: f32 = 4.0;
+/// L'opacité au-dessous de laquelle même un texte noir ne se lit plus.
+const FAINT: f32 = 0.1;
 
 fn luminance(color: [f32; 3]) -> f32 {
     let linear = color.map(|it| {
@@ -49,6 +54,8 @@ fn over(color: [f32; 3], alpha: f32, ground: [f32; 3]) -> [f32; 3] {
 #[derive(Clone, Copy)]
 struct Around {
     ground: [f32; 3],
+    /// Le produit des opacités.
+    opacity: f32,
     /// L'expéditeur l'a caché.
     hidden: bool,
     /// Un ancêtre a changé de couleur : celle d'ici, si elle se lit, ne doit pas suivre.
@@ -72,21 +79,13 @@ fn colors(styles: &ComputedValues) -> (([f32; 3], f32), ([f32; 3], f32)) {
 }
 
 fn is_hidden(styles: &ComputedValues) -> bool {
-    let flat = match styles.slow_clone_max_height() {
-        GenericMaxSize::LengthPercentage(it) => it.0.to_length().is_some_and(|it| it.px() < TINY),
-        _ => false,
-    };
-    let low = match styles.slow_clone_height() {
-        GenericSize::LengthPercentage(it) => it.0.to_length().is_some_and(|it| it.px() <= 0.0),
-        _ => false,
-    };
     let size = styles.slow_clone_font_size().used_size().px();
     let line = match styles.clone_line_height() {
         GenericLineHeight::Normal => size,
         GenericLineHeight::Number(it) => it.0 * size,
         GenericLineHeight::Length(it) => it.0.px(),
     };
-    flat || low || size < TINY || line < TINY || styles.clone_opacity() < 0.1
+    size < TINY || line < TINY
 }
 
 fn css(color: [f32; 3]) -> String {
@@ -99,6 +98,7 @@ pub(crate) fn settle(doc: &mut BaseDocument) {
     let mut changes: Vec<(NodeId, String)> = Vec::new();
     let page = Around {
         ground: LIGHT,
+        opacity: 1.0,
         hidden: false,
         changed: false,
     };
@@ -110,13 +110,17 @@ pub(crate) fn settle(doc: &mut BaseDocument) {
         if let Some(styles) = node.primary_styles() {
             let ((color, alpha), (ground, cover)) = colors(&styles);
             around.ground = over(ground, cover, around.ground);
-            around.hidden |= is_hidden(&styles);
+            around.opacity *= styles.clone_opacity();
+            around.hidden |= is_hidden(&styles) || around.opacity < FAINT;
             let read = node.children.iter().any(|&it| {
                 doc.get_node(it)
                     .and_then(|it| it.text_data())
                     .is_some_and(|it| it.content.chars().any(char::is_alphanumeric))
             });
-            let lost = contrast(over(color, alpha, around.ground), around.ground) < LEAST;
+            // Une opacité rapproche le texte et son fond de la page, qui est claire.
+            let faded = |it| over(it, around.opacity, LIGHT);
+            let text = over(color, alpha, around.ground);
+            let lost = contrast(faded(text), faded(around.ground)) < LEAST;
             if read && lost && !around.hidden {
                 let best = if contrast(DARK, around.ground) >= contrast(LIGHT, around.ground) {
                     DARK
@@ -167,6 +171,8 @@ mod tests {
             "<div style='background:linear-gradient(90deg,#7c3aed,#db2777);color:#fff'><b>x</b></div>",
             "<div style='background-image:linear-gradient(#000,#111);color:#fff!important'><b>x</b></div>",
             "<div style='color:rgba(0,0,0,0.02)'><b>x</b></div>",
+            // Pâle et presque transparent : chacun se lirait, pas les deux.
+            "<div style='color:#ccc;opacity:0.3'><b>x</b></div>",
             "<table bgcolor=white><tr><td><font color=white><b>x</b></font></td></tr></table>",
         ] {
             assert_eq!(color(html), INK, "{html}");
@@ -186,7 +192,7 @@ mod tests {
             "<table bgcolor='#111111'><tr><td style='color:#fff'><b>x</b></td></tr></table>",
             "<p style='color:#fff'>perdu <span style='background-color:#111'><b>x</b></span></p>",
             "<div style='color:#fff;font-size:1px'><b>accroche</b></div>",
-            "<div style='color:#fff;max-height:0'><b>accroche</b></div>",
+            "<div style='color:#fff;line-height:1px'><b>accroche</b></div>",
             "<div style='color:#fff;opacity:0'><b>accroche</b></div>",
         ] {
             assert_eq!(color(html), WHITE, "{html}");

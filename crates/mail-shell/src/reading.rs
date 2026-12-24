@@ -306,14 +306,8 @@ impl Shell {
 /// des citations, sans un attribut. Le lecteur les dessine mieux lui-même, sélectionnables et dans le
 /// thème, et la bascule n'y changerait rien.
 fn has_layout(message: &dto::Message) -> bool {
-    const PLAIN: &[&str] = &["p", "br", "div", "blockquote", "b", "strong", "i", "em"];
-    // L'assainisseur échappe tout `<` du texte : ceux qui restent ouvrent une balise.
-    message.html.as_ref().is_some_and(|it| {
-        it.html.split('<').skip(1).any(|tag| {
-            let name = tag.split('>').next().unwrap_or(tag);
-            !PLAIN.contains(&name.trim_matches(['/', ' ']))
-        })
-    })
+    let html = message.html.as_ref();
+    html.is_some_and(|it| !mailhtml::visible::is_plain(&it.html))
 }
 
 /// Ce que le message affiche à la place de cette adresse, une entrée par lien.

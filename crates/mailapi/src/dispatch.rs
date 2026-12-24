@@ -769,8 +769,9 @@ pub struct JobParams {
 /// Un message lu, dont le corps reste à rendre. Voir [`open_message`].
 #[derive(Debug)]
 pub struct Opened {
-    message: Option<dto::Message>,
-    body: Option<(mailcore::BodySource, mailhtml::Policy)>,
+    opened: Option<mailcore::Opened>,
+    /// Présente quand le client a demandé le HTML.
+    policy: Option<mailhtml::Policy>,
 }
 
 /// `messages.get`, sans le rendu du corps.
@@ -784,19 +785,12 @@ pub struct Opened {
 /// Celles de [`call`].
 pub fn open_message(mailbox: &Mailbox, params: Value) -> Result<Opened, Error> {
     let params: GetParams = decode(params)?;
-    let id = MessageId(params.id);
-    let message = mailbox.message(id).map_err(opaque)?.map(message);
-    let body = if message.is_some() && params.body == BodyFormat::Html {
-        let policy = mailhtml::Policy {
-            allow_remote_images: params.remote_images,
-            keep_cid: params.inline_images,
-        };
-        let source = mailbox.body_source(id).map_err(opaque)?;
-        source.map(|source| (source, policy))
-    } else {
-        None
-    };
-    Ok(Opened { message, body })
+    let opened = mailbox.open_message(MessageId(params.id)).map_err(opaque)?;
+    let policy = (params.body == BodyFormat::Html).then_some(mailhtml::Policy {
+        allow_remote_images: params.remote_images,
+        keep_cid: params.inline_images,
+    });
+    Ok(Opened { opened, policy })
 }
 
 impl Opened {
@@ -805,11 +799,19 @@ impl Opened {
     /// # Errors
     ///
     /// Une réponse qui ne se sérialise pas.
-    pub fn finish(mut self) -> Result<Value, Error> {
-        if let (Some(message), Some((source, policy))) = (&mut self.message, self.body) {
-            message.html = Some(html(source.render(policy)));
-        }
-        value(&self.message)
+    pub fn finish(self) -> Result<Value, Error> {
+        let policy = self.policy;
+        let message = self.opened.map(|opened| match policy {
+            Some(policy) => {
+                let (detail, rendered) = opened.rendered(policy);
+                dto::Message {
+                    html: Some(html(rendered)),
+                    ..message(detail)
+                }
+            }
+            None => message(opened.finish()),
+        });
+        value(&message)
     }
 }
 

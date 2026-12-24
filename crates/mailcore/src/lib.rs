@@ -36,7 +36,7 @@ pub use model::{
 };
 pub use progress::Progress;
 pub use query::{
-    Attachment, BodySource, ContactSearch, FolderSummary, Mailbox, MessageDetail, Rendered,
+    Attachment, BodySource, ContactSearch, FolderSummary, Mailbox, MessageDetail, Opened, Rendered,
     SearchReady, SearchResult, SearchState, attachment_bytes, attachments_bytes, calendar_parts,
     invitation_of,
 };

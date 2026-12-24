@@ -199,9 +199,17 @@ fn filter_attribute<'v>(
     // après ce filtre, sur ce que nous rendons. Le retrait des `url()` passe **en dernier** : il
     // juge ce qui sort, y compris ce que la réécriture aurait recopié.
     if attribute == "style" {
-        return Some(match crate::background::as_colour(value) {
+        let kept = match crate::background::as_colour(value) {
             Cow::Borrowed(style) => without_css_requests(style),
             Cow::Owned(style) => Cow::Owned(without_css_requests(&style).into_owned()),
+        };
+        return Some(if element == "img" {
+            kept
+        } else {
+            match without_fixed_heights(element, &kept) {
+                Some(style) => Cow::Owned(style),
+                None => kept,
+            }
         });
     }
 
@@ -242,6 +250,83 @@ fn has_negative_margin(css: &str) -> bool {
     css.contains("margin") && (css.contains('(') || css.as_bytes().windows(2).any(negative))
 }
 
+/// Une hauteur imposée devient une hauteur **au moins**, hors des images. `None` : rien à changer.
+///
+/// Une boîte moins haute que son contenu le laisse déborder, et `overflow` n'est pas permis : ce qui
+/// déborde se dessine sur le bloc suivant, et le message fait lire autre chose que ce qui y est écrit.
+/// `height` devient donc `min-height`, et `max-height` s'en va. Une rangée ou une cellule de tableau
+/// garde sa hauteur, qui est déjà un minimum, tant qu'elle le reste ; nulle, elle s'en va.
+///
+/// Une boîte sans hauteur **et** à `overflow:hidden` est l'accroche que les boîtes de réception
+/// affichent : elle ne se voit dans aucun lecteur, donc ici non plus.
+///
+/// Ce qui est gardé ne contient plus ces noms ailleurs qu'à leur place : la propriété tient même si
+/// ce découpage et celui du moteur divergent.
+fn without_fixed_heights(element: &str, style: &str) -> Option<String> {
+    let lower = style.to_ascii_lowercase();
+    if !lower.replace("line-height", "").contains("height") {
+        return None;
+    }
+    let table = matches!(element, "tr" | "thead" | "tbody" | "tfoot" | "td" | "th")
+        && !lower.contains("display");
+    // Un commentaire cacherait un nom au découpage. On les ôte, et un reste fait tout refuser.
+    let mut plain = String::with_capacity(style.len());
+    let mut rest = style;
+    while let Some((before, after)) = rest.split_once("/*") {
+        plain.push_str(before);
+        plain.push(' ');
+        rest = after.split_once("*/").map_or("", |(_, after)| after);
+    }
+    plain.push_str(rest);
+    if plain.contains("/*") || plain.contains("*/") {
+        return Some(String::new());
+    }
+    let all = declarations(&plain);
+    let has = |wanted: &[&str], holds: fn(&str) -> bool| {
+        all.iter()
+            .filter_map(|it| it.split_once(':'))
+            .any(|(name, value)| {
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.to_ascii_lowercase();
+                let value = value.split('!').next().unwrap_or_default().trim();
+                wanted.contains(&name.as_str()) && holds(value)
+            })
+    };
+    // Un pourcentage ou un calcul dépend du reste de la page : seul un zéro écrit compte.
+    let flat = |value: &str| {
+        let value = value.trim().to_ascii_lowercase();
+        let whole = if value.ends_with('%') { 800.0 } else { 16.0 };
+        !value.contains('(')
+            && crate::visible::length(&value, whole).is_some_and(|it| it < crate::visible::TINY)
+    };
+    if !table
+        && has(&["overflow", "overflow-y"], |it| {
+            matches!(it, "hidden" | "clip")
+        })
+        && has(&["height", "max-height"], flat)
+    {
+        return Some("display:none".to_owned());
+    }
+    let kept: Vec<Cow<'_, str>> = all
+        .into_iter()
+        .filter_map(|it| {
+            let (name, value) = it.split_once(':')?;
+            if value.to_ascii_lowercase().contains("height") {
+                return None;
+            }
+            match name.trim().to_ascii_lowercase().as_str() {
+                // Le moteur prend une cellule à zéro au mot, et pose la rangée d'après dessus.
+                "height" if table && flat(value.split('!').next().unwrap_or_default()) => None,
+                "height" if !table => Some(Cow::Owned(format!("min-height:{}", value.trim()))),
+                "height" | "min-height" | "line-height" => Some(Cow::Borrowed(it)),
+                name if name.contains("height") => None,
+                _ => Some(Cow::Borrowed(it)),
+            }
+        })
+        .collect();
+    Some(kept.join(";"))
+}
+
 /// Les fonctions CSS qui désignent une ressource. Les formes préfixées contiennent ces noms.
 const CSS_REQUESTS: &[&str] = &[
     "url(",
@@ -255,7 +340,7 @@ const CSS_REQUESTS: &[&str] = &[
 
 /// Découpe un attribut `style` à ses `;`, hors des guillemets et des parenthèses : une image en
 /// `data:` porte un `;`, et couper là emporterait la déclaration suivante avec elle.
-fn declarations(style: &str) -> Vec<&str> {
+pub(crate) fn declarations(style: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let (mut start, mut depth, mut quote) = (0, 0usize, None);
     for (at, byte) in style.bytes().enumerate() {
@@ -558,7 +643,7 @@ fn url_schemes() -> &'static HashSet<&'static str> {
 ///
 /// `position`, `top`, `left`, `right`, `bottom`, `z-index` et `transform` sont absentes
 /// aussi : elles permettent de superposer du contenu pour faire lire autre chose que ce qui
-/// est affiché.
+/// est affiché. `height` et `max-height` y serviraient de même : [`without_fixed_heights`].
 fn style_properties() -> &'static HashSet<&'static str> {
     static PROPERTIES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     PROPERTIES.get_or_init(|| {
@@ -651,6 +736,80 @@ mod tests {
             once,
             "assainir deux fois change quelque chose"
         );
+    }
+
+    /// Une boîte plus petite que son contenu le poserait sur le bloc suivant.
+    #[test]
+    fn a_fixed_height_becomes_a_minimum() {
+        let style = |tag: &str, style: &str| {
+            let html =
+                format!("<table><tr><td><{tag} style=\"{style}\">x</{tag}></td></tr></table>");
+            let out = blocked(&html);
+            let found = out
+                .split_once("style=\"")
+                .map(|it| it.1.split('"').next().unwrap());
+            found.unwrap_or_default().trim_end_matches(';').to_owned()
+        };
+        assert_eq!(style("div", "height:0"), "min-height:0");
+        assert_eq!(
+            style("p", "color:red;HEIGHT: 1px;width:3px"),
+            "color:red;min-height:1px;width:3px"
+        );
+        assert_eq!(style("div", "max-height:0"), "");
+        assert_eq!(style("div", "line-height:20px"), "line-height:20px");
+        // L'accroche d'une boîte de réception reste cachée, une boîte haute reste montrée.
+        assert_eq!(
+            style("div", "max-height:0px;overflow:hidden;color:red"),
+            "display:none"
+        );
+        assert_eq!(
+            style("div", "height:20px;overflow:hidden"),
+            "min-height:20px"
+        );
+        // Une cellule nulle laisserait la rangée d'après se poser sur son contenu.
+        assert_eq!(style("td", "HEIGHT:0PX !important;color:red"), "color:red");
+        assert_eq!(style("td", "height:30px"), "height:30px");
+        assert_eq!(
+            style("div", "max-height:20%;overflow:hidden;color:red"),
+            "color:red"
+        );
+        assert_eq!(
+            style("div", "min-height:20px;line-height:1.5"),
+            "min-height:20px;line-height:1.5"
+        );
+        for hidden in [
+            "/**/height:0",
+            "/*:*/height:0",
+            "/*;*/height:0",
+            "color:red/*;*/;height:0",
+            "//**/*x*/height:0",
+            "font-family:'a;height:0",
+            "font-family:'a\nb;height:0;'",
+            "color:(;height:0",
+            "max-/**/height:0",
+        ] {
+            let kept = style("div", hidden);
+            let fixed = kept.split(';').any(|it| {
+                let name = it.split(':').next().unwrap().trim().to_ascii_lowercase();
+                name == "height" || name == "max-height"
+            });
+            assert!(!fixed, "{hidden} -> {kept}");
+        }
+        // Une image garde sa taille, et assainir deux fois ne change rien.
+        let image = blocked("<img alt=\"x\" style=\"height:20px;max-height:30px\">");
+        assert!(image.contains("height:20px;max-height:30px"), "{image}");
+        for cell in [
+            "<tr style=\"height:20px\"><td>",
+            "<tr><td style=\"height:20px\">",
+        ] {
+            let kept = blocked(&format!("<table>{cell}x</td></tr></table>"));
+            assert!(kept.contains("\"height:20px"), "{kept}");
+        }
+        let row = blocked("<table><tr style=\"display:block;height:0\"><td>x</td></tr></table>");
+        assert!(row.contains("min-height:0"), "{row}");
+        for once in [image, row] {
+            assert_eq!(blocked(&once), once);
+        }
     }
 
     // --- Cas propres : ce qui doit survivre ---
