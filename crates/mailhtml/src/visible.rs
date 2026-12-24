@@ -205,6 +205,9 @@ fn without_hidden(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut stack: Vec<Look> = Vec::new();
     let mut look = Look::PAGE;
+    // Ce qui est hors de la page au début de la ligne en cours. Un retrait ne déplace que la première
+    // ligne d'un bloc : passé cette largeur, un `<br>` ou un autre bloc, le texte se voit.
+    let mut away: Option<f32> = None;
     let mut index = 0;
     while index < html.len() {
         // Un texte commence où finit une balise, ou au début : jamais au milieu d'un caractère.
@@ -221,13 +224,16 @@ fn without_hidden(html: &str) -> String {
         index = end;
         let Some(tag) = tag else {
             if look.is_seen() {
-                out.push_str(piece);
+                out.push_str(back_on_page(piece, look.size, &mut away));
             }
             continue;
         };
         if tag.closing {
             if !look.gone {
                 out.push_str(piece);
+            }
+            if look.block {
+                away = None;
             }
             look = stack.pop().unwrap_or(Look::PAGE);
             continue;
@@ -236,7 +242,7 @@ fn without_hidden(html: &str) -> String {
         let inner = look.of(tag.name, attributes);
         if tag.name == "img" {
             // Le cadre a sa propre taille de police : celle d'ici ne le cache pas.
-            if !inner.gone && inner.is_on_page() {
+            if !inner.gone && inner.is_on_page() && away.is_none() {
                 out.push_str(&caption(attributes));
             }
             continue;
@@ -244,12 +250,44 @@ fn without_hidden(html: &str) -> String {
         if !inner.gone {
             out.push_str(piece);
         }
+        if matches!(tag.name, "br" | "hr") {
+            away = None;
+        }
         if !matches!(tag.name, "" | "br" | "hr" | "col" | "wbr") {
             stack.push(look);
             look = inner;
+            if look.block {
+                let start = look.left + look.indent;
+                away = (!PAGE.contains(&start)).then_some((-start).max(0.0));
+            }
         }
     }
     out
+}
+
+/// Ce qui de ce texte revient dans la page, quand sa ligne commence `away` pixels à gauche.
+///
+/// Les lettres sont comptées larges : le doute rend un mot de trop, jamais un mot de moins. Poussée à
+/// droite, une ligne ne garde que son premier mot : le suivant passe à la ligne, qui se voit.
+fn back_on_page<'a>(text: &'a str, size: f32, away: &mut Option<f32>) -> &'a str {
+    let Some(left) = away else {
+        return text;
+    };
+    let mut started = false;
+    for (at, c) in text.char_indices() {
+        if c.is_ascii_whitespace() {
+            if started && *left <= 0.0 {
+                *away = None;
+                return &text[at..];
+            }
+            *left -= size * 0.3;
+            continue;
+        }
+        started = true;
+        let wide = !c.is_ascii() || c.is_ascii_uppercase() || matches!(c, 'm' | 'w');
+        *left -= size * if wide { 1.0 } else { 0.6 };
+    }
+    ""
 }
 
 /// Ce que l'écran écrit à la place d'une image, échappé, entre deux blancs. Rien pour une image du
@@ -300,9 +338,9 @@ struct Look {
     gone: bool,
     opacity: f32,
     size: f32,
+    /// Le retrait de la première ligne des blocs : sur un `<span>`, il ne fait rien.
     indent: f32,
-    /// Le retrait du bloc qui porte la ligne : sur un `<span>`, `text-indent` ne fait rien.
-    shift: f32,
+    block: bool,
     /// Les marges gauches de tous ceux qui le portent. Un retrait suspendu s'y ajoute : `-3cm` dans
     /// une marge de `3cm`, comme Word l'écrit, commence au bord.
     left: f32,
@@ -333,12 +371,12 @@ impl Look {
         opacity: 1.0,
         size: 16.0,
         indent: 0.0,
-        shift: 0.0,
+        block: true,
         left: 0.0,
     };
 
     fn is_on_page(&self) -> bool {
-        PAGE.contains(&(self.left + self.shift))
+        PAGE.contains(&self.left)
     }
 
     fn is_seen(&self) -> bool {
@@ -367,9 +405,7 @@ impl Look {
             let style = unescaped(style).to_ascii_lowercase();
             inner.dress(self, &Declarations::of(&style), &mut block);
         }
-        if block {
-            inner.shift = inner.indent;
-        }
+        inner.block = block;
         inner
     }
 
@@ -963,6 +999,24 @@ mod tests {
             seen("<div style='margin-left:950px;text-indent:-950px'><p>un</p><p>deux</p></div>"),
             "un\n\ndeux"
         );
+        // Un retrait ne pousse que la première ligne : la suite se lit.
+        for (html, text) in [
+            ("<p style='text-indent:-9999px'>Titre<br>vu</p>", "vu"),
+            (
+                "<div style='text-indent:-9999px'>Titre<p style='text-indent:0'>vu</p>aussi</div>",
+                "vu\n\naussi",
+            ),
+            ("<p style='text-indent:9999px'>Titre vu</p>", "vu"),
+            (
+                "<p style='text-indent:-9999px'>Un <b>titre</b> <i>caché</i></p>vu",
+                "vu",
+            ),
+        ] {
+            assert_eq!(seen(html), text, "{html}");
+        }
+        let long = format!("<p style='text-indent:-999px'>{}vu</p>", "mot ".repeat(150));
+        let long = seen(&long);
+        assert!(long.ends_with("mot vu") && long.len() < 550, "{long}");
         // Un `text-indent` sur un `<span>` ne déplace rien.
         assert_eq!(
             seen("<p><span style='text-indent:-9999px'>vu</span></p>"),

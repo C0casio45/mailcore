@@ -331,21 +331,22 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
 - **Dans le doute, un texte est tenu pour visible.** Perdre une phrase lue à l'écran est pire que citer
   un texte caché d'une façon rare. Seules les façons courantes de cacher sont donc retirées :
   `display:none`, une opacité presque nulle, un texte de moins de quatre pixels, une boîte de hauteur
-  nulle dont le contenu est coupé, une ligne poussée à plus de 900 pixels à gauche de la page ou de
-  5 000 à droite.
+  nulle dont le contenu est coupé, un bloc — ou la première ligne d'un bloc — poussé à plus de 900
+  pixels à gauche de la page ou de 5 000 à droite.
 - **Ce n'est pas une garantie contre toute mise en page**, ni pour une citation ni pour un modèle qui
   lit. Restent cités sans se voir, entre autres : une taille ou un retrait donné par un calcul CSS ou
-  par la largeur de la fenêtre, un mot court poussé juste hors du bord, un texte recouvert par une boîte
+  par la largeur de la fenêtre, un mot court poussé juste hors du bord, un texte poussé qui reprend après un autre bloc, un texte recouvert par une boîte
   ou rejeté loin plus bas. Un texte de la couleur de son fond est cité parce que le rendu le rend
   lisible.
-- **Le texte de remplacement d'une image distante est à la place de l'image**, comme à l'écran, deux
-  cents signes au plus. Celui d'une image du message n'y est pas, même si l'image manque ou est
+- **Le texte de remplacement d'une image distante est à la place de l'image**, comme à l'écran quand
+  elle n'est pas chargée, deux cents signes au plus. Il reste après un clic qui la charge. Celui d'une image du message n'y est pas, même si l'image manque ou est
   illisible.
 - **Le transfert et l'assistant voient les adresses des liens**, entre chevrons après leur texte :
   aucun des deux n'a le HTML, et un lien trompeur s'y lit comme tel. La citation d'une réponse n'en
   porte pas. Transférer un message transmet donc ses liens de suivi, en clair.
 - **Un corps sans texte le dit** entre crochets — que des images, trop lourd, aucun texte — et signale la
-  version en texte que l'écran ne montre pas, sans la donner.
+  version en texte que l'écran ne montre pas, sans la donner. Une réponse et un transfert reprennent
+  cette phrase telle quelle.
 - **La recherche ne change pas.** L'index lit toujours les deux corps, parties cachées comprises : elle
   peut donc trouver un message par un mot que l'écran ne montre pas. La vue « texte seul » de la
   coquille montre elle aussi le texte caché.

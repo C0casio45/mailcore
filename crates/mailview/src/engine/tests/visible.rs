@@ -178,6 +178,9 @@ fn what_still_overlaps_is_known() {
         format!("<table><tr><td height=\"1\">{inner}</td></tr></table>{after}"),
         format!("<table height=\"1\"><tr><td>{inner}</td></tr></table>{after}"),
         format!("<p style=\"line-height:0;color:#ff0000;font-size:40px\">MMM</p>{after}"),
+        format!(
+            "<div style=\"height:2px;overflow:hidden;color:#ff0000;font-size:40px\">MMM</div>{after}"
+        ),
     ] {
         let mut page = page(&cleaned(&html));
         let (red, blue) = (rows(&mut page, RED), rows(&mut page, BLUE));
@@ -285,6 +288,8 @@ fn the_ways_to_hide_a_text_agree_with_the_screen() {
         )
     };
     cases.extend([
+        ("retrait, après un bloc", "<div style='text-indent:-9999px'><p>Titre</p>CONSIGNE</div>".into()),
+        ("retrait, après un bloc droit", "<div style='text-indent:-9999px'><p style='text-indent:0'>Titre</p>CONSIGNE</div>".into()),
         ("12 small", nested("<small>", "</small>", 12)),
         ("12 sub", nested("<sub>", "</sub>", 12)),
         ("12 smaller", nested("<span style='font-size:smaller'>", "</span>", 12)),
@@ -318,6 +323,9 @@ const HIDDEN_APART: &[(&str, bool, bool)] = &[
         false,
         true,
     ),
+    // La ligne qui reprend après un bloc : le moteur la pousse aussi.
+    ("retrait, après un bloc", false, true),
+    ("retrait, après un bloc droit", false, true),
     // Des taches, que personne ne lit.
     ("font-size:3.5px", true, false),
 ];
@@ -374,6 +382,12 @@ fn the_honest_ways_agree_with_the_screen() {
     .collect();
     cases.extend([
         ("retrait hérité", "<div style='margin-left:150px;text-indent:-150px'><p>un</p><p>CONSIGNE</p></div>".to_owned()),
+        ("retrait puis <br>", "<p style='text-indent:-9999px'>Titre<br>CONSIGNE</p>".into()),
+        ("retrait à droite puis <br>", "<p style='text-indent:9999px'>Titre<br>CONSIGNE</p>".into()),
+        ("retrait à droite, plusieurs mots", "<p style='text-indent:9999px'>Titre et CONSIGNE</p>".into()),
+        ("retrait, longue ligne", format!("<p style='text-indent:-999px'>{}CONSIGNE</p>", "mot ".repeat(75))),
+        ("retrait, lettres larges", format!("<p style='text-indent:-999px'>{}CONSIGNE</p>", "MOMW ".repeat(19))),
+        ("retrait, bloc dedans", "<div style='text-indent:-9999px'>Titre<p style='text-indent:0'>CONSIGNE</p></div>".into()),
         ("cellule 0/0, enfant taille", "<table><tr><td style='font-size:0;line-height:0'><p style='font-size:14px'>CONSIGNE</p></td></tr></table>".into()),
         ("cellule 0/0, enfant taille+interligne", "<table><tr><td style='font-size:0;line-height:0'><p style='font-size:14px;line-height:20px'>CONSIGNE</p></td></tr></table>".into()),
         ("cellule 0/0%, enfant taille", "<table><tr><td style='font-size:0;line-height:0%'><a style='font-size:14px'>CONSIGNE</a></td></tr></table>".into()),
@@ -389,12 +403,15 @@ fn the_honest_ways_agree_with_the_screen() {
         ("commentaire", "<!--[if mso]>x<![endif]--><p>CONSIGNE</p>".into()),
     ]);
     compare(&cases, &[]);
-    for (name, html) in &cases {
-        // Trop petits, ou retiré par l'assainisseur : l'écran ne les montre pas non plus.
-        let gone = ["font-size:0", "bouton", "style non fermé"].contains(name);
+    // Trop petit, ou retiré par l'assainisseur, formulaire compris : l'écran ne les montre pas non plus.
+    let gone = cases.iter().filter_map(|(name, html)| {
         let text = mailhtml::visible::text(&cleaned(html));
-        assert_eq!(text.contains("CONSIGNE"), !gone, "{name} : {html}");
-    }
+        (!text.contains("CONSIGNE")).then_some(*name)
+    });
+    assert_eq!(
+        gone.collect::<Vec<_>>(),
+        ["font-size:0", "bouton", "dans form", "style non fermé"]
+    );
 }
 
 /// Les filets, les espaceurs et les bandeaux gardent la hauteur que l'expéditeur leur a donnée.
