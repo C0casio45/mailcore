@@ -519,6 +519,21 @@ mod tests {
         }
     }
 
+    /// Des en-têtes arrêtés avant leur fin : des destinataires peuvent y manquer, donc c'est dit aussi.
+    #[test]
+    fn headers_stopped_before_their_end_are_said() {
+        let raw = |fields: usize| {
+            format!(
+                "Subject: devis\r\n{}To: jean@exemple.invalid\r\n\r\nle texte\r\n",
+                "X: y\r\n".repeat(fields)
+            )
+        };
+        assert!(!reread(&raw(100)).2.is_partial());
+        let (_dir, _store, reread) = reread(&raw(1_000_000));
+        assert!(reread.is_partial());
+        assert_eq!(reread.draft.unwrap().subject, "devis");
+    }
+
     /// La ligne elle-même est abîmée : elle ne se lit pas, et s'annule quand même — sauf déjà prise.
     #[test]
     fn a_queued_line_that_cannot_be_read_is_cancelled_all_the_same() {
