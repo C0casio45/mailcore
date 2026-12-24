@@ -265,9 +265,15 @@ impl Opened {
         let Self { mut detail, source } = self;
         let parsed = crate::mime::parse_stored(detail.item.id, &source.0);
         let html = parsed.as_ref().is_some_and(has_html);
-        let rendered =
-            (html || policy.is_some()).then(|| draw(parsed.as_ref(), policy.unwrap_or_default()));
-        (detail.body, detail.body_truncated) = body_text(parsed.as_ref(), rendered.as_ref());
+        // Sans demande du client, la politique est celle de la coquille : une image du message se
+        // dessine, donc son texte de remplacement ne se lit pas.
+        let drawing = policy.unwrap_or(mailhtml::Policy {
+            keep_cid: true,
+            ..mailhtml::Policy::default()
+        });
+        let rendered = (html || policy.is_some()).then(|| draw(parsed.as_ref(), drawing));
+        let shown = body_text(parsed.as_ref(), rendered.as_ref());
+        (detail.body, detail.quote, detail.body_truncated) = (shown.text, shown.quote, shown.cut);
         (detail, rendered.filter(|_| policy.is_some()))
     }
 }
@@ -280,16 +286,17 @@ impl Opened {
 /// (`mailhtml::visible`).
 ///
 /// Un message sans partie HTML garde son texte tel quel. Celui dont le HTML est vide aussi : l'écran
-/// montre alors ce texte-là. Une mise en page vide, elle, se montre vide.
+/// montre alors ce texte-là. Une mise en page sans texte, elle, est **dite** : un corps vide passerait
+/// pour un message vide.
 fn body_text(
     parsed: Option<&mail_parser::Message<'_>>,
     drawn: Option<&Rendered>,
-) -> (String, bool) {
+) -> mailhtml::visible::Shown {
+    let mut out = mailhtml::visible::Shown::default();
     let Some(parsed) = parsed else {
-        return (crate::mime::UNREADABLE.to_owned(), false);
+        out.text = crate::mime::UNREADABLE.to_owned();
+        return out;
     };
-    let mut cut = false;
-    let mut body = String::new();
     let shown = |it: &&Rendered| {
         let empty =
             mailhtml::visible::is_plain(&it.html) && mailhtml::blocks::blocks(&it.html).is_empty();
@@ -297,21 +304,49 @@ fn body_text(
     };
     match drawn.filter(shown) {
         Some(it) => {
-            body = mailhtml::visible::text(&it.html);
-            cut = it.truncated;
+            out = mailhtml::visible::read(&it.html);
+            out.cut |= it.truncated;
+            if out.text.is_empty() {
+                out.text = without_text(parsed, it);
+            }
         }
-        None => flatten_body(parsed, &mut body),
+        None => flatten_body(parsed, &mut out.text),
     }
-    if body.len() > MAX_BODY_TEXT {
-        // Tronquer sur une frontière de caractère, sinon `truncate` panique.
-        let mut end = MAX_BODY_TEXT;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
+    for body in [Some(&mut out.text), out.quote.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        if body.len() > MAX_BODY_TEXT {
+            // Tronquer sur une frontière de caractère, sinon `truncate` panique.
+            let mut end = MAX_BODY_TEXT;
+            while end > 0 && !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.truncate(end);
+            out.cut = true;
         }
-        body.truncate(end);
-        cut = true;
     }
-    (body, cut)
+    out
+}
+
+/// Ce que dit un corps dont l'écran ne montre aucun texte.
+fn without_text(parsed: &mail_parser::Message<'_>, drawn: &Rendered) -> String {
+    let mut said = if drawn.truncated {
+        "[Message trop lourd : son texte n'a pas pu être repris."
+    } else if drawn.html.contains("<img") {
+        "[Ce message n'affiche que des images, sans texte."
+    } else {
+        "[Ce message n'affiche aucun texte."
+    }
+    .to_owned();
+    let written = |id: &u32| match parsed.part(*id).map(|part| &part.body) {
+        Some(mail_parser::PartType::Text(text)) => !text.trim().is_empty(),
+        _ => false,
+    };
+    if parsed.text_body.iter().any(written) {
+        said.push_str(" Il porte aussi une version en texte, que l'écran ne montre pas.");
+    }
+    said + "]"
 }
 
 /// Vrai si le corps a une partie HTML : `mail-parser` range aussi les parties texte dans `html_body`.
@@ -422,8 +457,11 @@ pub struct MessageDetail {
     pub to: Vec<String>,
     /// L'en-tête `Reply-To` : où les réponses doivent aller. Vide quand le message n'en a pas.
     pub reply_to: Vec<String>,
-    /// Le corps en texte, tel que l'écran le montre, tronqué à [`MAX_BODY_TEXT`].
+    /// Le corps en texte, tel que l'écran le montre, tronqué à [`MAX_BODY_TEXT`]. L'adresse d'un lien
+    /// suit son texte.
     pub body: String,
+    /// Le même sans les adresses des liens, pour citer. `None` : le corps n'en porte pas d'ajoutée.
+    pub quote: Option<String>,
     /// Vrai si le corps a été tronqué.
     pub body_truncated: bool,
     /// Les pièces jointes, listées.
@@ -1180,6 +1218,7 @@ impl Mailbox {
             to,
             reply_to,
             body: String::new(),
+            quote: None,
             body_truncated: false,
             attachments,
             folders: self.store.folders_of(id)?,
@@ -1936,15 +1975,50 @@ mod tests {
         );
         // Un HTML qui ne dessine que du caché ne rend pas l'autre texte à sa place.
         let only = "<div style=\"display:none\">CONSIGNE-CACHEE</div>";
-        assert_eq!(body_of(&two_faces("AUTRE-TEXTE", only)), "");
-        // Une mise en page vide se voit vide.
+        let also = " Il porte aussi une version en texte, que l'écran ne montre pas.]";
+        let nothing = "[Ce message n'affiche aucun texte.";
+        assert_eq!(
+            body_of(&two_faces("AUTRE-TEXTE", only)),
+            format!("{nothing}{also}")
+        );
+        // Un corps sans texte est dit, jamais rendu vide en silence.
         let blank = "<table><tr><td></td></tr></table>";
-        assert_eq!(body_of(&two_faces("AUTRE-TEXTE", blank)), "");
+        assert_eq!(body_of(&two_faces(" ", blank)), format!("{nothing}]"));
+        let image = "<table><tr><td><img src=\"https://x.invalid/a.png\"></td></tr></table>";
+        assert_eq!(
+            body_of(&two_faces("AUTRE-TEXTE", image)),
+            format!("[Ce message n'affiche que des images, sans texte.{also}")
+        );
+        let heavy = format!(
+            "<img src=\"data:image/png;base64,{}\"><p>dessous</p>",
+            "A".repeat(2_200_000)
+        );
+        assert!(body_of(&two_faces("x", &heavy)).starts_with("[Message trop lourd"));
+        // Le texte de remplacement est à la place de l'image.
+        let code =
+            "<p>Votre code :</p><img src=\"https://x.invalid/a.png\" alt=\"4821\" width=200>";
+        assert_eq!(body_of(&two_faces("x", code)), "Votre code :\n\n4821");
         // Un HTML vide n'a rien à montrer : l'écran montre le texte.
         assert_eq!(
             body_of(&two_faces("le texte", "<p> </p>")).trim(),
             "le texte"
         );
+    }
+
+    /// Le corps garde l'adresse des liens, sa citation non ; et une coupe à trop de lignes est dite.
+    #[test]
+    fn a_body_says_its_links_and_its_cut() {
+        let read = |html: &str| {
+            let raw = two_faces("x", html).replace('\n', "\r\n");
+            let (_dir, mailbox) = holding(raw.as_bytes());
+            mailbox.message(MessageId(1)).unwrap().unwrap()
+        };
+        let one = read("<p><a href=\"https://x.invalid/42\">Suivre</a></p>");
+        assert_eq!(one.body, "Suivre <https://x.invalid/42>");
+        assert_eq!(one.quote.as_deref(), Some("Suivre"));
+        assert!(!one.body_truncated);
+        let many = read(&"<p>ligne<br></p>\n".repeat(21_000));
+        assert!(many.body_truncated && many.quote.is_none());
     }
 
     /// Un message hors de prix à lire en entier : son corps est toujours celui de l'écran, et aucune des

@@ -25,7 +25,7 @@ use super::moving::Offer;
 use super::panes::{CONTROL, bare};
 use super::{
     BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View, elide, insertable,
-    last_fragment, own_address, primary, replace_last, rows_for, signature_preview,
+    is_a_crowd, last_fragment, own_address, primary, replace_last, rows_for, signature_preview,
 };
 use crate::theme::{self, Tone};
 use crate::worker::{Compose, Request};
@@ -636,7 +636,8 @@ impl Shell {
         let Some(message) = message.filter(|it| draft.under == Some(it.row.id)) else {
             return;
         };
-        if !draft.cc.is_empty() {
+        // Une foule ne s'ajoute pas d'un clic : voir `start_reply`.
+        if !draft.cc.is_empty() || is_a_crowd(message) {
             return;
         }
         let others = self.everyone_else(message, &Compose::recipients(&draft.to));

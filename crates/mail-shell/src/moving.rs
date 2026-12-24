@@ -99,10 +99,13 @@ pub(super) struct Shown {
     searched: Option<String>,
 }
 
+/// Ce qu'une phrase garde d'un objet.
+const SUBJECT_MAX: usize = 80;
+
 /// Ce qu'un geste a pris, tel qu'une phrase le nomme : son objet, ou leur nombre.
 fn named(taken: &[Taken]) -> String {
     match taken {
-        [one] => one.subject.clone(),
+        [one] => elide(&one.subject, SUBJECT_MAX),
         many => format!("{} messages", many.len()),
     }
 }
@@ -110,7 +113,7 @@ fn named(taken: &[Taken]) -> String {
 /// Au milieu d'une phrase : l'objet entre guillemets.
 fn quoted(taken: &[Taken]) -> String {
     match taken {
-        [one] => format!("« {} »", one.subject),
+        [one] => format!("« {} »", elide(&one.subject, SUBJECT_MAX)),
         many => named(many),
     }
 }

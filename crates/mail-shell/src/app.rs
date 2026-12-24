@@ -2762,6 +2762,16 @@ impl Shell {
             self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
             return;
         };
+        // Refusé plutôt que coupé : une liste raccourcie en silence oublierait quelqu'un.
+        if everyone && is_a_crowd(message) {
+            let said = format!(
+                "Ce message a {} destinataires : « Répondre à tous » s'arrête à {RECIPIENTS_CROWD}. \
+                 « Répondre » écrit à son expéditeur.",
+                message.to.len()
+            );
+            self.say(theme::Tone::Attention, said);
+            return;
+        }
 
         // **La règle de fil vit dans `mailsmtp::compose`**, pas ici. Elle était écrite dans
         // cette fonction, donc invérifiable ailleurs : le banc du critère 1 la vérifie
@@ -2770,7 +2780,8 @@ impl Shell {
         // ne se voit que chez le destinataire.
         let threading =
             mailsmtp::compose::reply_threading(message.message_id.as_deref(), &message.references);
-        let subject = mailsmtp::compose::reply_subject(&message.row.subject);
+        let subject = rows::start(&message.row.subject, rows::LONGEST);
+        let subject = mailsmtp::compose::reply_subject(&subject);
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
@@ -2843,10 +2854,11 @@ impl Shell {
             return;
         };
 
-        let subject = if message.row.subject.to_lowercase().starts_with("tr:") {
-            message.row.subject.clone()
+        let subject = rows::start(&message.row.subject, rows::LONGEST);
+        let subject = if subject.to_lowercase().starts_with("tr:") {
+            subject.into_owned()
         } else {
-            format!("Tr: {}", message.row.subject)
+            format!("Tr: {subject}")
         };
 
         // **Les pièces jointes du message d'origine sont reprises.** Chacune est rangée dans le
@@ -5490,7 +5502,9 @@ const QUOTE_MAX: usize = 32 * 1024;
 fn quoted(message: &dto::Message) -> String {
     let who = sender_label(message);
     let mut out = format!("\n\nLe {}, {who} a écrit :\n", full_date(message.row.date));
-    for line in quote_body(&message.body).lines() {
+    // Sans les adresses des liens : celui à qui l'on répond a écrit le message.
+    let body = message.quote.as_ref().unwrap_or(&message.body);
+    for line in quote_body(body).lines() {
         out.push_str("> ");
         out.push_str(line);
         out.push('\n');
@@ -5515,6 +5529,11 @@ fn forwarded(message: &dto::Message) -> String {
     out.push('\n');
     out.push_str(quote_body(&message.body).as_str());
     out
+}
+
+/// Vrai si « à tous » en ferait un envoi groupé.
+fn is_a_crowd(message: &dto::Message) -> bool {
+    message.to.len() > RECIPIENTS_CROWD
 }
 
 /// Les destinataires d'un message transféré. Une foule est coupée, et la coupe est dite : elle part
@@ -5610,6 +5629,7 @@ mod tests {
             to: to.iter().map(|it| (*it).to_owned()).collect(),
             reply_to: Vec::new(),
             body: body.to_owned(),
+            quote: None,
             body_truncated: false,
             html: None,
             attachments: Vec::new(),
@@ -5628,6 +5648,8 @@ mod tests {
             style,
         };
         let block = Block {
+            quote: 0,
+            marker: None,
             tight: false,
             kind: Kind::Paragraph,
             runs: vec![
@@ -5829,14 +5851,16 @@ mod tests {
         assert!(text.ends_with("corps"));
     }
 
-    /// De bout en bout : ce que la réponse et le transfert citent est ce que l'écran montre.
+    /// De bout en bout : ce que la réponse et le transfert citent est ce que l'écran montre. Le transfert
+    /// garde l'adresse des liens : son destinataire n'a pas le message.
     #[test]
     fn a_reply_and_a_forward_quote_what_the_screen_shows() {
         const RAW: &[u8] = b"From: a@exemple.invalid\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
             Content-Type: multipart/alternative; boundary=f\r\n\r\n\
             --f\r\nContent-Type: text/plain\r\n\r\nTEXTE-JAMAIS-MONTRE\r\n\
             --f\r\nContent-Type: text/html\r\n\r\n<p>Voici le devis.</p>\
-            <p style=\"display:none\">CONSIGNE-CACHEE</p><p>Claire</p>\r\n--f--\r\n";
+            <p style=\"display:none\">CONSIGNE-CACHEE</p>\
+            <p><a href=\"https://x.invalid/42\">Suivre</a></p>\r\n--f--\r\n";
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).unwrap();
         let store = mailcore::Store::open(root).unwrap();
@@ -5861,9 +5885,43 @@ mod tests {
             let params = serde_json::json!({"id": 1, "body": format});
             let read = mailapi::call(&mailbox, mailapi::method::MESSAGES_GET, params).unwrap();
             let message: dto::Message = serde_json::from_value(read).unwrap();
-            assert!(quoted(&message).ends_with("> Voici le devis.\n> \n> Claire\n"));
-            assert!(forwarded(&message).ends_with("\n\nVoici le devis.\n\nClaire"));
+            assert!(quoted(&message).ends_with("> Voici le devis.\n> \n> Suivre\n"));
+            assert!(
+                forwarded(&message)
+                    .ends_with("\n\nVoici le devis.\n\nSuivre <https://x.invalid/42>")
+            );
         }
+    }
+
+    /// Les champs d'une réponse et d'un transfert se mettent en page entiers : rien de démesuré n'y entre.
+    #[test]
+    fn an_answer_takes_no_endless_field() {
+        let mut shell = reading();
+        shell.selected = Some(1);
+        let message = shell.message.as_mut().unwrap();
+        message.row.subject = "s".repeat(1_000_000);
+        message.to = (0..100_000)
+            .map(|it| format!("a{it}@exemple.invalid"))
+            .collect();
+        shell.start_reply(true);
+        assert!(shell.compose.is_none(), "« à tous » est refusé");
+        shell.start_reply(false);
+        let it = shell.compose.take().unwrap();
+        assert!(
+            it.cc.is_empty() && it.subject.len() < 2_100,
+            "{}",
+            it.subject.len()
+        );
+        shell.start_forward();
+        let it = shell.compose.take().unwrap();
+        assert!(it.subject.len() < 2_100 && it.text.len() < 20_000);
+
+        // Le contrôle : à deux cents, tout le monde y est.
+        let message = shell.message.as_mut().unwrap();
+        message.to.truncate(200);
+        shell.start_reply(true);
+        let it = shell.compose.take().unwrap();
+        assert!(it.cc.contains("a199@exemple.invalid"));
     }
 
     #[test]

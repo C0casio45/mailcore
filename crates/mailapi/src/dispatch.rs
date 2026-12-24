@@ -1173,6 +1173,7 @@ fn message(detail: mailcore::MessageDetail) -> dto::Message {
         to: detail.to,
         reply_to: detail.reply_to,
         body: detail.body,
+        quote: detail.quote,
         body_truncated: detail.body_truncated,
         // Rempli plus haut, seulement si le client a demandé le HTML.
         html: None,

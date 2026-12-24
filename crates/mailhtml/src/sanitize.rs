@@ -55,6 +55,8 @@ use std::sync::OnceLock;
 
 use ammonia::{Builder, UrlRelative};
 
+use crate::visible::{Declarations, Read, read_length};
+
 /// Ce que l'appelant autorise pour ce rendu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -258,7 +260,8 @@ fn has_negative_margin(css: &str) -> bool {
 /// garde sa hauteur, qui est déjà un minimum, tant qu'elle le reste ; nulle, elle s'en va.
 ///
 /// Une boîte sans hauteur **et** à `overflow:hidden` est l'accroche que les boîtes de réception
-/// affichent : elle ne se voit dans aucun lecteur, donc ici non plus.
+/// affichent : elle ne se voit dans aucun lecteur, donc ici non plus. Sans hauteur veut dire **zéro**, et
+/// ni bordure ni marge intérieure : un filet de deux pixels, une boîte à proportions se voient.
 ///
 /// Ce qui est gardé ne contient plus ces noms ailleurs qu'à leur place : la propriété tient même si
 /// ce découpage et celui du moteur divergent.
@@ -281,50 +284,113 @@ fn without_fixed_heights(element: &str, style: &str) -> Option<String> {
     if plain.contains("/*") || plain.contains("*/") {
         return Some(String::new());
     }
-    let all = declarations(&plain);
-    let has = |wanted: &[&str], holds: fn(&str) -> bool| {
-        all.iter()
-            .filter_map(|it| it.split_once(':'))
-            .any(|(name, value)| {
-                let name = name.trim().to_ascii_lowercase();
-                let value = value.to_ascii_lowercase();
-                let value = value.split('!').next().unwrap_or_default().trim();
-                wanted.contains(&name.as_str()) && holds(value)
-            })
-    };
-    // Un pourcentage ou un calcul dépend du reste de la page : seul un zéro écrit compte.
-    let flat = |value: &str| {
-        let value = value.trim().to_ascii_lowercase();
-        let whole = if value.ends_with('%') { 800.0 } else { 16.0 };
-        !value.contains('(')
-            && crate::visible::length(&value, whole).is_some_and(|it| it < crate::visible::TINY)
-    };
-    if !table
-        && has(&["overflow", "overflow-y"], |it| {
-            matches!(it, "hidden" | "clip")
+    let lower = plain.to_ascii_lowercase();
+    let all = Declarations::of(&lower);
+    // La dernière valeur valide gagne. `None` dedans : la hauteur du contenu.
+    let last = |name: &str| {
+        all.last(name, |it| match read_length(it, 16.0) {
+            Read::Skip if matches!(it, "auto" | "none" | "inherit") || it.contains("-content") => {
+                Some(None)
+            }
+            Read::Skip => None,
+            Read::Unset => Some(None),
+            // Un pourcentage de rien n'est pas zéro : il suit le contenu.
+            Read::Value(_) if it.ends_with('%') => Some(Some((it.to_owned(), None))),
+            Read::Value(pixels) if pixels < 0.0 => None,
+            Read::Value(pixels) => Some(Some((it.to_owned(), Some(pixels)))),
+            Read::Unknown => Some(Some((it.to_owned(), None))),
         })
-        && has(&["height", "max-height"], flat)
+        .flatten()
+    };
+    let pixels = |it: &Option<(String, Option<f32>)>| it.as_ref().and_then(|it| it.1);
+    let (height, least, most) = (last("height"), last("min-height"), last("max-height"));
+    let zero = |it: &Option<(String, Option<f32>)>| pixels(it) == Some(0.0);
+    let clipped = !table && is_clipped(&all);
+    if clipped
+        && (zero(&height) || zero(&most))
+        && (least.is_none() || zero(&least))
+        && !has_edges(&all)
     {
         return Some("display:none".to_owned());
     }
-    let kept: Vec<Cow<'_, str>> = all
+    let mut kept: Vec<String> = declarations(&plain)
         .into_iter()
         .filter_map(|it| {
             let (name, value) = it.split_once(':')?;
-            if value.to_ascii_lowercase().contains("height") {
-                return None;
-            }
-            match name.trim().to_ascii_lowercase().as_str() {
-                // Le moteur prend une cellule à zéro au mot, et pose la rangée d'après dessus.
-                "height" if table && flat(value.split('!').next().unwrap_or_default()) => None,
-                "height" if !table => Some(Cow::Owned(format!("min-height:{}", value.trim()))),
-                "height" | "min-height" | "line-height" => Some(Cow::Borrowed(it)),
-                name if name.contains("height") => None,
-                _ => Some(Cow::Borrowed(it)),
-            }
+            let name = name.trim().to_ascii_lowercase();
+            let speaks = name != "line-height" && name.contains("height");
+            (!speaks && !value.to_ascii_lowercase().contains("height")).then(|| it.to_owned())
         })
         .collect();
+    let mut least = least;
+    if table {
+        // Le moteur prend une cellule à zéro au mot, et pose la rangée d'après dessus.
+        if let Some((height, _)) = height.filter(|it| it.1 != Some(0.0)) {
+            kept.push(format!("height:{height}"));
+        }
+    } else if let Some(height) = height {
+        // Un filet et l'espace insécable qu'il porte souvent : sans ceci, il aurait la hauteur du texte.
+        let thin = height.1.is_some_and(|it| it > 0.0 && it < 4.0);
+        if clipped && thin && !["font", "line-height"].iter().any(|it| all.names(it)) {
+            kept.push(format!("line-height:{}", height.0));
+        }
+        // La plus grande des deux : un minimum déjà écrit ne se perd pas.
+        let taller = match (&least, height.1) {
+            (None, _) => true,
+            (Some((_, Some(least))), Some(height)) => height > *least,
+            (Some((_, Some(least))), None) => *least == 0.0,
+            _ => false,
+        };
+        if taller {
+            least = Some(height);
+        }
+    }
+    if let Some((least, _)) = least {
+        kept.push(format!("min-height:{least}"));
+    }
     Some(kept.join(";"))
+}
+
+/// Vrai si ce qui dépasse en hauteur ne se voit pas.
+fn is_clipped(all: &Declarations<'_>) -> bool {
+    let mut clipped = false;
+    for (name, value) in all.in_order() {
+        if matches!(name, "overflow" | "overflow-y") {
+            clipped = match value.split_whitespace().last() {
+                Some("hidden" | "clip") => true,
+                Some("visible" | "auto" | "scroll" | "initial" | "unset") => false,
+                _ => clipped,
+            };
+        }
+    }
+    clipped
+}
+
+/// Vrai si la boîte se voit même sans contenu : une bordure, ou une marge intérieure en haut ou en bas.
+fn has_edges(all: &Declarations<'_>) -> bool {
+    let drawn = |it: &str| !matches!(read_length(it, 16.0), Read::Value(0.0) | Read::Skip);
+    let (mut above, mut below) = (false, false);
+    for (name, value) in all.in_order() {
+        match name {
+            "padding" => {
+                let sides: Vec<&str> = value.split_whitespace().collect();
+                above = sides.first().is_some_and(|it| drawn(it));
+                below = sides.get(2).map_or(above, |it| drawn(it));
+            }
+            "padding-top" => above = drawn(value),
+            "padding-bottom" => below = drawn(value),
+            _ if name.starts_with("border") => {
+                const LINES: &[&str] = &[
+                    "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
+                ];
+                if value.split_whitespace().any(|it| LINES.contains(&it)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    above || below
 }
 
 /// Les fonctions CSS qui désignent une ressource. Les formes préfixées contiennent ces noms.
@@ -753,7 +819,7 @@ mod tests {
         assert_eq!(style("div", "height:0"), "min-height:0");
         assert_eq!(
             style("p", "color:red;HEIGHT: 1px;width:3px"),
-            "color:red;min-height:1px;width:3px"
+            "color:red;width:3px;min-height:1px"
         );
         assert_eq!(style("div", "max-height:0"), "");
         assert_eq!(style("div", "line-height:20px"), "line-height:20px");
@@ -775,8 +841,43 @@ mod tests {
         );
         assert_eq!(
             style("div", "min-height:20px;line-height:1.5"),
-            "min-height:20px;line-height:1.5"
+            "line-height:1.5;min-height:20px"
         );
+        // La dernière valeur valide gagne, et un minimum écrit ne se perd pas.
+        for (written, kept) in [
+            ("max-height:0;max-height:none;overflow:hidden", ""),
+            ("height:0;height:auto;overflow:hidden", ""),
+            ("height:0;height:5zz;overflow:hidden", "display:none"),
+            ("height:20px;height:0;overflow:hidden", "display:none"),
+            ("height:0;overflow:hidden;overflow:visible", "min-height:0"),
+            ("min-height:60px;height:auto", "min-height:60px"),
+            ("min-height:60px;height:20px", "min-height:60px"),
+            ("min-height:20px;height:60px", "min-height:60px"),
+            ("min-height:0;height:100%", "min-height:100%"),
+            (
+                "height:0;min-height:40px;overflow:hidden",
+                "min-height:40px",
+            ),
+            // Un filet garde sa finesse malgré l'espace qu'il contient.
+            (
+                "height:2px;overflow:hidden",
+                "line-height:2px;min-height:2px",
+            ),
+            (
+                "height:0;border-top:2px solid red;overflow:hidden",
+                "border-top:2px solid red;min-height:0",
+            ),
+            (
+                "height:0;padding-bottom:20%;overflow:hidden",
+                "padding-bottom:20%;min-height:0",
+            ),
+            ("height:0;padding:0 9px;overflow:hidden", "display:none"),
+            ("height:0;border:0;overflow:hidden", "display:none"),
+            ("max-height:1px;overflow:hidden", ""),
+        ] {
+            assert_eq!(style("div", written), kept, "{written}");
+        }
+        assert_eq!(style("td", "height:2px"), "height:2px");
         for hidden in [
             "/**/height:0",
             "/*:*/height:0",

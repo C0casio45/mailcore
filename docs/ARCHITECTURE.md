@@ -230,7 +230,7 @@ peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que li
 | `folders.list` | les dossiers de tous les comptes, avec compteurs |
 | `messages.page` | une page de liste, avec le curseur opaque de la suivante |
 | `messages.inbox` | la même, pour toutes les boîtes de réception réunies ; chaque ligne porte son dossier |
-| `messages.get` | un message ouvert : en-têtes, corps en texte — celui que l'écran montre —, pièces jointes listées |
+| `messages.get` | un message ouvert : en-têtes, corps en texte — celui que l'écran montre, l'adresse d'un lien après son texte ; `quote` le donne sans ces adresses, s'il diffère —, pièces jointes listées |
 | `messages.thread` | le fil d'un message |
 | `messages.mark_read` / `messages.mark_unread` | marque un message, ici puis chez le serveur |
 | `messages.stage_part` | range une pièce reçue au magasin, pour la joindre à un autre message |

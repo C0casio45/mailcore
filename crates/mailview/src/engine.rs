@@ -8,7 +8,7 @@
 //! Public seulement pour l'exemple de mesure et les tests : l'appelant passe par
 //! [`crate::Viewer`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
@@ -855,8 +855,13 @@ fn compress(doc: &mut BaseDocument, captions: &HashSet<NodeId>) -> bool {
 /// Deux écritures que le moteur rend mal. Le trait d'un seul côté avec des coins arrondis, qu'il ne
 /// peint pas : le trait compte plus que l'arrondi. Et le bouton `inline-block` large de 100 %, seul
 /// dans sa cellule, dont il oublie le texte en mesurant celle-ci : en bloc, c'est le même dessin.
+///
+/// Et la hauteur en pour cent : `mailhtml` a fait de celle du parent un minimum, dont un pourcentage ne
+/// se compte pas. Il devient des pixels, sinon un aplat de couleur sans texte n'aurait plus de hauteur.
 fn settle_boxes(doc: &mut BaseDocument) {
     let mut changes: Vec<(NodeId, &str, &str)> = Vec::new();
+    let mut heights: HashMap<NodeId, f32> = HashMap::new();
+    let mut shares: Vec<(NodeId, f32)> = Vec::new();
     for id in elements(doc, |_| true) {
         let Some(element) = doc.get_node(id).and_then(|node| node.element_data()) else {
             continue;
@@ -864,6 +869,15 @@ fn settle_boxes(doc: &mut BaseDocument) {
         let Some(style) = element.attr(local_name!("style")) else {
             continue;
         };
+        if let Some(least) = declaration(style, "min-height") {
+            let part = |unit| least.strip_suffix(unit)?.trim().parse::<f32>().ok();
+            let above = doc.get_node(id).and_then(|node| node.parent);
+            let above = above.and_then(|parent| heights.get(&parent));
+            let share = above.and_then(|above| Some(above * part("%")? / 100.0));
+            let height = share.or_else(|| part("px"));
+            heights.extend(height.filter(|it| it.is_finite()).map(|it| (id, it)));
+            shares.extend(share.filter(|it| it.is_finite()).map(|it| (id, it)));
+        }
         let declared = |name| declaration(style, name).is_some();
         let one_sided = ["border-top", "border-right", "border-bottom", "border-left"]
             .into_iter()
@@ -887,6 +901,9 @@ fn settle_boxes(doc: &mut BaseDocument) {
     let mut mutator = doc.mutate();
     for (id, name, value) in changes {
         mutator.set_style_property(id, name, value);
+    }
+    for (id, height) in shares {
+        mutator.set_style_property(id, "min-height", &format!("{height}px"));
     }
 }
 

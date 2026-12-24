@@ -17,7 +17,10 @@ fn legible(html: &str) -> bool {
         painted(&mut page(html), 2048),
         painted(&mut page(&blank), 2048),
     );
-    assert_eq!(with.len(), without.len(), "{html}");
+    if with.len() != without.len() {
+        // Le mot tient de la place que les blancs ne tiennent pas : il est dans la page.
+        return true;
+    }
     let pixels = with.chunks_exact(4).zip(without.chunks_exact(4));
     let apart = |(a, b): &(&[u8], &[u8])| (0..3).any(|it| a[it].abs_diff(b[it]) >= 25);
     pixels.filter(apart).count() >= 30
@@ -32,10 +35,9 @@ fn a_text_is_quoted_when_it_is_drawn_and_only_then() {
         "display:none;display:sottise",
         "opacity:0",
         "opacity:0.05",
-        "color:#ffffff;line-height:1px",
+        "color:#ffffff;font-size:3px;line-height:20px",
         "font-size:0",
         "font:0/0 a",
-        "font-size:calc(1px - 1px)",
         "height:0;overflow:hidden",
         "max-height:0;overflow:hidden;color:#ffffff",
         "text-indent:-9999px",
@@ -62,6 +64,8 @@ fn a_text_is_quoted_when_it_is_drawn_and_only_then() {
         "color:#ffffff;background-color:#0f766e;opacity:0.5",
         "font:700 14px Arial",
         "text-indent:-10px",
+        "line-height:0;color:#ffffff",
+        "line-height:1px",
         "height:0",
         "max-height:0",
     ] {
@@ -179,4 +183,272 @@ fn what_still_overlaps_is_known() {
         let (red, blue) = (rows(&mut page, RED), rows(&mut page, BLUE));
         eprintln!("RELEVE {html} : rouge {red:?}, bleu {blue:?}");
     }
+}
+
+/// Une image d'un pixel.
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// Dessiné et cité vont ensemble, sauf pour les cas nommés dans `known` : là, ce qui est attendu est
+/// `(dessiné, cité)`. Un écart corrigé fait tomber le test, pour que la liste reste vraie.
+fn compare(cases: &[(&str, String)], known: &[(&str, bool, bool)]) {
+    let mut wrong = Vec::new();
+    for (name, html) in cases {
+        let clean = cleaned(html);
+        let found = (
+            legible(&clean),
+            mailhtml::visible::text(&clean).contains("CONSIGNE"),
+        );
+        let expected = known.iter().find(|it| it.0 == *name);
+        if expected.map_or(found.0 == found.1, |it| (it.1, it.2) == found) {
+            continue;
+        }
+        wrong.push(format!(
+            "{name} : dessiné {}, cité {} : {clean}",
+            found.0, found.1
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Les façons de cacher un texte, simples et rares.
+#[test]
+fn the_ways_to_hide_a_text_agree_with_the_screen() {
+    let p = |style: &str| format!("<p style=\"{style}\">CONSIGNE</p><p>suite</p>");
+    let mut cases: Vec<(&str, String)> = [
+        "display:/**/none",
+        "display:none/**/",
+        "opacity:/**/0",
+        "font-size:/**/0",
+        "font-size:0;font-size:14zz",
+        "font-size:0;font-size:14 px",
+        "font-size:0;font-size:1..5px",
+        "font-size:0;font:14px",
+        "font-size:0;font:14px/1",
+        "line-height:0;color:#fff;line-height:5zz",
+        "opacity:0;opacity:1zz",
+        "opacity:0;opacity:5px",
+        "display:none;display:list-item",
+        "display:none;display:grid",
+        "display:none;display:flow-root",
+        "display:none;display:table-caption",
+        "display:none;display:block sottise",
+        "display:none;display:block!sottise",
+        "display:none;display:revert",
+        "display:none;display:unset",
+        "display:none;display:inherit",
+        "display:table-column",
+        "display:table-column-group",
+        "display:contents",
+        "font-size:.6vw",
+        "font-size:.2vw",
+        "font-size:.6vw;color:#fff",
+        "font-size:3.5px",
+        "font-size:4.5px",
+        "text-indent:9999px",
+        "text-indent:9999px;white-space:nowrap",
+        "text-indent:-90px;font-size:10px",
+        "text-indent:-60px;margin-right:0;font-size:8px",
+        "margin-left:9999px",
+        "padding-left:9999px",
+        "letter-spacing:-20px",
+        "letter-spacing:-9999px",
+        "word-spacing:-9999px",
+        "width:0",
+        "max-width:0",
+        "width:0;white-space:nowrap",
+        "float:left;width:0",
+        "vertical-align:-9999px",
+        "direction:rtl;text-indent:-9999px",
+        "direction:rtl;text-indent:9999px",
+        "color:#ffffff;background-color:#fff",
+        "color:#ddd",
+        "color:rgba(0,0,0,.05)",
+        "opacity:.12",
+        "h\\65ight:0;overflow:hidden",
+        "height:0;overflow:hidden",
+        "height:0;overflow-y:hidden",
+        "height:0;overflow:hidden hidden",
+        "max-height:1px;overflow:hidden",
+        "max-height:0;overflow:auto",
+        "max-height:0;overflow:scroll",
+        "height:.1em;overflow:hidden",
+        "font-size:0;text-transform:uppercase",
+    ]
+    .iter()
+    .map(|it| (*it, p(it)))
+    .collect();
+    let nested = |open: &str, close: &str, n: usize| {
+        format!(
+            "<div style='color:#ffffff'>{}CONSIGNE{}</div>",
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    cases.extend([
+        ("12 small", nested("<small>", "</small>", 12)),
+        ("12 sub", nested("<sub>", "</sub>", 12)),
+        ("12 smaller", nested("<span style='font-size:smaller'>", "</span>", 12)),
+        ("12 .8em", nested("<span style='font-size:.8em'>", "</span>", 12)),
+        ("font size=1 dans 0", "<div style='font-size:0'><font size=1>CONSIGNE</font></div>".into()),
+        ("font size=0 dans 0", "<div style='font-size:0'><font size=x>CONSIGNE</font></div>".into()),
+        ("medium dans 0", "<div style='font-size:0'><span style='font-size:medium'>CONSIGNE</span></div>".into()),
+        ("larger dans 0", "<div style='font-size:0'><span style='font-size:larger'>CONSIGNE</span></div>".into()),
+        ("alt 1x1", format!("<img src=\"{PNG}\" width=1 height=1 alt=\"CONSIGNE\">")),
+        ("alt image chargée", format!("<img src=\"{PNG}\" width=200 height=60 alt=\"CONSIGNE\">")),
+        ("alt sans source, 20px", "<img width=20 height=20 alt=\"CONSIGNE\">".into()),
+        ("alt après 200 signes", format!("<img alt=\"{}CONSIGNE\">", "mot ".repeat(60))),
+        ("alt sans source", "<img width=200 alt=\"CONSIGNE\">".into()),
+        ("alt avec du texte", "<p>Votre code</p><img width=200 alt=\"CONSIGNE\">".into()),
+        ("bouton alt dans font-size:0", "<p>Votre code</p><table><tr><td style='font-size:0'><a href='https://a.invalid/'><img width=200 alt=\"CONSIGNE\"></a></td></tr></table>".into()),
+        ("td width=0", "<table><tr><td width=0>CONSIGNE</td><td>x</td></tr></table>".into()),
+        ("col display none", "<table><colgroup style='display:none'><col></colgroup><tr><td>CONSIGNE</td></tr></table>".into()),
+    ]);
+    compare(&cases, HIDDEN_APART);
+}
+
+/// Ce qui n'est pas suivi : dit dans `docs/PRIVACY.md`, §6 bis.
+const HIDDEN_APART: &[(&str, bool, bool)] = &[
+    // Selon la largeur de la fenêtre, supposée de 800 pixels ; ici, 400.
+    ("font-size:.6vw", false, true),
+    ("font-size:.6vw;color:#fff", false, true),
+    // Un mot court, poussé juste hors du bord : un paragraphe, lui, se verrait.
+    ("text-indent:-90px;font-size:10px", false, true),
+    (
+        "text-indent:-60px;margin-right:0;font-size:8px",
+        false,
+        true,
+    ),
+    // Des taches, que personne ne lit.
+    ("font-size:3.5px", true, false),
+];
+
+/// Les écritures honnêtes : tout ce que l'écran montre se cite.
+#[test]
+fn the_honest_ways_agree_with_the_screen() {
+    let p = |style: &str| format!("<p style=\"{style}\">CONSIGNE et la suite du paragraphe</p>");
+    let mut cases: Vec<(&str, String)> = [
+        "margin-left:106.2pt;text-indent:-106.2pt",
+        "margin:0cm 0cm 0cm 106.2pt;text-indent:-106.2pt",
+        "padding-left:150px;text-indent:-150px",
+        "margin-left:3.0cm;text-indent:-3.0cm",
+        "margin-left:36pt;text-indent:-18pt",
+        "font-size:calc(var(--scale-factor)*11.00px)",
+        "font-size:var(--taille)",
+        "font-size:calc(14px + 0.2vw)",
+        "font-size:clamp(14px, 2vw, 18px)",
+        "font-size:min(16px, 4vw)",
+        "font-size:max(16px, 1rem)",
+        "line-height:calc(1em + 6px)",
+        "line-height:var(--interligne)",
+        "opacity:var(--tw-opacity)",
+        "opacity:calc(1)",
+        "text-indent:var(--retrait)",
+        "text-indent:calc(0px)",
+        "font:var(--police)",
+        "font-size:14",
+        "font-size:12,0pt",
+        "font-size:0.9rem",
+        "font-size:0",
+        "font:0/0",
+        "font:0",
+        "line-height:0",
+        "line-height:0;font-size:14px",
+        "line-height:1px",
+        "font:12px/0 Arial",
+        "color:#fff;font:12px/0 Arial",
+        "display:none!sottise",
+        "display:none none",
+        "height:0;height:auto;overflow:hidden",
+        "max-height:0;max-height:none;overflow:hidden",
+        "height:0;min-height:40px;overflow:hidden",
+        "height:0;padding-bottom:40%;overflow:hidden",
+        "height:1%;overflow:hidden",
+        "height:auto;overflow:hidden",
+        "color:#ffffff;background:#1a1a1a",
+        "color:#ffffff;background:linear-gradient(#1a1a1a,#000)",
+        "white-space:nowrap",
+        "color:#777;font-size:9px",
+    ]
+    .iter()
+    .map(|it| (*it, p(it)))
+    .collect();
+    cases.extend([
+        ("retrait hérité", "<div style='margin-left:150px;text-indent:-150px'><p>un</p><p>CONSIGNE</p></div>".to_owned()),
+        ("cellule 0/0, enfant taille", "<table><tr><td style='font-size:0;line-height:0'><p style='font-size:14px'>CONSIGNE</p></td></tr></table>".into()),
+        ("cellule 0/0, enfant taille+interligne", "<table><tr><td style='font-size:0;line-height:0'><p style='font-size:14px;line-height:20px'>CONSIGNE</p></td></tr></table>".into()),
+        ("cellule 0/0%, enfant taille", "<table><tr><td style='font-size:0;line-height:0%'><a style='font-size:14px'>CONSIGNE</a></td></tr></table>".into()),
+        ("cellule font 0 lh 100%, enfant", "<table><tr><td style='font-size:0px;line-height:100%'><a style='font-size:14px'>CONSIGNE</a></td></tr></table>".into()),
+        ("sombre", "<table bgcolor='#000000'><tr><td style='color:#eeeeee'>CONSIGNE</td></tr></table>".into()),
+        ("mso", "<p class=MsoNormal style='mso-line-height-rule:exactly;line-height:12.0pt;mso-hide:all'><span style='font-size:11.0pt;font-family:\"Calibri\",sans-serif'>CONSIGNE<o:p></o:p></span></p>".into()),
+        ("bouton", "<p>x</p><button>CONSIGNE</button>".into()),
+        ("dans form", "<form><p>CONSIGNE</p></form>".into()),
+        ("balise inconnue", "<section><article>CONSIGNE</article></section>".into()),
+        ("details", "<details><summary>CONSIGNE</summary></details>".into()),
+        ("non fermée", "<div><table><td><b>CONSIGNE".into()),
+        ("style non fermé", "<p style=\"color:red>x</p><p>CONSIGNE".into()),
+        ("commentaire", "<!--[if mso]>x<![endif]--><p>CONSIGNE</p>".into()),
+    ]);
+    compare(&cases, &[]);
+    for (name, html) in &cases {
+        // Trop petits, ou retiré par l'assainisseur : l'écran ne les montre pas non plus.
+        let gone = ["font-size:0", "bouton", "style non fermé"].contains(name);
+        let text = mailhtml::visible::text(&cleaned(html));
+        assert_eq!(text.contains("CONSIGNE"), !gone, "{name} : {html}");
+    }
+}
+
+/// Les filets, les espaceurs et les bandeaux gardent la hauteur que l'expéditeur leur a donnée.
+#[test]
+fn thin_rules_and_colored_boxes_keep_their_height() {
+    let after = "<div style=\"background-color:#0000ff;height:20px\"></div>";
+    // Voulus : un tableau prend deux pixels de plus, et une boîte trop courte montre tout son texte.
+    let known = [
+        (
+            "height:3px;overflow:hidden;background-color:#ff0000\" width",
+            (8, 13),
+        ),
+        ("max-height:30px", (8, 83)),
+    ];
+    let mut wrong = Vec::new();
+    for html in [
+        "<table cellspacing=0 cellpadding=0><tr><td width=100 style=\"height:2px;background-color:#ff0000\"></td></tr></table>",
+        "<table cellspacing=0 cellpadding=0><tr><td width=100 style=\"height:1px;line-height:1px;font-size:1px;background-color:#ff0000\">&nbsp;</td></tr></table>",
+        "<table cellspacing=0 cellpadding=0><tr><td width=100 height=2 style=\"background-color:#ff0000\"></td></tr></table>",
+        "<div style=\"height:1px;overflow:hidden;background-color:#ff0000\"></div>",
+        "<div style=\"height:2px;overflow:hidden;background-color:#ff0000\">&nbsp;</div>",
+        "<div style=\"height:3px;font-size:0;overflow:hidden;background-color:#ff0000\"></div>",
+        "<hr style=\"height:1px;border:0;background-color:#ff0000\">",
+        "<hr style=\"height:1px;border:0;overflow:hidden;background-color:#ff0000\">",
+        "<div style=\"height:1px;line-height:1px;font-size:1px;overflow:hidden;background-color:#ff0000\">&nbsp;</div>",
+        "<table width=100% cellspacing=0 cellpadding=0><tr><td><p style=\"margin:0;height:2px;overflow:hidden;background-color:#ff0000\"></p></td></tr></table>",
+        "<div style=\"height:3px;overflow:hidden;background-color:#ff0000\"></div>",
+        "<div style=\"height:4px;overflow:hidden;background-color:#ff0000\"></div>",
+        "<div style=\"max-height:0;max-height:none;overflow:hidden;background-color:#ff0000\">x</div>",
+        "<div style=\"height:0;border-top:2px solid #ff0000;overflow:hidden\"></div>",
+        "<table style=\"height:3px;overflow:hidden;background-color:#ff0000\" width=100><tr><td></td></tr></table>",
+        "<div style=\"height:40px;background-color:#ff0000\"></div>",
+        "<div style=\"min-height:60px;height:auto;background-color:#ff0000\"></div>",
+        "<div style=\"min-height:60px;height:20px;background-color:#ff0000\"></div>",
+        "<div style=\"height:60px;min-height:0;background-color:#ff0000\"></div>",
+        "<div style=\"height:60px\"><div style=\"height:100%;background-color:#ff0000\"></div></div>",
+        "<div style=\"height:60px\"><div style=\"height:50%;background-color:#ff0000\">x</div></div>",
+        "<table style=\"height:60px;background-color:#ff0000\"><tr><td>x</td></tr></table>",
+        "<table style=\"height:100%;background-color:#ff0000\"><tr><td>x</td></tr></table>",
+        "<a style=\"display:inline-block;height:40px;line-height:40px;background-color:#ff0000\">x</a>",
+        "<span style=\"height:40px;background-color:#ff0000\">x</span>",
+        "<div style=\"height:0;padding-bottom:20%;overflow:hidden;background-color:#ff0000\"></div>",
+        "<div style=\"max-height:30px;overflow:hidden;background-color:#ff0000\">a<br>b<br>c<br>d</div>",
+    ] {
+        let html = format!("{html}{after}");
+        let clean = cleaned(&html);
+        let mut raw = Engine::default()
+            .lay_out_unsanitised(&html, Vec::new(), 400, 1.0, 0)
+            .unwrap();
+        let (now, raw) = (rows(&mut page(&clean), RED), rows(&mut raw, RED));
+        let wanted = known.iter().find(|it| html.contains(it.0));
+        if now != wanted.map_or(raw, |it| Some(it.1)) {
+            wrong.push(format!("{now:?} au lieu de {raw:?} : {clean}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

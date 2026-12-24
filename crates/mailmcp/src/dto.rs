@@ -95,8 +95,9 @@ pub struct Message {
     pub to: Vec<String>,
     /// D'où vient ce qui suit, et ce que ce n'est pas.
     pub origin: &'static str,
-    /// Le corps du message, **aplati en texte**. Jamais du HTML : le balisage, les URL et
-    /// les scripts sont retirés avant de sortir d'ici.
+    /// Le corps du message, **aplati en texte**. Jamais du HTML : le balisage et les scripts sont
+    /// retirés avant de sortir d'ici. L'adresse d'un lien suit son texte, entre chevrons. Un message
+    /// qui n'affiche aucun texte le dit entre crochets.
     pub body: String,
     /// Vrai si le corps a été tronqué parce qu'il dépassait la taille maximale.
     pub body_truncated: bool,

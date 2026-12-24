@@ -14,13 +14,13 @@
 
 use blitz_dom::{BaseDocument, CopyStyleGetters as _, NodeId};
 use style::properties::ComputedValues;
-use style::values::generics::font::GenericLineHeight;
 
 /// Au-dessous, on ne lit pas. `#eee` sur blanc vaut 1,16, `#ddd` 1,36.
 const LEAST: f32 = 1.2;
 const DARK: [f32; 3] = [0.12, 0.12, 0.12];
 const LIGHT: [f32; 3] = [1.0, 1.0, 1.0];
-/// En pixels CSS : une police ou un interligne plus petit est fait pour ne pas se voir.
+/// En pixels CSS : une police plus petite est faite pour ne pas se voir. Un interligne nul, lui, laisse
+/// une ligne lisible.
 const TINY: f32 = 4.0;
 /// L'opacité au-dessous de laquelle même un texte noir ne se lit plus.
 const FAINT: f32 = 0.1;
@@ -79,13 +79,7 @@ fn colors(styles: &ComputedValues) -> (([f32; 3], f32), ([f32; 3], f32)) {
 }
 
 fn is_hidden(styles: &ComputedValues) -> bool {
-    let size = styles.slow_clone_font_size().used_size().px();
-    let line = match styles.clone_line_height() {
-        GenericLineHeight::Normal => size,
-        GenericLineHeight::Number(it) => it.0 * size,
-        GenericLineHeight::Length(it) => it.0.px(),
-    };
-    size < TINY || line < TINY
+    styles.slow_clone_font_size().used_size().px() < TINY
 }
 
 fn css(color: [f32; 3]) -> String {
@@ -192,7 +186,7 @@ mod tests {
             "<table bgcolor='#111111'><tr><td style='color:#fff'><b>x</b></td></tr></table>",
             "<p style='color:#fff'>perdu <span style='background-color:#111'><b>x</b></span></p>",
             "<div style='color:#fff;font-size:1px'><b>accroche</b></div>",
-            "<div style='color:#fff;line-height:1px'><b>accroche</b></div>",
+            "<div style='color:#fff;font-size:3px;line-height:20px'><b>accroche</b></div>",
             "<div style='color:#fff;opacity:0'><b>accroche</b></div>",
         ] {
             assert_eq!(color(html), WHITE, "{html}");

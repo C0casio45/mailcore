@@ -104,6 +104,10 @@ pub struct Block {
     /// `<br>`, d'un `<div>` à l'autre. Faux entre deux paragraphes et après une ligne vide voulue.
     /// Un booléen, donc jamais plus d'une ligne vide à la suite.
     pub tight: bool,
+    /// La profondeur de citation, quel que soit le genre : une liste ou un titre cités restent cités.
+    pub quote: u8,
+    /// Ce qui se lit devant un élément de liste, « - » ou « 3. ». Seulement devant son premier bloc.
+    pub marker: Option<String>,
 }
 
 impl Block {
@@ -123,7 +127,7 @@ impl Block {
 /// Une borne, pas une élégance : un message peut contenir des centaines de milliers de balises,
 /// et une interface qui en construirait autant de blocs se figerait. Le corps est déjà tronqué
 /// en amont par le service ; ceci est la ceinture. Un bloc de plus, [`CUT`], dit la coupe.
-const MAX_BLOCKS: usize = 20_000;
+pub(crate) const MAX_BLOCKS: usize = 20_000;
 
 /// Le dernier bloc d'un message coupé à [`MAX_BLOCKS`].
 const CUT: &str = "Message tronqué : sa fin n'est pas affichée.";
@@ -190,6 +194,8 @@ pub fn blocks(html: &str) -> Vec<Block> {
                 },
             }],
             tight: false,
+            quote: 0,
+            marker: None,
         });
     }
     state.out
@@ -218,8 +224,10 @@ struct Scanner {
     /// La pile des liens ouverts. Le plus récent gagne.
     links: Vec<Arc<str>>,
     quote: u8,
-    /// La pile des listes : `true` pour une liste numérotée.
-    lists: Vec<bool>,
+    /// La pile des listes : la numérotation, pour une liste numérotée.
+    lists: Vec<Option<Numbers>>,
+    /// Ce qui se lira devant le prochain bloc, premier de son élément de liste.
+    marker: Option<String>,
     /// Vrai entre `<li>` et sa fermeture.
     item: bool,
     heading: Option<u8>,
@@ -229,6 +237,72 @@ struct Scanner {
     /// La ligne en cours a déjà montré quelque chose : un `<br>` la termine au lieu d'en laisser
     /// une vide.
     line_used: bool,
+}
+
+/// Où en est une liste numérotée.
+#[derive(Debug, Clone, Copy)]
+struct Numbers {
+    next: i32,
+    /// `a`, `A`, `i`, `I` ; tout le reste compte en chiffres.
+    kind: char,
+}
+
+impl Numbers {
+    fn of(attributes: &str) -> Self {
+        let start = attribute(attributes, "start").and_then(|it| it.trim().parse().ok());
+        let kind = attribute(attributes, "type").and_then(|it| it.trim().chars().next());
+        Self {
+            next: start.unwrap_or(1),
+            kind: kind.unwrap_or('1'),
+        }
+    }
+
+    /// Le numéro de l'élément qui s'ouvre, et passe au suivant.
+    fn take(&mut self) -> String {
+        const ROMAN: [(i32, &str); 13] = [
+            (1000, "m"),
+            (900, "cm"),
+            (500, "d"),
+            (400, "cd"),
+            (100, "c"),
+            (90, "xc"),
+            (50, "l"),
+            (40, "xl"),
+            (10, "x"),
+            (9, "ix"),
+            (5, "v"),
+            (4, "iv"),
+            (1, "i"),
+        ];
+        let rank = self.next;
+        self.next = rank.saturating_add(1);
+        let mut out = String::new();
+        match self.kind {
+            'a' | 'A' if rank > 0 => {
+                let mut left = rank;
+                while left > 0 {
+                    left -= 1;
+                    // Le reste d'une division par 26 tient dans une lettre.
+                    out.insert(0, char::from(b'a' + u8::try_from(left % 26).unwrap_or(0)));
+                    left /= 26;
+                }
+            }
+            'i' | 'I' if (1..4000).contains(&rank) => {
+                let mut left = rank;
+                for (value, sign) in ROMAN {
+                    while left >= value {
+                        out.push_str(sign);
+                        left -= value;
+                    }
+                }
+            }
+            _ => out = rank.to_string(),
+        }
+        if self.kind.is_ascii_uppercase() {
+            out.make_ascii_uppercase();
+        }
+        out + "."
+    }
 }
 
 impl Scanner {
@@ -252,7 +326,7 @@ impl Scanner {
             let depth = u8::try_from(self.lists.len()).unwrap_or(MAX_DEPTH).max(1);
             return Kind::Item {
                 depth: depth.min(MAX_DEPTH),
-                ordered: self.lists.last().copied().unwrap_or(false),
+                ordered: self.lists.last().is_some_and(Option::is_some),
             };
         }
         if let Some(level) = self.heading {
@@ -302,7 +376,18 @@ impl Scanner {
     fn push(&mut self, kind: Kind, runs: Vec<Run>) {
         let tight = !std::mem::take(&mut self.gap) && !self.out.is_empty();
         self.line_used = true;
-        self.out.push(Block { kind, runs, tight });
+        let marker = if matches!(kind, Kind::Rule | Kind::Image { .. }) {
+            None
+        } else {
+            self.marker.take()
+        };
+        self.out.push(Block {
+            kind,
+            runs,
+            tight,
+            quote: self.quote,
+            marker,
+        });
     }
 
     /// Termine la ligne en cours, sans blanc : la frontière d'un `<div>`, d'une rangée.
@@ -415,12 +500,17 @@ impl Scanner {
                     self.line();
                 }
                 if self.lists.len() < usize::from(MAX_DEPTH) {
-                    self.lists.push(name == "ol");
+                    self.lists
+                        .push((name == "ol").then(|| Numbers::of(attributes)));
                 }
             }
             "li" => {
                 self.line();
                 self.item = true;
+                self.marker = Some(match self.lists.last_mut() {
+                    Some(Some(numbers)) => numbers.take(),
+                    _ => "-".to_owned(),
+                });
             }
             "pre" => {
                 self.paragraph_break();
@@ -490,12 +580,14 @@ impl Scanner {
             "ul" | "ol" => {
                 self.line();
                 self.item = false;
+                self.marker = None;
                 self.lists.pop();
                 self.gap |= self.lists.is_empty();
             }
             "li" => {
                 self.line();
                 self.item = false;
+                self.marker = None;
             }
             "pre" => {
                 self.paragraph_break();
@@ -664,7 +756,7 @@ fn tag_end(html: &str, from: usize) -> usize {
 /// valeurs. Les trois formes d'attribut sont reconnues — sans valeur, valeur nue, valeur entre
 /// guillemets simples ou doubles. `ammonia` n'en produit qu'une, mais ce module ne doit pas se
 /// casser le jour où on lui donne autre chose.
-fn attribute(raw: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(raw: &str, name: &str) -> Option<String> {
     // Les entités sont décodées : `&amp;` dans une URL est un `&`.
     raw_attribute(raw, name).map(crate::text::to_text)
 }

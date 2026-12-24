@@ -422,8 +422,13 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reply_to: Vec<String>,
     /// Le corps, **aplati en texte**. Toujours présent, quel que soit le format demandé :
-    /// c'est le repli quand le rendu HTML n'est pas disponible ou pas voulu.
+    /// c'est le repli quand le rendu HTML n'est pas disponible ou pas voulu. L'adresse d'un lien
+    /// suit son texte, entre chevrons.
     pub body: String,
+    /// Le même corps sans les adresses des liens, pour citer dans une réponse. Absent quand il ne
+    /// diffère pas, et d'un démon qui ne sait pas le dire : `body` se cite alors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
     /// Vrai si le corps texte a été tronqué parce qu'il dépassait la taille maximale.
     pub body_truncated: bool,
     /// Le corps HTML assaini, quand le client l'a demandé (`body: "html"`).
