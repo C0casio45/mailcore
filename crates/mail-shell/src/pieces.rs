@@ -330,6 +330,7 @@ const PROGRAMS: &[&str] = &[
     "msixbundle",
     "msp",
     "mst",
+    "msu",
     "ocx",
     "pif",
     "pkg",
@@ -337,6 +338,7 @@ const PROGRAMS: &[&str] = &[
     "run",
     "scr",
     "sys",
+    "vsto",
     "xbap",
     "xll",
 ];
@@ -365,6 +367,7 @@ const SCRIPTS: &[&str] = &[
     "pyc",
     "pyw",
     "pyz",
+    "pyzw",
     "rb",
     "reg",
     "rgs",
@@ -385,10 +388,17 @@ const SCRIPTS: &[&str] = &[
 const SHORTCUTS: &[&str] = &[
     "appref-ms",
     "diagcab",
+    "diagpkg",
     "glk",
     "iqy",
+    "job",
     "library-ms",
     "lnk",
+    // Un bloc-notes OneNote et son paquet : une page y pose une pièce sous un faux bouton, et la
+    // cliquer la lance.
+    "one",
+    "onepkg",
+    "osd",
     "ppkg",
     "rdp",
     "scf",
@@ -399,9 +409,12 @@ const SHORTCUTS: &[&str] = &[
     "slk",
     "theme",
     "themepack",
+    "udl",
     "url",
     "webloc",
     "website",
+    // La configuration d'un bac à sable Windows : elle porte une commande lancée à l'ouverture.
+    "wsb",
 ];
 const DISK_IMAGES: &[&str] = &["img", "iso", "udf", "vhd", "vhdx", "wim"];
 const MACROS: &[&str] = &[
@@ -1287,6 +1300,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Des blancs et des sélecteurs que rien ne dessine éloigneraient l'extension du nom.
+    #[test]
+    fn a_blank_that_is_not_a_space_leaves_the_name_and_is_said() {
+        for blank in [
+            "\u{2800}",
+            "\u{fe00}",
+            "\u{fe0f}",
+            "\u{e0100}",
+            "\u{17b4}",
+            "\u{180b}",
+            "\u{180f}",
+        ] {
+            let name = format!("facture.pdf{}.exe", blank.repeat(30));
+            let safe = super::safe_file_name(Some(&name));
+            assert!(
+                !safe.contains(blank) && safe.starts_with("facture.pdf.exe"),
+                "{safe:?}"
+            );
+            assert!(hides_characters(Some(&name)), "{blank:?}");
+        }
+        assert!(!is_invisible('\u{fe0f}'), "un nom de personne en porte un");
+        // Un cœur en couleur est un nom honnête ; le même sélecteur seul ou répété ne l'est pas.
+        assert!(!hides_characters(Some("merci \u{2764}\u{fe0f}.png")));
+        for name in [
+            "a\u{fe0f}.png",
+            "\u{fe0f}.png",
+            "\u{2764}\u{fe0f}\u{fe0f}.png",
+        ] {
+            assert!(hides_characters(Some(name)), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn what_launches_something_is_said() {
+        for (extension, danger) in [
+            ("msu", Danger::Program),
+            ("vsto", Danger::Program),
+            ("pyzw", Danger::Script),
+            ("diagpkg", Danger::Shortcut),
+            ("job", Danger::Shortcut),
+            ("one", Danger::Shortcut),
+            ("onepkg", Danger::Shortcut),
+            ("osd", Danger::Shortcut),
+            ("udl", Danger::Shortcut),
+            ("wsb", Danger::Shortcut),
+        ] {
+            let name = format!("devis.{extension}");
+            let class = classify(Some(&name), b"\0\x01\x02");
+            assert_eq!(class.danger, Some(danger), "{extension}");
+            assert!(!class.can_open, "{extension}");
+        }
+        // Le contrôle : un document ordinaire n'est pas dit dangereux.
+        assert_eq!(classify(Some("devis.odt"), b"\0\x01\x02").danger, None);
     }
 
     #[test]
