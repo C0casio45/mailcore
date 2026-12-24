@@ -108,9 +108,8 @@ fn claims_another(text: &[char], address: &[char]) -> bool {
 /// Le domaine au début du texte, les blancs autour de ses points retirés.
 fn domain(text: &[char]) -> Vec<char> {
     let mut out: Vec<char> = Vec::new();
-    let mut rest = text.iter().peekable();
     let mut spaced = false;
-    while let Some(c) = rest.next() {
+    for c in text {
         if c.is_whitespace() {
             spaced = true;
             continue;

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use super::moving::Shown;
-use super::{SECONDARY_TEXT, Shell, View, dto, rows};
+use super::{SECONDARY_TEXT, Shell, View, dto};
 
 pub(super) const PICK_KEY: egui::Key = egui::Key::X;
 

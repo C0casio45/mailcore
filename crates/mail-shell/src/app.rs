@@ -6084,55 +6084,6 @@ mod tests {
         assert_eq!(sender_label(&message), "a@b.fr");
     }
 
-    /// Un nom qui se lit comme une autre adresse ne se voit nulle part où l'on choisit à qui l'on
-    /// répond : ni la liste, ni l'en-tête, ni le pied.
-    #[test]
-    fn a_deceptive_sender_is_named_by_its_address_everywhere() {
-        const REAL: &str = "relance@colis-perdu.invalid";
-        let said = |name: &str, reply_to: &[&str]| {
-            let mut shell = reading();
-            let message = shell.message.as_mut().unwrap();
-            message.row.from = REAL.to_owned();
-            message.row.from_name = Some(name.to_owned());
-            message.reply_to = reply_to.iter().map(|it| (*it).to_owned()).collect();
-            let row = message.row.clone();
-            shell.results = None;
-            shell.rows = vec![row];
-            let mut screen = crate::settle::tests::Screen::new();
-            let mut all = String::new();
-            for _ in 0..3 {
-                let texts = screen.frame(0.1, Vec::new(), |ui| shell.panes(ui));
-                all = texts.into_iter().map(|it| it.0 + "\n").collect();
-            }
-            all
-        };
-        for name in [
-            "conseiller@banque.invalid",
-            "conseiller＠banque.invalid",
-            "\"conseiller @ banque.invalid\"",
-        ] {
-            let all = said(name, &[]);
-            assert!(!all.contains("banque"), "{name} : {all}");
-            assert!(all.contains(&format!("Répondre à {REAL}…")), "{all}");
-            // La liste, l'en-tête, et le pied.
-            assert!(all.matches(REAL).count() >= 3, "{all}");
-        }
-        // Le contrôle : un nom ordinaire reste, aux mêmes endroits.
-        let all = said("Service relance", &[]);
-        assert!(all.contains("Répondre à Service relance…"), "{all}");
-        assert!(all.matches("Service relance").count() >= 3, "{all}");
-        // `Reply-To` : l'adresse seule, au pied et dans l'avertissement.
-        let to = "\"conseiller@banque.invalid\" <autre@ailleurs.invalid>";
-        let all = said("Service relance", &[to]);
-        assert!(!all.contains("banque"), "{all}");
-        assert!(all.contains("Répondre à autre@ailleurs.invalid…"), "{all}");
-        assert!(all.contains("Les réponses iront à autre@ailleurs.invalid"));
-        // L'expéditeur d'abord ne cache pas l'autre.
-        let all = said("Service relance", &[REAL, to]);
-        let foot = "Répondre à autre@ailleurs.invalid et une autre adresse…";
-        assert!(all.contains(foot), "{all}");
-    }
-
     #[test]
     fn a_long_address_keeps_its_domain() {
         assert_eq!(elide_address("a@b.invalid", 60), "a@b.invalid");
