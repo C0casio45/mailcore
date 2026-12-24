@@ -635,6 +635,11 @@ pub enum Reply {
         /// Le nom des pièces que ce brouillon n'a plus.
         missing: Vec<String>,
     },
+    /// Une annulation n'a plus trouvé sa ligne : annulée ou retirée, d'ici ou d'un autre poste. Un démon
+    /// d'avant ne fait pas la différence, et rend [`Reply::Cancelled`].
+    CancelGone {
+        id: i64,
+    },
     /// Une écriture a été acceptée. L'interface en verra l'effet au prochain `Changed`.
     Acknowledged,
     /// Une tâche de fond a été mise en file. L'interface la verra dans le prochain `jobs.list`.
@@ -2450,12 +2455,18 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
                 draft: Option<Box<dto::Draft>>,
                 #[serde(default)]
                 missing: Vec<String>,
+                #[serde(default)]
+                gone: bool,
             }
             let Cancelled {
                 cancelled,
                 draft,
                 missing,
+                gone,
             } = from(result)?;
+            if gone && !cancelled {
+                return Ok(Reply::CancelGone { id });
+            }
             Reply::Cancelled {
                 id,
                 cancelled,

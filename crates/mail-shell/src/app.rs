@@ -1786,6 +1786,7 @@ impl Shell {
                     }
                     self.cancelled(id, cancelled, draft.map(|it| *it));
                 }
+                Reply::CancelGone { id } => self.already_gone(id),
                 Reply::Started => {
                     // La tâche est en file. Forcer la relève tout de suite plutôt que d'attendre
                     // l'intervalle : c'est le moment où l'utilisateur regarde le panneau.
@@ -1924,6 +1925,10 @@ impl Shell {
                             self.unsure(what, "Le service s'est coupé");
                         } else {
                             self.flight.cancelled();
+                            self.closing.failed(format!(
+                                "L'envoi n'a pas pu être annulé — {message}. Le message part \
+                                 peut-être quand même."
+                            ));
                         }
                     }
                     if what == "envoi" {
@@ -1981,10 +1986,12 @@ impl Shell {
             self.flight.cancelled();
             // Annulé, il est peut-être revenu là.
             self.worker.ask(Request::Drafts { opening: None });
-            format!(
+            let said = format!(
                 "{cause} pendant l'annulation : le message part peut-être quand même. Regardez \
                  « Boîte d'envoi »."
-            )
+            );
+            self.closing.failed(said.clone());
+            said
         } else {
             self.closing.maybe_sent(cause);
             self.not_queued();
@@ -2021,10 +2028,7 @@ impl Shell {
         if !cancelled {
             // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
             // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
-            self.say(
-                theme::Tone::Attention,
-                "Trop tard : le message était déjà en cours de remise.",
-            );
+            self.say_even_closing("Trop tard : le message était déjà en cours de remise.");
             return;
         }
         self.called_off.push(id);
@@ -2038,8 +2042,7 @@ impl Shell {
             if early {
                 self.undone.push((id, None));
             }
-            self.say(
-                theme::Tone::Attention,
+            self.say_even_closing(
                 "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
                  n'est pas dans les brouillons.",
             );
@@ -2051,6 +2054,28 @@ impl Shell {
         if early {
             self.undone.push((id, Some(window)));
         }
+    }
+
+    /// La ligne à annuler n'est plus dans la file. Pas « trop tard » : rien ne dit qu'elle est partie.
+    fn already_gone(&mut self, id: i64) {
+        self.flight.cancelled();
+        self.worker.ask(Request::Outbox);
+        self.worker.ask(Request::Drafts { opening: None });
+        if self.called_off.contains(&id) {
+            // Annulé d'ici : la première réponse l'a dit.
+            return;
+        }
+        self.say_even_closing(
+            "Ce message n'est plus en file : il a déjà été annulé ou retiré, peut-être depuis un autre \
+             poste. Regardez dans les brouillons.",
+        );
+    }
+
+    /// Une annulation qui n'a pas donné ce qu'on attendait. Fermer aussitôt après « Annuler l'envoi »
+    /// attend cette réponse : sans la retenir, la fenêtre partirait avec la phrase.
+    fn say_even_closing(&mut self, said: &str) {
+        self.closing.failed(said.to_owned());
+        self.say(theme::Tone::Attention, said);
     }
 
     /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
@@ -2077,11 +2102,11 @@ impl Shell {
             }
             "dans les brouillons"
         };
-        let (tone, end) = match without {
-            Some(without) => (theme::Tone::Attention, format!(", {without}")),
-            None => (theme::Tone::Done, String::new()),
-        };
-        self.say(tone, format!("Envoi annulé : le message est {place}{end}."));
+        let said = format!("Envoi annulé : le message est {place}");
+        match without {
+            Some(without) => self.say_even_closing(&format!("{said}, {without}.")),
+            None => self.say(theme::Tone::Done, format!("{said}.")),
+        }
         window
     }
 

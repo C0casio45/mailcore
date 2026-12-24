@@ -128,6 +128,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::Signature { .. }
         | Reply::Queued(_)
         | Reply::Cancelled { .. }
+        | Reply::CancelGone { .. }
         | Reply::Acknowledged
         | Reply::Started
         | Reply::Changed

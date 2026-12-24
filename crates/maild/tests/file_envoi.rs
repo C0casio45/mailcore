@@ -297,15 +297,15 @@ fn a_send_whose_client_left_is_never_missing_from_the_queue() {
         line["last_error"]
             .as_str()
             .unwrap()
-            .contains("ne le renvoyez pas")
+            .contains("Attendez avant de le renvoyer")
     );
     // Aucun geste ne la prend pour une ligne de la file.
     let id = line["id"].clone();
     assert!(id.as_i64().unwrap() < 0);
-    assert_eq!(
-        bed.call("outbox.cancel", json!({"id": id}))["cancelled"],
-        false
-    );
+    let refused = bed.call("outbox.cancel", json!({"id": id}));
+    assert_eq!(refused["cancelled"], false);
+    // Il arrive : ce n'est pas un message retiré de la file.
+    assert!(refused.get("gone").is_none(), "{refused}");
     assert!(bed.store.outbox().unwrap().is_empty());
 
     drop(disk);
@@ -339,13 +339,12 @@ fn the_account_paused_while_the_content_is_written() {
         .set_account_enabled(mailcore::AccountId(1), false)
         .unwrap();
     writer.commit().unwrap();
-    assert_eq!(
-        bed.call("outbox.list", Value::Null)
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let seen = bed.call("outbox.list", Value::Null);
+    assert_eq!(seen.as_array().unwrap().len(), 1);
+    // Rien n'est encore accepté, et ceci ne le sera pas : la phrase ne promet rien.
+    let said = seen[0]["last_error"].as_str().unwrap();
+    assert!(said.contains("S'il est accepté"), "{said}");
+    assert!(!said.contains("Il partira"), "{said}");
     let since = bed.call("store.revision", Value::Null)["revision"].clone();
     drop(disk);
     let answer = bed.runtime.block_on(send).unwrap();
@@ -396,4 +395,26 @@ fn a_connection_cut_after_the_dot_is_a_doubt() {
         let again = bed.store.deliverable(FAR + 100_000, 10).unwrap().len();
         assert_eq!(again, usize::from(!after_the_dot));
     }
+}
+
+/// Deux postes : le second « Annuler » ne trouve plus la ligne, et ce n'est pas qu'elle est partie.
+#[test]
+fn a_line_that_is_gone_is_not_a_line_that_is_leaving() {
+    let bed = bed();
+    let message = json!({"account":1,"to":["jean@ailleurs.invalid"],"text":"x"});
+    let sent = bed.call("outbox.send", message.clone());
+    let cancel = json!({"id": sent["id"]});
+    let first = bed.call("outbox.cancel", cancel.clone());
+    assert_eq!(first["cancelled"], true);
+    assert!(first.get("gone").is_none(), "{first}");
+    let second = bed.call("outbox.cancel", cancel);
+    assert_eq!(second["cancelled"], false);
+    assert_eq!(second["gone"], true);
+    // Le contrôle : prise par le facteur, elle est bien là, et c'est trop tard.
+    let sent = bed.call("outbox.send", message);
+    let id = OutboxId(sent["id"].as_i64().unwrap());
+    assert!(bed.store.claim_outgoing(id, SendState::Queued).unwrap());
+    let late = bed.call("outbox.cancel", json!({"id": id.0}));
+    assert_eq!(late["cancelled"], false);
+    assert!(late.get("gone").is_none(), "{late}");
 }

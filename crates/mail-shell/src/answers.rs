@@ -1767,7 +1767,7 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
         serde_json::from_value(serde_json::json!({
             "id": -1, "account": 1, "sender": "", "recipients": ["b@exemple.invalid"],
             "state": state, "doubtful": false, "attempts": 0, "queued_at": 0,
-            "last_error": "ne le renvoyez pas", "resendable": false,
+            "last_error": "Attendez avant de le renvoyer.", "resendable": false,
         }))
         .unwrap()
     };
@@ -1782,7 +1782,9 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
         texts.join("\n")
     };
     let preparing = texts(dto::PREPARING);
-    assert!(preparing.contains("EN PRÉPARATION") && preparing.contains("ne le renvoyez pas"));
+    assert!(
+        preparing.contains("EN PRÉPARATION") && preparing.contains("Attendez avant de le renvoyer")
+    );
     let gestures = ["Annuler l'envoi", "Source"];
     assert!(
         !gestures.iter().any(|it| preparing.contains(it)),
@@ -1852,4 +1854,21 @@ fn a_second_cancel_does_not_say_that_the_message_is_leaving() {
     it.cancel();
     it.serve_the_rest();
     assert!(it.said().contains("Trop tard"), "{}", it.said());
+}
+
+/// Un autre poste l'a annulé d'abord : « Trop tard » ferait croire qu'il est parti.
+#[test]
+fn a_message_cancelled_from_elsewhere_is_not_said_to_be_leaving() {
+    let mut it = Real::new();
+    it.send_a_stored_draft("à relire");
+    it.serve_the_send();
+    let id = mailcore::OutboxId(it.it.shell.cancellable.unwrap());
+    it.store.recall_outgoing(id, 1).unwrap();
+    it.cancel();
+    it.serve_the_rest();
+    let said = it.said();
+    assert!(!said.contains("Trop tard"), "{said}");
+    assert!(said.contains("n'est plus en file"), "{said}");
+    assert!(!it.it.shell.flight.is_cancelling());
+    assert_eq!(it.bodies().len(), 1, "le brouillon rendu à l'autre poste");
 }
