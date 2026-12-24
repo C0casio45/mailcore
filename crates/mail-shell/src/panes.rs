@@ -15,7 +15,7 @@ use super::moving::{Goal, MOVE_KEY, Offer, TRASH_KEY};
 use super::pages::Tab;
 use super::{
     Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
-    fill_panel, job_label, kept_panel, keyed, primary, with_key,
+    elide_address, fill_panel, job_label, kept_panel, keyed, primary, with_key,
 };
 use crate::problem::{Fix, Problem};
 use crate::theme;
@@ -321,14 +321,20 @@ impl Shell {
         }
         // L'adresse, quand la réponse irait ailleurs qu'à l'expéditeur : son nom mentirait.
         if super::answers_elsewhere(message) {
-            let to = message.reply_to.first()?;
-            return Some(elide(&mailcore::addresses::one(to).1, 60));
+            let to = super::answer_addresses(message);
+            // Celle qu'on n'attend pas d'abord : la réponse part à toutes.
+            let from = &message.row.from;
+            let unexpected = to.iter().find(|it| !it.eq_ignore_ascii_case(from))?;
+            let shown = elide_address(unexpected, 60);
+            return Some(match to.len() {
+                1 => shown,
+                2 => format!("{shown} et une autre adresse"),
+                many => format!("{shown} et {} autres adresses", many - 1),
+            });
         }
-        let name = message.row.from_name.as_deref().map(str::trim);
-        let name = name
-            .filter(|it| !it.is_empty())
-            .unwrap_or(&message.row.from);
-        Some(elide(name, 60))
+        let row = &message.row;
+        let name = mailapi::sender::honest_name(row.from_name.as_deref(), &row.from);
+        Some(name.map_or_else(|| elide_address(&row.from, 60), |it| elide(it, 60)))
     }
 
     /// La zone du milieu : la liste, ou la vue qui prend sa place.
@@ -1052,6 +1058,50 @@ mod tests {
     }
 
     /// L'accueil n'a pas de volet vide ; ouvrir en ajoute un sans bouger la liste.
+    /// Un nom qui se lit comme une autre adresse ne se voit nulle part où l'on choisit à qui l'on
+    /// répond : ni la liste, ni l'en-tête, ni le pied.
+    #[test]
+    fn a_deceptive_sender_is_named_by_its_address_everywhere() {
+        const REAL: &str = "relance@colis-perdu.invalid";
+        let said = |name: &str, reply_to: &[&str]| {
+            let mut shell = reading();
+            let message = shell.message.as_mut().unwrap();
+            message.row.from = REAL.to_owned();
+            message.row.from_name = Some(name.to_owned());
+            message.reply_to = reply_to.iter().map(|it| (*it).to_owned()).collect();
+            many_rows(&mut shell, 1);
+            let ctx = egui::Context::default();
+            let texts = window(&mut shell, &ctx, WIDE, Vec::new());
+            let all: String = texts.into_iter().map(|it| it.0 + "\n").collect();
+            all
+        };
+        for name in [
+            "conseiller@banque.invalid",
+            "conseiller＠banque.invalid",
+            "\"conseiller @ banque.invalid\"",
+        ] {
+            let all = said(name, &[]);
+            assert!(!all.contains("banque"), "{name} : {all}");
+            assert!(all.contains(&format!("Répondre à {REAL}…")), "{all}");
+            // La liste, l'en-tête, et le pied.
+            assert!(all.matches(REAL).count() >= 3, "{all}");
+        }
+        // Le contrôle : un nom ordinaire reste, aux mêmes endroits.
+        let all = said("Service relance", &[]);
+        assert!(all.contains("Répondre à Service relance…"), "{all}");
+        assert!(all.matches("Service relance").count() >= 3, "{all}");
+        // `Reply-To` : l'adresse seule, au pied et dans l'avertissement.
+        let to = "\"conseiller@banque.invalid\" <autre@ailleurs.invalid>";
+        let all = said("Service relance", &[to]);
+        assert!(!all.contains("banque"), "{all}");
+        assert!(all.contains("Répondre à autre@ailleurs.invalid…"), "{all}");
+        assert!(all.contains("Les réponses iront à autre@ailleurs.invalid"));
+        // L'expéditeur d'abord ne cache pas l'autre.
+        let all = said("Service relance", &[REAL, to]);
+        let foot = "Répondre à autre@ailleurs.invalid et une autre adresse…";
+        assert!(all.contains(foot), "{all}");
+    }
+
     #[test]
     fn opening_a_message_adds_a_pane_and_moves_no_row() {
         let ctx = egui::Context::default();

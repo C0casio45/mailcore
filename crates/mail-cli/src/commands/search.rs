@@ -53,7 +53,10 @@ pub fn run(store_root: Option<&Utf8PathBuf>, query: &str, limit: usize) -> Resul
             hit.id.0,
             hit.score,
             human::date(item.date),
-            human::line(item.from_name.as_deref().unwrap_or(&item.from_addr)),
+            human::line(mailapi::sender::shown(
+                item.from_name.as_deref(),
+                &item.from_addr
+            )),
             human::line(&item.subject)
         );
     }

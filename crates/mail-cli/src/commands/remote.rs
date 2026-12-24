@@ -198,7 +198,7 @@ pub fn search(daemon: &str, query: &str, limit: usize) -> Result<()> {
     }
     println!();
     for row in &results.rows {
-        let who = row.from_name.as_deref().unwrap_or(&row.from);
+        let who = row.sender();
         // « ≈ » : trouvé par le sens, pas par les mots cherchés.
         let meaning = if row.found_by == Some(dto::FoundBy::Meaning) {
             "≈ "

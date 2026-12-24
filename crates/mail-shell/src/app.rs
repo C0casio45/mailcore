@@ -25,13 +25,14 @@
 use std::time::Instant;
 
 use mailapi::dto;
+use mailapi::sender::honest_name;
 use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
 use crate::theme::{self, ROW_HEIGHT};
 use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
-use dates::{full_date, header_date, list_date};
+use dates::{appointment_span, full_date, header_date, list_date, wall_offset, zone_said};
 use egui::gui_zoom::kb_shortcuts as zooms;
 use mailapi::human;
 
@@ -3539,7 +3540,7 @@ impl Shell {
         let who = if self.names.own(&row.from).is_some() {
             "Vous"
         } else {
-            rows::sender(row)
+            row.sender()
         };
         let date = list_date(row.date);
         response.widget_info(|| {
@@ -4372,13 +4373,13 @@ fn header(
             }
             ui.with_layout(
                 egui::Layout::left_to_right(egui::Align::Center),
-                |ui| match row.from_name.as_deref().filter(|it| !it.trim().is_empty()) {
-                    Some(name) if name != row.from => {
+                |ui| match honest_name(row.from_name.as_deref(), &row.from) {
+                    Some(name) => {
                         ui.add(egui::Label::new(bold(ui, name)).truncate());
                         ui.add(egui::Label::new(egui::RichText::new(&row.from).weak()).truncate())
                             .on_hover_text(&row.from);
                     }
-                    _ => {
+                    None => {
                         ui.add(egui::Label::new(bold(ui, &row.from)).truncate())
                             .on_hover_text(&row.from);
                     }
@@ -4393,7 +4394,11 @@ fn header(
     // et le fonctionnement ordinaire d'une liste. On le dit, sans juger.
     if let Some(message) = message.filter(|it| answers_elsewhere(it)) {
         ui.add_space(4.0);
-        let text = format!("Les réponses iront à {}", message.reply_to.join(", "));
+        // Les adresses seules : le nom que le message leur donne peut en imiter une autre.
+        let text = format!(
+            "Les réponses iront à {}",
+            answer_addresses(message).join(", ")
+        );
         let text = egui::RichText::new(text).size(SECONDARY_TEXT);
         ui.add(egui::Label::new(text.color(theme::warn(ui.ctx()))).wrap());
     }
@@ -4402,8 +4407,20 @@ fn header(
 /// Le message demande une réponse ailleurs que chez son expéditeur.
 fn answers_elsewhere(message: &dto::Message) -> bool {
     let from = &message.row.from;
-    let other = |it: &String| !addresses::one(it).1.eq_ignore_ascii_case(from);
-    message.reply_to.iter().any(other)
+    let other = |it: &String| !it.eq_ignore_ascii_case(from);
+    answer_addresses(message).iter().any(other)
+}
+
+/// Où le message demande que la réponse aille, sans les noms qu'il y met.
+fn answer_addresses(message: &dto::Message) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for mailbox in &message.reply_to {
+        let address = addresses::one(mailbox).1;
+        if !out.iter().any(|it| addresses::same_mailbox(it, &address)) {
+            out.push(address);
+        }
+    }
+    out
 }
 
 /// L'adresse d'un compte, pour s'y reconnaître.
@@ -4462,12 +4479,8 @@ fn recipients_line(to: &[String], names: &crate::names::Names) -> (String, Strin
                 Some(_) => (false, "vous".to_owned(), &**it),
                 None => {
                     // Ce nom vient du message : il ne peut pas se faire passer pour nous.
-                    let honest = |it: &String| {
-                        let it = it.trim().to_lowercase();
-                        !it.is_empty() && !it.starts_with("vous")
-                    };
-                    let shown = name.filter(honest).unwrap_or(address);
-                    (true, elide(&shown, ADDRESS_MAX), &**it)
+                    let shown = mailapi::sender::shown(name.as_deref(), &address);
+                    (true, elide(shown, ADDRESS_MAX), &**it)
                 }
             }
         })
@@ -4874,14 +4887,14 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             if let Some(start) = &invitation.start_wall {
                 ui.weak("Quand");
                 ui.vertical(|ui| {
-                    // L'heure de fin sur la même ligne quand il y en a une : « 14:00 → 15:00 »
+                    // L'heure de fin sur la même ligne quand il y en a une : « de 14:00 à 15:00 »
                     // se lit d'un coup d'œil, deux lignes non.
-                    let span = match &invitation.end_wall {
-                        Some(end) => format!("{start} → {end}"),
-                        None => start.clone(),
-                    };
-                    ui.label(span);
+                    let end = invitation.end_wall.as_deref();
+                    let instants = (invitation.start_unix, invitation.end_unix);
+                    ui.label(appointment_span(start, end, instants));
+                    let offset = wall_offset(start, invitation.start_unix);
                     if let Some(zone) = &invitation.zone {
+                        let zone = zone_said(zone, invitation.all_day, offset);
                         // Le fuseau est **toujours** affiché, même quand c'est le nôtre : une
                         // heure sans fuseau est ce qui fait rater un rendez-vous, et
                         // l'utilisateur n'a aucun moyen de savoir lequel a été appliqué.
@@ -4978,9 +4991,11 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
 /// quand un nom existe. Les deux, donc — sauf quand le nom **est** l'adresse, cas fréquent des
 /// serveurs qui n'envoient pas de `CN`.
 fn who(person: &dto::Participant) -> String {
-    match (person.name.as_deref(), person.address.as_deref()) {
-        (Some(name), Some(address)) if name != address => format!("{name} <{address}>"),
-        (Some(name), _) => name.to_owned(),
+    let address = person.address.as_deref();
+    let name = honest_name(person.name.as_deref(), address.unwrap_or_default());
+    match (name, address) {
+        (Some(name), Some(address)) => format!("{name} <{address}>"),
+        (Some(name), None) => name.to_owned(),
         (None, Some(address)) => address.to_owned(),
         (None, None) => "(inconnu)".to_owned(),
     }
@@ -5245,6 +5260,20 @@ fn elide(text: &str, max: usize) -> String {
     text.chars()
         .take(max.saturating_sub(1))
         .chain(['…'])
+        .collect()
+}
+
+/// Coupe une adresse **au milieu** : sa fin dit chez qui elle est.
+fn elide_address(address: &str, max: usize) -> String {
+    let count = address.chars().count();
+    if count <= max {
+        return address.to_owned();
+    }
+    let kept = max.saturating_sub(1);
+    let head = kept / 3;
+    let start = address.chars().take(head).chain(['…']);
+    start
+        .chain(address.chars().skip(count - (kept - head)))
         .collect()
 }
 
@@ -5534,6 +5563,14 @@ mod tests {
             line(&["vous (Atelier) <pirate@ailleurs.fr>"], &names),
             "à pirate@ailleurs.fr"
         );
+        for name in [
+            "\u{200b}vous",
+            "\"moi@atelier.fr\"",
+            "conseiller＠banque.invalid",
+        ] {
+            let to = format!("{name} <pirate@ailleurs.fr>");
+            assert_eq!(line(&[&to], &names), "à pirate@ailleurs.fr", "{name:?}");
+        }
         // Un seul compte : il n'y a pas à le nommer.
         let alone = crate::names::Names::of(&folders(1), &accounts[..1]);
         assert_eq!(line(&["moi@atelier.fr"], &alone), "à vous");
@@ -6052,6 +6089,56 @@ mod tests {
         assert_eq!(sender_label(&message), "a@b.fr");
         let message = opened("a@b.fr", Some("  "), &["moi@exemple.fr"], "corps");
         assert_eq!(sender_label(&message), "a@b.fr");
+    }
+
+    #[test]
+    fn a_long_address_keeps_its_domain() {
+        assert_eq!(elide_address("a@b.invalid", 60), "a@b.invalid");
+        let long = format!("conseiller-banque.invalid{}@pirate.invalid", "x".repeat(90));
+        let short = elide_address(&long, 60);
+        assert_eq!(short.chars().count(), 60);
+        assert!(short.ends_with("@pirate.invalid"), "{short}");
+    }
+
+    #[test]
+    fn an_invitation_reads_like_a_sentence() {
+        let person = |name: &str| dto::Participant {
+            name: Some(name.to_owned()),
+            address: Some("a@atelier.invalid".to_owned()),
+            answer: "accepte".to_owned(),
+            required: true,
+        };
+        let invitation = dto::Invitation {
+            kind: "invitation".to_owned(),
+            summary: Some("Visite".to_owned()),
+            start_wall: Some("2026-12-30 14:00".to_owned()),
+            start_unix: Some(1_798_635_600),
+            end_wall: Some("2026-12-30 15:30".to_owned()),
+            end_unix: Some(1_798_641_000),
+            zone: Some("Romance Standard Time".to_owned()),
+            all_day: false,
+            location: None,
+            organizer: Some(person("b@banque.invalid")),
+            attendees: vec![person("Claire")],
+            status: None,
+            recurrence: None,
+            urls: Vec::new(),
+            caveats: Vec::new(),
+            refused: false,
+            extra_events: 0,
+        };
+        let mut screen = crate::settle::tests::Screen::new();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+        }
+        let said = |text: &str| texts.iter().any(|it| it.0 == text);
+        assert!(
+            said("mercredi 30 décembre 2026, de 14:00 à 15:30"),
+            "{texts:?}"
+        );
+        assert!(said("UTC+1, fuseau Romance Standard Time"));
+        assert!(said("a@atelier.invalid") && said("Claire <a@atelier.invalid>"));
     }
 
     /// Une source, telle que `messages.source` la rend.

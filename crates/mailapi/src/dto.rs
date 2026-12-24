@@ -249,6 +249,12 @@ impl Row {
             found_by: None,
         }
     }
+
+    /// L'expéditeur tel qu'on le nomme : voir [`crate::sender`].
+    #[must_use]
+    pub fn sender(&self) -> &str {
+        crate::sender::shown(self.from_name.as_deref(), &self.from)
+    }
 }
 
 /// Une page de liste, et de quoi demander la suivante.

@@ -64,21 +64,13 @@ pub(super) enum RowAction {
     ToggleRead,
 }
 
-/// L'expéditeur tel qu'on le lit : son nom, ou son adresse à défaut.
-pub(super) fn sender(row: &dto::Row) -> &str {
-    row.from_name
-        .as_deref()
-        .filter(|it| !it.trim().is_empty())
-        .unwrap_or(&row.from)
-}
-
 /// La ligne telle qu'un lecteur d'écran la dit : ce qui la distingue d'abord.
 fn spoken(row: &dto::Row, unread: bool, account: Option<&str>, date: &str) -> String {
     let mut out = String::new();
     if unread {
         out.push_str("Non lu, ");
     }
-    out.push_str(sender(row));
+    out.push_str(row.sender());
     out.push_str(", ");
     out.push_str(if row.subject.trim().is_empty() {
         "sans objet"
@@ -232,7 +224,7 @@ pub(super) fn row_widget(
     } else {
         body.clone()
     };
-    let who = cut(ui, sender(row), who, main, SENDER - GAP);
+    let who = cut(ui, row.sender(), who, main, SENDER - GAP);
     let subject_left = left + SENDER;
     let mut subject =
         egui::text::LayoutJob::simple_singleline(row.subject.clone(), body.clone(), main);
@@ -259,7 +251,7 @@ pub(super) fn row_widget(
     let clicked = response.clicked().then_some(RowAction::Open);
     // Seulement quand il manque quelque chose à l'écran.
     let response = if elided {
-        response.on_hover_text(format!("{}\n{}", sender(row), row.subject))
+        response.on_hover_text(format!("{}\n{}", row.sender(), row.subject))
     } else {
         response
     };

@@ -125,6 +125,23 @@ fn guess(name: &str, mime: &str) -> Guess {
     }
 }
 
+/// Ce qu'est un fichier sans aperçu, d'après son nom : celui des octets, un paquet ZIP, n'aide pas.
+fn family(name: &str, mime: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map(|it| it.1.to_lowercase());
+    let mime = mime.to_lowercase();
+    let office = |kind: &str| mime.contains("officedocument") && mime.contains(kind);
+    match extension.as_deref().unwrap_or_default() {
+        "xls" | "xlsx" | "ods" => "Tableur",
+        "doc" | "docx" | "odt" | "rtf" => "Document",
+        "ppt" | "pptx" | "odp" => "Présentation",
+        "zip" | "7z" | "rar" | "gz" => "Archive",
+        "" if office("spreadsheet") || mime == "application/vnd.ms-excel" => "Tableur",
+        "" if office("wordprocessing") || mime == "application/msword" => "Document",
+        "" if office("presentation") => "Présentation",
+        _ => "Fichier",
+    }
+}
+
 /// Une vignette.
 enum Thumb {
     /// Pas une image, ou trop lourde pour être lue d'office.
@@ -145,6 +162,8 @@ struct Item {
     disguised: bool,
     size: u64,
     guess: Guess,
+    /// Ce que son nom en dit, quand elle n'a pas d'aperçu.
+    family: &'static str,
     /// Le danger que le nom seul annonce.
     feared: Option<Danger>,
     /// Le verdict sur les octets, une fois lus.
@@ -178,6 +197,7 @@ impl Item {
             Thumb::None
         };
         Self {
+            family: family(&name, &attachment.mime),
             raw: attachment.name.clone(),
             disguised: pieces::hides_characters(attachment.name.as_deref()),
             name,
@@ -231,6 +251,7 @@ impl Item {
             (Some(Kind::Text { markup: true }), _) => "Source",
             (Some(Kind::Text { markup: false }), _) | (None, Guess::Text) => "Texte",
             (Some(Kind::Pdf), _) | (None, Guess::Pdf) => "PDF",
+            _ if self.danger().is_none() => self.family,
             _ => "Fichier",
         }
     }
@@ -2422,6 +2443,37 @@ pub(crate) mod tests {
         ("deux.html", "text/html", 100),
         ("trois.svg", "image/svg+xml", 100),
     ];
+
+    #[test]
+    fn a_piece_without_a_preview_says_what_it_is() {
+        const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        for (name, mime, label) in [
+            ("budget.xlsx", XLSX, "Tableur"),
+            ("BUDGET.XLS", "application/octet-stream", "Tableur"),
+            ("budget.ods", "", "Tableur"),
+            ("lettre.docx", "", "Document"),
+            ("photos.zip", "application/zip", "Archive"),
+            ("budget", XLSX, "Tableur"),
+            // Le contrôle : l'inconnu, et ce qui se dit autrement.
+            ("budget.dat", XLSX, "Fichier"),
+            ("budget.csv", "text/csv", "Texte"),
+            ("budget.xlsx.exe", XLSX, "Fichier"),
+            ("budget.xlsm", XLSX, "Fichier"),
+        ] {
+            let parts = opened(&[(name, mime, 100)]);
+            assert_eq!(parts.items[0].label(), label, "{name}");
+        }
+        // Les octets, une fois lus, ne sont qu'un paquet ZIP : ça reste un classeur.
+        let mut parts = opened(&[("budget.xlsx", XLSX, 100)]);
+        parts.items[0].class = Some(pieces::classify(
+            Some("budget.xlsx"),
+            b"PK\x03\x04\x14\0\0\0",
+        ));
+        assert_eq!(parts.items[0].label(), "Tableur");
+        // Et un programme qui s'en donne le nom n'en est pas un.
+        parts.items[0].class = Some(pieces::classify(Some("budget.xlsx"), b"MZ\x90\0\x03\0\0\0"));
+        assert_eq!(parts.items[0].label(), "Fichier");
+    }
 
     #[test]
     fn a_web_page_opens_laid_out_and_gets_nothing_of_the_message() {

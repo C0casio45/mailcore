@@ -61,6 +61,7 @@ pub mod filename;
 pub mod filing;
 pub mod human;
 pub mod jsonrpc;
+pub mod sender;
 
 #[cfg(feature = "token-store")]
 pub mod token;
