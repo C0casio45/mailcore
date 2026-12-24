@@ -14,9 +14,10 @@
 //! oublié et une suppression ailleurs le font tomber juste.
 //!
 //! Le fichier dit seulement jusqu'où aller plus vite : « avec **ces copies-là**, tout ce que le serveur a
-//! sous tel numéro est là, ou dans la liste ». Les copies sont désignées par une empreinte. Si la base en a
-//! d'autres, la phrase ne vaut plus, et le dossier est relu une fois depuis son premier manquant. Les
-//! lignes de messages, elles, restent bonnes : au pire, l'une retarde une question d'un jour.
+//! sous tel numéro est là, ou dans la liste ». Une empreinte désigne les copies et la liste. Si la base en a
+//! d'autres, ou si une ligne est abîmée, la phrase ne vaut plus, et le dossier est relu une fois depuis son
+//! premier manquant. Les lignes de messages, elles, restent bonnes : au pire, l'une retarde une question
+//! d'un jour.
 //!
 //! L'ordre entre ce fichier et la base est donc libre, et une écriture ratée n'arrête rien. Des
 //! numéros, aucun nom.
@@ -69,11 +70,11 @@ impl Refused {
                 Line::Entry(uid, entry) => {
                     entries.insert(uid, entry);
                 }
-                Line::Reached(reached, copies) => said = Some((reached, copies)),
+                Line::Reached(reached, seal) => said = Some((reached, seal)),
             }
         }
         let reached = match said {
-            Some((reached, copies)) if copies == fingerprint(store, folder)? => Some(reached),
+            Some((reached, seal)) if seal == fingerprint(store, folder, &entries)? => Some(reached),
             _ => None,
         };
         Ok(Self {
@@ -126,8 +127,8 @@ impl Refused {
         due.into_iter().map(|it| it.1).collect()
     }
 
-    /// Demandé seul, et pas rendu, par un serveur qui en rend d'autres. Une fois de plus dès la relève suivante — une panne passagère ne
-    /// doit pas retarder un message —, puis après une heure, deux, quatre, jusqu'à un jour.
+    /// Demandé seul, et pas rendu, par un serveur qui en rend d'autres. Une fois de plus dès la relève
+    /// suivante, puis après une heure, deux, quatre, jusqu'à un jour.
     pub(crate) fn refuse(&mut self, uid: u32, now: i64) {
         let tries = self
             .entries
@@ -184,9 +185,9 @@ impl Refused {
         }
         // Rien ne manque : le témoin de la base dit tout, et le fichier n'a rien à ajouter.
         if let Some(reached) = self.reached.filter(|_| !self.entries.is_empty()) {
-            let copies = fingerprint(store, FolderId(self.folder))?;
+            let seal = fingerprint(store, FolderId(self.folder), &self.entries)?;
             // Écrire dans une chaîne ne peut pas échouer.
-            let _ = writeln!(text, "{} {validity} {reached} {copies:016x}", self.folder);
+            let _ = writeln!(text, "{} {validity} {reached} {seal:016x}", self.folder);
         }
         for (uid, Entry { tries, next }) in &self.entries {
             let _ = writeln!(text, "{} {validity} {uid} {tries} {next}", self.folder);
@@ -212,17 +213,20 @@ impl Refused {
     }
 }
 
-/// Quelles copies la base a dans ce dossier. Une seule de plus, de moins ou d'autre la change.
-fn fingerprint(store: &Store, folder: FolderId) -> Result<u64> {
-    let uids = store.known_uids(folder)?;
-    // FNV-1a : stable d'une version à l'autre, et personne n'a intérêt à la tromper.
-    Ok(uids.iter().fold(0xcbf2_9ce4_8422_2325, |hash, uid| {
-        (hash ^ u64::from(*uid)).wrapping_mul(0x0100_0000_01b3)
+/// Quelles copies la base a dans ce dossier, et quels messages la liste dit manquants. Un seul de plus,
+/// de moins ou d'autre la change.
+fn fingerprint(store: &Store, folder: FolderId, entries: &BTreeMap<u32, Entry>) -> Result<u64> {
+    let copies = store.known_uids(folder)?;
+    // FNV-1a : stable d'une version à l'autre, et personne n'a intérêt à la tromper. Aucun numéro ne vaut
+    // zéro : il sépare les deux suites.
+    let all = copies.into_iter().chain([0]).chain(entries.keys().copied());
+    Ok(all.fold(0xcbf2_9ce4_8422_2325, |hash, uid| {
+        (hash ^ u64::from(uid)).wrapping_mul(0x0100_0000_01b3)
     }))
 }
 
 enum Line {
-    /// Jusqu'où tout a été demandé, et l'empreinte des copies pour lesquelles c'est vrai.
+    /// Jusqu'où tout a été demandé, et l'empreinte de ce pour quoi c'est vrai.
     Reached(u32, u64),
     Entry(u32, Entry),
 }
@@ -292,6 +296,18 @@ mod tests {
         assert_eq!(read(1, Some(7)).resume(Some(5)), Some(12));
         assert_eq!(read(1, Some(8)).resume(Some(5)), Some(5));
         assert_eq!(read(1, Some(7)).resume(None), None);
+        // Une ligne perdue : ce qui reste de la liste ne dit plus jusqu'où tout a été demandé.
+        let path = store.root().join(FILE);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let cut: String = whole
+            .split_inclusive('\n')
+            .filter(|it| !it.starts_with("1 7 9 "))
+            .collect();
+        assert_ne!(cut, whole);
+        std::fs::write(&path, cut).unwrap();
+        assert_eq!(read(1, Some(7)).resume(Some(5)), Some(5));
+        assert_eq!(read(2, Some(7)).resume(Some(5)), Some(12));
+        std::fs::write(&path, whole).unwrap();
         assert_eq!((read(1, Some(7)).len(), read(2, Some(7)).len()), (2, 2));
         assert_eq!(read(1, Some(7)).due(10), [5]);
         assert_eq!(read(1, Some(8)).len() + read(1, None).len(), 0);
