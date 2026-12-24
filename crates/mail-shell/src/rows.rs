@@ -124,6 +124,7 @@ pub(super) fn row_widget(
     row: &dto::Row,
     around: Around<'_>,
 ) -> (egui::Response, Option<RowAction>) {
+    let row = &*short(row);
     let id = ui.id().with(("ligne", row.id));
     let sense = if around.reachable {
         egui::Sense::click()
@@ -264,6 +265,40 @@ pub(super) fn row_widget(
         response
     };
     (response, clicked)
+}
+
+/// Ce qu'on met en page d'un texte écrit par l'expéditeur, au plus. Une ligne d'écran en montre deux
+/// cents ; un sujet d'un mégaoctet coûtait un quart de seconde à la première image.
+pub(super) const LONGEST: usize = 2_000;
+
+/// Le début d'un texte, et « … » s'il en manque.
+pub(super) fn start(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(max) {
+        None => text.into(),
+        Some((at, _)) => format!("{}…", &text[..at]).into(),
+    }
+}
+
+/// La même ligne, ses textes ramenés à ce qui peut se voir. Le sujet entier se lit dans la source du
+/// message.
+pub(super) fn short(row: &dto::Row) -> std::borrow::Cow<'_, dto::Row> {
+    use std::borrow::Cow;
+    let name = row.from_name.as_deref().unwrap_or_default();
+    // En octets : jamais moins que de caractères.
+    if row.subject.len().max(row.from.len()).max(name.len()) <= LONGEST {
+        return Cow::Borrowed(row);
+    }
+    Cow::Owned(dto::Row {
+        subject: start(&row.subject, LONGEST).into_owned(),
+        from: start(&row.from, LONGEST).into_owned(),
+        from_name: row
+            .from_name
+            .as_deref()
+            .map(|it| start(it, LONGEST).into_owned()),
+        folder: row.folder,
+        found_by: row.found_by,
+        ..*row
+    })
 }
 
 /// Où ce mot commence et finit dans un texte, sans égard à la casse. En octets du texte
@@ -514,6 +549,31 @@ mod tests {
         // Un seul compte : son nom n'est pas écrit.
         let alone = drawn(900.0, &it, Around::default());
         assert!(!alone.iter().any(|it| it.0 == "Atelier"));
+    }
+
+    /// Un sujet n'a pas de borne à l'arrivée : seule sa part visible se met en page.
+    #[test]
+    fn an_endless_subject_is_laid_out_only_where_it_shows() {
+        let laid = |row: &dto::Row, words: &[&str]| -> usize {
+            let around = Around {
+                words: &words.iter().map(|it| (*it).to_owned()).collect::<Vec<_>>(),
+                ..Around::default()
+            };
+            let texts = drawn(900.0, row, around);
+            texts.iter().map(|it| it.0.chars().count()).sum()
+        };
+        let mut it = row();
+        assert!(laid(&it, &[]) < 100);
+        it.subject = "é".repeat(500_000);
+        it.from_name = Some("n".repeat(500_000));
+        it.from = "a".repeat(500_000);
+        for words in [&[][..], &["é"]] {
+            let count = laid(&it, words);
+            assert!((LONGEST..3 * LONGEST).contains(&count), "{count}");
+        }
+        assert!(matches!(short(&row()), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(start("été", 2), "ét…");
+        assert_eq!(start("été", 3), "été");
     }
 
     #[test]
