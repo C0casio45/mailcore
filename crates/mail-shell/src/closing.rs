@@ -916,6 +916,10 @@ mod tests {
                 answered(true, Some(back()), &["devis.pdf"]),
                 Some("sans sa pièce devis.pdf"),
             ),
+            (
+                answered(true, Some(back()), &[dto::PARTLY_READ]),
+                Some("pas pu être relu en entier"),
+            ),
             (Reply::CancelGone { id: 3 }, Some("n'est plus en file")),
             // Le contrôle : annulé et rendu entier, il n'y a rien à dire.
             (answered(true, Some(back()), &[]), None),
