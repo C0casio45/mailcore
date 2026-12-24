@@ -1687,6 +1687,25 @@ fn a_cancelled_message_names_the_piece_it_lost() {
     }
 }
 
+/// Relu en partie : c'est dit, et le message ne repart pas avant qu'on l'ait vérifié.
+#[test]
+fn a_cancelled_message_read_in_part_says_so() {
+    let mut it = Played::new();
+    it.say(Reply::Cancelled {
+        id: 3,
+        cancelled: true,
+        draft: Some(Box::new(listed(8, "à relire"))),
+        missing: vec!["devis.pdf".to_owned(), dto::PARTLY_READ.to_owned()],
+    });
+    let (tone, said) = it.shell.status.clone().unwrap();
+    assert!(
+        tone == theme::Tone::Attention && said.contains("pas pu être relu en entier"),
+        "{said}"
+    );
+    // La rédaction refuse l'envoi tant que cette liste n'est pas vide.
+    assert_eq!(it.shell.compose.as_ref().unwrap().missing.len(), 2);
+}
+
 #[test]
 fn a_second_cancel_does_not_say_that_the_message_is_leaving() {
     let mut it = Real::new();

@@ -147,6 +147,29 @@ fn a_late_client_never_reaches_the_draft_that_came_back() {
     }
 }
 
+/// Un envoi relu en partie : annulé, rendu, et la réponse le dit.
+#[test]
+fn a_message_read_in_part_is_cancelled_and_said() {
+    let bed = bed();
+    let account = mailcore::AccountId(1);
+    for (words, missing) in [(0, json!([])), (20_000, json!([mailapi::dto::PARTLY_READ]))] {
+        let raw = format!(
+            "To: jean@ailleurs.invalid\r\nSubject: devis{}\r\n\r\ntrois paragraphes\r\n",
+            " =?aa?q?".repeat(words)
+        );
+        let blob = bed.store.blobs().put(raw.as_bytes()).unwrap().hash;
+        let to = ["jean@ailleurs.invalid".to_owned()];
+        let id = bed
+            .store
+            .enqueue(account, blob, "marie@exemple.invalid", &to, 1, 1, Some(FAR))
+            .unwrap();
+        let back = bed.call("outbox.cancel", json!({"id": id.0}));
+        assert_eq!(back["cancelled"], true);
+        assert_eq!(back["missing"], missing);
+        assert_eq!(back["draft"]["body"], "trois paragraphes\n");
+    }
+}
+
 /// Une pièce purgée que le disque refuse de ranger : le texte revient, et la réponse la nomme.
 #[test]
 fn a_text_comes_back_without_the_piece_that_cannot_be_stored() {

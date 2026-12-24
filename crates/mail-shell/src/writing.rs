@@ -856,7 +856,13 @@ impl Shell {
         self.propose(ui, focused.as_ref(), pending);
         if !draft.missing.is_empty() {
             for missing in &draft.missing {
-                let text = format!("Pièce non jointe : {missing}");
+                let text = if missing == dto::PARTLY_READ {
+                    "Message relu en partie : relisez le texte, l'objet, les destinataires et les \
+                     pièces."
+                        .to_owned()
+                } else {
+                    format!("Pièce non jointe : {missing}")
+                };
                 let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
                 ui.add(egui::Label::new(text).wrap());
             }
@@ -951,6 +957,9 @@ impl Shell {
                 Some((true, text))
             } else if picking {
                 Some((false, "Choix d'un fichier…".to_owned()))
+            } else if draft.missing.iter().any(|it| it == dto::PARTLY_READ) {
+                let text = "Message relu en partie : le vérifier, puis « Continuer sans ».";
+                Some((false, text.to_owned()))
             } else if !draft.missing.is_empty() {
                 let text = "Une pièce manque : la joindre de nouveau, ou continuer sans.";
                 Some((false, text.to_owned()))

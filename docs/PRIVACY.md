@@ -154,7 +154,8 @@ les endroits connus où elle relirait ou recopierait sans fin. Rien n'est refus�
 
 Un texte rempli de filets de tirets, ou une archive de centaines de lettres, n'est pas un message coûteux :
 il se lit comme `mail-parser` seul le lirait. Quand une lecture est partielle, le journal donne le numéro
-interne du message, sa taille et ce qui s'est ouvert, et rien d'autre. Le relire avec une version corrigée
+interne du message, sa taille et ce qui s'est ouvert, et rien d'autre. Annuler un envoi le relit par le
+même chemin ; s'il se lit en partie, le brouillon revient et dit ce qui lui manque. Le relire avec une version corrigée
 demandera une colonne : `docs/design-lecture-partielle.md`.
 
 **L'analyseur ne reçoit jamais des octets que le parcours n'a pas acceptés tels quels.** Une coupure n'est

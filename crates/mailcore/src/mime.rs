@@ -142,10 +142,54 @@ fn analyse_headers<'a>(parser: &MessageParser, accepted: &'a [u8]) -> Option<Mes
     parser.parse_headers(accepted)
 }
 
+/// Ce qu'une lecture n'a pas rendu, pour qui doit le dire. Un message joint resté fichier n'y est pas :
+/// ses octets sont là, entiers.
+#[derive(Debug, Default)]
+pub(crate) struct Loss {
+    cuts: Vec<usize>,
+    /// Le message n'a pas été séparé en toutes ses pièces : ce qui se lit comme son texte n'en est pas un.
+    pub(crate) unsplit: bool,
+}
+
+impl Loss {
+    /// Vrai si quelque chose manque ailleurs que dans ces pièces.
+    pub(crate) fn beyond<'a>(&self, parts: impl Iterator<Item = &'a MessagePart<'a>>) -> bool {
+        let spans: Vec<Range<usize>> = parts.map(span).collect();
+        self.unsplit
+            || self
+                .cuts
+                .iter()
+                .any(|cut| !spans.iter().any(|it| it.contains(cut)))
+    }
+
+    /// Vrai si cette pièce a un champ coupé, le sien ou celui d'un message qu'elle contient.
+    pub(crate) fn touches(&self, part: &MessagePart<'_>) -> bool {
+        self.cuts.iter().any(|cut| span(part).contains(cut))
+    }
+}
+
+/// La place d'une pièce dans son message, en-têtes compris.
+fn span(part: &MessagePart<'_>) -> Range<usize> {
+    part.offset_header as usize..part.offset_end as usize
+}
+
+/// [`parse`], et ce qui y manque.
+pub(crate) fn parse_telling(raw: &[u8]) -> Option<(Message<'_>, Loss)> {
+    read_within(raw, &Budget::new(raw.len()), None)
+}
+
 fn parse_within<'a>(raw: &'a [u8], budget: &Budget, id: Option<MessageId>) -> Option<Message<'a>> {
+    read_within(raw, budget, id).map(|(message, _)| message)
+}
+
+fn read_within<'a>(
+    raw: &'a [u8],
+    budget: &Budget,
+    id: Option<MessageId>,
+) -> Option<(Message<'a>, Loss)> {
     let reading = Reading::affordable(raw, budget);
     if !reading.changed {
-        return analyse(raw);
+        return analyse(raw).map(|it| (it, Loss::default()));
     }
     if reading.is_partial() {
         tracing::warn!(
@@ -157,7 +201,10 @@ fn parse_within<'a>(raw: &'a [u8], budget: &Budget, id: Option<MessageId>) -> Op
     }
     let mut message = detached(analyse(&reading.raw)?);
     restore(&mut message, raw, &reading);
-    Some(message)
+    let unsplit =
+        reading.scope == Scope::Closed || reading.edits.values().any(|it| it.kind == Retype::Whole);
+    let cuts = reading.cuts;
+    Some((message, Loss { cuts, unsplit }))
 }
 
 /// Les seuls en-têtes d'un message : objet, dates, adresses et identifiants.
@@ -418,8 +465,8 @@ struct Reading<'a> {
     changed: bool,
     /// Les types changés, par le début de leur champ.
     edits: HashMap<usize, Edit>,
-    /// Un champ a été coupé.
-    cut: bool,
+    /// Où des champs ont été coupés.
+    cuts: Vec<usize>,
     scope: Scope,
     /// Les messages joints que `mail-parser` ouvrirait, au plus.
     openings: usize,
@@ -435,7 +482,7 @@ impl<'a> Reading<'a> {
             raw: Cow::Borrowed(raw),
             changed: false,
             edits: HashMap::new(),
-            cut: false,
+            cuts: Vec::new(),
             scope: Scope::Everything,
             openings: 0,
             plain: Vec::new(),
@@ -562,7 +609,7 @@ impl<'a> Reading<'a> {
     /// pas : il se lit comme `mail-parser` le lirait.
     fn is_partial(&self) -> bool {
         let closes = |it: &Edit| it.kind != Retype::Unbounded;
-        self.cut || self.scope == Scope::Closed || self.edits.values().any(closes)
+        !self.cuts.is_empty() || self.scope == Scope::Closed || self.edits.values().any(closes)
     }
 
     /// Lit le bloc d'en-têtes qui commence ici, et ceux des messages joints en clair qu'il ouvre.
@@ -732,7 +779,7 @@ impl<'a> Reading<'a> {
         if let Some(cut) = cut
             && cut + CUT.len() < text.len()
         {
-            self.cut = true;
+            self.cuts.push(start + cut);
             self.write(start + cut, CUT);
         }
     }
@@ -1111,7 +1158,7 @@ pub(crate) mod tests {
                            Content-Transfer-Encoding: quoted-printable";
 
     /// Un message dont chaque pièce annonce une frontière qui n'arrive jamais.
-    fn without_boundaries(parts: usize) -> String {
+    pub(crate) fn without_boundaries(parts: usize) -> String {
         format!(
             "From: Marie <marie@exemple.invalid>\r\nSubject: devis\r\n\
              Content-Type: multipart/mixed; boundary=A\r\n\r\n{}--A--\r\n",
@@ -1169,7 +1216,7 @@ pub(crate) mod tests {
         });
     }
 
-    fn given_during(run: impl FnOnce()) -> Vec<Vec<u8>> {
+    pub(crate) fn given_during(run: impl FnOnce()) -> Vec<Vec<u8>> {
         GIVEN.set(Some(Vec::new()));
         run();
         GIVEN.take().unwrap()
@@ -1178,7 +1225,7 @@ pub(crate) mod tests {
     /// Le travail que `mail-parser` ferait sur ces octets : ce qu'il relit et ce qu'il recopie. Compté
     /// ici d'après ce qu'il a lu, pas d'après le parcours. Une fin est ajoutée : sans elle, il lirait
     /// des en-têtes sans fin, et les jetterait sans le dire.
-    fn work_on(given: &[u8]) -> usize {
+    pub(crate) fn work_on(given: &[u8]) -> usize {
         fn within(message: &Message<'_>, source: &[u8]) -> usize {
             let mut work = 0;
             for part in &message.parts {

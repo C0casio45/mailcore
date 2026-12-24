@@ -21,8 +21,13 @@
 //! n'est décidé avant le dernier temps : une ligne prise entre-temps n'est plus `queued`, et le `WHERE`
 //! la refuse. Un numéro de file ne resert jamais (`AUTOINCREMENT`) et un contenu est nommé par son
 //! empreinte : ce qui a été relu est bien ce message-là.
+//!
+//! ## Ce qui n'a pas pu être relu se dit
+//!
+//! Un message trop coûteux se lit en partie ([`crate::mime`]). L'annulation a lieu quand même, et
+//! [`Reread::missing`] et [`Reread::is_partial`] disent ce qui manque au brouillon. Les octets de l'envoi
+//! restent au magasin.
 
-use mail_parser::MessageParser;
 use rusqlite::params;
 
 use crate::error::Result;
@@ -30,7 +35,7 @@ use crate::model::{OutboxId, Outgoing, SendState};
 use crate::store::Store;
 use crate::store::blobs::{BlobStore as _, FsBlobStore};
 use crate::store::drafts::{Draft, DraftAttachment, DraftId, write_draft};
-use crate::{addresses, query};
+use crate::{addresses, mime, query};
 
 /// Ce qu'une annulation a donné.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +65,7 @@ pub struct Reread {
     id: OutboxId,
     draft: Option<Draft>,
     missing: Vec<String>,
+    partial: bool,
 }
 
 // À la main : un `Debug` dérivé écrirait les destinataires et le texte du message.
@@ -81,11 +87,18 @@ impl std::fmt::Debug for Reread {
 }
 
 impl Reread {
-    /// Le nom des pièces qui n'ont pas pu être rangées : le brouillon revient sans elles. **À dire** —
+    /// Le nom des pièces qui n'ont pas pu être reprises : le brouillon revient sans elles. **À dire** —
     /// renvoyé tel quel, le message partirait sans.
     #[must_use]
     pub fn missing(&self) -> &[String] {
         &self.missing
+    }
+
+    /// Vrai s'il manque au brouillon autre chose qu'une pièce qu'on sait nommer : le texte, un bout de
+    /// l'objet ou des destinataires. **À dire** aussi.
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 }
 
@@ -176,6 +189,16 @@ impl Store {
     }
 }
 
+/// Ce que la relecture a rendu.
+struct Returned {
+    draft: Draft,
+    missing: Vec<String>,
+    partial: bool,
+}
+
+/// Ce qu'on montre du nom d'une pièce perdue. Un nom coupé peut faire un mébioctet.
+const MAX_NAME: usize = 200;
+
 impl Recall {
     /// Le temps long : relit le message et range ses pièces. **Rien n'est annulé ici**, et un message
     /// qui ne se relit pas n'est pas une erreur — il s'annulera sans brouillon.
@@ -189,21 +212,30 @@ impl Recall {
                 .ok()
                 .flatten()
         });
-        let (draft, missing) = reread.unzip();
+        let (draft, (missing, partial)) = reread.map_or_else(Default::default, |it| {
+            (Some(it.draft), (it.missing, it.partial))
+        });
         Reread {
             id: self.id,
             draft,
-            missing: missing.unwrap_or_default(),
+            missing,
+            partial,
         }
     }
 
-    /// Le brouillon que ces octets étaient, et le nom des pièces qui n'ont pas pu être rangées. `None`
-    /// s'ils ne se lisent pas comme un message.
-    fn draft_of(&self, line: &Outgoing) -> Result<Option<(Draft, Vec<String>)>> {
+    /// Le brouillon que ces octets étaient, et ce qui n'a pas pu être repris. `None` s'ils ne se lisent
+    /// pas comme un message.
+    ///
+    /// Par `mime`, comme toute lecture : une pièce transférée peut coûter aussi cher ici qu'à son arrivée.
+    fn draft_of(&self, line: &Outgoing) -> Result<Option<Returned>> {
         let raw = self.blobs.read(line.blob)?;
-        let Some(parsed) = MessageParser::default().parse(&raw) else {
+        let Some((parsed, loss)) = mime::parse_telling(&raw) else {
             return Ok(None);
         };
+        let partial = loss.beyond(parsed.attachments());
+        if partial {
+            tracing::warn!(job = self.id.0, "envoi annulé relu en partie");
+        }
         let to = parsed.to().map(query::mailboxes).unwrap_or_default();
         let cc = parsed.cc().map(query::mailboxes).unwrap_or_default();
         let named: Vec<String> = to
@@ -222,10 +254,13 @@ impl Recall {
             .body_text(0)
             // Un texte voyage en `CRLF`, et se tape en `LF` : la signature ne se reconnaîtrait pas.
             .map(|it| it.replace("\r\n", "\n"))
+            // Pas séparé de ses pièces, ce n'est pas le texte tapé : rien vaut mieux.
+            .filter(|_| !loss.unsplit)
             .unwrap_or_default();
         // La signature n'était pas dans le texte tapé : la laisser la doublerait au prochain envoi.
         // Changée depuis, elle ne se reconnaît plus, et reste alors dans le texte, sans être rejointe.
         let sign = match &self.signature {
+            _ if loss.unsplit => true,
             Some(signature) if !signature.trim().is_empty() => {
                 match body.trim_end().strip_suffix(signature.trim_end()) {
                     Some(typed) if typed.is_empty() || typed.ends_with("\n\n") => {
@@ -244,7 +279,12 @@ impl Recall {
         // Une pièce qui ne se range plus — purgée du magasin, et le disque refuse l'écriture — ne fait
         // pas perdre le texte.
         let (mut attachments, mut missing) = (Vec::new(), Vec::new());
-        for (filename, mime, bytes) in query::attached_files(&raw, &parsed) {
+        let files = query::attached_files(&raw, &parsed).zip(parsed.attachments());
+        for ((filename, mime, bytes), part) in files {
+            if loss.touches(part) {
+                missing.push(filename.chars().take(MAX_NAME).collect());
+                continue;
+            }
             match self.blobs.put(&bytes) {
                 Ok(put) => attachments.push(DraftAttachment {
                     blob: put.hash,
@@ -272,7 +312,11 @@ impl Recall {
             attachments,
             updated_at: 0,
         };
-        Ok(Some((draft, missing)))
+        Ok(Some(Returned {
+            draft,
+            missing,
+            partial,
+        }))
     }
 }
 
@@ -280,6 +324,7 @@ impl Recall {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::attachtext::tests::base64;
     use crate::model::BlobHash;
 
     /// Un store et un message en file.
@@ -295,6 +340,183 @@ mod tests {
             .enqueue(account, blob, "marie@exemple.invalid", &to, 1, 1, None)
             .unwrap();
         (dir, store, id)
+    }
+
+    /// Ces octets mis en file puis relus, comme avant une annulation.
+    fn reread(raw: &str) -> (tempfile::TempDir, Store, Reread) {
+        let (dir, store, _) = queued();
+        let account = store.outbox().unwrap()[0].account;
+        let blob = store.blobs().put(raw.as_bytes()).unwrap().hash;
+        let to = ["jean@exemple.invalid", "cache@exemple.invalid"].map(str::to_owned);
+        let size = raw.len() as u64;
+        let id = store
+            .enqueue(account, blob, "marie@exemple.invalid", &to, size, 1, None)
+            .unwrap();
+        let reread = store.start_recall(id).unwrap().unwrap().reread();
+        (dir, store, reread)
+    }
+
+    /// Un message composé ici : son texte, et des pièces en base64.
+    fn sent(subject: &str, files: &[(&str, &[u8])]) -> String {
+        let files: String = files
+            .iter()
+            .map(|(fields, content)| {
+                format!(
+                    "--F\r\n{fields}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                    base64(content)
+                )
+            })
+            .collect();
+        format!(
+            "From: marie@exemple.invalid\r\nTo: Jean <jean@exemple.invalid>\r\n\
+             Subject: {subject}\r\nIn-Reply-To: <b@x.invalid>\r\n\
+             References: <a@x.invalid> <b@x.invalid>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"F\"\r\n\r\n\
+             --F\r\nContent-Type: multipart/alternative; boundary=\"T\"\r\n\r\n\
+             --T\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nvoilà\r\nle devis\r\n\
+             --T\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>voilà</p>\r\n--T--\r\n\
+             {files}--F--\r\n"
+        )
+    }
+
+    const PDF: &str = "Content-Type: application/pdf; name=\"a.pdf\"\r\n\
+                       Content-Disposition: attachment; filename=\"a.pdf\"";
+    const LETTER: &str = "Content-Type: message/rfc822; name=\"tr.eml\"\r\n\
+                          Content-Disposition: attachment; filename=\"tr.eml\"";
+
+    fn piece(filename: &str, mime: &str, content: &[u8]) -> DraftAttachment {
+        DraftAttachment {
+            blob: BlobHash::of(content),
+            filename: filename.to_owned(),
+            mime: mime.to_owned(),
+            size: content.len() as u64,
+        }
+    }
+
+    /// Le brouillon que [`sent`] rend quand rien ne manque.
+    fn whole(account: crate::AccountId, attachments: Vec<DraftAttachment>) -> Draft {
+        Draft {
+            id: None,
+            account,
+            to: "Jean <jean@exemple.invalid>".to_owned(),
+            cc: String::new(),
+            bcc: "cache@exemple.invalid".to_owned(),
+            subject: "Éloïse".to_owned(),
+            body: "voilà\nle devis".to_owned(),
+            in_reply_to: Some("b@x.invalid".to_owned()),
+            references: vec!["a@x.invalid".to_owned(), "b@x.invalid".to_owned()],
+            sign: true,
+            attachments,
+            updated_at: 0,
+        }
+    }
+
+    const SUBJECT: &str = "=?utf-8?q?=C3=89lo=C3=AFse?=";
+
+    /// Rien ne change pour un message ordinaire : le même brouillon, champ par champ, et rien à dire. Et
+    /// ce qui l'a composé est la lecture que `mail-parser` en ferait seul.
+    #[test]
+    fn an_ordinary_message_comes_back_as_it_was() {
+        let letter = "Subject: x\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n\
+                      --I\r\n\r\ny\r\n--I\r\nContent-Type: image/png\r\n\r\nz\r\n--I--\r\n";
+        let csv = "Content-Type: text/csv; name=\"c.csv\"\r\n\
+                   Content-Disposition: attachment; filename=\"c.csv\"";
+        let raw = sent(
+            SUBJECT,
+            &[
+                (PDF, b"%PDF-1.4"),
+                (LETTER, letter.as_bytes()),
+                (csv, b"caf\xe9;1\r\n"),
+            ],
+        );
+        let alone = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(mime::parse(raw.as_bytes()).unwrap() == alone);
+
+        let (_dir, store, reread) = reread(&raw);
+        assert!(reread.missing().is_empty() && !reread.is_partial());
+        let expected = whole(
+            store.outbox().unwrap()[0].account,
+            vec![
+                piece("a.pdf", "application/pdf", b"%PDF-1.4"),
+                piece("tr.eml", "message/rfc822", letter.as_bytes()),
+                piece("c.csv", "text/csv", b"caf\xe9;1\r\n"),
+            ],
+        );
+        assert_eq!(reread.draft, Some(expected));
+    }
+
+    /// Une lettre hors de prix, transférée : la relire pour annuler ne coûte pas plus qu'à son arrivée,
+    /// et elle revient entière. Compté en travail d'analyse, pas en durée.
+    #[test]
+    fn a_costly_letter_sent_on_is_not_opened_to_be_cancelled() {
+        use crate::mime::tests::{given_during, without_boundaries, work_on};
+
+        let letter = without_boundaries(8_000);
+        let raw = sent(SUBJECT, &[(LETTER, letter.as_bytes()), (PDF, b"%PDF-1.4")]);
+        let mut back = None;
+        let given = given_during(|| back = Some(reread(&raw)));
+        let (_dir, store, reread) = back.unwrap();
+
+        assert!(!given.is_empty(), "lu sans passer par `mime`");
+        let work: usize = given.iter().map(|it| work_on(it)).sum();
+        let bound = 100 * raw.len();
+        assert!(work < bound, "{work}");
+        // Le contrôle : l'analyseur seul est bien au-dessus.
+        assert!(work_on(raw.as_bytes()) > 10 * bound);
+
+        assert!(reread.missing().is_empty() && !reread.is_partial());
+        let expected = whole(
+            store.outbox().unwrap()[0].account,
+            vec![
+                piece("tr.eml", "message/rfc822", letter.as_bytes()),
+                piece("a.pdf", "application/pdf", b"%PDF-1.4"),
+            ],
+        );
+        assert_eq!(reread.draft, Some(expected));
+    }
+
+    /// Une pièce dont un champ a été coupé ne revient pas à moitié : elle est nommée.
+    #[test]
+    fn a_piece_read_in_part_is_named_and_left_out() {
+        let marks = format!("{PDF}; x={}", "'*b".repeat(20_000)).replace("a.pdf", "devis.pdf");
+        let raw = sent(SUBJECT, &[(&marks, b"%PDF-1.4"), (PDF, b"%PDF-1.7")]);
+        let (_dir, store, reread) = reread(&raw);
+        assert_eq!(reread.missing(), ["devis.pdf"]);
+        assert!(!reread.is_partial());
+        let kept = vec![piece("a.pdf", "application/pdf", b"%PDF-1.7")];
+        let expected = whole(store.outbox().unwrap()[0].account, kept);
+        assert_eq!(reread.draft, Some(expected));
+    }
+
+    /// Un objet coupé, ou un texte qu'on n'a pas su séparer de ses pièces : c'est dit, le reste revient,
+    /// l'annulation a lieu, et l'envoi reste au magasin.
+    #[test]
+    fn a_message_read_in_part_says_so_and_is_cancelled() {
+        let cut = sent(
+            &format!("devis{}", " =?aa?q?".repeat(20_000)),
+            &[(PDF, b"%PDF")],
+        );
+        let far = sent(SUBJECT, &[(PDF, b"%PDF")])
+            .replace("\"T\"", &format!("\"{}\"", "T".repeat(300)))
+            .replace("--T", &format!("--{}", "T".repeat(300)));
+        for (raw, body) in [(cut, "voilà\nle devis"), (far, "")] {
+            let (_dir, store, reread) = reread(&raw);
+            assert!(reread.is_partial() && reread.missing().is_empty());
+            let id = reread.id;
+            let Recalled::Draft(draft) = store.finish_recall(reread, 2).unwrap() else {
+                panic!("pas rendu");
+            };
+            assert!(store.outgoing(id).unwrap().is_none());
+            let draft = store.draft(draft).unwrap().unwrap();
+            assert_eq!(draft.body, body);
+            assert_eq!(draft.to, "Jean <jean@exemple.invalid>");
+            assert_eq!(
+                draft.attachments,
+                [piece("a.pdf", "application/pdf", b"%PDF")]
+            );
+            let kept = store.blobs().read(BlobHash::of(raw.as_bytes())).unwrap();
+            assert!(kept == raw.as_bytes());
+        }
     }
 
     /// La ligne elle-même est abîmée : elle ne se lit pas, et s'annule quand même — sauf déjà prise.

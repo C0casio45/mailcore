@@ -778,6 +778,7 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
     let now = now();
     let reread = store.start_recall(target)?.map(|it| it.reread());
     let missing = reread.as_ref().map_or(&[][..], |it| it.missing()).to_vec();
+    let partial = reread.as_ref().is_some_and(mailcore::Reread::is_partial);
     let recalled = reread.map_or(Ok(mailcore::Recalled::TooLate), |it| {
         store.finish_recall(it, now)
     })?;
@@ -799,6 +800,12 @@ pub fn cancel(root: Option<&Utf8PathBuf>, id: i64) -> Result<()> {
             _ => "Son texte n'a pas pu être rendu : il n'est pas dans les brouillons.",
         }
     );
+    if partial {
+        println!(
+            "Il n'a pas pu être relu en entier : relisez le texte, l'objet, les destinataires et les \
+             pièces."
+        );
+    }
     for name in missing {
         // `escape_debug` : un nom de fichier peut porter de quoi effacer l'écran.
         println!(

@@ -224,7 +224,7 @@ mod tests {
         "𝐕𝐨𝐮𝐬",
     ];
 
-    const ORDINARY: [&str; 16] = [
+    const ORDINARY: [&str; 17] = [
         "Voussoir",
         "Chez Vous",
         "Rendez-vous Atelier",
@@ -240,6 +240,8 @@ mod tests {
         "山田太郎",
         "می\u{200c}خواهم",
         "Claire 👩\u{200d}🔧",
+        // Le sélecteur qui met le cœur en couleur ne se voit pas, et ne cache rien.
+        "Claire ❤\u{fe0f}",
         "Une expéditrice au nom interminable",
     ];
 

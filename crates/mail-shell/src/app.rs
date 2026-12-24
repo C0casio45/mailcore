@@ -2024,6 +2024,9 @@ impl Shell {
         }
         let without = match &back.missing[..] {
             [] => None,
+            some if some.iter().any(|it| it == dto::PARTLY_READ) => {
+                Some("mais n'a pas pu être relu en entier".to_owned())
+            }
             [name] => Some(format!("sans sa pièce {}", elide(name, 60))),
             many => Some(format!("sans {} de ses pièces", many.len())),
         };

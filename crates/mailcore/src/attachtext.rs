@@ -425,7 +425,7 @@ fn named_pdf(part: &mail_parser::MessagePart<'_>) -> bool {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mail_parser::MessageParser;
 
@@ -574,7 +574,7 @@ mod tests {
 
     /// Un encodeur base64 minimal : les fixtures portent des octets binaires, que seul un
     /// transfert encodé garde intacts dans un message.
-    fn base64(bytes: &[u8]) -> String {
+    pub(crate) fn base64(bytes: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();

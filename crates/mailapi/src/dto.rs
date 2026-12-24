@@ -684,6 +684,14 @@ pub struct Account {
 /// connaît pas.
 pub const PREPARING: &str = "EN PRÉPARATION";
 
+/// Dans le `missing` d'`outbox.cancel`, à la suite des pièces : le message n'a pas pu être relu en
+/// entier.
+///
+/// En français et dans la même liste : une application d'avant la montre comme une pièce, et retient
+/// l'envoi elle aussi.
+pub const PARTLY_READ: &str =
+    "une partie du message (relisez le texte, l'objet, les destinataires et les pièces)";
+
 /// Combien d'envois **terminés** — les plus récents — reçoivent leur objet dans `outbox.list`.
 ///
 /// Lire un objet coûte de l'ordre de 0,2 ms — ouvrir le blob, démarrer sa décompression, lire
