@@ -41,6 +41,10 @@ pub(super) const MOVE_KEY: egui::Key = egui::Key::D;
 const READ_AFTER: f64 = 2.0;
 /// Combien de temps une annulation se redemande quand le service ne peut pas encore trancher.
 const UNDO_PATIENCE: Duration = Duration::from_secs(120);
+/// Le temps au moins entre deux demandes de la même annulation. Pendant une remoisson, le service en
+/// écrit une marque à chaque demande, et cette écriture nous revient comme un changement du store :
+/// sans ce délai, l'application se répondrait à elle-même quatre fois par seconde.
+const UNDO_PACE: Duration = Duration::from_secs(2);
 /// Combien de gestes Ctrl+Z peut remonter.
 const KEPT: usize = 20;
 
@@ -167,7 +171,19 @@ struct Undoing {
     back: HashSet<i64>,
     since: Instant,
     in_flight: bool,
+    /// La dernière demande.
+    asked: Option<Instant>,
+    /// Le store a changé depuis, trop tôt pour redemander : [`Shell::follow_moves`] le fera.
+    owed: bool,
     waits: Waits,
+}
+
+impl Undoing {
+    /// Ce qu'il reste à attendre avant de redemander.
+    fn too_soon(&self) -> Duration {
+        self.asked
+            .map_or(Duration::ZERO, |it| UNDO_PACE.saturating_sub(it.elapsed()))
+    }
 }
 
 /// Le choix d'un dossier, sous « Déplacer ».
@@ -1075,18 +1091,28 @@ impl Shell {
             gesture,
             since: Instant::now(),
             in_flight: false,
+            asked: None,
+            owed: false,
             waits: Waits::Nothing,
         });
         self.say(Tone::Info, "Annulation en cours…");
         self.ask_undo();
     }
 
-    /// Demande l'annulation, ou la redemande : le même reçu se rejoue sans danger.
+    /// Demande l'annulation, ou la redemande : le même reçu se rejoue sans danger. Pas plus d'une fois
+    /// par [`UNDO_PACE`] : un changement qui tombe avant, ou pendant que la demande voyage, est retenu et
+    /// non perdu — c'est peut-être le dernier.
     pub(super) fn ask_undo(&mut self) {
-        let Some(undoing) = self.moving.undoing.as_mut().filter(|it| !it.in_flight) else {
+        let Some(undoing) = self.moving.undoing.as_mut() else {
             return;
         };
+        if undoing.in_flight || !undoing.too_soon().is_zero() {
+            undoing.owed = true;
+            return;
+        }
         undoing.in_flight = true;
+        undoing.owed = false;
+        undoing.asked = Some(Instant::now());
         let ask = Ask::Undo {
             gesture: undoing.gesture.number,
             receipt: undoing.left.clone(),
@@ -1188,7 +1214,16 @@ impl Shell {
         };
         let left = UNDO_PATIENCE.saturating_sub(undoing.since.elapsed());
         if !left.is_zero() || undoing.in_flight {
-            ctx.request_repaint_after(left.max(Duration::from_secs(1)));
+            let mut next = left.max(Duration::from_secs(1));
+            if undoing.owed && !undoing.in_flight {
+                let wait = undoing.too_soon();
+                if wait.is_zero() {
+                    self.ask_undo();
+                } else {
+                    next = next.min(wait);
+                }
+            }
+            ctx.request_repaint_after(next);
             return;
         }
         self.give_up_undoing();
@@ -1771,6 +1806,12 @@ pub(super) mod tests {
         }
     }
 
+    /// La dernière demande d'annulation a plus de deux secondes.
+    pub fn age_the_undo(shell: &mut Shell) {
+        let long_ago = Instant::now().checked_sub(super::UNDO_PACE).unwrap();
+        shell.moving.undoing.as_mut().unwrap().asked = Some(long_ago);
+    }
+
     pub fn nothing_undone() -> Undone {
         Undone {
             restored: Vec::new(),
@@ -2147,6 +2188,7 @@ pub(super) mod tests {
             it.say(undone(1, waiting()));
             assert!(moves(&it).is_empty(), "pas de boucle : {words}");
             assert_eq!(ids(&it), [1, 3, 4, 5], "{words}");
+            age_the_undo(&mut it.shell);
             it.say(Reply::Changed);
             let asked = moves(&it);
             assert!(
@@ -2163,6 +2205,52 @@ pub(super) mod tests {
             it.say(Reply::Changed);
             assert!(moves(&it).is_empty(), "{words}");
         }
+    }
+
+    /// Pendant une remoisson, chaque demande change le store. Le changement ne fait pas repartir la
+    /// demande aussitôt, et celui qu'on a retenu n'est pas oublié.
+    #[test]
+    fn a_pending_undo_is_not_asked_again_at_every_change() {
+        let busy = || Undone {
+            busy: vec![place(2)],
+            ..nothing_undone()
+        };
+        let follow = |it: &mut Played| it.shell.follow_moves(&egui::Context::default());
+        let mut it = played();
+        it.shell.file_aimed(Goal::Archive);
+        it.say(filed(1, taken(2)));
+        it.take();
+        it.shell.undo_last();
+        // La première part tout de suite.
+        assert_eq!(moves(&it).len(), 1);
+        for round in 0..3 {
+            // Le changement que la demande provoque arrive avant sa réponse, et d'autres après.
+            it.say(Reply::Changed);
+            it.say(undone(1, busy()));
+            let mut asked = 0;
+            for _ in 0..10 {
+                it.say(Reply::Changed);
+                follow(&mut it);
+                asked += moves(&it).len();
+            }
+            assert_eq!(asked, 0, "tour {round}");
+            // Deux secondes plus tard, sans autre changement : une, et une seule.
+            age_the_undo(&mut it.shell);
+            follow(&mut it);
+            follow(&mut it);
+            assert_eq!(moves(&it).len(), 1, "tour {round}");
+        }
+        // Un changement tombé pendant que la demande voyage suffit à la refaire.
+        it.say(Reply::Changed);
+        it.say(undone(1, busy()));
+        age_the_undo(&mut it.shell);
+        follow(&mut it);
+        assert_eq!(moves(&it).len(), 1);
+        // Le contrôle : si rien ne change, rien n'est redemandé.
+        it.say(undone(1, busy()));
+        age_the_undo(&mut it.shell);
+        follow(&mut it);
+        assert!(moves(&it).is_empty());
     }
 
     #[test]

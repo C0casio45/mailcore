@@ -6,7 +6,8 @@ use mailapi::filing::{FiledTo, Origin, Receipt, Refusal, Role, Target, Undecided
 
 use super::super::moving::Offer;
 use super::super::moving::tests::{
-    failed, filed, ids, moves, nothing, nothing_undone, place, played, receipt, row, said, undone,
+    age_the_undo, failed, filed, ids, moves, nothing, nothing_undone, place, played, receipt, row,
+    said, undone,
 };
 use super::super::writing::tests::{Desk, says};
 use super::*;
@@ -183,6 +184,7 @@ fn half_an_undo_says_how_many_came_back() {
     desk.it.say(undone(1, first));
     assert_eq!(ids(&desk.it), [1, 2, 3, 4]);
     desk.it.take();
+    age_the_undo(&mut desk.it.shell);
     desk.it.shell.ask_undo();
     let sent = moves(&desk.it);
     assert!(

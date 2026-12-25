@@ -339,6 +339,9 @@ pub struct Undone {
     pub refused: Vec<FileRefusal>,
     /// Les comptes à synchroniser : pour les retours, et pour voir les copies pas encore vues.
     pub accounts: Vec<AccountId>,
+    /// Ceux dont l'origine est en cours de remoisson. Une synchronisation **en cours** leur suffit :
+    /// c'est sa fin qu'on attend.
+    pub remaking: Vec<AccountId>,
 }
 
 /// Une ligne que l'utilisateur doit voir : refusée, ou pas partie depuis [`LATE`].
@@ -1018,8 +1021,10 @@ fn undo_one(
         .prepare_cached("SELECT uidnext IS NULL AND synced_at IS NULL FROM folders WHERE id = ?1")?
         .query_row(params![place.folder.0], |row| row.get(0))?;
     if remade && (rows.is_empty() || missing > 0) {
+        // Écrit à **chaque** demande, même répétée : la ligne en mémoire ne se voit pas d'ici, et rien ne
+        // dit que la marque actuelle est venue après sa lecture. Se taire laisserait repartir le message.
         keep_from_filters(tx, place)?;
-        remember(&mut undone.accounts, origin.account);
+        remember(&mut undone.remaking, origin.account);
         if left == 0 {
             undone.unseen.push(place);
         } else {

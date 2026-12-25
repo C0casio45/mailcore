@@ -547,6 +547,29 @@ fn undoing_during_the_hold_leaves_no_trace_and_replaying_it_is_harmless() {
     );
 }
 
+/// L'origine est en cours de remoisson : la réponse attend sa fin, et non une synchronisation de plus.
+#[test]
+fn undoing_while_the_origin_is_harvested_again_waits_for_that_harvest() {
+    let w = World::new();
+    let ia = w.folder(w.a, "INBOX");
+    let m = w.message("un", &[(ia, 1)]);
+    let filed = w.file(&[(m, Origin::Folder(ia))], &Target::Role(Role::Archive));
+    let sql = |text: &str| w.store.connection().execute(text, params![ia.0]).unwrap();
+    sql("UPDATE folders SET uidnext = NULL, synced_at = NULL WHERE id = ?1");
+    sql("DELETE FROM moves WHERE folder_id = ?1");
+    for _ in 0..2 {
+        let undone = w.store.undo_moves(&filed.receipt, NOW + 3).unwrap();
+        assert_eq!(undone.busy, [filed.receipt[0].place], "{undone:?}");
+        assert_eq!(undone.remaking, [w.a]);
+        assert!(undone.accounts.is_empty());
+    }
+    // Le contrôle : la remoisson finie, il n'y a plus rien à attendre.
+    sql("UPDATE folders SET synced_at = 1 WHERE id = ?1");
+    let undone = w.store.undo_moves(&filed.receipt, NOW + 3).unwrap();
+    assert_eq!(undone.restored, [filed.receipt[0].place], "{undone:?}");
+    assert!(undone.remaking.is_empty());
+}
+
 #[test]
 fn undoing_after_the_push_asks_for_the_inverse_move_once() {
     let w = World::new();

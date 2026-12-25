@@ -707,6 +707,16 @@ pub(crate) fn covered(pending: &[crate::jobs::Snapshot], account: i64) -> bool {
     })
 }
 
+/// Vrai si une synchronisation de ce compte est en file **ou en cours**. Pour qui attend la fin de celle
+/// qui tourne, et non ce qui arrive après elle.
+pub(crate) fn under_way(jobs: &[crate::jobs::Snapshot], account: i64) -> bool {
+    covered(jobs, account)
+        || jobs.iter().any(|it| {
+            it.state == crate::jobs::State::Running
+                && matches!(it.kind, Kind::Sync { account: only } if only.is_none_or(|it| it == account))
+        })
+}
+
 /// Dort, en se réveillant assez souvent pour voir un arrêt. Rend faux si l'arrêt est demandé.
 fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> bool {
     let deadline = Instant::now() + total;
@@ -734,7 +744,8 @@ fn now() -> i64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        BACKOFF, BACKOFF_CAP, Ended, HELD, covered, keep_watching, sleep_unless_stopped, wait_after,
+        BACKOFF, BACKOFF_CAP, Ended, HELD, covered, keep_watching, sleep_unless_stopped, under_way,
+        wait_after,
     };
     use crate::jobs::{Kind, Snapshot, State};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -791,6 +802,22 @@ mod tests {
             let pending = [job(kind, State::Running)];
             assert!(!covered(&pending, 4), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_running_sync_is_enough_for_who_waits_for_its_end() {
+        for account in [Some(4), None] {
+            for state in [State::Queued, State::Running] {
+                assert!(under_way(&[job(Kind::Sync { account }, state)], 4));
+            }
+            // Finie ou ratée, il en faut une autre.
+            for state in [State::Done, State::Failed, State::Cancelled] {
+                assert!(!under_way(&[job(Kind::Sync { account }, state)], 4));
+            }
+        }
+        let other = Kind::Sync { account: Some(2) };
+        assert!(!under_way(&[job(other, State::Running)], 4));
+        assert!(!under_way(&[], 4));
     }
 
     #[test]

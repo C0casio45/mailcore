@@ -6,7 +6,7 @@
 use mailapi::filing as wire;
 use mailapi::jsonrpc::{self, Error};
 use mailcore::AccountId;
-use mailcore::store::filing::{FILE_LIMIT, HOLD};
+use mailcore::store::filing::{FILE_LIMIT, HOLD, Undone};
 use mailcore::store::moves::{MoveId, MoveState};
 use serde_json::Value;
 
@@ -87,7 +87,7 @@ impl Api {
         if let Some(shepherd) = &self.shepherd {
             shepherd.nudge();
         }
-        let jobs = self.sync_accounts(&undone.accounts);
+        let jobs = self.sync_accounts(&to_sync(&undone, &self.jobs.list()));
         encode(&wire::Undone::new(undone, jobs))
     }
 
@@ -147,6 +147,20 @@ impl Api {
     }
 }
 
+/// Les comptes à synchroniser après une annulation.
+///
+/// Pendant une remoisson, la même demande revient jusqu'à sa fin : celle qui tourne suffit, et la demande
+/// n'en met pas une de plus en file.
+fn to_sync(undone: &Undone, jobs: &[crate::jobs::Snapshot]) -> Vec<AccountId> {
+    let mut accounts = undone.accounts.clone();
+    for &account in &undone.remaking {
+        if !accounts.contains(&account) && !crate::watch::under_way(jobs, account.0) {
+            accounts.push(account);
+        }
+    }
+    accounts
+}
+
 fn many(value: Value) -> Result<Vec<MoveId>, Error> {
     let request: wire::ManyParams = params(value)?;
     if request.ids.len() > FILE_LIMIT {
@@ -155,4 +169,38 @@ fn many(value: Value) -> Result<Vec<MoveId>, Error> {
         )));
     }
     Ok(request.ids.into_iter().map(MoveId).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccountId, Undone, to_sync};
+    use crate::jobs::{Kind, Snapshot, State};
+
+    #[test]
+    fn an_undo_waiting_for_a_remake_does_not_queue_a_sync_behind_the_running_one() {
+        let running = [Snapshot {
+            id: 1,
+            kind: Kind::Sync { account: Some(4) },
+            state: State::Running,
+            done: 0,
+            total: 0,
+            message: None,
+            queued_at: 0,
+            finished_at: None,
+            filter: None,
+        }];
+        let remaking = Undone {
+            remaking: vec![AccountId(4), AccountId(5)],
+            ..Undone::default()
+        };
+        assert_eq!(to_sync(&remaking, &running), [AccountId(5)]);
+        // Rien ne tourne : la remoisson s'est arrêtée en route, il faut la reprendre.
+        assert_eq!(to_sync(&remaking, &[]), [AccountId(4), AccountId(5)]);
+        // Un retour à pousser, lui, veut une synchronisation qui n'a pas commencé.
+        let returning = Undone {
+            accounts: vec![AccountId(4)],
+            ..remaking
+        };
+        assert_eq!(to_sync(&returning, &running), [AccountId(4), AccountId(5)]);
+    }
 }
