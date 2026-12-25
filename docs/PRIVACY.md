@@ -341,6 +341,11 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
   deçà de ces seuils, ou dont les lignes ne sont pas rangées à gauche ; un texte poussé qui reprend après
   un autre bloc ; un texte recouvert par une boîte ou rejeté loin plus bas. Un texte de la couleur de son
   fond est cité parce que le rendu le rend lisible.
+- **À l'inverse, un texte dessiné peut encore manquer**, dans un cas rare : un retrait au-delà des seuils
+  ci-dessus, ou une marge de plus de 5 000 pixels, qu'un courrier honnête n'écrit que pour cacher. Une
+  ligne qui revient quand même dans la page — après un saut de ligne gardé, sans espace où couper (chinois,
+  japonais, mot très long), ou dans une boîte dont le départ est décalé — se voit alors à l'écran sans être
+  ni citée, ni transférée, ni donnée à l'assistant. Relevé le 2026-12-25, non corrigé.
 - **Le texte de remplacement d'une image distante est à la place de l'image**, comme à l'écran quand
   elle n'est pas chargée, deux cents signes au plus. Il reste après un clic qui la charge. Celui d'une
   image du message n'y est pas, même si l'image manque ou est illisible.
