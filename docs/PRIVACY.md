@@ -471,6 +471,8 @@ Ce que ça ajoute comme obligations :
   gauche : une liste de clés comme `compte-1` ou `dossier-3`. Des numéros internes, ni nom de dossier,
   ni adresse. Il vit dans `%LOCALAPPDATA%\mailcore`, comme le cache ; son nom porte l'hôte du démon ou
   le chemin du store, et la purge du cache ne l'efface pas.
+- **Dans le store, `refused.txt`** retient les messages que le fournisseur annonce et ne rend pas : des
+  nombres et rien d'autre, ni nom de dossier, ni adresse. Une sauvegarde peut s'en passer.
 - **Aucun journal de contenu.** Ni sujet, ni corps dans les logs du démon, quel que soit le niveau de
   `tracing`. Ni adresse que nous y écririons ; les réponses des serveurs, elles, y restent telles
   quelles et peuvent en citer une — voir plus bas. Un identifiant interne et un compteur suffisent

@@ -153,6 +153,7 @@ C'est la règle qui rend tout le reste remplaçable.
 ├── index.sqlite                  métadonnées, références, fils, comptes
 ├── search-2/                     index tantivy
 ├── search/                       index d'avant la recherche tolérante, s'il existe
+├── refused.txt                   messages que le serveur ne rend pas : que des nombres, une sauvegarde peut s'en passer
 └── tmp/                          temporaires d'écriture, même volume que blobs/
 ```
 
