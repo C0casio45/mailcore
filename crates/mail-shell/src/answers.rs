@@ -1877,6 +1877,36 @@ fn a_cancelled_message_read_in_part_says_so() {
     assert_eq!(it.shell.compose.as_ref().unwrap().missing.len(), 2);
 }
 
+/// Un fichier dont le nom se lit dans la phrase ne la fait pas disparaître : elle ne parle pas de lui.
+#[test]
+fn a_file_named_like_the_warning_does_not_clear_it() {
+    for name in ["texte", "objet", "a"] {
+        let mut it = Played::new();
+        it.say(Reply::Cancelled {
+            id: 3,
+            cancelled: true,
+            draft: Some(Box::new(listed(8, "à relire"))),
+            missing: vec!["devis.pdf".to_owned(), dto::PARTLY_READ.to_owned()],
+        });
+        assert!(dto::PARTLY_READ.contains(name));
+        let window = it.shell.compose.as_ref().unwrap().window;
+        let attached = |filename: &str| Reply::Attached {
+            window,
+            attached: Box::new(dto::Attached {
+                filename: filename.to_owned(),
+                blob: "00".repeat(32),
+                size: 3,
+            }),
+        };
+        it.say(attached(name));
+        let missing = |it: &Played| it.shell.compose.as_ref().unwrap().missing.clone();
+        assert_eq!(missing(&it), ["devis.pdf", dto::PARTLY_READ], "{name}");
+        // Le contrôle : la pièce qui manquait, elle, ne manque plus.
+        it.say(attached("devis.pdf"));
+        assert_eq!(missing(&it), [dto::PARTLY_READ], "{name}");
+    }
+}
+
 #[test]
 fn a_second_cancel_does_not_say_that_the_message_is_leaving() {
     let mut it = Real::new();

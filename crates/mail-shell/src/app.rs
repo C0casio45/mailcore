@@ -1540,7 +1540,11 @@ impl Shell {
                     match self.written_by(window) {
                         Some(draft) => {
                             // Déposée de nouveau après un échec : elle ne manque plus.
-                            draft.missing.retain(|it| !it.contains(&attached.filename));
+                            // Une relecture incomplète, elle, n'est pas une pièce : aucun nom de
+                            // fichier ne la règle, même s'il se lit dans la phrase.
+                            draft.missing.retain(|it| {
+                                it == dto::PARTLY_READ || !it.contains(&attached.filename)
+                            });
                             draft.attachments.push(*attached);
                         }
                         None if dropped => {}
