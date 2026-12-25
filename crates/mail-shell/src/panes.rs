@@ -761,7 +761,8 @@ impl Shell {
 
     /// Une bonne nouvelle s'efface d'elle-même. Un échec attend d'avoir été lu, et « Annuler
     /// l'envoi » d'avoir servi.
-    fn fade_status(&mut self, ctx: &egui::Context) {
+    pub(super) fn fade_status(&mut self, ctx: &egui::Context) {
+        self.count_down(ctx);
         let passing = matches!(
             self.status,
             Some((theme::Tone::Done | theme::Tone::Info, _))
@@ -770,7 +771,10 @@ impl Shell {
         let offered = self
             .offer
             .is_some_and(|it| !matches!(it, Offer::Draft { .. }));
-        let waited = self.cancellable.is_some() || offered || self.moving.is_undoing();
+        let waited = self.cancellable.is_some()
+            || self.leaving.is_some()
+            || offered
+            || self.moving.is_undoing();
         if !passing || waited {
             return;
         }
@@ -915,11 +919,17 @@ impl Shell {
                 self.status = None;
                 self.show_page(Tab::Upkeep);
             }
+            Some(Offer::Outbox) if ui.button("Voir").clicked() => {
+                self.offer = None;
+                self.status = None;
+                self.show_view(View::Outbox);
+            }
             Some(Offer::Draft { id, under }) if ui.button("Reprendre").clicked() => {
                 self.resume(id, under);
             }
             Some(Offer::Thrown) if ui.button("Annuler").clicked() => self.take_back(),
-            Some(Offer::Attention | Offer::Draft { .. } | Offer::Thrown) | None => {}
+            Some(Offer::Attention | Offer::Outbox | Offer::Draft { .. } | Offer::Thrown) | None => {
+            }
         }
         if ui
             .add(egui::Button::new("×").frame(false))

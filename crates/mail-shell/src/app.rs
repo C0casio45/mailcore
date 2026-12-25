@@ -68,6 +68,10 @@ mod writing;
 #[path = "column.rs"]
 mod column;
 
+/// Ce que devient le message qu'on vient d'envoyer, au bas de la fenêtre.
+#[path = "departure.rs"]
+mod departure;
+
 /// La disposition des zones, la barre du haut et le bas de fenêtre.
 #[path = "panes.rs"]
 mod panes;
@@ -405,6 +409,9 @@ pub struct Shell {
     /// Vidé en même temps que `status` : une bannière fermée ne laisse pas un bouton orphelin,
     /// et le panneau de la file reste le chemin de celui qui a fermé trop vite.
     cancellable: Option<i64>,
+
+    /// Le message dont la phrase du bas suit le départ.
+    leaving: Option<departure::Leaving>,
 
     /// La panne de transport en cours, s'il y en a une.
     ///
@@ -834,6 +841,7 @@ impl Shell {
             view: View::Messages,
             status: None,
             cancellable: None,
+            leaving: None,
             offline: None,
             rows_announced: false,
             bench_state: BenchState::default(),
@@ -881,6 +889,7 @@ impl Shell {
         self.status = Some((tone, text.into()));
         self.said_at = Some(Instant::now());
         self.cancellable = None;
+        self.leaving = None;
         self.offer = None;
     }
 
@@ -1592,7 +1601,10 @@ impl Shell {
                         self.suggestions = found;
                     }
                 }
-                Reply::Outbox(outbox) => self.outbox = outbox,
+                Reply::Outbox(outbox) => {
+                    self.outbox = outbox;
+                    self.follow_leaving();
+                }
                 Reply::Drafts { opening, found } => {
                     self.drafts = found;
                     if let Some(wanted) = self
@@ -1757,23 +1769,12 @@ impl Shell {
                         self.worker.ask(Request::Drafts { opening: None });
                         continue;
                     }
-                    // **Le délai vient du service, jamais d'une constante d'ici.** Écrire
-                    // « 10 secondes » dans la phrase ferait mentir l'interface le jour où le
-                    // maintien change, et un client distant peut parler à un démon d'une autre
-                    // version que la sienne.
-                    let when = if queued.hold > 0 {
-                        format!(" dans {} s", queued.hold)
-                    } else {
-                        String::new()
-                    };
                     let said = format!(
-                        "Message en file d'envoi ({} destinataire(s), {}). Il partira{when}, {}.",
+                        "Message en file d'envoi ({} destinataire(s), {}).",
                         queued.recipients.len(),
                         human::bytes(queued.size),
-                        self.sent_while(),
                     );
-                    self.say(theme::Tone::Done, said);
-                    self.cancellable = (queued.hold > 0).then_some(queued.id);
+                    self.is_leaving(queued.id, queued.hold, said);
                     self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
                     self.worker.ask(Request::Drafts { opening: None });
@@ -2711,6 +2712,7 @@ impl Shell {
     /// Demande la suppression d'un brouillon ; `sent` quand son message est en file. **Le seul
     /// endroit qui la demande** : la fermeture de l'application l'attend aussi.
     fn delete_draft(&mut self, id: i64, sent: bool) {
+        self.forget_kept(id);
         if self.flight.delete(id, sent) {
             self.worker.ask(Request::DeleteDraft { id });
         }

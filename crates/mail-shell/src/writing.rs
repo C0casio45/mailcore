@@ -307,8 +307,10 @@ impl Shell {
             it.draft = id;
         }
         let left = self.writing.left.take_if(|(it, _)| *it == window);
-        // « Annuler l'envoi » ne dure que quelques secondes : cette phrase-ci attendra.
-        if let (Some((_, under)), Some(id), None) = (left, id, self.cancellable) {
+        // « Annuler l'envoi » ne dure que quelques secondes : cette phrase-ci attendra le départ.
+        if let (Some((_, under)), Some(id)) = (left, id)
+            && !self.waits_to_say_kept(id, under)
+        {
             self.say(Tone::Done, "Brouillon gardé.");
             self.offer = Some(Offer::Draft { id, under });
         }
