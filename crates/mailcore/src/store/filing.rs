@@ -24,6 +24,7 @@
 //! | plus de ligne, le message est encore dans l'origine | rien à faire : [`Undone::restored`] |
 //! | plus de ligne, une copie connue dans la cible | le déplacement inverse : [`Undone::returning`] |
 //! | plus de ligne, pas encore de copie dans la cible | rien : [`Undone::unseen`] |
+//! | l'origine est en cours de remoisson, plus de ligne | le retient, et ne dit pas « rendu » : [`Undone::busy`] |
 //!
 //! **Présenter deux fois le même reçu est sans danger**, et c'est l'usage prévu : `busy` et `unseen`
 //! se redemandent, `returning` se redemande jusqu'à `restored`.
@@ -36,8 +37,8 @@ use crate::error::{Error, Result};
 use crate::model::{AccountId, Folder, FolderId, FolderKind, MessageId};
 use crate::store::Store;
 use crate::store::moves::{
-    COLUMNS, Destination, IN_PROGRESS, KEEP_IN_INBOX, MARKED_DELETED, Move, MoveId, MovePlan,
-    MoveRequest, MoveState, MoveTarget, cancel_row, collect_moves, plan_moves, row_of, stage,
+    COLUMNS, Destination, IN_PROGRESS, MARKED_DELETED, Move, MoveId, MovePlan, MoveRequest,
+    MoveState, MoveTarget, UNDONE, cancel_row, collect_moves, plan_moves, row_of, stage,
 };
 
 /// Combien de temps un geste reste annulable sans que le serveur en sache rien, en secondes.
@@ -1009,6 +1010,23 @@ fn undo_one(
     // 2. Combien de copies manquent encore à l'origine. Aucune : c'est fini.
     let left = copies_at(tx, place.folder, place.message)?;
     let missing = entry.copies.max(1).saturating_sub(left);
+
+    // L'origine est en cours de remoisson, après une renumérotation : la ligne est peut-être en mémoire
+    // chez celui qui moissonne, et la source incomplète. Rien ne se conclut de ce qu'on ne voit pas. Le
+    // geste est retenu comme annulé, et la même demande aura sa vraie réponse à la fin.
+    let remade: bool = tx
+        .prepare_cached("SELECT uidnext IS NULL AND synced_at IS NULL FROM folders WHERE id = ?1")?
+        .query_row(params![place.folder.0], |row| row.get(0))?;
+    if remade && (rows.is_empty() || missing > 0) {
+        keep_from_filters(tx, place)?;
+        remember(&mut undone.accounts, origin.account);
+        if left == 0 {
+            undone.unseen.push(place);
+        } else {
+            undone.busy.push(place);
+        }
+        return Ok(());
+    }
     let known = match target {
         Some(target) if missing > 0 => copies_at(tx, target, place.message)?,
         _ => 0,
@@ -1094,7 +1112,7 @@ fn undo_one(
 
 /// Un message rendu à une boîte de réception y reste : aucun filtre ne le prendra pour une arrivée.
 fn keep_from_filters(tx: &Transaction<'_>, place: Place) -> Result<()> {
-    tx.prepare_cached(KEEP_IN_INBOX)?
+    tx.prepare_cached(UNDONE)?
         .execute(params![place.message.0, place.folder.0])?;
     Ok(())
 }

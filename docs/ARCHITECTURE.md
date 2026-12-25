@@ -484,6 +484,10 @@ hors de mailcore. La conception, les fenêtres de coupure et les tests sont dans
   arrête le passage.
 - **Un seul pousseur par store**, sous `moves.lock`, pris sans attendre : la coquille et
   `mail move` sur le même store ne copient pas deux fois.
+- **Une annulation tient pendant une remoisson**, et n'est dite « rendue » qu'à la fin. Après une
+  renumérotation, les lignes du dossier ne vivent qu'en mémoire chez celui qui moissonne ; annuler
+  avance un compteur du message (`messages.filtered`), et la ligne ne revient pas s'il a bougé. Une
+  ligne que la poussée avait commencée revient quand même : seul le serveur sait où elle en est.
 - **Gmail** : un dossier y est une étiquette. Le chemin est `UID MOVE`, jamais le repli, dont la
   purge suit un réglage du compte qu'on ne lit pas ; sortir de « Tous les messages » ne se fait que
   vers la corbeille, et une vue (`\All`, `\Flagged`, `\Important`) n'est pas une cible. C'est la

@@ -67,6 +67,7 @@ use mailcore::store::flags::PendingSeen;
 
 use crate::client::{Client, Fetched};
 use crate::error::Result;
+use crate::refused::Refused;
 
 /// Nombre d'UID demandés par lot de corps.
 ///
@@ -169,7 +170,7 @@ pub struct Report {
     /// Vrai si la moisson a été complète.
     pub full: bool,
     /// Messages que le serveur annonce et qu'on n'a pas obtenus : refusés, rendus sans corps, ou
-    /// au-dessus du plafond. Ils sont redemandés à chaque passage.
+    /// au-dessus du plafond. Ils se redemandent de loin en loin — voir `refused`.
     pub missing: usize,
 }
 
@@ -220,7 +221,11 @@ pub fn plan(
         if remote_modseq < local_modseq {
             return (Plan::Rescan { new_from }, None);
         }
-        let nothing_new = remote.uidnext.is_none_or(|it| it <= new_from);
+        // Un serveur qui n'annonce pas d'`UIDNEXT` n'en laisse un chez nous que s'il manque un message.
+        let nothing_new = match remote.uidnext {
+            Some(next) => next <= new_from,
+            None => local.uidnext.is_none(),
+        };
         if remote_modseq == local_modseq && nothing_new {
             return (Plan::UpToDate, None);
         }
@@ -600,6 +605,12 @@ pub fn sync_account_over<S: Read + Write>(
                     "à jour d'après LIST-STATUS : EXAMINE évité"
                 );
                 report.skipped += 1;
+                // Sauté, et pourtant incomplet : ça se dit à chaque passage.
+                let lacking =
+                    Refused::load(store, folder.folder, state.uidvalidity).map_or(0, |it| it.len());
+                if lacking > 0 {
+                    report.missing.push((folder.path.clone(), lacking));
+                }
                 touched.push((folder.folder, state));
                 continue;
             }
@@ -756,7 +767,10 @@ fn statuses<S: Read + Write>(
 /// l'`EXAMINE`. Il est repris ici parce qu'il vaut sur le même nombre, obtenu plus tôt et
 /// moins cher.
 ///
-/// ## Une seule raison **locale** de ne pas sauter
+/// Un message que le serveur annonce et ne rend pas est chez lui et pas chez nous : il s'ajoute à
+/// notre compte. Et quand il est temps de le redemander, le dossier n'est pas sauté.
+///
+/// ## Les raisons **locales** de ne pas sauter
 ///
 /// Tout ce qui précède regarde le serveur. Une marque `\Seen` posée localement, elle, ne change
 /// rien de ce que le serveur annonce — donc le raccourci l'évitait, et la marque ne partait
@@ -793,8 +807,15 @@ fn up_to_date(
     }
 
     let local = store.sync_state(folder.folder)?;
-    let (plan, _) = plan(&local, remote, enabled.condstore);
-    if plan != Plan::UpToDate || u64::from(remote.exists) != store.copies_in(folder.folder)? {
+    let refused = Refused::load(store, folder.folder, local.uidvalidity)?;
+    let resumed = SyncState {
+        uidnext: refused.resume(local.uidnext),
+        ..local.clone()
+    };
+    let (plan, _) = plan(&resumed, remote, enabled.condstore);
+    let held = store.copies_in(folder.folder)? + refused.len() as u64;
+    if plan != Plan::UpToDate || u64::from(remote.exists) != held || !refused.due(now()).is_empty()
+    {
         return Ok(None);
     }
 
@@ -802,7 +823,9 @@ fn up_to_date(
     // renommé côté serveur doit voir son nom suivre même quand rien d'autre ne bouge.
     Ok(Some(SyncState {
         remote_name: folder.remote_name.clone(),
-        synced_at: Some(now()),
+        // Une première moisson à qui il manque la fin n'est toujours pas allée au bout : voir
+        // `tail_missing`, dans `resync`.
+        synced_at: local.synced_at.map(|_| now()),
         ..local
     }))
 }
@@ -1157,7 +1180,7 @@ fn resync<S: Read + Write>(
     progress: &Progress,
     carried: &mut Carried,
 ) -> Result<Report> {
-    let local = store.sync_state(folder)?;
+    let mut local = store.sync_state(folder)?;
 
     // **Le chemin `QRESYNC`.** Il demande l'`UIDVALIDITY` et le `MODSEQ` qu'on connaît déjà ;
     // sans eux il n'y a rien à reprendre, et un `EXAMINE` nu est la bonne commande.
@@ -1171,6 +1194,11 @@ fn resync<S: Read + Write>(
         Some(resynced) => resynced.selected.clone(),
         None => client.examine(mailbox)?,
     };
+    let refused = Refused::load(store, folder, remote.uidvalidity)?;
+    if remote.uidvalidity == local.uidvalidity {
+        // La base s'arrête au premier manquant ; la liste, si elle vaut pour cette base, va plus loin.
+        local.uidnext = refused.resume(local.uidnext);
+    }
     let (plan, reason) = plan(&local, &remote, enabled.condstore);
 
     // **Le serveur a-t-il vraiment honoré le paramètre ?** S'il a ignoré notre `UIDVALIDITY`,
@@ -1204,8 +1232,8 @@ fn resync<S: Read + Write>(
             full: plan == Plan::Full,
             ..Report::default()
         },
-        missing: Vec::new(),
-        barren: 0,
+        refused,
+        untried: Vec::new(),
     };
 
     // **On n'efface que si les UID connus sont devenus faux.**
@@ -1234,16 +1262,22 @@ fn resync<S: Read + Write>(
     // laisse leurs références, que la remoisson repose. Un message supprimé pendant la
     // renumérotation ne reviendra pas, et sans cette liste rien ne distinguerait sa référence de
     // celle d'un message importé, qui n'a jamais eu de copie et doit rester.
+    //
+    // **Relus et effacés dans la même transaction** : un geste ou une annulation tombés entre les deux
+    // seraient perdus, ou défaits.
     let had_copies = if matches!(
         reason,
         Some(FullReason::UidvalidityChanged | FullReason::NoUidvalidity)
     ) {
+        let writer = store.writer()?;
         let gestures = Carried {
             marks: store.pending_seen_by_message(folder)?,
             moves: store.pending_moves_by_message(folder)?,
         };
         let had_copies = store.messages_with_copies(folder)?;
-        forget_folder(store, folder)?;
+        writer.forget_copies(folder)?;
+        writer.set_sync_state(folder, &SyncState::default())?;
+        writer.commit()?;
         *carried = gestures;
         had_copies
     } else {
@@ -1292,6 +1326,9 @@ fn resync<S: Read + Write>(
             .then_some(*new_from),
         Plan::UpToDate => None,
     };
+    // Lu avant de télécharger : ce que ce passage-ci trouve illisible attend le suivant.
+    let mut due = bodies.refused.due(now());
+    due.truncate(RETRIES);
     let mut skipped = 0_usize;
     if let Some(from) = bodies_from {
         // `RFC822.SIZE` en même temps que l'UID : le serveur le donne **dans le même
@@ -1301,7 +1338,11 @@ fn resync<S: Read + Write>(
             .iter()
             .filter_map(|it| it.size.map(|size| (it.uid, size)))
             .collect();
-        let mut wanted: Vec<u32> = uids.iter().map(|it| it.uid).collect();
+        let mut wanted: Vec<u32> = uids
+            .iter()
+            .map(|it| it.uid)
+            .filter(|it| !bodies.refused.contains(*it))
+            .collect();
         wanted.sort_unstable();
         wanted.dedup();
 
@@ -1334,11 +1375,9 @@ fn resync<S: Read + Write>(
             return Ok(bodies.report);
         }
     }
-    let Bodies {
-        mut report,
-        mut missing,
-        ..
-    } = bodies;
+    if !bodies.retry(client, store, &due, progress)? {
+        return Ok(bodies.report);
+    }
 
     // --- les drapeaux ---
     let flags_set = match &plan {
@@ -1362,7 +1401,7 @@ fn resync<S: Read + Write>(
             None => "UID FLAGS".to_owned(),
         };
         let fetched = client.uid_fetch(&set, &items)?;
-        apply_flags(store, folder, &fetched, &mut report)?;
+        apply_flags(store, folder, &fetched, &mut bodies.report)?;
     }
 
     // --- ce qui a disparu ---
@@ -1372,8 +1411,8 @@ fn resync<S: Read + Write>(
     // compte du corpus réel, mesurées à 67 s le 2026-09-08 sur une synchronisation où rien
     // n'avait changé. `VANISHED` rend la même information en une ligne, ou en aucune.
     if let Some(resynced) = &resynced {
-        apply_flags(store, folder, &resynced.changed, &mut report)?;
-        forget_uids(store, folder, &resynced.vanished, &mut report)?;
+        apply_flags(store, folder, &resynced.changed, &mut bodies.report)?;
+        forget_uids(store, folder, &resynced.vanished, &mut bodies.report)?;
     }
     // **La porte de sortie pour les serveurs sans `QRESYNC`, et c'est le cas commun.**
     //
@@ -1428,7 +1467,7 @@ fn resync<S: Read + Write>(
     // `S` et pas dans `K` : il s'ajoute, sinon il ferait balayer à chaque passage — ou
     // cacherait une purge. Et `VANISHED` peut être incomplet : le client lui-même ignore une
     // plage démesurée, alors que le `MODSEQ` avance et que le serveur ne la redira pas.
-    let held = store.copies_in(folder)? + missing.len() as u64;
+    let held = store.copies_in(folder)? + bodies.missing() as u64;
     if u64::from(remote.exists) == held {
         tracing::debug!(
             folder = folder.0,
@@ -1443,7 +1482,10 @@ fn resync<S: Read + Write>(
             ?plan,
             "balayage"
         );
-        let present = sweep(client, store, folder, &mut report)?;
+        let present = sweep(client, store, folder, &mut bodies.report)?;
+        bodies
+            .refused
+            .retain(|uid| present.binary_search(&uid).is_ok());
         // **Et dans l'autre sens** : ce que le serveur a et qu'on n'a pas. Un message manqué un
         // jour — par une version qui avançait `UIDNEXT` par-dessus lui — est sous le témoin, donc
         // plus jamais énuméré par les corps. Au-delà d'`UIDNEXT`, c'est une arrivée survenue
@@ -1451,7 +1493,7 @@ fn resync<S: Read + Write>(
         let known: HashSet<u32> = store.known_uids(folder)?.into_iter().collect();
         let absent: Vec<u32> = present
             .into_iter()
-            .filter(|uid| !known.contains(uid) && !missing.contains(uid))
+            .filter(|uid| !known.contains(uid) && !bodies.lacks(*uid))
             .filter(|uid| remote.uidnext.is_none_or(|next| *uid < next))
             .collect();
         if !absent.is_empty() {
@@ -1460,29 +1502,12 @@ fn resync<S: Read + Write>(
                 messages = absent.len(),
                 "messages du serveur absents du store : redemandés"
             );
-            let mut announced = HashMap::new();
-            for chunk in absent.chunks(BATCH) {
-                if let Some(set) = uid_set(chunk) {
-                    announced.extend(
-                        client
-                            .uid_fetch(&set, "UID RFC822.SIZE")?
-                            .iter()
-                            .filter_map(|it| it.size.map(|size| (it.uid, size))),
-                    );
-                }
-            }
-            let mut late = Bodies {
-                folder,
-                settled,
-                report,
-                missing,
-                barren: 0,
-            };
-            let finished = late.fetch(client, store, absent, &announced, progress)?;
-            report = late.report;
-            missing = late.missing;
-            if !finished {
-                return Ok(report);
+            let announced = sizes(client, &absent)?.into_iter();
+            let announced = announced
+                .filter_map(|(uid, size)| size.map(|size| (uid, size)))
+                .collect();
+            if !bodies.fetch(client, store, absent, &announced, progress)? {
+                return Ok(bodies.report);
             }
         }
     }
@@ -1492,7 +1517,7 @@ fn resync<S: Read + Write>(
     // **Seulement au bout d'une moisson à laquelle rien ne manque** : un message dont le corps
     // n'est pas venu est encore chez le serveur, et rien ne dit lequel c'est.
     if !had_copies.is_empty()
-        && missing.is_empty()
+        && bodies.missing() == 0
         && store.copies_in(folder)? >= u64::from(remote.exists)
     {
         let back: HashSet<i64> = store
@@ -1503,11 +1528,16 @@ fn resync<S: Read + Write>(
         let writer = store.writer()?;
         for message in had_copies.iter().filter(|it| !back.contains(&it.0)) {
             if writer.remove_ref(*message, folder)? {
-                report.vanished += 1;
+                bodies.report.vanished += 1;
             }
         }
         writer.commit()?;
     }
+
+    // **Avant l'état**, qui dit le dossier fini : jusque-là, une annulation sait que des gestes peuvent
+    // être en route — voir `mailcore::store::moves::Carried`. Après lui, elle répondrait « rendu » à un
+    // geste qui n'est encore qu'en mémoire.
+    reattach(store, folder, &std::mem::take(&mut carried.moves));
 
     // --- les drapeaux des références, puis l'état ---
     //
@@ -1524,6 +1554,7 @@ fn resync<S: Read + Write>(
     // ce recalcul laissait la liste sur l'ancien drapeau, et le passage suivant, qui trouvait les
     // copies à jour, n'y touchait plus. Un dossier déjà posé recalcule dans la transaction même
     // qui écrit ses copies ; un dossier en cours de première moisson le fait ici, une fois.
+    let report = &mut bodies.report;
     if !settled || report.stored > 0 || report.copies > 0 || report.vanished > 0 {
         let writer = store.writer()?;
         report.reflagged += writer.refresh_ref_flags(folder)?;
@@ -1535,20 +1566,20 @@ fn resync<S: Read + Write>(
     // une fin d'historique que le serveur a refusée ce jour-là serait rangée comme du courrier
     // neuf à son retour. Un manque plus bas ne gêne pas, il reste sous leur repère — et l'attendre
     // priverait de filtres une boîte dont un seul message ne se lit pas.
-    let tail_missing = match missing.iter().max() {
-        Some(last) => store.highest_uid(folder)?.is_none_or(|it| it < *last),
+    let tail_missing = match bodies.highest_missing() {
+        Some(last) => store.highest_uid(folder)?.is_none_or(|it| it < last),
         None => false,
     };
+    let untried = bodies.untried.iter().copied().min();
+    bodies.refused.settle(least(remote.uidnext, untried));
+    bodies.refused.save(store)?;
     let state = SyncState {
         remote_name: mailbox.to_vec(),
         uidvalidity: remote.uidvalidity,
-        // **Jamais au-delà d'un message qu'on n'a pas eu** : `UIDNEXT` veut dire « tout ce qui est
-        // en dessous est acquis ». Le passage suivant repart du premier manquant, et ce qui est
-        // déjà là n'est pas redemandé.
-        uidnext: match (remote.uidnext, missing.iter().min()) {
-            (Some(next), Some(first)) => Some(next.min(*first)),
-            (next, _) => next,
-        },
+        // **Jamais au-delà d'un message qu'on n'a pas**, refusé ou pas encore demandé : `UIDNEXT` veut
+        // dire « tout ce qui est en dessous est acquis », et la base doit le dire vrai toute seule. C'est
+        // `refused` qui évite de repartir de si loin au passage suivant, quand il est là et qu'il vaut.
+        uidnext: least(remote.uidnext, least(untried, bodies.refused.lowest())),
         highest_modseq: remote.highest_modseq,
         synced_at: if tail_missing {
             local.synced_at
@@ -1561,12 +1592,13 @@ fn resync<S: Read + Write>(
     writer.set_sync_state(folder, &state)?;
     writer.commit()?;
 
-    report.missing = missing.len();
+    bodies.report.missing = bodies.missing();
+    let report = bodies.report;
     if report.missing > 0 {
         tracing::warn!(
             folder = folder.0,
             messages = report.missing,
-            "messages annoncés et non obtenus : redemandés au prochain passage"
+            "messages annoncés et non obtenus"
         );
     }
     tracing::info!(folder = folder.0, ?report, "moisson terminée");
@@ -1624,9 +1656,20 @@ fn remark(store: &Store, folder: FolderId, carried: &[(MessageId, bool)]) {
 /// Questions sans réponse utile, d'affilée, au-delà desquelles on n'isole plus rien dans ce passage.
 ///
 /// Trouver un message fautif parmi cent en demande une quinzaine. Au-delà de quarante sans un seul
-/// corps, ce n'est plus un message qui coince, c'est un serveur qui refuse tout — une boîte
-/// verrouillée, un quota de requêtes — et insister l'aggraverait.
+/// corps, c'est une longue série de messages illisibles, ou un serveur qui refuse tout — une boîte
+/// verrouillée, un quota de requêtes —, et insister l'aggraverait. Le passage suivant reprend après
+/// ceux que celui-ci a trouvés.
 const BARREN_LIMIT: usize = 40;
+
+/// Questions au plus, dans un passage, pour isoler ce qui n'est pas venu avec son lot.
+const ISOLATING_LIMIT: usize = 1_000;
+
+/// Refusés d'avant qu'un passage redemande au plus. **À part des autres bornes, et après eux** : ce
+/// qu'on sait illisible ne retarde pas ce qu'on n'a jamais demandé.
+const RETRIES: usize = 20;
+
+/// Parmi combien de messages connus on choisit le plus petit — voir [`Bodies::serves_a_known_one`].
+const WITNESSES: usize = 20;
 
 /// Le téléchargement des corps d'un dossier : ce qui est arrivé, et ce qui manque.
 struct Bodies {
@@ -1634,15 +1677,48 @@ struct Bodies {
     /// Vrai si un passage précédent est allé au bout — voir [`store_bodies`].
     settled: bool,
     report: Report,
-    /// Annoncés par le serveur, demandés, et pas obtenus.
-    missing: Vec<u32>,
-    /// Questions d'affilée qui n'ont rendu aucun corps.
-    barren: usize,
+    /// Demandés seuls et pas rendus, à ce passage ou avant.
+    refused: Refused,
+    /// Annoncés, et laissés pour le passage suivant.
+    untried: Vec<u32>,
 }
 
 impl Bodies {
-    /// Télécharge et range les corps de `wanted`, lot par lot. `false` si on l'a interrompu.
+    /// Combien de messages le serveur annonce et qu'on n'a pas.
+    fn missing(&self) -> usize {
+        self.refused.len() + self.untried.len()
+    }
+
+    fn lacks(&self, uid: u32) -> bool {
+        self.refused.contains(uid) || self.untried.contains(&uid)
+    }
+
+    fn highest_missing(&self) -> Option<u32> {
+        self.untried
+            .iter()
+            .copied()
+            .max()
+            .max(self.refused.highest())
+    }
+
+    /// Télécharge et range les corps de `wanted`. `false` si on l'a interrompu.
+    ///
+    /// Ce qui a été appris des refus est gardé dans tous les cas : une connexion coupée au même endroit
+    /// à chaque fois n'empêche pas d'avancer.
     fn fetch<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        wanted: Vec<u32>,
+        announced: &HashMap<u32, u64>,
+        progress: &Progress,
+    ) -> Result<bool> {
+        let done = self.fetch_all(client, store, wanted, announced, progress);
+        let saved = self.refused.save(store);
+        done.and_then(|it| saved.map(|()| it))
+    }
+
+    fn fetch_all<S: Read + Write>(
         &mut self,
         client: &mut Client<S>,
         store: &Store,
@@ -1666,7 +1742,7 @@ impl Bodies {
                     uid,
                     "message au-dessus du plafond : écarté"
                 );
-                self.missing.push(*uid);
+                self.refused.too_big(*uid, now());
                 progress.advance(1);
             }
             fits
@@ -1683,6 +1759,9 @@ impl Bodies {
             tailles_annoncees = announced.len(),
             "lots de corps"
         );
+        // **Chaque lot une fois, avant d'isoler quoi que ce soit** : un lot sain ne paie jamais pour un
+        // autre.
+        let mut stuck = Vec::new();
         for chunk in planned {
             if progress.is_cancelled() {
                 tracing::info!(
@@ -1692,13 +1771,30 @@ impl Bodies {
                 return Ok(false);
             }
             let asked = chunk.len() as u64;
-            self.fetch_batch(client, store, chunk)?;
+            let rest = self.ask(client, store, chunk)?;
+            if !rest.is_empty() {
+                stuck.push(rest);
+            }
             progress.advance(asked);
         }
-        Ok(true)
+        self.isolate(client, store, stuck, progress)
     }
 
-    /// Un lot, et l'isolement de ce qui n'en revient pas.
+    /// Demande un groupe, range ce qui vient, et rend ce qui n'est pas venu.
+    fn ask<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        mut group: Vec<u32>,
+    ) -> Result<Vec<u32>> {
+        let batch = ask_bodies(client, self.folder, &group)?;
+        store_bodies(store, self.folder, &batch, self.settled, &mut self.report)?;
+        let got: HashSet<u32> = batch.iter().map(|it| it.uid).collect();
+        group.retain(|it| !got.contains(it));
+        Ok(group)
+    }
+
+    /// Cherche ce qui bloque dans des groupes dont tout n'est pas venu. `false` si on l'a interrompu.
     ///
     /// ## Pourquoi couper en deux
     ///
@@ -1706,47 +1802,157 @@ impl Bodies {
     /// message (RFC 3501 §6.4.5), et rien dans son refus ne dit lequel. Le lot était alors jeté, et
     /// redemandé au même endroit à chaque passage : plus rien n'arrivait jamais dans ce dossier.
     /// Ce qui est arrivé avant le refus est rangé, le reste est redemandé par moitiés, et le
-    /// message seul en cause finit dans `missing`.
+    /// message seul en cause est retenu dans `refused`.
     ///
-    /// Un message **omis** — répondu `OK` sans son corps — suit le même chemin : il est redemandé
-    /// seul une fois, puis compté manquant.
-    fn fetch_batch<S: Read + Write>(
+    /// Un message **omis** — répondu `OK` sans son corps — suit le même chemin.
+    ///
+    /// ## Les plus récents d'abord
+    ///
+    /// Une série d'illisibles peut dépasser ce qu'un passage s'autorise. Prise par le bout ancien, elle
+    /// cachait l'arrivée d'aujourd'hui ; et comme rien n'était retenu, le passage suivant refaisait les
+    /// mêmes questions, sans fin. Maintenant chaque passage en retient au moins un, et ne le compte plus.
+    fn isolate<S: Read + Write>(
         &mut self,
         client: &mut Client<S>,
         store: &Store,
-        chunk: Vec<u32>,
-    ) -> Result<()> {
-        let mut groups = vec![chunk];
-        let mut first = true;
+        stuck: Vec<Vec<u32>>,
+        progress: &Progress,
+    ) -> Result<bool> {
+        // Chacun vient d'être demandé tel quel : on commence aux moitiés.
+        let mut groups = Vec::new();
+        for group in stuck {
+            halve(&mut groups, group);
+        }
+        let (mut barren, mut asked) = (0, 0);
         while let Some(group) = groups.pop() {
-            if !first && self.barren >= BARREN_LIMIT {
-                self.missing.extend(group);
+            if barren >= BARREN_LIMIT || asked >= ISOLATING_LIMIT {
+                self.untried.extend(group);
                 continue;
             }
-            let batch = ask_bodies(client, self.folder, &group)?;
-            let got: HashSet<u32> = batch.iter().map(|it| it.uid).collect();
-            store_bodies(store, self.folder, &batch, self.settled, &mut self.report)?;
-            self.barren = if got.is_empty() { self.barren + 1 } else { 0 };
-
-            let mut rest: Vec<u32> = group
-                .iter()
-                .copied()
-                .filter(|it| !got.contains(it))
-                .collect();
-            if rest.len() == 1 && !first {
-                self.missing.append(&mut rest);
-            } else if !rest.is_empty() {
-                // Les plus anciens d'abord : `pop` prend le dernier.
-                let later = rest.split_off(rest.len().div_ceil(2));
-                if !later.is_empty() {
-                    groups.push(later);
-                }
-                groups.push(rest);
+            if progress.is_cancelled() {
+                return Ok(false);
             }
-            first = false;
+            let size = group.len();
+            let rest = self.ask(client, store, group)?;
+            asked += 1;
+            barren = if rest.len() == size { barren + 1 } else { 0 };
+            if let [uid] = rest[..] {
+                self.refused.refuse(uid, now());
+            } else {
+                halve(&mut groups, rest);
+            }
         }
-        Ok(())
+        Ok(true)
     }
+
+    /// Redemande, un par un, les refusés de `due`, dont c'est l'heure. `false` si on l'a interrompu.
+    fn retry<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        due: &[u32],
+        progress: &Progress,
+    ) -> Result<bool> {
+        if self.refused.len() == 0 {
+            return Ok(true);
+        }
+        let known: HashSet<u32> = store.known_uids(self.folder)?.into_iter().collect();
+        self.refused.retain(|uid| !known.contains(&uid));
+        let done = self.retry_each(client, store, due, progress);
+        let saved = self.refused.save(store);
+        done.and_then(|it| saved.map(|()| it))
+    }
+
+    fn retry_each<S: Read + Write>(
+        &mut self,
+        client: &mut Client<S>,
+        store: &Store,
+        due: &[u32],
+        progress: &Progress,
+    ) -> Result<bool> {
+        if due.is_empty() {
+            return Ok(true);
+        }
+        let limit = client.message_limit() as u64;
+        // Un numéro que le serveur ne cite plus a été supprimé : rien ne manque.
+        let there: HashMap<u32, Option<u64>> = sizes(client, due)?.into_iter().collect();
+        self.refused
+            .retain(|uid| !due.contains(&uid) || there.contains_key(&uid));
+        let mut again = Vec::new();
+        for uid in due {
+            let Some(size) = there.get(uid) else {
+                continue;
+            };
+            if progress.is_cancelled() {
+                return Ok(false);
+            }
+            if size.is_some_and(|it| it > limit) {
+                self.refused.too_big(*uid, now());
+            } else if self.ask(client, store, vec![*uid])?.is_empty() {
+                self.refused.retain(|it| it != *uid);
+            } else {
+                again.push(*uid);
+            }
+        }
+        // **On n'attend plus longtemps que si le serveur rend autre chose.** Une boîte verrouillée refuse
+        // tout pendant plusieurs relèves : la compter contre chaque message ferait attendre une heure, ou
+        // un jour, une arrivée que le serveur rendrait dès son retour.
+        if !again.is_empty() {
+            let answers = self.report.fetched > 0 || self.serves_a_known_one(client, store)?;
+            for uid in again {
+                if answers {
+                    self.refused.refuse(uid, now());
+                } else {
+                    self.refused.postpone(uid, now());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Le serveur rend-il encore un message qu'on a déjà ? Rien d'autre n'est venu dans ce passage, et
+    /// c'est ce qui distingue un message illisible d'une boîte qui ne rend rien. Le plus petit des
+    /// derniers arrivés est demandé, et jeté. Sans message connu, on ne sait pas : non.
+    fn serves_a_known_one<S: Read + Write>(
+        &self,
+        client: &mut Client<S>,
+        store: &Store,
+    ) -> Result<bool> {
+        let mut known = store.known_uids(self.folder)?;
+        let last = known.split_off(known.len().saturating_sub(WITNESSES));
+        let limit = client.message_limit() as u64;
+        let smallest = sizes(client, &last)?
+            .into_iter()
+            .filter_map(|(uid, size)| size.filter(|it| *it <= limit).map(|it| (it, uid)))
+            .min();
+        match smallest {
+            Some((_, uid)) => Ok(!ask_bodies(client, self.folder, &[uid])?.is_empty()),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Le plus petit des numéros connus.
+fn least(one: Option<u32>, other: Option<u32>) -> Option<u32> {
+    one.into_iter().chain(other).min()
+}
+
+/// Les deux moitiés d'un groupe, la récente au-dessus : `pop` prend le dernier.
+fn halve(groups: &mut Vec<Vec<u32>>, mut group: Vec<u32>) {
+    let later = group.split_off(group.len().div_ceil(2));
+    groups.extend([group, later].into_iter().filter(|it| !it.is_empty()));
+}
+
+/// Les tailles annoncées de ces messages. Un numéro absent de la réponse n'est plus chez le serveur.
+fn sizes<S: Read + Write>(client: &mut Client<S>, uids: &[u32]) -> Result<Vec<(u32, Option<u64>)>> {
+    let mut out = Vec::with_capacity(uids.len());
+    for chunk in uids.chunks(BATCH) {
+        if let Some(set) = uid_set(chunk) {
+            let listed = client.uid_fetch(&set, "UID RFC822.SIZE")?;
+            out.extend(listed.iter().map(|it| (it.uid, it.size)));
+        }
+    }
+    Ok(out)
 }
 
 /// Demande les corps d'un ensemble d'UID, et rend ceux qui sont venus, chacun une fois. Un refus
@@ -1887,6 +2093,14 @@ fn apply_flags(
     }
     let known = store.known_uids(folder)?;
     let writer = store.writer()?;
+    // **Une marque pas encore poussée l'emporte sur ce que le serveur vient de dire** : il ne la connaît
+    // pas. Posée pendant la relecture, elle s'affichait à l'envers, et le geste suivant n'écrivait rien.
+    // Lue dans la transaction qui écrit : un clic d'après elle attend.
+    let pending: HashMap<u32, bool> = store
+        .pending_seen(folder)?
+        .iter()
+        .map(|it| (it.uid, it.seen))
+        .collect();
     let mut count = 0;
     for item in fetched {
         // `known_uids` rend une liste triée : la parcourir pour chaque réponse coûterait le carré
@@ -1908,7 +2122,11 @@ fn apply_flags(
             folder,
             uid: item.uid,
             message,
-            flags: flags_of(flags),
+            flags: match pending.get(&item.uid) {
+                Some(true) => flags_of(flags).union(MessageFlags::SEEN),
+                Some(false) => flags_of(flags).difference(MessageFlags::SEEN),
+                None => flags_of(flags),
+            },
             modseq: item.modseq,
         })? {
             count += 1;
@@ -2024,19 +2242,6 @@ fn sweep<S: Read + Write>(
     let mut present: Vec<u32> = present.into_iter().collect();
     present.sort_unstable();
     Ok(present)
-}
-
-/// Oublie tout ce qu'on savait d'un dossier côté serveur.
-///
-/// Les **contenus restent** : ils sont adressés par contenu et partagés avec d'autres
-/// dossiers. Seules les copies et l'état de synchronisation partent, ce qui est exactement ce
-/// qu'un `UIDVALIDITY` changé invalide.
-fn forget_folder(store: &Store, folder: FolderId) -> Result<()> {
-    let writer = store.writer()?;
-    writer.forget_copies(folder)?;
-    writer.set_sync_state(folder, &SyncState::default())?;
-    writer.commit()?;
-    Ok(())
 }
 
 /// Traduit les drapeaux IMAP en drapeaux du store.
@@ -2217,6 +2422,22 @@ mod tests {
                 new_from: 4
             }
         );
+    }
+
+    #[test]
+    fn a_server_without_uidnext_is_read_again_while_a_message_is_missing() {
+        // Lui n'en donne pas : celui qu'on a est le numéro d'un message manquant.
+        let remote = remote(Some(1000), None, Some(3));
+        let (missing, _) = plan(&local(Some(1000), Some(4), Some(3)), &remote, true);
+        assert_eq!(
+            missing,
+            Plan::Incremental {
+                since: 3,
+                new_from: 4
+            }
+        );
+        let (complete, _) = plan(&local(Some(1000), None, Some(3)), &remote, true);
+        assert_eq!(complete, Plan::UpToDate);
     }
 
     #[test]
