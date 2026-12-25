@@ -1156,6 +1156,15 @@ mod tests {
         safe_file_name(Some(name))
     }
 
+    /// Deux listes, une par caisse : elles disent la même chose, au motif braille vide près.
+    #[test]
+    fn a_link_and_a_file_name_agree_on_what_is_invisible() {
+        for c in (0..=0x0010_ffff).filter_map(char::from_u32) {
+            let hides = mailhtml::visible::hides_in_a_link(c);
+            assert_eq!(hides, is_invisible(c) || c == '\u{2800}', "{c:?}");
+        }
+    }
+
     #[test]
     fn an_ordinary_name_is_left_alone() {
         // Le contrôle de tous les tests qui suivent : une règle trop large abîmerait ceux-ci.

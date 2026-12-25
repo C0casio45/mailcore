@@ -329,21 +329,26 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
   `messages.get`, l'outil `get_message` — se tire de ce HTML assaini, par une seule fonction
   (`mailhtml::visible::read`). Un message en texte seul est rendu tel qu'écrit.
 - **Dans le doute, un texte est tenu pour visible.** Perdre une phrase lue à l'écran est pire que citer
-  un texte caché d'une façon rare. Seules les façons courantes de cacher sont donc retirées :
-  `display:none`, une opacité presque nulle, un texte de moins de quatre pixels, une boîte de hauteur
-  nulle dont le contenu est coupé, un bloc — ou la première ligne d'un bloc — poussé à plus de 900
-  pixels à gauche de la page ou de 5 000 à droite.
+  un texte caché d'une façon rare. Seules les façons courantes de cacher sont donc retirées, et
+  seulement quand la valeur écrite est comprise : `display:none`, une opacité presque nulle, un texte de
+  moins de quatre pixels, une boîte de hauteur nulle dont le contenu est coupé, un bloc — ou la première
+  ligne d'un bloc — poussé à plus de 900 pixels à gauche de la page ou de 5 000 à droite, quand ses
+  lignes sont rangées à gauche. Dans un tableau ou à côté d'une boîte flottante, le seuil de gauche est
+  bien plus loin, parce que le point de départ n'est pas connu.
 - **Ce n'est pas une garantie contre toute mise en page**, ni pour une citation ni pour un modèle qui
-  lit. Restent cités sans se voir, entre autres : une taille ou un retrait donné par un calcul CSS ou
-  par la largeur de la fenêtre, un mot court poussé juste hors du bord, un texte poussé qui reprend après un autre bloc, un texte recouvert par une boîte
-  ou rejeté loin plus bas. Un texte de la couleur de son fond est cité parce que le rendu le rend
-  lisible.
+  lit. Restent cités sans se voir, entre autres : une valeur que le lecteur ne comprend pas — calcul,
+  unité rare, faute —, même après une règle qui cachait ; **une phrase entière** poussée hors du bord en
+  deçà de ces seuils, ou dont les lignes ne sont pas rangées à gauche ; un texte poussé qui reprend après
+  un autre bloc ; un texte recouvert par une boîte ou rejeté loin plus bas. Un texte de la couleur de son
+  fond est cité parce que le rendu le rend lisible.
 - **Le texte de remplacement d'une image distante est à la place de l'image**, comme à l'écran quand
-  elle n'est pas chargée, deux cents signes au plus. Il reste après un clic qui la charge. Celui d'une image du message n'y est pas, même si l'image manque ou est
-  illisible.
+  elle n'est pas chargée, deux cents signes au plus. Il reste après un clic qui la charge. Celui d'une
+  image du message n'y est pas, même si l'image manque ou est illisible.
 - **Le transfert et l'assistant voient les adresses des liens**, entre chevrons après leur texte :
   aucun des deux n'a le HTML, et un lien trompeur s'y lit comme tel. La citation d'une réponse n'en
-  porte pas. Transférer un message transmet donc ses liens de suivi, en clair.
+  porte pas. Transférer un message transmet donc ses liens de suivi, en clair. Les signes invisibles ou
+  qui retournent la ligne sont ôtés du texte du lien et encodés dans l'adresse. Si les adresses rendent
+  le corps trop long, elles sont toutes laissées de côté, et une phrase le dit : le texte passe d'abord.
 - **Un corps sans texte le dit** entre crochets — que des images, trop lourd, aucun texte — et signale la
   version en texte que l'écran ne montre pas, sans la donner. Une réponse et un transfert reprennent
   cette phrase telle quelle.

@@ -2764,11 +2764,17 @@ impl Shell {
         };
         // Refusé plutôt que coupé : une liste raccourcie en silence oublierait quelqu'un.
         if everyone && is_a_crowd(message) {
-            let said = format!(
-                "Ce message a {} destinataires : « Répondre à tous » s'arrête à {RECIPIENTS_CROWD}. \
-                 « Répondre » écrit à son expéditeur.",
-                message.to.len()
-            );
+            let said = if message.to.len() > RECIPIENTS_CROWD {
+                format!(
+                    "Ce message a {} destinataires : « Répondre à tous » s'arrête à \
+                     {RECIPIENTS_CROWD}. « Répondre » écrit à son expéditeur.",
+                    message.to.len()
+                )
+            } else {
+                "Les destinataires de ce message sont trop longs pour « Répondre à tous ». \
+                 « Répondre » écrit à son expéditeur."
+                    .to_owned()
+            };
             self.say(theme::Tone::Attention, said);
             return;
         }
@@ -2791,7 +2797,8 @@ impl Shell {
             Compose::recipients(&message.reply_to.join(", "))
         } else {
             let name = message.row.from_name.as_deref();
-            vec![addresses::write(name, &message.row.from)]
+            let name = name.map(|it| rows::start(it, rows::LONGEST));
+            vec![addresses::write(name.as_deref(), &message.row.from)]
         };
         let cc = if everyone {
             let others: Vec<String> = self
@@ -4598,10 +4605,7 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::N
             ui.data_mut(|data| data.insert_temp(key, !open));
         }
     };
-    let crowd = || {
-        message.to.len() > RECIPIENTS_CROWD
-            || message.to.iter().map(String::len).sum::<usize>() > RECIPIENTS_CROWD * ADDRESS_MAX
-    };
+    let crowd = || is_a_crowd(message);
     if open && crowd() {
         // Une foule se déplie en une adresse par ligne : seules celles qu'on voit sont mises en page,
         // et toutes se lisent en défilant.
@@ -5527,22 +5531,41 @@ fn forwarded(message: &dto::Message) -> String {
         out.push_str(&format!("À : {}\n", forwarded_to(&message.to)));
     }
     out.push('\n');
-    out.push_str(quote_body(&message.body).as_str());
+    // Les adresses des liens ne font jamais perdre une phrase : trop longues, elles restent dehors.
+    match &message.quote {
+        Some(plain) if message.body.len() > QUOTE_MAX => {
+            out.push_str(&quote_body(plain));
+            out.push_str("\n\n");
+            out.push_str(mailhtml::visible::WITHOUT_LINKS);
+        }
+        _ => out.push_str(&quote_body(&message.body)),
+    }
     out
 }
 
-/// Vrai si « à tous » en ferait un envoi groupé.
+/// Vrai si « à tous » en ferait un envoi groupé, ou une ligne qui fige le champ où l'on écrit.
 fn is_a_crowd(message: &dto::Message) -> bool {
-    message.to.len() > RECIPIENTS_CROWD
+    message.to.len() > RECIPIENTS_CROWD || names_too_much(message)
+}
+
+/// Vrai si les destinataires, noms compris, ne tiennent pas dans un champ.
+fn names_too_much(message: &dto::Message) -> bool {
+    message.to.iter().map(String::len).sum::<usize>() > RECIPIENTS_CROWD * ADDRESS_MAX
 }
 
 /// Les destinataires d'un message transféré. Une foule est coupée, et la coupe est dite : elle part
 /// chez quelqu'un, et une réponse à cent mille noms fige le champ où l'on écrit.
 fn forwarded_to(to: &[String]) -> String {
+    let whole: usize = to.iter().map(String::len).sum();
+    let longest = if whole > RECIPIENTS_CROWD * ADDRESS_MAX {
+        ADDRESS_MAX
+    } else {
+        rows::LONGEST
+    };
     let shown: Vec<_> = to
         .iter()
         .take(RECIPIENTS_CROWD)
-        .map(|it| rows::start(it, rows::LONGEST))
+        .map(|it| rows::start(it, longest))
         .collect();
     let line = shown.join(", ");
     match to.len().saturating_sub(shown.len()) {
@@ -5915,6 +5938,16 @@ mod tests {
         shell.start_forward();
         let it = shell.compose.take().unwrap();
         assert!(it.subject.len() < 2_100 && it.text.len() < 20_000);
+
+        // Deux destinataires aux noms énormes ne passent pas davantage.
+        let message = shell.message.as_mut().unwrap();
+        let everyone = std::mem::take(&mut message.to);
+        message.to = vec![format!("{} <b.invalid>", "n".repeat(2_000_000)); 2];
+        shell.start_reply(true);
+        assert!(shell.compose.is_none(), "des noms énormes sont refusés");
+        assert!(shell.status.as_ref().unwrap().1.contains("trop longs"));
+        assert!(forwarded(shell.message.as_ref().unwrap()).len() < 5_000);
+        shell.message.as_mut().unwrap().to = everyone;
 
         // Le contrôle : à deux cents, tout le monde y est.
         let message = shell.message.as_mut().unwrap();
@@ -6471,6 +6504,38 @@ mod tests {
         assert!(text.contains("À : moi@exemple.fr, jean@ailleurs.fr"));
         assert!(text.contains("Le corps d'origine."));
         assert!(!text.contains("> Le corps"), "un transfert ne cite pas");
+    }
+
+    /// Une lettre à liens de suivi se transfère en entier : ses adresses s'en vont d'abord, et c'est dit.
+    #[test]
+    fn a_forwarded_letter_keeps_its_text() {
+        let without = mailhtml::visible::WITHOUT_LINKS;
+        for (links, long, told) in [
+            (20, 300, false),
+            (60, 300, false),
+            (60, 600, true),
+            (120, 300, true),
+        ] {
+            let track = "t".repeat(long);
+            let html: String = (0..links)
+                .map(|it| {
+                    format!(
+                        "<p>Phrase {it}. <a href=\"https://suivi.invalid/{track}\">Lire</a></p>"
+                    )
+                })
+                .chain(["<p>DERNIERE-PHRASE</p>".to_owned()])
+                .collect();
+            let clean = mailhtml::clean(&html, mailhtml::Policy::default()).html;
+            let shown = mailhtml::visible::read(&clean);
+            let mut message = opened("a.invalid", None, &["moi.invalid"], &shown.text);
+            message.quote = shown.quote;
+            let sent = forwarded(&message);
+            assert!(sent.contains("DERNIERE-PHRASE"), "{links} x {long}");
+            assert!(!sent.contains("tronquée"), "{links} x {long}");
+            assert_eq!(sent.contains(without), told, "{links} x {long}");
+            assert_eq!(sent.contains("https://"), !told, "{links} x {long}");
+            assert!(!quoted(&message).contains(without));
+        }
     }
 
     #[test]

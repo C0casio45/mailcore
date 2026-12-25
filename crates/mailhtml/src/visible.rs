@@ -9,8 +9,9 @@
 //! ## Dans le doute, un texte est visible
 //!
 //! Ce n'est pas un moteur de style, et il ne le devient pas. Perdre une phrase que l'écran montre est
-//! pire que citer un texte caché d'une façon rare : un calcul CSS est tenu pour visible, une
-//! déclaration que le moteur refuserait est ignorée, et un retrait ne cache que s'il est démesuré.
+//! pire que citer un texte caché d'une façon rare. Seule cache une valeur **comprise** : une unité, une
+//! fonction, un mot-clé inconnus rendent le texte, même après une règle qui le cachait et même si le
+//! moteur les refuse. Un retrait ne cache que s'il est démesuré, sur une ligne rangée à gauche.
 //!
 //! Est tenu pour caché : `display:none`, une opacité presque nulle, une police de moins de quatre
 //! pixels — les seuils de `mailview` —, et une ligne poussée loin hors de la page. La taille s'hérite
@@ -41,6 +42,10 @@ pub struct Shown {
     /// Vrai si la fin manque : le message a plus de lignes qu'on n'en montre.
     pub cut: bool,
 }
+
+/// Ce qui remplace les adresses des liens quand elles feraient couper le texte.
+pub const WITHOUT_LINKS: &str =
+    "[Les adresses des liens n'ont pas été reprises : le message est trop long.]";
 
 /// Lit le texte visible d'un HTML **assaini**, une ligne par ligne affichée.
 ///
@@ -115,9 +120,18 @@ fn lines(blocks: &[Block], links: bool) -> (String, bool) {
         for run in &block.runs {
             if links {
                 link.follow(run.style.link.as_ref(), &mut out);
-                link.said.push_str(&run.text);
+                // Un signe qui retourne la ligne ferait lire l'adresse qui suit à l'envers.
+                let inside = run.style.link.is_some();
+                let shown = |c: &char| !(is_bidi(*c) || (inside && is_unseen(*c)));
+                let text: String = run.text.chars().filter(shown).collect();
+                link.added |= text.len() < run.text.len();
+                if inside {
+                    link.said.push_str(&text);
+                }
+                out.push_str(&text);
+            } else {
+                out.push_str(&run.text);
             }
-            out.push_str(&run.text);
         }
         out.truncate(out.trim_end().len());
     }
@@ -141,7 +155,14 @@ const LONGEST_LINK: usize = 2_000;
 impl Link {
     /// Passe au lien du fragment suivant, et écrit l'adresse de celui qui finit.
     fn follow(&mut self, next: Option<&Arc<str>>, out: &mut String) {
-        if self.open.as_ref() == next {
+        // Le même pointeur d'abord : une adresse peut peser cent mille signes, et couvrir autant de
+        // fragments.
+        let same = match (&self.open, next) {
+            (Some(open), Some(next)) => Arc::ptr_eq(open, next) || open == next,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
             return;
         }
         let said = std::mem::take(&mut self.said);
@@ -162,8 +183,10 @@ impl Link {
         } else {
             out.push_str(" <");
             for c in url.chars() {
-                // Une adresse n'a ni blanc ni chevron : ils couperaient celle qu'on écrit.
-                if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>') {
+                // Une adresse n'a ni blanc, ni chevron, ni signe invisible : ils couperaient ou
+                // déguiseraient celle qu'on écrit.
+                let odd = c.is_whitespace() || c.is_control() || hides_in_a_link(c);
+                if odd || matches!(c, '<' | '>') {
                     let mut bytes = [0; 4];
                     for byte in c.encode_utf8(&mut bytes).bytes() {
                         out.push_str(&format!("%{byte:02X}"));
@@ -181,19 +204,88 @@ impl Link {
     }
 }
 
-/// Vrai si le texte du lien donne déjà son adresse : entière, ou seule et sans son `https://`.
+/// Vrai si le texte du lien donne déjà son adresse, et n'en montre aucune autre.
 ///
-/// Une adresse qui en **contient** une autre ne la donne pas : c'est la ruse ordinaire.
+/// Ce qu'on peut omettre est ce qui ne trompe pas : `https://`, la casse du domaine, la barre finale. Un
+/// `http://` montré `https://` ou un chemin d'une autre casse sont une autre adresse.
 fn same_address(said: &str, url: &str) -> bool {
     let bare = |it: &str| {
-        let it = it.trim().to_lowercase();
-        let it = ["https://", "http://", "mailto:", "tel:"]
-            .iter()
-            .find_map(|lead| it.strip_prefix(lead))
-            .unwrap_or(&it);
-        it.trim_end_matches('/').to_owned()
+        let it = it.trim_end_matches('/');
+        let end = it.find(['/', '?', '#']).unwrap_or(it.len());
+        format!("{}{}", it[..end].to_ascii_lowercase(), &it[end..])
     };
-    said.split_whitespace().any(|it| it == url) || bare(said) == bare(url)
+    let is_it = |word: &str| {
+        if word == url {
+            return true;
+        }
+        let Some((scheme, rest)) = url.split_once(':') else {
+            return false;
+        };
+        match (word.split_once("://"), rest.strip_prefix("//")) {
+            (Some((shown, word)), Some(rest)) => {
+                shown.eq_ignore_ascii_case(scheme) && bare(word) == bare(rest)
+            }
+            // « nom@domaine » sur un lien du Web : c'est une adresse de courrier qu'on lit.
+            (None, Some(rest)) => !word.contains('@') && bare(word) == bare(rest),
+            (None, None) => word.eq_ignore_ascii_case(rest),
+            (Some(_), None) => false,
+        }
+    };
+    let said = said.trim();
+    if is_it(said) {
+        return true;
+    }
+    // L'adresse au milieu d'une phrase : les autres mots n'en ont pas l'air.
+    let mut found = false;
+    for word in said.split_whitespace() {
+        if word == url {
+            found = true;
+            continue;
+        }
+        let word = word.trim_matches(|c: char| c.is_ascii_punctuation());
+        if word
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !matches!(c, '-' | '\'' | '’'))
+        {
+            return false;
+        }
+    }
+    found
+}
+
+/// Un signe qui ne se voit pas, sens d'écriture compris, dans l'adresse d'un lien.
+#[must_use]
+pub const fn hides_in_a_link(c: char) -> bool {
+    is_bidi(c) || is_unseen(c)
+}
+
+/// Un signe qui change le sens d'écriture, celui d'à côté compris.
+const fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Un signe sans dessin. Les mêmes que `mailapi::filename::is_invisible`, qui dépend de cette caisse.
+const fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// Le même HTML, sans les textes qui ne se voient pas, et chaque image remplacée par le texte que
@@ -208,6 +300,7 @@ fn without_hidden(html: &str) -> String {
     // Ce qui est hors de la page au début de la ligne en cours. Un retrait ne déplace que la première
     // ligne d'un bloc : passé cette largeur, un `<br>` ou un autre bloc, le texte se voit.
     let mut away: Option<f32> = None;
+    let mut beside = false;
     let mut index = 0;
     while index < html.len() {
         // Un texte commence où finit une balise, ou au début : jamais au milieu d'un caractère.
@@ -232,7 +325,7 @@ fn without_hidden(html: &str) -> String {
             if !look.gone {
                 out.push_str(piece);
             }
-            if look.block {
+            if look.flow != Flow::Inline {
                 away = None;
             }
             look = stack.pop().unwrap_or(Look::PAGE);
@@ -241,8 +334,10 @@ fn without_hidden(html: &str) -> String {
         let attributes = tag.attributes(html);
         let inner = look.of(tag.name, attributes);
         if tag.name == "img" {
-            // Le cadre a sa propre taille de police : celle d'ici ne le cache pas.
-            if !inner.gone && inner.is_on_page() && away.is_none() {
+            // Le cadre a sa propre taille de police : celle d'ici ne le cache pas. Et sa largeur, qu'on
+            // ne sait pas, peut ramener dans la page une ligne poussée.
+            away = None;
+            if !inner.gone && inner.is_on_page() {
                 out.push_str(&caption(attributes));
             }
             continue;
@@ -256,9 +351,19 @@ fn without_hidden(html: &str) -> String {
         if !matches!(tag.name, "" | "br" | "hr" | "col" | "wbr") {
             stack.push(look);
             look = inner;
-            if look.block {
-                let start = look.left + look.indent;
-                away = (!PAGE.contains(&start)).then_some((-start).max(0.0));
+            // Ce qui est à côté d'une boîte flottante commence après elle.
+            beside |= look.adrift && !matches!(tag.name, "td" | "th");
+            let mut start = look.left + look.indent;
+            if start < 0.0 && (look.adrift || beside) {
+                start = (start + *PAGE.end()).min(0.0);
+            }
+            match look.flow {
+                Flow::Inline => {}
+                Flow::Unsure => away = None,
+                Flow::Block => {
+                    let pushed = look.is_from_left() && !PAGE.contains(&start);
+                    away = pushed.then_some((-start).max(0.0));
+                }
             }
         }
     }
@@ -275,17 +380,21 @@ fn back_on_page<'a>(text: &'a str, size: f32, away: &mut Option<f32>) -> &'a str
     };
     let mut started = false;
     for (at, c) in text.char_indices() {
+        // Une écriture de droite à gauche range la ligne autrement.
+        if matches!(c, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fefc}') || is_bidi(c) {
+            *away = None;
+            return text;
+        }
         if c.is_ascii_whitespace() {
             if started && *left <= 0.0 {
                 *away = None;
                 return &text[at..];
             }
-            *left -= size * 0.3;
+            *left -= size * 0.4;
             continue;
         }
         started = true;
-        let wide = !c.is_ascii() || c.is_ascii_uppercase() || matches!(c, 'm' | 'w');
-        *left -= size * if wide { 1.0 } else { 0.6 };
+        *left -= size * 1.2;
     }
     ""
 }
@@ -304,20 +413,21 @@ fn caption(attributes: &str) -> String {
     let style = unescaped(raw_attribute(attributes, "style").unwrap_or_default());
     let style = style.to_ascii_lowercase();
     let declared = Declarations::of(&style);
+    // Une taille qu'on ne lit pas n'est pas une petite taille, et l'attribut ne la remplace pas.
     let less = |name: &str, least: f32| {
-        let own = declared.last(name, |it| match read_length(it, 16.0) {
-            Read::Value(size) if !it.ends_with('%') => Some(Some(size)),
-            Read::Skip => None,
-            _ => Some(None),
-        });
-        let plain = || {
-            raw_attribute(attributes, name)?
-                .trim()
-                .trim_end_matches("px")
-                .parse()
-                .ok()
+        let own = declared.last(name);
+        let size = match own {
+            Some(value) => ["px", "pt"]
+                .iter()
+                .zip([1.0, 4.0 / 3.0])
+                .find_map(|(unit, one)| {
+                    let (number, rest) = number(value)?;
+                    (rest == *unit).then_some(number * one)
+                }),
+            None => raw_attribute(attributes, name)
+                .and_then(|it| it.trim().trim_end_matches("px").parse().ok()),
         };
-        own.unwrap_or_else(plain).is_some_and(|it: f32| it < least)
+        size.is_some_and(|it: f32| (0.0..least).contains(&it))
     };
     if less("width", 48.0) || less("height", 16.0) {
         return String::new();
@@ -337,13 +447,31 @@ struct Look {
     /// `display:none` ou opacité nulle : rien dedans ne peut se remontrer.
     gone: bool,
     opacity: f32,
+    /// En pixels ; infinie quand on ne la connaît pas : tout ce qui s'en déduit se voit alors.
     size: f32,
     /// Le retrait de la première ligne des blocs : sur un `<span>`, il ne fait rien.
     indent: f32,
-    block: bool,
+    /// Vrai si les lignes sont rangées à gauche, vont de gauche à droite, et si leurs lettres n'ont pas
+    /// d'écart à elles : ailleurs, ni un retrait ni une marge ne disent où tombe le texte.
+    aligned: bool,
+    ltr: bool,
+    even: bool,
+    /// Vrai si la boîte peut commencer loin du bord : une cellule, une boîte flottante ou centrée, une
+    /// marge qu'on ne compte pas. Un retrait n'y cache que s'il est plus grand que toute page.
+    adrift: bool,
+    flow: Flow,
     /// Les marges gauches de tous ceux qui le portent. Un retrait suspendu s'y ajoute : `-3cm` dans
     /// une marge de `3cm`, comme Word l'écrit, commence au bord.
     left: f32,
+}
+
+/// Ce qu'un élément fait de la ligne en cours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Block,
+    Inline,
+    /// On ne sait pas : la ligne se voit.
+    Unsure,
 }
 
 /// Les balises que le retrait ne concerne pas : elles ne font pas de bloc.
@@ -371,12 +499,20 @@ impl Look {
         opacity: 1.0,
         size: 16.0,
         indent: 0.0,
-        block: true,
+        aligned: true,
+        ltr: true,
+        even: true,
+        adrift: false,
+        flow: Flow::Block,
         left: 0.0,
     };
 
+    fn is_from_left(&self) -> bool {
+        self.aligned && self.ltr && self.even
+    }
+
     fn is_on_page(&self) -> bool {
-        PAGE.contains(&self.left)
+        !self.is_from_left() || PAGE.contains(&self.left)
     }
 
     fn is_seen(&self) -> bool {
@@ -396,20 +532,40 @@ impl Look {
             _ => 1.0,
         };
         if name == "font"
-            && let Some(size) = raw_attribute(attributes, "size").and_then(font_step)
+            && let Some(size) = raw_attribute(attributes, "size")
         {
-            inner.size = size;
+            inner.size = font_step(size).unwrap_or(f32::INFINITY);
         }
-        let mut block = !INLINE.contains(&name);
+        inner.aligned &= !matches!(name, "center" | "th" | "caption");
+        if let Some(side) = raw_attribute(attributes, "align") {
+            let left = starts_left(side.trim());
+            // Sur un tableau ou une image, il place la boîte et non ses lignes.
+            let places = matches!(name, "table" | "img" | "hr");
+            inner.aligned = left && (inner.aligned || !places);
+        }
+        // Leur marge de départ vient du moteur, et un tableau se place comme il veut.
+        inner.adrift |= matches!(
+            name,
+            "td" | "th" | "table" | "ul" | "ol" | "dd" | "blockquote" | "figure" | "center"
+        );
+        if let Some(way) = raw_attribute(attributes, "dir") {
+            inner.ltr = way.trim().eq_ignore_ascii_case("ltr");
+        }
+        inner.flow = if INLINE.contains(&name) {
+            Flow::Inline
+        } else {
+            Flow::Block
+        };
         if let Some(style) = raw_attribute(attributes, "style") {
             let style = unescaped(style).to_ascii_lowercase();
-            inner.dress(self, &Declarations::of(&style), &mut block);
+            // Une rangée et une cellule n'ont pas de marge.
+            let boxed = !matches!(name, "tr" | "td" | "th" | "thead" | "tbody" | "tfoot");
+            inner.dress(self, &Declarations::of(&style), boxed);
         }
-        inner.block = block;
         inner
     }
 
-    fn dress(&mut self, parent: &Self, all: &Declarations<'_>, block: &mut bool) {
+    fn dress(&mut self, parent: &Self, all: &Declarations<'_>, boxed: bool) {
         // La taille d'abord : les `em` des autres la suivent.
         for (name, value) in all.in_order() {
             let read = match name {
@@ -417,56 +573,89 @@ impl Look {
                 "font" => font(value, parent.size),
                 _ => continue,
             };
-            match read {
-                Read::Skip => {}
-                Read::Unset => self.size = parent.size,
-                Read::Unknown => self.size = 16.0,
-                Read::Value(it) => self.size = it,
-            }
+            self.size = match read {
+                Read::Parent => parent.size,
+                Read::Unknown => f32::INFINITY,
+                Read::Value(it) => it,
+            };
         }
         let (mut hidden, mut opacity) = (false, 1.0);
         let (mut margin, mut padding) = (0.0, 0.0);
+        let mut floats = false;
         for (name, value) in all.in_order() {
             match name {
-                "display" if DISPLAYS.contains(&value) => {
+                "display" => {
                     hidden = value == "none";
-                    *block = value != "inline";
+                    self.flow = match value {
+                        "block" | "list-item" => Flow::Block,
+                        "inline-block" | "table" | "table-cell" => {
+                            self.adrift = true;
+                            Flow::Block
+                        }
+                        "inline" => Flow::Inline,
+                        _ => Flow::Unsure,
+                    };
                 }
-                "display" if value.contains("var(") => hidden = false,
-                "opacity" => match resolved(value) {
-                    Read::Value(it) => opacity = it,
-                    Read::Skip => {}
-                    Read::Unset | Read::Unknown => opacity = 1.0,
-                },
+                "opacity" => {
+                    opacity = match transparency(value) {
+                        Read::Value(it) => it,
+                        Read::Parent | Read::Unknown => 1.0,
+                    };
+                }
                 "text-indent" => {
-                    match read_length(
-                        value.split_whitespace().next().unwrap_or_default(),
-                        self.size,
-                    ) {
-                        Read::Value(it) => self.indent = it,
-                        Read::Skip => {}
-                        Read::Unset => self.indent = parent.indent,
-                        Read::Unknown => self.indent = 0.0,
-                    }
+                    // Un pourcentage est de la largeur du parent, comptée au plus étroit.
+                    let read = reading(value, |it| match it {
+                        "inherit" => Read::Parent,
+                        _ => length(it, self.size, 200.0).into(),
+                    });
+                    self.indent = match read {
+                        Read::Value(it) => it,
+                        Read::Parent => parent.indent,
+                        Read::Unknown => 0.0,
+                    };
                 }
+                "text-align" => self.aligned = starts_left(value),
+                "direction" => self.ltr = value == "ltr",
+                "float" => floats = value != "none",
+                "letter-spacing" | "word-spacing" => self.even &= value == "normal",
                 "margin" | "margin-left" => {
-                    margin = side(value, self.size).unwrap_or(margin);
+                    let known = side(value, self.size);
+                    self.adrift |= known.is_none();
+                    margin = known.unwrap_or(0.0);
                 }
                 "padding" | "padding-left" => {
-                    padding = side(value, self.size).unwrap_or(padding);
+                    let known = side(value, self.size);
+                    self.adrift |= known.is_none();
+                    padding = known.unwrap_or(0.0);
                 }
                 _ => {}
             }
         }
+        // Dans une ligne, une boîte pousse ce qui la suit d'une largeur qu'on ne compte pas.
+        let wide = ["margin", "padding", "border", "float"];
+        let boxes = |it: &(&str, &str)| wide.iter().any(|wide| it.0.starts_with(wide));
+        if self.flow == Flow::Inline && all.in_order().any(|it| boxes(&it)) {
+            self.flow = Flow::Unsure;
+        }
+        self.adrift |= floats;
         for it in [&mut self.indent, &mut margin, &mut padding] {
-            if it.abs() > LIMIT {
+            if !it.is_finite() || it.abs() > LIMIT {
                 *it = 0.0;
             }
         }
-        self.left += margin + padding;
+        if boxed && !floats && self.flow == Flow::Block {
+            self.left += margin + padding;
+        }
         self.opacity *= opacity;
         self.gone |= hidden || self.opacity < FAINT;
     }
+}
+
+/// Vrai si cet alignement range les lignes à gauche.
+fn starts_left(value: &str) -> bool {
+    ["left", "start", "justify"]
+        .iter()
+        .any(|it| value.eq_ignore_ascii_case(it))
 }
 
 /// Les déclarations d'un attribut `style`, en minuscules : nom, valeur, `!important`.
@@ -504,126 +693,101 @@ impl<'a> Declarations<'a> {
         self.0.iter().any(|it| it.0 == wanted)
     }
 
-    /// Ce que vaut la dernière déclaration de ce nom que `valid` accepte.
-    pub(crate) fn last<T>(&self, wanted: &str, valid: impl Fn(&str) -> Option<T>) -> Option<T> {
+    /// La dernière valeur écrite sous ce nom.
+    pub(crate) fn last(&self, wanted: &str) -> Option<&'a str> {
         let named = self.in_order().filter(|it| it.0 == wanted);
-        named.filter_map(|it| valid(it.1)).last()
+        named.last().map(|it| it.1)
     }
 }
 
-/// Ce que le moteur ferait d'une valeur.
+/// Ce qu'on comprend d'une valeur.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Read {
-    /// Il la refuse : la déclaration d'avant reste en vigueur.
-    Skip,
-    /// `var()` sans secours : la valeur du parent, ou celle de départ quand elle ne s'hérite pas.
-    Unset,
-    /// Un calcul, qu'on ne fait pas.
+    /// Une unité, une fonction, un mot qu'on ne connaît pas, ou une faute que le moteur refuserait : dans
+    /// le doute, ce qui en dépend se voit.
     Unknown,
+    /// `var()` sans secours : la valeur du parent, ou celle de départ quand elle ne s'hérite pas.
+    Parent,
     Value(f32),
 }
 
 impl From<Option<f32>> for Read {
     fn from(it: Option<f32>) -> Self {
-        it.map_or(Self::Skip, Self::Value)
+        it.map_or(Self::Unknown, Self::Value)
     }
 }
 
-/// Le secours d'un `var(--x, secours)`, quand il est toute la valeur.
-fn fallback(value: &str) -> Option<&str> {
-    let inside = value.strip_prefix("var(")?.strip_suffix(')')?;
-    let (_, fallback) = inside.split_once(',')?;
-    // Équilibré, sinon la parenthèse retirée n'était pas la sienne.
-    let mut depth = 0i32;
-    let balanced = fallback.chars().all(|it| {
-        depth += i32::from(it == '(') - i32::from(it == ')');
-        depth >= 0
-    });
-    (balanced && depth == 0).then_some(fallback.trim())
-}
-
-/// Lit une valeur qui porte peut-être une fonction ; les autres passent à `plain`.
+/// Lit une valeur qui est peut-être un `var()` ; les autres passent à `plain`.
 fn reading(mut value: &str, plain: impl Fn(&str) -> Read) -> Read {
-    const CALCULATIONS: &[&str] = &["calc(", "min(", "max(", "clamp(", "env("];
     for _ in 0..8 {
-        match fallback(value) {
-            Some(it) => value = it,
-            None => break,
+        let Some(inside) = value
+            .strip_prefix("var(--")
+            .and_then(|it| it.strip_suffix(')'))
+        else {
+            break;
+        };
+        let named = |it: &str| {
+            it.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        };
+        match inside.split_once(',') {
+            None if named(inside) => return Read::Parent,
+            Some((name, fallback)) if named(name.trim_end()) => value = fallback.trim(),
+            _ => return Read::Unknown,
         }
     }
-    if value.contains("var(") {
-        return if value.contains(',') {
-            Read::Unknown
-        } else {
-            Read::Unset
-        };
-    }
-    if CALCULATIONS.iter().any(|it| value.contains(it)) {
-        return Read::Unknown;
-    }
     if value.contains('(') {
-        return Read::Skip;
+        return Read::Unknown;
     }
     plain(value)
 }
 
 /// Une opacité.
-fn resolved(value: &str) -> Read {
-    reading(value, |it| match (it, number(it)) {
-        ("inherit", _) => Read::Unknown,
-        ("initial" | "unset" | "revert", _) => Read::Unset,
-        (_, Some((number, ""))) => Read::Value(number.clamp(0.0, 1.0)),
-        (_, Some((number, "%"))) => Read::Value((number / 100.0).clamp(0.0, 1.0)),
-        _ => Read::Skip,
+fn transparency(value: &str) -> Read {
+    reading(value, |it| match number(it) {
+        Some((number, "")) => Read::Value(number.clamp(0.0, 1.0)),
+        Some((number, "%")) => Read::Value((number / 100.0).clamp(0.0, 1.0)),
+        _ => Read::Unknown,
     })
 }
 
 /// Une longueur en pixels. `whole` est ce que vaut `1em` ; un pourcentage se compte sur 800 pixels.
 pub(crate) fn read_length(value: &str, whole: f32) -> Read {
     reading(value, |it| match it {
-        "inherit" | "unset" => Read::Unset,
-        "initial" | "revert" => Read::Value(0.0),
+        "inherit" => Read::Parent,
         _ => length(it, whole, 800.0).into(),
     })
 }
 
-/// La marge gauche que donne cette valeur, d'un côté ou des quatre. `None` : refusée.
-///
-/// Un pourcentage est de la largeur du parent : emboîtés, ils ne s'additionnent pas. Seul un
-/// pourcentage démesuré compte.
+/// La marge gauche que donne cette valeur, d'un côté ou des quatre. `None` si on ne la comprend pas, ou si
+/// elle dépend de la largeur du parent : `auto`, un pourcentage.
 fn side(value: &str, em: f32) -> Option<f32> {
-    if value.contains('(') {
-        return Some(0.0);
-    }
-    let one = |it: &str| match it {
-        "auto" | "inherit" | "initial" | "unset" | "revert" => Some(0.0),
-        _ => {
-            let pixels = length(it, em, 800.0)?;
-            Some(if it.ends_with('%') && pixels < 1_600.0 {
-                0.0
-            } else {
-                pixels
-            })
-        }
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let left = match words[..] {
+        [it] | [_, it] | [_, it, _] | [_, _, _, it] => it,
+        _ => return None,
     };
-    let all: Option<Vec<f32>> = value.split_whitespace().map(one).collect();
-    match all?.as_slice() {
-        [it] | [_, it] | [_, it, _] | [_, _, _, it] => Some(*it),
-        _ => None,
+    // Un seul côté refusé annule les quatre.
+    if words
+        .iter()
+        .any(|it| *it != "auto" && length(it, 16.0, 1.0).is_none())
+    {
+        return None;
     }
+    length(left, em, 1.0).filter(|it| it.is_finite() && !left.ends_with('%'))
 }
 
 /// Une taille de police en pixels.
 fn size(value: &str, parent: f32) -> Read {
     reading(value, |it| {
         Read::Value(match it {
-            "inherit" | "unset" => return Read::Unset,
+            "inherit" | "unset" => return Read::Parent,
             "smaller" => parent * 0.83,
             "larger" => parent * 1.2,
             "xx-small" => 9.0,
             "x-small" => 10.0,
             "small" => 13.0,
-            "initial" | "revert" | "medium" => 16.0,
+            "initial" | "medium" => 16.0,
             "large" => 18.0,
             "x-large" => 24.0,
             "xx-large" => 32.0,
@@ -633,9 +797,64 @@ fn size(value: &str, parent: f32) -> Read {
     })
 }
 
-/// La taille que donne `font`. Sans famille après la taille, le moteur refuse la déclaration.
+/// La taille que donne `font`. Le moteur refuse une déclaration dont un seul mot est de trop : tout est
+/// donc relu, et ce qu'on ne reconnaît pas rend la taille inconnue.
 fn font(value: &str, parent: f32) -> Read {
-    const BEFORE: &[&str] = &[
+    reading(value, |it| font_size(it, parent).unwrap_or(Read::Unknown))
+}
+
+fn font_size(value: &str, parent: f32) -> Option<Read> {
+    if matches!(value, "inherit" | "unset") {
+        return Some(Read::Parent);
+    }
+    // `12px / 0 Arial`, comme l'assainisseur l'écrit : la barre et l'interligne tiennent à la taille.
+    let (before, family) = match value.split_once('/') {
+        Some((before, after)) => {
+            let (line, family) = after.trim_start().split_once(' ')?;
+            let sound = line == "normal"
+                || number(line).is_some_and(|it| it.0 >= 0.0 && it.1.is_empty())
+                || length(line, 1.0, 1.0).is_some_and(|it| it >= 0.0);
+            if !sound {
+                return None;
+            }
+            (before.trim_end(), family)
+        }
+        None => {
+            // La famille suit le premier mot qui est une taille.
+            let at = value.split_whitespace().find(|it| !is_style_word(it))?;
+            let end = at.as_ptr() as usize - value.as_ptr() as usize + at.len();
+            value.split_at(end)
+        }
+    };
+    let mut words: Vec<&str> = before.split_whitespace().collect();
+    let found = size(words.pop()?, parent);
+    // Au plus un de chaque : style, variante, graisse, largeur. Un seul suffit à nos besoins.
+    let odd = words.iter().filter(|it| **it != "normal").count() > 1;
+    let family = family.trim();
+    let named = family.split(',').all(|it| {
+        let it = it.trim();
+        let quoted = |quote: char| {
+            let inside = it.strip_prefix(quote).and_then(|it| it.strip_suffix(quote));
+            inside.is_some_and(|it| !it.contains(['"', '\'']))
+        };
+        let plain = it.starts_with(|c: char| c.is_ascii_alphabetic())
+            && it
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " -_".contains(c))
+            && !["inherit", "initial", "unset", "revert", "default"]
+                .iter()
+                .any(|word| it.contains(word))
+            && !it
+                .split(' ')
+                .any(|it| it.starts_with(|c: char| c.is_ascii_digit() || c == '-'));
+        quoted('"') || quoted('\'') || plain
+    });
+    (named && !odd && words.len() <= 4 && words.iter().all(|it| is_style_word(it))).then_some(found)
+}
+
+/// Un mot permis avant la taille.
+fn is_style_word(word: &str) -> bool {
+    const WORDS: &[&str] = &[
         "normal",
         "italic",
         "oblique",
@@ -652,35 +871,7 @@ fn font(value: &str, parent: f32) -> Read {
         "extra-expanded",
         "ultra-expanded",
     ];
-    if value.contains('(') {
-        // Une fonction n'est pas toujours la taille : on ne sait pas laquelle c'est.
-        return reading(value, |_| Read::Skip);
-    }
-    if matches!(value, "inherit" | "unset") {
-        return Read::Unset;
-    }
-    if matches!(
-        value,
-        "initial" | "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
-    ) {
-        return Read::Value(16.0);
-    }
-    // `12px / 0 Arial`, comme l'assainisseur l'écrit : la barre et l'interligne tiennent à la taille.
-    let value = value.replace('/', " / ");
-    let mut words = value.split_whitespace().skip_while(|it| {
-        BEFORE.contains(it) || it.parse::<u16>().is_ok_and(|it| (1..=1000).contains(&it))
-    });
-    let found = words.next().map_or(Read::Skip, |it| size(it, parent));
-    let mut next = words.next();
-    if next == Some("/") {
-        let line = words.next().unwrap_or_default();
-        if line != "normal" && number(line).is_none() {
-            return Read::Skip;
-        }
-        next = words.next();
-    }
-    let named = next.is_some_and(|it| it.starts_with(|c: char| !c.is_ascii_digit() && c != ','));
-    if named { found } else { Read::Skip }
+    WORDS.contains(&word) || word.parse::<u16>().is_ok_and(|it| (1..=1000).contains(&it))
 }
 
 /// La taille que donne `<font size=…>` : de un à sept, ou à partir de trois avec un signe.
@@ -705,36 +896,7 @@ fn font_step(raw: &str) -> Option<f32> {
     })
 }
 
-/// Les valeurs de `display` : une autre est ignorée, et la déclaration d'avant reste en vigueur.
-const DISPLAYS: &[&str] = &[
-    "none",
-    "block",
-    "inline",
-    "inline-block",
-    "flow-root",
-    "list-item",
-    "contents",
-    "flex",
-    "inline-flex",
-    "grid",
-    "inline-grid",
-    "table",
-    "inline-table",
-    "table-row",
-    "table-cell",
-    "table-caption",
-    "table-column",
-    "table-column-group",
-    "table-row-group",
-    "table-header-group",
-    "table-footer-group",
-    "inherit",
-    "initial",
-    "unset",
-    "revert",
-];
-
-/// Une longueur en pixels, `None` si le moteur la refuserait.
+/// Une longueur en pixels, `None` si on ne la comprend pas.
 fn length(value: &str, em: f32, whole: f32) -> Option<f32> {
     let (number, unit) = number(value)?;
     let one = match unit {
@@ -744,35 +906,43 @@ fn length(value: &str, em: f32, whole: f32) -> Option<f32> {
         "in" => 96.0,
         "cm" => 37.8,
         "mm" => 3.78,
-        "q" => 0.945,
         "em" => em,
         "%" => whole / 100.0,
-        "ex" | "ch" => em / 2.0,
-        // La fenêtre, supposée de 800 pixels.
-        "vw" | "vh" | "vmin" | "vmax" => 8.0,
-        // Sans unité, seul zéro est une longueur.
-        "" => return (number == 0.0).then_some(0.0),
+        // Sans unité, seul zéro est une longueur. Nulle dans une unité qui dépend de la police ou de la
+        // fenêtre, elle l'est partout.
+        "" | "ex" | "ch" | "vw" | "vh" if number == 0.0 => 0.0,
         _ => return None,
     };
-    Some(number * one)
+    // Zéro fois une taille inconnue reste zéro.
+    Some(if number == 0.0 { 0.0 } else { number * one })
 }
 
-/// Un nombre et ce qui le suit.
+/// Un nombre et ce qui le suit, comme CSS les découpe : `0.` et `1..5` n'en sont pas.
 fn number(value: &str) -> Option<(f32, &str)> {
-    // `inf` et `nan` se lisent comme des nombres en Rust, pas en CSS.
-    if value.len() > 40 || !value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c)) {
+    let bytes = value.as_bytes();
+    let digits = |from: usize| {
+        let more = bytes.get(from..).unwrap_or_default();
+        from + more.iter().take_while(|it| it.is_ascii_digit()).count()
+    };
+    let start = usize::from(value.starts_with(['+', '-']));
+    let mut end = digits(start);
+    let mut sound = end > start;
+    if bytes.get(end) == Some(&b'.') {
+        sound = digits(end + 1) > end + 1;
+        end = digits(end + 1);
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let signed = matches!(bytes.get(end + 1), Some(b'+' | b'-'));
+        let from = end + 1 + usize::from(signed);
+        if digits(from) > from {
+            end = digits(from);
+        }
+    }
+    if !sound || end > 40 {
         return None;
     }
-    (1..=value.len())
-        .rev()
-        .filter(|at| value.is_char_boundary(*at))
-        .find_map(|at| {
-            let read = value[..at]
-                .parse::<f32>()
-                .ok()
-                .filter(|it| it.is_finite())?;
-            Some((read, &value[at..]))
-        })
+    let read = value[..end].parse::<f32>().ok()?;
+    read.is_finite().then_some((read, &value[end..]))
 }
 
 /// Une valeur d'attribut, ses entités décodées. Pas [`crate::text::to_text`] : un `<` écrit dans une
@@ -873,6 +1043,44 @@ mod tests {
         ] {
             assert_eq!(read(html).text, text, "{html}");
         }
+        // Tout ce qui montre une autre adresse que la vraie la fait écrire.
+        for (html, text) in [
+            (
+                "<a href='https://y.invalid/'>Voir &lt;https://x.invalid/&gt;</a>",
+                "Voir <https://x.invalid/> <https://y.invalid/>",
+            ),
+            (
+                "<a href='https://y.invalid/'>https://y.invalid/ ou https://x.invalid/</a>",
+                "https://y.invalid/ ou https://x.invalid/ <https://y.invalid/>",
+            ),
+            (
+                "<a href='https://y.invalid/'>https://y.invalid/ ou x.invalid</a>",
+                "https://y.invalid/ ou x.invalid <https://y.invalid/>",
+            ),
+            (
+                "<a href='http://x.invalid/'>https://x.invalid/</a>",
+                "https://x.invalid/ <http://x.invalid/>",
+            ),
+            (
+                "<a href='https://x.invalid/abc'>https://x.invalid/ABC</a>",
+                "https://x.invalid/ABC <https://x.invalid/abc>",
+            ),
+            (
+                "<a href='https://nom@x.invalid'>nom@x.invalid</a>",
+                "nom@x.invalid <https://nom@x.invalid>",
+            ),
+            (
+                "<a href='https://x.invalid/'>HTTPS://X.invalid</a>",
+                "HTTPS://X.invalid",
+            ),
+            // Rien d'invisible, ni qui retourne la ligne : ni dans le lien, ni avant lui.
+            (
+                "<a href='https://x.invalid/&#8238;gro&#8203;&#8294;'>V&#8203;o&#8238;ir</a> &#8238;après",
+                "Voir <https://x.invalid/%E2%80%AEgro%E2%80%8B%E2%81%A6> après",
+            ),
+        ] {
+            assert_eq!(read(html).text, text, "{html}");
+        }
         assert_eq!(read("<p>sans lien</p>").quote, None);
         let long = format!("<a href='https://x.invalid/{}'>ici</a>", "a".repeat(3_000));
         assert_eq!(
@@ -898,7 +1106,6 @@ mod tests {
         for style in [
             "display:none",
             "display : None !important; display:block",
-            "display:none;display:sottise",
             "font-family:'<b';display:none",
             "opacity:0",
             "opacity:0%",
@@ -909,16 +1116,8 @@ mod tests {
             "font:0/0 a",
             "font:0 / 0 a",
             "font-size:var(--x,0)",
-            // Le moteur refuse la seconde valeur : la première reste.
-            "font-size:0;font-size:14zz",
-            "font-size:0;font-size:14 px",
-            "font-size:0;font-size:1..5px",
-            "font-size:0;font:14px",
-            "font-size:0;font:14px/1",
-            "opacity:0;opacity:1zz",
-            "opacity:0;opacity:5px",
-            "display:none;display:block sottise",
             "display:none;display:block!sottise",
+            "font-size:12px;font:bold 0/1.2 'Arial', sans-serif",
             "font:bold 0px Arial",
             "text-indent:-9999px",
             "text-indent:-999px",
@@ -933,7 +1132,9 @@ mod tests {
             let html = format!("<div style=\"{style}\">CACHE</div><p>montré</p>");
             assert_eq!(seen(&html), "montré", "{style}");
             let html = format!("<p>a <span style=\"{style}\">CACHE</span>b</p>");
-            if !style.starts_with("text-indent") {
+            // Dans une ligne, un retrait ne fait rien, et une marge ne dit pas où tombe la suite.
+            let blocks = ["text-indent", "margin", "padding"];
+            if !blocks.iter().any(|it| style.starts_with(it)) {
                 assert_eq!(seen(&html), "a b", "{style}");
             }
         }
@@ -975,6 +1176,44 @@ mod tests {
             "font-size:14",
             "display:none!sottise",
             "display:none none",
+            // Ce qu'on ne comprend pas se voit, même après une règle qui cachait.
+            "font-size:0;font-size:3svw",
+            "font-size:0;font-size:3dvh",
+            "font-size:0;font-size:1ic",
+            "font-size:0;font-size:14zz",
+            "font-size:0;font-size:14 px",
+            "font-size:0;font-size:revert-layer",
+            "font-size:0;font-size:round(14px,1px)",
+            "font-size:0;font-size:xvar(--a)",
+            "font-size:0;font:oblique 10deg 14px a",
+            "font-size:0;font:14px",
+            "font-size:14px;font-size:0.",
+            "font-size:14px;font-size:0zz",
+            "font-size:14px;font-size:0 0",
+            "font:14px a;font:bold bold 0 a",
+            "font:14px a;font:0 3b",
+            "font:14px a;font:0/-1 a",
+            "opacity:0;opacity:abs(1)",
+            "opacity:0;opacity:revert-layer",
+            "opacity:1;opacity:0 0",
+            "display:none;display:block flow",
+            "display:none;display:inline flow-root",
+            "display:none;display:sottise",
+            "height:0;height:3svh;overflow:hidden",
+            "height:0;overflow:hidden;overflow:sottise",
+            // Un retrait ne dit où tombe une ligne que rangée à gauche, de gauche à droite.
+            "text-indent:-9999px;text-align:right",
+            "text-indent:-999px;text-align:center",
+            "text-indent:-9999px;direction:rtl",
+            "text-indent:-9999px;letter-spacing:60px",
+            "text-indent:-9999px hanging",
+            "text-indent:-300%",
+            // Une boîte centrée, flottante ou dans une cellule peut commencer à mille pixels du bord.
+            "margin:0 auto;text-indent:-999px",
+            "margin-left:50%;text-indent:-999px",
+            "float:right;text-indent:-999px",
+            "margin-left:6000px;float:right",
+            "margin-left:6000px;margin-left:3svw",
             // Une ligne écrasée se dessine quand même.
             "line-height:0",
             "line-height:1px",
@@ -1008,6 +1247,33 @@ mod tests {
             ),
             ("<p style='text-indent:9999px'>Titre vu</p>", "vu"),
             (
+                "<table><tr><td width=1200></td><td style='text-indent:-999px'>vu</td></tr></table>",
+                "vu",
+            ),
+            (
+                "<div style='float:left;width:1200px'></div><p style='text-indent:-999px'>vu</p>",
+                "vu",
+            ),
+            ("<p align=right style='text-indent:-9999px'>vu</p>", "vu"),
+            ("<p dir=rtl style='text-indent:-9999px'>vu</p>", "vu"),
+            (
+                "<center><p style='text-indent:-9999px'>vu</p></center>",
+                "vu",
+            ),
+            (
+                "<center><p style='text-indent:-9999px;text-align:left'>caché</p></center>vu",
+                "vu",
+            ),
+            (
+                "<p style='text-indent:-999px'><span style='padding-left:1200px'>vu</span></p>",
+                "vu",
+            ),
+            (
+                "<table><tr><td style='margin-left:6000px'>vu</td></tr></table>",
+                "vu",
+            ),
+            ("<p style='text-indent:-9999px'>א</p>", "א"),
+            (
                 "<p style='text-indent:-9999px'>Un <b>titre</b> <i>caché</i></p>vu",
                 "vu",
             ),
@@ -1016,7 +1282,7 @@ mod tests {
         }
         let long = format!("<p style='text-indent:-999px'>{}vu</p>", "mot ".repeat(150));
         let long = seen(&long);
-        assert!(long.ends_with("mot vu") && long.len() < 550, "{long}");
+        assert!(long.ends_with("mot vu") && long.len() < 580, "{long}");
         // Un `text-indent` sur un `<span>` ne déplace rien.
         assert_eq!(
             seen("<p><span style='text-indent:-9999px'>vu</span></p>"),
@@ -1037,7 +1303,7 @@ mod tests {
             ""
         );
         for (inside, shown) in [
-            ("<font size=x>", ""),
+            ("<font size=x>", "vu"),
             ("<font size=1>", "vu"),
             ("<span style='font-size:medium'>", "vu"),
             ("<span style='font-size:larger'>", ""),
@@ -1077,6 +1343,10 @@ mod tests {
             ("<img alt=x src='data:image/png;base64,AAAA'>", ""),
             ("<img alt=x width=1 height=1>", ""),
             ("<img alt=x width=200 style='width:20px'>", ""),
+            // Une taille qu'on ne comprend pas n'est pas une petite taille.
+            ("<img alt=x style='width:2em'>", "x"),
+            ("<img alt=x height=10 style='height:auto'>", "x"),
+            ("<img alt=x width=10%>", "x"),
         ] {
             assert_eq!(seen(html), text, "{html}");
         }

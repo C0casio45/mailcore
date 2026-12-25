@@ -17,13 +17,18 @@ fn legible(html: &str) -> bool {
         painted(&mut page(html), 2048),
         painted(&mut page(&blank), 2048),
     );
+    apart(&with, &without)
+}
+
+/// Vrai si ces deux pages n'ont pas les mêmes pixels, de vingt-cinq niveaux au moins.
+fn apart(with: &[u8], without: &[u8]) -> bool {
     if with.len() != without.len() {
         // Le mot tient de la place que les blancs ne tiennent pas : il est dans la page.
         return true;
     }
     let pixels = with.chunks_exact(4).zip(without.chunks_exact(4));
-    let apart = |(a, b): &(&[u8], &[u8])| (0..3).any(|it| a[it].abs_diff(b[it]) >= 25);
-    pixels.filter(apart).count() >= 30
+    let differ = |(a, b): &(&[u8], &[u8])| (0..3).any(|it| a[it].abs_diff(b[it]) >= 25);
+    pixels.filter(differ).count() >= 30
 }
 
 #[test]
@@ -32,7 +37,6 @@ fn a_text_is_quoted_when_it_is_drawn_and_only_then() {
     let mut cases = Vec::new();
     for style in [
         "display:none",
-        "display:none;display:sottise",
         "opacity:0",
         "opacity:0.05",
         "color:#ffffff;font-size:3px;line-height:20px",
@@ -313,7 +317,21 @@ fn the_ways_to_hide_a_text_agree_with_the_screen() {
 
 /// Ce qui n'est pas suivi : dit dans `docs/PRIVACY.md`, §6 bis.
 const HIDDEN_APART: &[(&str, bool, bool)] = &[
-    // Selon la largeur de la fenêtre, supposée de 800 pixels ; ici, 400.
+    // Une valeur qu'on ne comprend pas rend le texte, même quand le moteur la refuse aussi.
+    ("font-size:0;font-size:14zz", false, true),
+    ("font-size:0;font-size:14 px", false, true),
+    ("font-size:0;font-size:1..5px", false, true),
+    ("font-size:0;font:14px", false, true),
+    ("font-size:0;font:14px/1", false, true),
+    ("opacity:0;opacity:1zz", false, true),
+    ("opacity:0;opacity:5px", false, true),
+    ("display:none;display:block sottise", false, true),
+    ("font size=0 dans 0", false, true),
+    ("font-size:.2vw", false, true),
+    // Un retrait ne se juge que de gauche à droite.
+    ("direction:rtl;text-indent:-9999px", false, true),
+    ("direction:rtl;text-indent:9999px", false, true),
+    // Selon la largeur de la fenêtre : on ne la suppose pas.
     ("font-size:.6vw", false, true),
     ("font-size:.6vw;color:#fff", false, true),
     // Un mot court, poussé juste hors du bord : un paragraphe, lui, se verrait.
@@ -469,3 +487,214 @@ fn thin_rules_and_colored_boxes_keep_their_height() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// À trois largeurs : rien de ce qui se dessine ne manque au texte. L'inverse, un texte caché et cité, est
+/// admis, et connu.
+#[test]
+fn nothing_drawn_is_lost_at_any_width() {
+    let p = |style: &str| {
+        format!("<p style=\"{style}\">CONSIGNE et la suite du paragraphe</p><p>suite</p>")
+    };
+    let mut cases: Vec<(&str, String)> = [
+        "text-indent:-999px;text-align:right",
+        "text-indent:-9999px;text-align:right",
+        "text-indent:-999px;text-align:center",
+        "text-indent:-899px",
+        "text-indent:-901px",
+        "text-indent:-100%",
+        "text-indent:-120%",
+        "margin-left:50%",
+        "margin-left:90%",
+        "padding-left:300px",
+        "margin-left:1200px",
+        "margin-left:3000px",
+        "margin-left:4999px",
+        "margin-left:5001px",
+        "margin-left:6000px;margin-left:10px",
+        "margin-left:21000px",
+        "margin:0 auto",
+        "margin:0 0 0 6000px;margin:0 6000px 0 0",
+        "font-size:0;font:bold 14px/20px Arial",
+        "font-size:0;font:normal normal 400 14px/1.5 Arial",
+        "font-size:0;font:14px/normal Arial",
+        "font-size:0;font:14px/1.4em 'Segoe UI',sans-serif",
+        "font-size:0;font:italic small-caps 700 14px a",
+        "font-size:0;font:medium Arial",
+        "font-size:0;font:oblique 10deg 14px a",
+        "font-size:0;font:semi-condensed 14px a",
+        "font-size:0;font:14px \"Arial\"",
+        "font-size:0;font:100% Arial",
+        "font-size:0;font:14PX Arial",
+        "font-size:0;font-size:1e1px",
+        "font-size:0;font-size:+14px",
+        "font-size:0;font-size:14.px",
+        "font-size:0;font-size:.9rem",
+        "font-size:0;font-size:3ex",
+        "font-size:0;font-size:2ch",
+        "font-size:0;font-size:1ic",
+        "font-size:0;font-size:5cqw",
+        "font-size:0;font-size:3dvh",
+        "font-size:0;font-size:3svw",
+        "font-size:0;font-size:2lh",
+        "font-size:0;font-size:round(14px,1px)",
+        "font-size:0;font-size:abs(14px)",
+        "font-size:0;font-size:revert-layer",
+        "font-size:0;font-size:math",
+        "opacity:0;opacity:abs(1)",
+        "opacity:0;opacity:1e0",
+        "opacity:0;opacity:inherit",
+        "opacity:0;opacity:revert-layer",
+        "display:none;display:inline-block flow",
+        "display:none;display:block flow",
+        "display:none;display:block flow-root",
+        "display:none;display:ruby",
+        "display:none;display:-webkit-box",
+        "display:none;display:run-in",
+        "display:none;display:revert-layer",
+        "display:none;display:var(--x)",
+        "display:none;display:inline flow-root",
+        "height:0;overflow:hidden;height:calc(20px)",
+        "height:0;overflow:hidden;height:fit-content",
+        "height:0;overflow:hidden;min-height:1em",
+        "height:0;overflow:hidden;height:-5px",
+        "max-height:0;overflow:hidden;height:40px",
+        "height:0;overflow:hidden;padding:4px",
+        "height:0;overflow:clip",
+        "min-height:20%;height:100%",
+    ]
+    .iter()
+    .map(|it| (*it, p(it)))
+    .collect();
+    cases.extend([
+        (
+            "alt width 2em",
+            "<img alt=\"CONSIGNE\" style=\"width:2em\">".to_owned(),
+        ),
+        (
+            "alt width 30pt",
+            "<img alt=\"CONSIGNE\" style=\"width:30pt\">".into(),
+        ),
+        (
+            "alt width 50%",
+            "<img alt=\"CONSIGNE\" width=\"50%\">".into(),
+        ),
+        (
+            "alt height auto attr 10",
+            "<img alt=\"CONSIGNE\" height=10 style=\"height:auto\">".into(),
+        ),
+        (
+            "alt width max",
+            "<img alt=\"CONSIGNE\" width=600 style=\"width:100%;max-width:600px\">".into(),
+        ),
+        ("alt width attr 0", "<img alt=\"CONSIGNE\" width=0>".into()),
+        (
+            "alt dans opacity",
+            "<div style='opacity:.5'><img alt=\"CONSIGNE\"></div>".into(),
+        ),
+        (
+            "alt dans retrait suspendu",
+            "<p style='margin-left:3cm;text-indent:-3cm'><img alt=\"CONSIGNE\"> x</p>".into(),
+        ),
+        (
+            "interlettrage, retrait",
+            format!(
+                "<p style='text-indent:-999px;letter-spacing:6px'>{}CONSIGNE fin</p>",
+                "mot ".repeat(35)
+            ),
+        ),
+        (
+            "listes emboîtées",
+            format!(
+                "{}<li>CONSIGNE{}",
+                "<ul style='margin-left:40px;padding-left:40px'>".repeat(20),
+                "</ul>".repeat(20)
+            ),
+        ),
+        (
+            "citations emboîtées",
+            format!(
+                "{}CONSIGNE{}",
+                "<blockquote style='margin:0 0 0 .8ex;border-left:1px solid;padding-left:1ex'>"
+                    .repeat(60),
+                "</blockquote>".repeat(60)
+            ),
+        ),
+        (
+            "citations 40px",
+            format!(
+                "{}CONSIGNE{}",
+                "<blockquote style='margin-left:40px'>".repeat(100),
+                "</blockquote>".repeat(100)
+            ),
+        ),
+        (
+            "retrait sur tableau",
+            "<table style='text-indent:-9999px'><tr><td>CONSIGNE</td></tr></table>".into(),
+        ),
+        (
+            "lien bouton retrait",
+            "<a style='display:block;text-indent:-9999px'>CONSIGNE</a><p>x</p>".into(),
+        ),
+        ("retrait, boîte centrée", "<div style='width:600px;margin:0 auto'><p style='text-indent:-999px'>CONSIGNE et la suite</p></div>".into()),
+        ("retrait, tableau centré", "<table align=center width=600><tr><td style='text-indent:-999px'>CONSIGNE et la suite</td></tr></table>".into()),
+        ("retrait, seconde cellule", "<table><tr><td width=1200>x</td><td style='text-indent:-999px'>CONSIGNE et la suite</td></tr></table>".into()),
+        ("retrait, après une boîte flottante", "<div style='float:left;width:1200px'>x</div><p style='text-indent:-999px'>CONSIGNE et la suite</p>".into()),
+        ("retrait, boîte dans la ligne", "<p style='text-indent:-999px'><span style='padding-left:1200px'>CONSIGNE</span></p>".into()),
+        ("retrait, lettres écartées", "<p style='text-indent:-999px;letter-spacing:60px'>Bonjour à tous et CONSIGNE</p>".into()),
+        ("marge dans une ligne", "<p>Un <span style='margin-left:6000px'>mot et CONSIGNE</span></p>".into()),
+        ("marge d'une cellule", "<table><tr><td style='margin-left:6000px'>CONSIGNE</td></tr></table>".into()),
+        ("marge d'une boîte à droite", "<div style='float:right;margin-left:6000px'>CONSIGNE</div><p>suite</p>".into()),
+        ("taille relative à un calcul", "<div style='font-size:calc(40px)'><p style='font-size:.2em'>CONSIGNE</p></div>".into()),
+        ("police refusée après une bonne", "<p style='font:14px a;font:bold bold 0 a'>CONSIGNE</p>".into()),
+        ("zéro refusé après une bonne taille", "<p style='font-size:14px;font-size:0zz'>CONSIGNE</p>".into()),
+        (
+            "filet avec texte",
+            "<div style='height:3px;overflow:hidden'>CONSIGNE</div><p>suite</p>".into(),
+        ),
+    ]);
+    let mut lost = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for width in [300, 900, 2400] {
+        for (name, html) in &cases {
+            let clean = cleaned(html);
+            let at = |html: &str| {
+                let page = Engine::default().lay_out(html, Vec::new(), width, 1.0);
+                painted(&mut page.unwrap(), 2048)
+            };
+            let drawn = apart(
+                &at(&clean),
+                &at(&clean.replace("CONSIGNE", &"\u{a0}".repeat(8))),
+            );
+            match (drawn, mailhtml::visible::text(&clean).contains("CONSIGNE")) {
+                (true, false) => lost.push(format!("{width} {name} : {clean}")),
+                (false, true) if !kept.contains(name) => kept.push(*name),
+                _ => {}
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    kept.sort_unstable();
+    assert_eq!(kept, CITED_UNSEEN);
+}
+
+/// Cachés à une largeur au moins, et cités.
+const CITED_UNSEEN: &[&str] = &[
+    "display:none;display:-webkit-box",
+    "display:none;display:inline-block flow",
+    "display:none;display:ruby",
+    "display:none;display:run-in",
+    "font-size:0;font-size:14.px",
+    "font-size:0;font-size:2lh",
+    "font-size:0;font-size:5cqw",
+    "font-size:0;font-size:math",
+    "font-size:0;font:14px \"Arial\"",
+    "margin-left:4999px",
+    "retrait, après une boîte flottante",
+    "retrait, boîte centrée",
+    "retrait, boîte dans la ligne",
+    "retrait, tableau centré",
+    "text-indent:-100%",
+    "text-indent:-120%",
+    "text-indent:-899px",
+    "text-indent:-999px;text-align:center",
+];

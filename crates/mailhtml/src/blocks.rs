@@ -41,7 +41,7 @@ use std::sync::Arc;
 /// Volontairement pauvre. Le mail réel utilise des dizaines de variantes typographiques dont
 /// aucune ne change le sens ; en garder cinq suffit à lire, et évite de réinventer un moteur de
 /// styles.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Style {
     pub bold: bool,
     pub italic: bool,
@@ -52,6 +52,21 @@ pub struct Style {
     /// Partagée : un lien d'un mégaoctet autour de cent mille fragments en serait autant de copies.
     pub link: Option<Arc<str>>,
 }
+
+impl PartialEq for Style {
+    fn eq(&self, other: &Self) -> bool {
+        // Le pointeur d'abord : `Arc<str>` compare toujours le texte, et une adresse peut être énorme.
+        let same_link = match (&self.link, &other.link) {
+            (Some(one), Some(two)) => Arc::ptr_eq(one, two) || one == two,
+            (None, None) => true,
+            _ => false,
+        };
+        let flags = |it: &Self| (it.bold, it.italic, it.code, it.strike);
+        flags(self) == flags(other) && same_link
+    }
+}
+
+impl Eq for Style {}
 
 /// Un fragment de texte et son style.
 #[derive(Debug, Clone, PartialEq, Eq)]

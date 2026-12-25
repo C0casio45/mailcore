@@ -286,21 +286,20 @@ fn without_fixed_heights(element: &str, style: &str) -> Option<String> {
     }
     let lower = plain.to_ascii_lowercase();
     let all = Declarations::of(&lower);
-    // La dernière valeur valide gagne. `None` dedans : la hauteur du contenu.
+    // La dernière valeur gagne, et seul un zéro qu'on comprend est zéro. `None` : la hauteur du contenu.
     let last = |name: &str| {
-        all.last(name, |it| match read_length(it, 16.0) {
-            Read::Skip if matches!(it, "auto" | "none" | "inherit") || it.contains("-content") => {
-                Some(None)
-            }
-            Read::Skip => None,
-            Read::Unset => Some(None),
-            // Un pourcentage de rien n'est pas zéro : il suit le contenu.
-            Read::Value(_) if it.ends_with('%') => Some(Some((it.to_owned(), None))),
+        let it = all.last(name)?;
+        let content = matches!(it, "auto" | "none" | "inherit" | "initial" | "unset")
+            || it.contains("-content")
+            || it.contains("height");
+        match read_length(it, 16.0) {
+            _ if content => None,
+            Read::Parent => None,
             Read::Value(pixels) if pixels < 0.0 => None,
-            Read::Value(pixels) => Some(Some((it.to_owned(), Some(pixels)))),
-            Read::Unknown => Some(Some((it.to_owned(), None))),
-        })
-        .flatten()
+            // Un pourcentage de rien n'est pas zéro : il suit le contenu.
+            Read::Value(pixels) if !it.ends_with('%') => Some((it.to_owned(), Some(pixels))),
+            Read::Value(_) | Read::Unknown => Some((it.to_owned(), None)),
+        }
     };
     let pixels = |it: &Option<(String, Option<f32>)>| it.as_ref().and_then(|it| it.1);
     let (height, least, most) = (last("height"), last("min-height"), last("max-height"));
@@ -356,11 +355,11 @@ fn is_clipped(all: &Declarations<'_>) -> bool {
     let mut clipped = false;
     for (name, value) in all.in_order() {
         if matches!(name, "overflow" | "overflow-y") {
-            clipped = match value.split_whitespace().last() {
-                Some("hidden" | "clip") => true,
-                Some("visible" | "auto" | "scroll" | "initial" | "unset") => false,
-                _ => clipped,
-            };
+            let words: Vec<&str> = value.split_whitespace().collect();
+            clipped = matches!(words[..], ["hidden" | "clip"] | [_, "hidden" | "clip"])
+                && words
+                    .iter()
+                    .all(|it| matches!(*it, "hidden" | "clip" | "visible" | "auto" | "scroll"));
         }
     }
     clipped
@@ -368,7 +367,7 @@ fn is_clipped(all: &Declarations<'_>) -> bool {
 
 /// Vrai si la boîte se voit même sans contenu : une bordure, ou une marge intérieure en haut ou en bas.
 fn has_edges(all: &Declarations<'_>) -> bool {
-    let drawn = |it: &str| !matches!(read_length(it, 16.0), Read::Value(0.0) | Read::Skip);
+    let drawn = |it: &str| !matches!(read_length(it, 16.0), Read::Value(0.0));
     let (mut above, mut below) = (false, false);
     for (name, value) in all.in_order() {
         match name {
@@ -847,7 +846,7 @@ mod tests {
         for (written, kept) in [
             ("max-height:0;max-height:none;overflow:hidden", ""),
             ("height:0;height:auto;overflow:hidden", ""),
-            ("height:0;height:5zz;overflow:hidden", "display:none"),
+            ("height:0;height:5zz;overflow:hidden", "min-height:5zz"),
             ("height:20px;height:0;overflow:hidden", "display:none"),
             ("height:0;overflow:hidden;overflow:visible", "min-height:0"),
             ("min-height:60px;height:auto", "min-height:60px"),

@@ -26,6 +26,8 @@ use std::sync::{Arc, OnceLock};
 use camino::Utf8Path;
 use mail_parser::MimeHeaders;
 
+use mailhtml::visible::WITHOUT_LINKS;
+
 use crate::error::Result;
 use crate::index::{self, Searcher};
 use crate::model::{Folder, FolderId, MessageFlags, MessageId, ThreadId};
@@ -312,21 +314,35 @@ fn body_text(
         }
         None => flatten_body(parsed, &mut out.text),
     }
+    // Les adresses ne font jamais perdre une phrase : trop longues, elles s'en vont et c'est dit.
+    if out.text.len() > MAX_BODY_TEXT
+        && let Some(quote) = &out.quote
+    {
+        out.text.clone_from(quote);
+        cut_at(
+            &mut out.text,
+            MAX_BODY_TEXT - WITHOUT_LINKS.len() - 2,
+            &mut out.cut,
+        );
+        out.text.push_str("\n\n");
+        out.text.push_str(WITHOUT_LINKS);
+    }
     for body in [Some(&mut out.text), out.quote.as_mut()]
         .into_iter()
         .flatten()
     {
-        if body.len() > MAX_BODY_TEXT {
-            // Tronquer sur une frontière de caractère, sinon `truncate` panique.
-            let mut end = MAX_BODY_TEXT;
-            while end > 0 && !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            body.truncate(end);
-            out.cut = true;
-        }
+        cut_at(body, MAX_BODY_TEXT, &mut out.cut);
     }
     out
+}
+
+/// Coupe un texte à cette taille, et le dit.
+fn cut_at(text: &mut String, most: usize, cut: &mut bool) {
+    if text.len() > most {
+        // Sur une frontière de caractère, sinon `truncate` panique.
+        text.truncate(text.floor_char_boundary(most));
+        *cut = true;
+    }
 }
 
 /// Ce que dit un corps dont l'écran ne montre aucun texte.
@@ -2017,6 +2033,18 @@ mod tests {
         assert_eq!(one.body, "Suivre <https://x.invalid/42>");
         assert_eq!(one.quote.as_deref(), Some("Suivre"));
         assert!(!one.body_truncated);
+        // Les adresses ne font jamais perdre une phrase, et leur absence se lit.
+        let line = format!(
+            "<p>Phrase. <a href=\"https://x.invalid/{}\">Lire</a></p>",
+            "t".repeat(1_500)
+        );
+        let long = read(&format!("{}<p>DERNIERE-PHRASE</p>", line.repeat(300)));
+        assert!(!long.body_truncated && !long.body.contains("https://"));
+        assert!(long.body.ends_with(&format!(
+            "DERNIERE-PHRASE\n\n{}",
+            mailhtml::visible::WITHOUT_LINKS
+        )));
+        assert!(long.quote.unwrap().ends_with("DERNIERE-PHRASE"));
         let many = read(&"<p>ligne<br></p>\n".repeat(21_000));
         assert!(many.body_truncated && many.quote.is_none());
     }
