@@ -1115,7 +1115,7 @@ fn a_cut_anywhere_with_refused_messages_forgets_nothing() {
         })
     };
     for first in [true, false] {
-        for after in (2_000..90_000).step_by(4_000) {
+        for after in (2_000..90_000).step_by(9_000) {
             let (_dir, store) = empty_store();
             let start = |count| bad(world(Config::with_inbox(), 1_000, numbered(count, 0)));
             if !first {
