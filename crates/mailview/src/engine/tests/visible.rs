@@ -437,13 +437,7 @@ fn the_honest_ways_agree_with_the_screen() {
 fn thin_rules_and_colored_boxes_keep_their_height() {
     let after = "<div style=\"background-color:#0000ff;height:20px\"></div>";
     // Voulus : un tableau prend deux pixels de plus, et une boîte trop courte montre tout son texte.
-    let known = [
-        (
-            "height:3px;overflow:hidden;background-color:#ff0000\" width",
-            (8, 13),
-        ),
-        ("max-height:30px", (8, 83)),
-    ];
+    let wide = "height:3px;overflow:hidden;background-color:#ff0000\" width";
     let mut wrong = Vec::new();
     for html in [
         "<table cellspacing=0 cellpadding=0><tr><td width=100 style=\"height:2px;background-color:#ff0000\"></td></tr></table>",
@@ -476,13 +470,19 @@ fn thin_rules_and_colored_boxes_keep_their_height() {
     ] {
         let html = format!("{html}{after}");
         let clean = cleaned(&html);
+        // Tout son texte : la hauteur du même bloc sans plafond, qui dépend de la police de la machine.
+        let free = html.replace("max-height:30px;", "");
         let mut raw = Engine::default()
-            .lay_out_unsanitised(&html, Vec::new(), 400, 1.0, 0)
+            .lay_out_unsanitised(&free, Vec::new(), 400, 1.0, 0)
             .unwrap();
         let (now, raw) = (rows(&mut page(&clean), RED), rows(&mut raw, RED));
-        let wanted = known.iter().find(|it| html.contains(it.0));
-        if now != wanted.map_or(raw, |it| Some(it.1)) {
-            wrong.push(format!("{now:?} au lieu de {raw:?} : {clean}"));
+        let wanted = if html.contains(wide) {
+            Some((8, 13))
+        } else {
+            raw
+        };
+        if now != wanted {
+            wrong.push(format!("{now:?} au lieu de {wanted:?} : {clean}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
