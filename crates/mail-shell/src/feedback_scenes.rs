@@ -34,7 +34,11 @@ fn open(shell: &mut Shell) {
     let mut message = tests::opened(
         "a@exemple.invalid",
         Some("Claire Fontaine"),
-        &["moi@exemple.invalid", "b@exemple.invalid", "c@exemple.invalid"],
+        &[
+            "moi@exemple.invalid",
+            "b@exemple.invalid",
+            "c@exemple.invalid",
+        ],
         "Bonjour, voici le corps.",
     );
     message.row.id = 2;
