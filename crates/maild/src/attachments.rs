@@ -56,6 +56,7 @@ use mailcore::{BlobHash, MessageId, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::Activity;
+use crate::relay::Budget;
 
 /// L'argument qui fait d'un exécutable l'extracteur, suivi de la racine du store.
 pub const CHILD_FLAG: &str = "--mailcore-attachments";
@@ -128,13 +129,6 @@ const LINE_CAP: usize = 6 * BUDGET + 64 * 1024;
 
 /// La plus longue requête que l'enfant accepte : deux cents messages et les empreintes connues.
 const REQUEST_CAP: usize = 16 * 1024 * 1024;
-
-/// Une ligne du journal de l'enfant au plus, recopiée dans celui du parent.
-const RELAY_LINE: usize = 2 * 1024;
-
-/// Combien de lignes du journal de l'enfant sont recopiées par minute au plus. Un PDF qui fait
-/// avertir la bibliothèque à chaque objet remplirait sinon le fichier de la coquille.
-const RELAY_PER_MINUTE: u32 = 200;
 
 /// La pile du fil d'extraction : la même sur tous les systèmes, au lieu de celle du fil principal,
 /// qui en change.
@@ -700,16 +694,6 @@ impl Watch<'_> {
     }
 }
 
-/// Ce que le journal de l'enfant a encore le droit d'écrire dans la minute — **partagé entre
-/// enfants** : ils se suivent à quelques secondes d'intervalle pendant un rattrapage, et un plafond
-/// par enfant n'en serait pas un.
-#[derive(Debug)]
-struct Relayed {
-    window: Instant,
-    said: u32,
-    dropped: u32,
-}
-
 /// La lecture des PDF : ce qu'elle retient d'un passage à l'autre.
 #[derive(Debug)]
 pub struct Extractor {
@@ -732,7 +716,7 @@ pub struct Extractor {
     /// Où l'état se publie **au moment où il change** — avant le lancement d'un enfant, pas après sa
     /// sortie.
     published: Option<Arc<Mutex<Status>>>,
-    relayed: Arc<Mutex<Relayed>>,
+    relayed: Arc<Mutex<Budget>>,
 }
 
 impl Extractor {
@@ -752,11 +736,7 @@ impl Extractor {
             unsupported: false,
             status: Status::Waiting,
             published: None,
-            relayed: Arc::new(Mutex::new(Relayed {
-                window: Instant::now(),
-                said: 0,
-                dropped: 0,
-            })),
+            relayed: Arc::new(Mutex::new(Budget::new())),
         }
     }
 
@@ -1420,7 +1400,11 @@ enum Line {
 
 /// Lit une ligne d'au plus `cap` octets. `None` à la fin du flux ; `Some(false)` pour une ligne
 /// trop longue, dont le reste est lu et jeté.
-fn bounded_line(reader: &mut impl BufRead, cap: usize, out: &mut Vec<u8>) -> Option<bool> {
+pub(crate) fn bounded_line(
+    reader: &mut impl BufRead,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
     out.clear();
     let read = reader
         .by_ref()
@@ -1453,7 +1437,7 @@ struct Spawning<'a> {
     program: &'a Path,
     hook: Option<&'a Path>,
     limits: Limits,
-    relayed: &'a Arc<Mutex<Relayed>>,
+    relayed: &'a Arc<Mutex<Budget>>,
 }
 
 struct Supervision<'a> {
@@ -1793,40 +1777,14 @@ fn flush(store: &Store, batch: &mut Vec<Scan>, ended: &mut Ended) {
     batch.clear();
 }
 
-/// Recopie le journal de l'enfant dans celui du parent, **borné** : une ligne coupée à
-/// [`RELAY_LINE`] octets, au plus [`RELAY_PER_MINUTE`] lignes par minute, tous enfants confondus.
-/// Et c'est là que se lit une allocation refusée : la bibliothèque standard l'écrit avant
-/// d'avorter.
-fn relay(stderr: impl Read, out_of_memory: &AtomicBool, budget: &Mutex<Relayed>) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    while bounded_line(&mut reader, RELAY_LINE, &mut line).is_some() {
+/// Recopie le journal de l'enfant dans celui du parent, borné : voir [`crate::relay`]. Et c'est là que se
+/// lit une allocation refusée : la bibliothèque standard l'écrit avant d'avorter.
+fn relay(stderr: impl Read, out_of_memory: &AtomicBool, budget: &Mutex<Budget>) {
+    crate::relay::copy(stderr, budget, "extracteur PDF", |line| {
         if line.windows(20).any(|w| w == b"memory allocation of") {
             out_of_memory.store(true, Ordering::SeqCst);
         }
-        let Ok(mut budget) = budget.lock() else {
-            continue;
-        };
-        if budget.window.elapsed() >= Duration::from_secs(60) {
-            if budget.dropped > 0 {
-                tracing::info!(
-                    lignes = budget.dropped,
-                    "journal de l'extracteur : lignes non recopiées"
-                );
-            }
-            budget.window = Instant::now();
-            budget.said = 0;
-            budget.dropped = 0;
-        }
-        if budget.said >= RELAY_PER_MINUTE {
-            budget.dropped += 1;
-            continue;
-        }
-        budget.said += 1;
-        drop(budget);
-        let text = String::from_utf8_lossy(&line);
-        tracing::info!(enfant = %text.trim_end(), "extracteur PDF");
-    }
+    });
 }
 
 /// Lit tous les PDF d'un store sans démon — pour les bancs et un store qu'aucune coquille n'ouvre.
@@ -1985,11 +1943,7 @@ mod tests {
     /// la minute ne recopient pas chacun deux cents lignes.
     #[test]
     fn the_journal_cap_is_shared_between_children() {
-        let budget = std::sync::Mutex::new(super::Relayed {
-            window: std::time::Instant::now(),
-            said: 0,
-            dropped: 0,
-        });
+        let budget = std::sync::Mutex::new(super::Budget::new());
         let seen = std::sync::atomic::AtomicBool::new(false);
         let lines: String = (0..150).map(|n| format!("ligne {n}\n")).collect();
         super::relay(lines.as_bytes(), &seen, &budget);
@@ -1997,15 +1951,11 @@ mod tests {
         let budget = budget.into_inner().unwrap();
         assert_eq!(
             (budget.said, budget.dropped),
-            (super::RELAY_PER_MINUTE, 100)
+            (crate::relay::PER_MINUTE, 100)
         );
         assert!(!seen.load(std::sync::atomic::Ordering::SeqCst));
         // Le contrôle positif du drapeau : la ligne de la bibliothèque standard le lève.
-        let budget = std::sync::Mutex::new(super::Relayed {
-            window: std::time::Instant::now(),
-            said: 0,
-            dropped: 0,
-        });
+        let budget = std::sync::Mutex::new(super::Budget::new());
         super::relay(
             &b"memory allocation of 67108864 bytes failed\n"[..],
             &seen,

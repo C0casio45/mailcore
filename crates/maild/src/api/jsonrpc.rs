@@ -3126,6 +3126,22 @@ mod tests {
             .collect()
     }
 
+    /// La liste **est** le contrat. Un en-tête de plus fait tomber les deux tests qui suivent, et c'est
+    /// le but : il doit être ajouté ici, donc consciemment, plutôt que de partir en silence.
+    const OUTER_HEADERS: [&str; 11] = [
+        "date",
+        "from",
+        "to",
+        "cc",
+        "subject",
+        "message-id",
+        "in-reply-to",
+        "references",
+        "mime-version",
+        "content-type",
+        "content-transfer-encoding",
+    ];
+
     #[tokio::test]
     async fn what_we_compose_carries_nothing_the_user_cannot_read() {
         // **La promesse de `docs/PHASE-3.md` rendue vérifiable.** Elle tenait jusqu'ici sur un
@@ -3151,24 +3167,9 @@ mod tests {
         let headers = source["headers"].as_str().unwrap();
         let names = header_names(headers);
 
-        // La liste **est** le contrat. Un en-tête de plus fait tomber ce test, et c'est le but :
-        // il doit être ajouté ici, donc consciemment, plutôt que de partir en silence.
-        let allowed = [
-            "date",
-            "from",
-            "to",
-            "cc",
-            "subject",
-            "message-id",
-            "in-reply-to",
-            "references",
-            "mime-version",
-            "content-type",
-            "content-transfer-encoding",
-        ];
         for name in &names {
             assert!(
-                allowed.contains(&name.as_str()),
+                OUTER_HEADERS.contains(&name.as_str()),
                 "en-tête inattendu : {name}"
             );
         }
@@ -3186,6 +3187,94 @@ mod tests {
 
         // Et le contrôle inverse du précédent : un destinataire visible, lui, se lit bien.
         assert!(headers.contains("jean@ailleurs.fr"));
+    }
+
+    /// Les noms d'en-têtes de chaque partie d'un message composé ici, ligne par ligne.
+    fn part_header_names(raw: &str) -> Vec<String> {
+        let fences: Vec<String> = raw
+            .split("boundary=\"")
+            .skip(1)
+            .filter_map(|it| it.split('"').next())
+            .map(|it| format!("--{it}"))
+            .collect();
+        let mut out = Vec::new();
+        let mut inside = false;
+        for line in raw.lines() {
+            if fences.iter().any(|it| it == line) {
+                inside = true;
+            } else if line.is_empty() {
+                inside = false;
+            } else if inside && !line.starts_with([' ', '\t']) {
+                out.extend(header_names(line));
+            }
+        }
+        out
+    }
+
+    /// Le même contrat sur les formes qui écrivent autre chose : copie, réponse, HTML, signature,
+    /// pièce. L'enveloppe **et** chaque partie, et aucun nom de logiciel nulle part.
+    #[tokio::test]
+    async fn no_shape_of_message_carries_more_than_the_list() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let piece = store.blobs().put(b"une piece").unwrap().hash.to_hex();
+        let signature = json!({"text": "Marie", "spans": [], "blocks": ["Paragraph"]});
+        call(
+            &api,
+            "accounts.set_signature",
+            json!({"account": 1, "signature": signature}),
+        )
+        .await;
+        let shapes = [
+            json!({"cc": ["paul@ailleurs.invalid"], "bcc": ["discret@ailleurs.invalid"]}),
+            json!({"in_reply_to": "<un@exemple.invalid>", "references": ["<un@exemple.invalid>"]}),
+            json!({"html": "<p>bonjour</p>"}),
+            json!({"signature": true}),
+            json!({"attachments": [{"filename": "relevé.csv", "blob": piece, "size": 9}]}),
+            json!({"html": "<p>bonjour</p>", "signature": true, "bcc": ["discret@ailleurs.invalid"],
+                "attachments": [{"filename": "a.csv", "blob": piece, "size": 9}]}),
+        ];
+        let mut parts = 0;
+        for shape in shapes {
+            let mut params =
+                json!({"account": 1, "to": ["jean@ailleurs.invalid"], "text": "bonjour"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(shape.as_object().unwrap().clone());
+            let id = call(&api, "outbox.send", params).await["id"].clone();
+            let line = store
+                .outgoing(mailcore::OutboxId(id.as_i64().unwrap()))
+                .unwrap()
+                .unwrap();
+            let raw = String::from_utf8(store.blobs().read(line.blob).unwrap()).unwrap();
+            let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+            for name in header_names(head) {
+                assert!(
+                    OUTER_HEADERS.contains(&name.as_str()),
+                    "en-tête inattendu : {name}, dans {shape}"
+                );
+            }
+            for name in part_header_names(&raw) {
+                parts += 1;
+                assert!(
+                    [
+                        "content-type",
+                        "content-transfer-encoding",
+                        "content-disposition"
+                    ]
+                    .contains(&name.as_str()),
+                    "en-tête de partie inattendu : {name}, dans {shape}"
+                );
+            }
+            assert!(!raw.contains("discret"), "copie cachée visible : {shape}");
+            assert!(
+                !raw.to_lowercase().contains("mailcore"),
+                "le message nomme son logiciel : {raw}"
+            );
+        }
+        // Le contrôle du lecteur de parties : s'il ne lisait rien, tout passerait.
+        assert!(parts >= 12, "{parts} en-têtes de partie lus");
     }
 
     #[tokio::test]

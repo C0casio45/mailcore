@@ -186,7 +186,8 @@ fn open_backend(
         // Son absence est une erreur exploitable : elle nomme la commande qui le dépose.
         let token =
             mailapi::token::load(host).with_context(|| failure::NoAccess { host: host.clone() })?;
-        tracing::info!(demon = %host, "mode distant");
+        // Pas son nom : ce journal se joint à un rapport, et c'est une machine de l'utilisateur.
+        tracing::info!("mode distant");
         return Ok(worker::Backend::Remote {
             host: host.clone(),
             token,
@@ -299,8 +300,8 @@ fn main() -> Result<()> {
             .daemon
             .as_deref()
             .context("`--purge-cache` demande `--daemon`")?;
-        let path = cache::purge(host)?;
-        tracing::info!(fichier = %path, "cache de lecture effacé");
+        cache::purge(host)?;
+        tracing::info!("cache de lecture effacé");
         return Ok(());
     }
 

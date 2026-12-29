@@ -68,6 +68,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use mailcore::MessageId;
 use serde::{Deserialize, Serialize};
 
+use crate::relay::Budget;
+
 /// L'argument qui fait d'un exécutable le serveur de recherche, suivi de la racine du store.
 pub const CHILD_FLAG: &str = "--mailcore-search";
 
@@ -929,18 +931,10 @@ impl Drop for Engine {
     }
 }
 
-/// Lance l'enfant et attend qu'il soit prêt. Appelé sur le fil de démarrage, jamais dans une
-/// recherche.
-fn spawn(
-    program: &std::path::Path,
-    root: &Utf8Path,
-    held: crate::jobs::Held,
-) -> Result<Running, Unavailable> {
+/// La commande qui lance l'enfant. Sans les jetons du démon, comme tous les autres.
+pub(crate) fn command(program: &std::path::Path, root: &Utf8Path) -> Command {
     let mut command = Command::new(program);
-    // Sans les jetons du démon, comme tous les enfants : voir `crate::vectors::command`.
-    for secret in crate::config::SECRET_VARS {
-        command.env_remove(secret);
-    }
+    crate::vectors::without_tokens(&mut command);
     command
         .arg(CHILD_FLAG)
         .arg(root.as_str())
@@ -955,7 +949,17 @@ fn spawn(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command.spawn().map_err(|error| {
+    command
+}
+
+/// Lance l'enfant et attend qu'il soit prêt. Appelé sur le fil de démarrage, jamais dans une
+/// recherche.
+fn spawn(
+    program: &std::path::Path,
+    root: &Utf8Path,
+    held: crate::jobs::Held,
+) -> Result<Running, Unavailable> {
+    let mut child = command(program, root).spawn().map_err(|error| {
         tracing::warn!(%error, "recherche par le sens non lancée");
         Unavailable::Failed
     })?;
@@ -967,9 +971,8 @@ fn spawn(
             .spawn(move || {
                 // Au niveau `info`, que le filtre par défaut laisse passer : c'est ce journal que
                 // la phrase « le journal du démon dit pourquoi » désigne.
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    tracing::info!(enfant = %line, "recherche par le sens");
-                }
+                static BUDGET: Mutex<Budget> = Mutex::new(Budget::new());
+                crate::relay::copy(stderr, &BUDGET, "recherche par le sens", |_| {});
             });
     }
     let (sender, lines) = mpsc::channel();

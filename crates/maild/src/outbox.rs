@@ -463,7 +463,7 @@ fn deliver(
     ) {
         Ok(secret) => secret,
         Err(source) => {
-            tracing::warn!(job = job.id.0, %source, "secret indisponible");
+            tracing::warn!(job = job.id.0, source = %source.for_log(), "secret indisponible");
             hold(store, job, now, unauthenticated(&source));
             return false;
         }
@@ -471,9 +471,10 @@ fn deliver(
 
     let mut renew = |refused: &str| {
         mailauth::session::renew_access(&reading.host, &reading.username, refused, now)
-            .inspect_err(
-                |source| tracing::warn!(job = job.id.0, %source, "jeton refusé, non remplacé"),
-            )
+            .inspect_err(|source| {
+                let source = source.for_log();
+                tracing::warn!(job = job.id.0, %source, "jeton refusé, non remplacé");
+            })
             .ok()
     };
     let mut transport = Submitter::new(submission, Credential::for_auth(submission.auth, &secret))

@@ -270,6 +270,76 @@ fn only_the_declared_shipped_files_open_an_outbound_connection() {
     );
 }
 
+/// Les seuls fichiers livrés qui lancent un programme, ou confient une adresse au système.
+///
+/// Une adresse confiée au système sort de la machine sans qu'aucun socket ne soit écrit ici : la liste
+/// de [`MAY_CONNECT`] ne la verrait pas.
+///
+/// - `mail-shell/src/reading.rs` — un lien, après la demande qui montre où il va ;
+/// - `mailauth/src/consent.rs` — la page de consentement du fournisseur, adresse écrite dans le code ;
+/// - `maild/src/semantic.rs`, `maild/src/vectors.rs`, `mailview/src/parent.rs` — nos enfants, le même
+///   exécutable relancé.
+const MAY_LAUNCH: &[&str] = &[
+    "mail-shell/src/reading.rs",
+    "mailauth/src/consent.rs",
+    "maild/src/semantic.rs",
+    "maild/src/vectors.rs",
+    "mailview/src/parent.rs",
+];
+
+/// Des modules que leur crate ne déclare que pour ses essais : rien n'y est marqué dans le fichier.
+const ONLY_TESTS: &[&str] = &[
+    "mail-shell/src/end_to_end.rs",
+    "mailcore/src/index/tests.rs",
+];
+
+#[test]
+fn only_the_declared_shipped_files_launch_a_program_or_hand_out_an_address() {
+    let root = root();
+    let mut found: Vec<String> = Vec::new();
+    for crate_name in SHIPPED {
+        for file in sources(&root.join("crates").join(crate_name).join("src")) {
+            let text = std::fs::read_to_string(&file).expect("source lisible");
+            let launches = shipped_code(&text)
+                .lines()
+                .map(code_only)
+                .any(|line| line.contains("Command::new(") || line.contains("open_url("));
+            let name = relative(&file, &root.join("crates"));
+            if launches && !ONLY_TESTS.contains(&name.as_str()) {
+                found.push(name);
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found, MAY_LAUNCH,
+        "ce que l'application livrée lance a changé"
+    );
+}
+
+/// Les hôtes que notre code joint sans qu'un compte les nomme : `docs/PRIVACY.md` §7 les cite tous.
+#[test]
+fn every_host_written_in_the_code_is_declared_to_the_user() {
+    let root = root();
+    let page = std::fs::read_to_string(root.join("docs/PRIVACY.md")).expect("page lisible");
+    let text =
+        std::fs::read_to_string(root.join("crates/mailauth/src/oauth.rs")).expect("source lisible");
+    let code = shipped_code(&text);
+    let hosts: Vec<&str> = ["token_host: \"", "authorize: \"https://"]
+        .iter()
+        .flat_map(|field| code.split(field).skip(1))
+        .filter_map(|it| it.split(['"', '/']).next())
+        .collect();
+    assert_eq!(
+        hosts.len(),
+        4,
+        "deux fournisseurs, deux adresses chacun : {hosts:?}"
+    );
+    for host in hosts {
+        assert!(page.contains(host), "{host} n'est pas dans docs/PRIVACY.md");
+    }
+}
+
 #[test]
 fn no_shipped_crate_depends_on_an_http_client_or_a_telemetry_sdk() {
     let root = root();

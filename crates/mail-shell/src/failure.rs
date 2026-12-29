@@ -189,6 +189,15 @@ impl eframe::App for Failure {
     }
 }
 
+/// La même erreur pour le journal, qui se joint à un rapport : sans le nom du démon.
+fn for_journal(error: &anyhow::Error) -> String {
+    let said = format!("{error:#}");
+    match error.downcast_ref::<NoAccess>() {
+        Some(it) => said.replace(&it.host, "<démon>"),
+        None => said,
+    }
+}
+
 /// Montre l'erreur dans une fenêtre et attend qu'elle soit fermée.
 ///
 /// Ne rend rien : l'appelant rend l'erreur d'origine ensuite, pour que le code de sortie reste un
@@ -196,7 +205,7 @@ impl eframe::App for Failure {
 /// n'efface pas l'erreur qu'elle devait montrer ; son propre échec part sur la sortie d'erreur,
 /// donc ne se voit que depuis un terminal — l'angle mort que la tête du module écrit.
 pub fn show(error: &anyhow::Error) {
-    tracing::error!("démarrage impossible : {error:#}");
+    tracing::error!("démarrage impossible : {}", for_journal(error));
     let explanation = explain(error);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -292,6 +301,10 @@ mod tests {
             "{all}"
         );
         assert!(it.detail.contains("introuvable"));
+        // Le journal ne nomme pas la machine, et garde la raison et le geste.
+        let line = super::for_journal(&error);
+        assert!(!line.contains("127.0.0.1:7000"), "{line}");
+        assert!(line.contains("introuvable") && line.contains("mail daemon login"));
     }
 
     #[test]
