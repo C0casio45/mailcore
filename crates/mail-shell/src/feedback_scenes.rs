@@ -89,6 +89,7 @@ fn the_choice_of_several_messages_answers() {
 fn writing_answers() {
     let compose = |shell: &mut Shell| {
         shell.close_message();
+        shell.accounts[0].address = Some("moi@exemple.invalid".to_owned());
         shell.accounts.push(dto::Account {
             id: 2,
             name: "compte-b".to_owned(),
