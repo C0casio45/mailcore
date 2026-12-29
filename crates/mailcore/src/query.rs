@@ -299,12 +299,7 @@ fn body_text(
         out.text = crate::mime::UNREADABLE.to_owned();
         return out;
     };
-    let shown = |it: &&Rendered| {
-        let empty =
-            mailhtml::visible::is_plain(&it.html) && mailhtml::blocks::blocks(&it.html).is_empty();
-        has_html(parsed) && !empty
-    };
-    match drawn.filter(shown) {
+    match drawn.filter(|it| has_html(parsed) && !is_blank(it)) {
         Some(it) => {
             out = mailhtml::visible::read(&it.html);
             out.cut |= it.truncated;
@@ -334,6 +329,59 @@ fn body_text(
         cut_at(body, MAX_BODY_TEXT, &mut out.cut);
     }
     out
+}
+
+/// Le HTML au-delà duquel un extrait ne se cherche pas : l'assainir se paie à chaque recherche qui liste le
+/// message. Une lettre d'information en a trois fois moins.
+const MAX_HTML_SEEN: usize = 1024 * 1024;
+
+/// Ce qu'un message montre, pour en tirer un extrait : le texte de [`body_text`], sans l'adresse des liens
+/// ni aucune phrase qui ne soit pas de lui. `None` : illisible, trop lourd, ou incertain.
+///
+/// `whole` est faux pour un message lu en partie. Une partie texte seule y est peut-être le double d'un
+/// HTML resté derrière, que l'écran montrerait à sa place : elle ne se montre pas.
+pub(crate) fn seen(raw: &[u8], whole: bool) -> Option<String> {
+    let parsed = crate::mime::parse(raw)?;
+    let mut out = String::new();
+    if has_html(&parsed) {
+        let weight: usize = parsed
+            .html_body
+            .iter()
+            .filter_map(|id| parsed.part(*id))
+            .map(|part| part.len())
+            .sum();
+        if weight > MAX_HTML_SEEN {
+            return None;
+        }
+        let drawn = draw(
+            Some(&parsed),
+            mailhtml::Policy {
+                keep_cid: true,
+                ..mailhtml::Policy::default()
+            },
+        );
+        if !is_blank(&drawn) {
+            out = mailhtml::visible::text(&drawn.html);
+            cut_at(&mut out, MAX_BODY_TEXT, &mut false);
+            return Some(out);
+        }
+    } else if !whole {
+        return None;
+    }
+    // Les seules parties écrites en texte : `flatten_body` reprendrait un HTML non assaini.
+    for id in &parsed.text_body {
+        if let Some(mail_parser::PartType::Text(text)) = parsed.part(*id).map(|part| &part.body) {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    cut_at(&mut out, MAX_BODY_TEXT, &mut false);
+    Some(out)
+}
+
+/// Vrai pour un corps vide sans mise en page : l'écran montre alors la partie texte.
+fn is_blank(drawn: &Rendered) -> bool {
+    mailhtml::visible::is_plain(&drawn.html) && mailhtml::blocks::blocks(&drawn.html).is_empty()
 }
 
 /// Coupe un texte à cette taille, et le dit.

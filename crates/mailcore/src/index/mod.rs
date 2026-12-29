@@ -9,6 +9,7 @@
 
 pub mod coverage;
 pub(crate) mod directory;
+pub mod excerpt;
 mod place;
 mod plan;
 pub mod recollect;

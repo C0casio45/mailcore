@@ -156,6 +156,22 @@ pub fn measure(work: &Utf8Path, messages: usize, rounds: usize) -> Result<()> {
                     "  la page suivante", ""
                 );
             }
+            if name == "personne" {
+                let ids: Vec<i64> = page.rows.iter().take(20).map(|it| it.row.id).collect();
+                let ask = json!({"ids": ids, "words": ["facture"]});
+                let mut spent = Vec::new();
+                let mut left = 0;
+                for _ in 0..PLAYS {
+                    let (took, said) = runtime.block_on(asked(&api, "search.excerpts", &ask))?;
+                    left = said["pending"].as_array().map_or(0, Vec::len);
+                    spent.push(took);
+                }
+                let (spread, middle) = shown(&mut spent);
+                println!(
+                    "  {:<26} {:>9} | {spread:>24} {middle:>8} | {left} non regardés",
+                    "  ses vingt extraits", ""
+                );
+            }
             if name == "tout ensemble" {
                 let held = held(&runtime, &api, &mailbox, &new)?;
                 println!(

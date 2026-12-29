@@ -155,7 +155,7 @@ adresses par personne, cinq mille résultats par recherche. Au-delà, la répons
 | `rows[].places` | les dossiers du message, avec leur compte et l'état lu, le plus parlant d'abord |
 | `by_meaning` | sur la première page, les messages trouvés par le sens seul |
 
-`server.hello` annonce `search_features: ["interpret", "filters", "pages", "places"]`. **Un démon ancien ignore
+`server.hello` annonce `search_features: ["interpret", "filters", "pages", "places", "excerpts"]`. **Un démon ancien ignore
 ce qu'il ne connaît pas** : il rendrait toute la boîte sous l'étiquette « 2023 ». D'où l'annonce, et
 l'écho dans chaque réponse. Un démon ancien n'a ni l'un ni l'autre, et le client retombe sur la
 recherche d'avant.
@@ -174,10 +174,9 @@ client redemande la première page.
   `complete` est donc le nombre à afficher, et `total` celui de tout ce que la liste contient ;
 - *« Le sens ne s'ajoute qu'en bas »* : en bas de cinq mille lignes, personne ne le verrait. Il a son
   propre tableau, `by_meaning`, et ne déplace aucune ligne. Un message peut être dans les deux ;
-- **pas faits ici** : les extraits (B2), les nombres par année ou par personne (B3), ce que donnerait
-  le retrait d'un filtre (B4), les noms mal tapés (C). Les extraits demandent de relire le contenu
-  visible de chaque message : un appel à part, avec les règles de `docs/PRIVACY.md` § 6 bis et 8 bis —
-  jamais le texte d'un PDF, jamais celui qu'un HTML cache.
+- **pas faits ici** : les nombres par année ou par personne (B3), ce que donnerait
+  le retrait d'un filtre (B4), les noms mal tapés (C). Les
+  extraits (B2) ont leur appel, § 2.6.
 
 Entrée ou recherche à chaque lettre : l'API permet les deux, chaque demande étant indépendante. Les
 recherches récentes sont l'affaire du client ; le démon n'en écrit aucune.
@@ -197,6 +196,30 @@ d'`interpretation`, et la commande le dit.
 Le code d'une liste oubliée est `-32010`. Un champ inconnu dans `filters` est refusé. Une limite :
 filtrer par destinataire compare l'adresse morceau par morceau, donc `paul@exemple.invalid` garde aussi
 `jean.paul@exemple.invalid` ; par expéditeur, la comparaison est exacte.
+
+### 2.6 Les extraits
+
+`search.excerpts {ids, words}` : vingt messages au plus, un de plus est refusé. `words` est
+`interpretation.words`, ou la demande entière en un seul morceau quand elle emploie la grammaire. La
+réponse est `excerpts`, une ligne par message regardé, dans l'ordre demandé :
+
+| | |
+|---|---|
+| `text` | un passage de deux cents octets environ, sur une ligne, là où il y a le plus de mots différents. Absent : rien à montrer |
+| `marks` | la place des mots dans `text`, en octets UTF-8, fin exclue. Les formes sont celles du moteur : « facture » marque « Factures » ; une phrase entre guillemets, elle seule |
+| `before`, `after` | du texte précède, ou suit |
+| `in_attachment` | un mot absent du corps est dans un PDF joint |
+
+`pending` porte les messages que le temps imparti — trois dixièmes de seconde — n'a pas laissé regarder : ce
+n'est pas « rien trouvé », il faut les redemander. Le premier est toujours regardé, donc redemander avance.
+
+Un message absent, illisible, trop lourd ou qui fait paniquer une bibliothèque rend une ligne vide, et ne
+change rien aux autres. Bornes : 4 Mio lus par message, 1 Mio de HTML, 256 Kio de texte, trente-deux mots.
+Les extraits ont leur propre connexion SQLite et passent un appel à la fois : ni la boîte ni la recherche
+n'attendent derrière. Ce qui en est montré, et ce qui ne l'est jamais : `docs/PRIVACY.md`, § 8 octies.
+
+Deux limites. Un mot trouvé dans le sujet, le nom ou une partie cachée ne se dit pas : la ligne est vide.
+Et « dans une pièce jointe » ne connaît que les PDF.
 
 ## 3. Le banc et la règle, gelés
 

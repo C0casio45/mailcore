@@ -102,6 +102,12 @@ impl Word {
         (!parts.is_empty()).then_some(Self { parts, fixed })
     }
 
+    /// Une phrase, ou un mot de la grammaire : tel quel, sans variante.
+    pub(super) fn exactly(text: &str, exact: &mut TextAnalyzer) -> Option<Self> {
+        let parts = tokens(exact, text);
+        (!parts.is_empty()).then_some(Self { parts, fixed: true })
+    }
+
     /// Faux pour « est-ce », qui n'est fait que de mots-outils ; « rendez-vous » garde les siens.
     pub(super) fn is_telling(&self) -> bool {
         !self.parts.iter().all(|part| is_function_word(part))
@@ -109,7 +115,7 @@ impl Word {
 }
 
 /// Découpe une saisie. Les mots-outils sont retirés, sauf si elle n'est faite que d'eux.
-fn read(text: &str, exact: &mut TextAnalyzer) -> Vec<Word> {
+pub(super) fn read(text: &str, exact: &mut TextAnalyzer) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     for word in text.split(is_gap).filter_map(|it| Word::of(it, exact)) {
         // « devis devis » n'est pas deux fois plus « devis ».
@@ -183,19 +189,21 @@ pub(super) fn literally(word: &Word, fields: &Fields) -> Box<dyn Query> {
     })
 }
 
-/// Les variantes du mot, ou `None` s'il n'en a pas.
-fn variants(word: &Word, tolerant: &Tolerant, analyzers: &mut Analyzers) -> Option<Box<dyn Query>> {
+/// Les racines du mot, telles que le sujet et le corps les rangent. `None` s'il n'a pas de variante.
+pub(super) fn roots(word: &Word, analyzers: &mut Analyzers) -> Option<Vec<String>> {
     if word.fixed {
         return None;
     }
-    let text = word.parts.join(" ");
-    let stemmed = tokens(&mut analyzers.stemmed, &text);
-    let folded = tokens(&mut analyzers.folded, &text);
+    let stemmed = tokens(&mut analyzers.stemmed, &word.parts.join(" "));
     // Rien à chercher ; ou un mot composé dont un morceau est un mot-outil — « rendez-vous » —, et
     // ce qui en resterait trouverait n'importe quoi.
-    if stemmed.len() < word.parts.len() {
-        return None;
-    }
+    (stemmed.len() >= word.parts.len()).then_some(stemmed)
+}
+
+/// Les variantes du mot, ou `None` s'il n'en a pas.
+fn variants(word: &Word, tolerant: &Tolerant, analyzers: &mut Analyzers) -> Option<Box<dyn Query>> {
+    let stemmed = roots(word, analyzers)?;
+    let folded = tokens(&mut analyzers.folded, &word.parts.join(" "));
     let [subject, body, from, to] = tolerant.searched();
     Some(either([subject, body, from, to], |field| {
         let parts = if field == subject || field == body {

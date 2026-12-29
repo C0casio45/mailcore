@@ -4,14 +4,19 @@
 //! les lignes se lisent par une connexion SQLite à part, en lecture seule.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use mailapi::jsonrpc::{self, Error};
-use mailapi::souvenir::{self, List, Params, Recollected};
+use mailapi::souvenir::{self, Excerpt, Excerpts, ExcerptsParams, List, Params, Recollected};
 use mailcore::Store;
 use serde_json::Value;
 
 use super::{Api, encode, held};
+
+/// Le temps donné aux extraits d'une demande. Ceux qui restent sont rendus à redemander.
+const PATIENCE: Duration = Duration::from_millis(300);
 
 /// Combien de listes attendent leur page suivante. Une liste pleine pèse moins de cent kilo-octets.
 const KEPT: usize = 16;
@@ -22,6 +27,9 @@ pub(super) struct Shelf {
     /// La connexion à part, ouverte à la première demande.
     store: Mutex<Option<Store>>,
     lists: Mutex<Lists>,
+    /// Celle des extraits, à eux : ils lisent des messages entiers, et une recherche n'attend pas
+    /// derrière. Son verrou n'en laisse passer qu'une demande à la fois.
+    messages: Arc<tokio::sync::Mutex<Option<Store>>>,
 }
 
 #[derive(Default)]
@@ -147,6 +155,63 @@ impl Api {
         encode(&page)
     }
 
+    /// `search.excerpts` : le passage à montrer sous chaque résultat.
+    ///
+    /// La boîte n'est prise que pour une poignée sur l'index. Un message qui fait paniquer une
+    /// bibliothèque ne montre rien, et les autres si ; rien n'en est dit au journal.
+    pub(super) async fn excerpts(&self, params: Value) -> Result<Value, Error> {
+        let params: ExcerptsParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        if params.ids.len() > souvenir::EXCERPTS {
+            return Err(Error::invalid_params(format!(
+                "{} messages au plus",
+                souvenir::EXCERPTS
+            )));
+        }
+        self.index_ready().await;
+        // Attendu ici, pas sur un fil : un client parti ne laisse personne derrière lui.
+        let mut slot = Arc::clone(&self.shelf.messages).lock_owned().await;
+        let said = self
+            .apart(move |mailbox| {
+                let search = held(mailbox).search_handle();
+                let mut out = Excerpts::default();
+                let Some(searcher) = search.searcher() else {
+                    out.pending = params.ids;
+                    return Ok(out);
+                };
+                let mut marker = searcher
+                    .marker(&params.words)
+                    .map_err(|_| Error::invalid_params("trop de mots"))?;
+                if marker.is_empty() {
+                    out.excerpts = params.ids.into_iter().map(nothing_in).collect();
+                    return Ok(out);
+                }
+                if slot.is_none() {
+                    let root = held(mailbox).store().root().to_owned();
+                    *slot = Some(Store::open_reader(&root).map_err(mailapi::dispatch::opaque)?);
+                }
+                let Some(store) = slot.as_ref() else {
+                    return Err(Error::new(jsonrpc::INTERNAL_ERROR, "store illisible"));
+                };
+                let started = Instant::now();
+                for id in params.ids {
+                    // Le premier est toujours regardé : redemander les autres avance à chaque fois.
+                    if !out.excerpts.is_empty() && started.elapsed() > PATIENCE {
+                        out.pending.push(id);
+                        continue;
+                    }
+                    let look = || marker.look(store, mailcore::MessageId(id));
+                    out.excerpts.push(
+                        catch_unwind(AssertUnwindSafe(look))
+                            .map_or_else(|_| nothing_in(id), |seen| Excerpt::new(id, seen)),
+                    );
+                }
+                Ok(out)
+            })
+            .await?;
+        encode(&said)
+    }
+
     /// La réponse d'avant, et où chaque message est rangé : sans la boîte, une lecture par ligne.
     ///
     /// Des dossiers illisibles ne coûtent pas la recherche : les lignes n'en disent rien, comme celles
@@ -209,6 +274,13 @@ impl Shelf {
     }
 }
 
+fn nothing_in(id: i64) -> Excerpt {
+    Excerpt {
+        id,
+        ..Excerpt::default()
+    }
+}
+
 /// Sans index : une liste vide, et `search_available` le dit.
 fn nothing() -> Recollected {
     Recollected {
@@ -229,8 +301,6 @@ fn nothing() -> Recollected {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     /// La **première** page non plus ne tient pas la boîte pendant qu'elle calcule : retenue au milieu,

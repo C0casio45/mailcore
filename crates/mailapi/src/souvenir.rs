@@ -27,7 +27,7 @@ use crate::dto::{Row, Semantic};
 use crate::jsonrpc::Error;
 
 /// Ce que `server.hello` annonce dans `search_features`.
-pub const FEATURES: [&str; 4] = ["interpret", "filters", "pages", "places"];
+pub const FEATURES: [&str; 5] = ["interpret", "filters", "pages", "places", "excerpts"];
 
 /// La longueur d'une liste : au-delà, le total se compte et la suite ne se lit pas.
 pub const LONGEST: usize = 5_000;
@@ -37,6 +37,95 @@ pub const BY_MEANING: usize = 20;
 
 /// Le curseur désigne une liste que le démon n'a plus : redemander la première page.
 pub const EXPIRED: i32 = -32_010;
+
+/// Combien de messages un `search.excerpts` peut nommer.
+pub const EXCERPTS: usize = 20;
+
+/// Les paramètres de `search.excerpts`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcerptsParams {
+    /// Les messages, [`EXCERPTS`] au plus.
+    pub ids: Vec<i64>,
+    /// Les mots à montrer : ceux de `interpretation.words`, ou la demande entière quand elle emploie la
+    /// grammaire (`"relevé de compte" -banque`).
+    pub words: Vec<String>,
+}
+
+impl std::fmt::Debug for ExcerptsParams {
+    /// Des nombres : ces mots sont ceux de l'utilisateur.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExcerptsParams")
+            .field("ids", &self.ids.len())
+            .field("words", &self.words.len())
+            .finish()
+    }
+}
+
+/// La réponse de `search.excerpts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excerpts {
+    /// Une ligne par message demandé et regardé, dans l'ordre demandé.
+    pub excerpts: Vec<Excerpt>,
+    /// Ceux que le temps imparti n'a pas laissé regarder. **Ce n'est pas « rien trouvé »** : les
+    /// redemander, seuls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<i64>,
+}
+
+/// Où les mots sont, dans un message. Ni texte ni pièce : rien à montrer, sans dire pourquoi.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excerpt {
+    /// Le message.
+    pub id: i64,
+    /// Un passage du corps, sur une ligne : ce que l'écran montre du message, et rien de caché.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// La place des mots dans `text`, en octets UTF-8 : début, et fin exclue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<(usize, usize)>,
+    /// Vrai si du texte précède ce passage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before: bool,
+    /// Vrai si du texte suit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after: bool,
+    /// Vrai si un mot absent du corps est dans un PDF joint. Son texte, lui, ne sort pas.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_attachment: bool,
+}
+
+impl std::fmt::Debug for Excerpt {
+    /// Sans le texte : c'est du courrier.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Excerpt")
+            .field("id", &self.id)
+            .field("text", &self.text.as_ref().map(String::len))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Excerpt {
+    /// Ce qu'un message montre des mots cherchés.
+    #[must_use]
+    pub fn new(id: i64, seen: mailcore::index::excerpt::Seen) -> Self {
+        let in_attachment = seen.in_attachment;
+        let Some(it) = seen.excerpt else {
+            return Self {
+                id,
+                in_attachment,
+                ..Self::default()
+            };
+        };
+        Self {
+            id,
+            text: Some(it.text),
+            marks: it.marks.into_iter().map(|it| (it.start, it.end)).collect(),
+            before: it.before,
+            after: it.after,
+            in_attachment,
+        }
+    }
+}
 
 /// Les paramètres de `search.query`, ceux d'avant compris.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
