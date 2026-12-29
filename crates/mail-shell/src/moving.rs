@@ -29,6 +29,7 @@ use mailcore::store::filing::FILE_LIMIT;
 
 use super::{Shell, View, dates::list_date, elide, section, with_key};
 use crate::filing::{Answer, Ask};
+use crate::plain::refusal as plain;
 use crate::side;
 use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
@@ -288,18 +289,6 @@ impl Moving {
 /// La phrase du service, avant qu'il ait à la dire (`mailcore::store::filing`).
 const LOCAL_ONLY: &str =
     "Ce message n'existe que dans mailcore : il n'est pas chez le fournisseur.";
-
-/// La phrase d'un refus, sans ce qui s'adresse à un terminal : une option de `mail move` ne se tape
-/// nulle part ici.
-fn plain(reason: &str) -> &str {
-    if reason.contains("--create") {
-        "Ce dossier n'existe pas chez le fournisseur."
-    } else if reason.contains("--") || reason.contains("mail move") {
-        "Le fournisseur n'a pas fait ce rangement."
-    } else {
-        reason
-    }
-}
 
 /// Un dossier que Gmail calcule, et où rien ne se range : ses étiquettes ordinaires n'y sont pas.
 fn is_gmail_view(folder: &dto::Folder) -> bool {
@@ -1004,27 +993,28 @@ impl Shell {
                     1 => (quoted(&gesture.taken), "a été rangé"),
                     _ => (named(&gesture.taken), "ont été rangés"),
                 };
-                let see = if cut {
-                    "La liste sera relue à son retour.".to_owned()
+                let unknown = format!("on ne sait pas si {what} {done}");
+                // La consigne d'abord : une petite fenêtre coupe la fin.
+                if cut {
+                    format!("{cause} : {unknown}. La liste sera relue à son retour.")
                 } else {
-                    format!(
-                        "Regardez dans {} avant de recommencer.",
-                        gesture.goal.place()
-                    )
-                };
-                format!("{cause} : on ne sait pas si {what} {done}. {see}")
+                    let place = gesture.goal.place();
+                    format!("Regardez dans {place} avant de recommencer : {unknown} ({cause}).")
+                }
             }
             Ask::Undo { gesture, .. } => {
                 let Some(what) = self.stop_undoing(gesture) else {
                     return;
                 };
-                let see = if cut {
+                let unknown = "on ne sait pas si c'est annulé";
+                if cut {
                     offer = Some(Offer::Undo { gesture, hold: 0 });
-                    "La liste sera relue à son retour.".to_owned()
+                    format!("{cause} : {unknown}. La liste sera relue à son retour.")
                 } else {
-                    format!("Regardez si {what} est de retour avant de recommencer.")
-                };
-                format!("{cause} : on ne sait pas si c'est annulé. {see}")
+                    format!(
+                        "Regardez si {what} est de retour avant de recommencer : {unknown} ({cause})."
+                    )
+                }
             }
             // Demandé sans qu'on ait cliqué : rien n'a pu être fait.
             Ask::Attention => return,
@@ -2461,23 +2451,6 @@ pub(super) mod tests {
         assert!(it.shell.refuses(Some(&Goal::Archive), 2).is_some());
         assert_eq!(it.shell.refuses(Some(&Goal::Trash), 2), None);
         assert!(it.shell.destinations(&[2]).iter().all(|it| it.0 != 20));
-    }
-
-    /// Une option de terminal ne se tape nulle part ici.
-    #[test]
-    fn a_refusal_never_quotes_a_command() {
-        for raw in [
-            "le dossier n'existe pas sur le serveur ; relancez avec --create. Rien n'a été touché.",
-            "Retirez la marque dans ce client, puis --retry.",
-            "mail move --cancel rend le message à la source",
-        ] {
-            let said = plain(raw);
-            assert!(
-                !said.contains("--") && !said.contains("mail move"),
-                "{said}"
-            );
-        }
-        assert_eq!(plain("Le quota est plein."), "Le quota est plein.");
     }
 
     #[test]

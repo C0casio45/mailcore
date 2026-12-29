@@ -91,7 +91,7 @@ pub enum PartError {
     Missing,
     /// La pièce, ou le message qui la porte, dépasse la borne.
     #[error(
-        "cette pièce jointe dépasse {} Mo, la limite",
+        "cette pièce jointe dépasse {} Mio, la limite",
         mailapi::MAX_ATTACHMENT / 1_048_576
     )]
     TooLarge,

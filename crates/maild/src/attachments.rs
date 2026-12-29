@@ -269,20 +269,20 @@ pub fn describe(status: Status) -> mailapi::dto::Attachments {
         Status::Busy => said(
             State::Busy,
             0,
-            "Un autre processus lit les PDF joints de ce courrier.".to_owned(),
+            "Une autre fenêtre ou un autre service mailcore lit déjà les PDF joints.".to_owned(),
         ),
         Status::Unsupported => said(
             State::Unavailable,
             0,
-            "Ce système ne sait pas borner la mémoire du lecteur de PDF : leur texte n'est pas \
-             lu."
+            "Le texte des PDF joints ne peut pas être lu sans risque sur cet ordinateur : il ne se \
+             cherche pas."
             .to_owned(),
         ),
         Status::Failed(_) => said(
             State::Unavailable,
             0,
-            "La lecture des PDF joints a échoué ; elle réessaie d'elle-même, et le journal du \
-             démon dit pourquoi."
+            "La lecture des PDF joints a échoué ; elle réessaie d'elle-même, et le journal \
+             dit pourquoi."
                 .to_owned(),
         ),
     }

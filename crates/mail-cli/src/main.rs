@@ -509,8 +509,8 @@ enum Command {
     },
     /// Les pièces jointes d'un message : ce qu'il porte, et comment en enregistrer une.
     ///
-    /// Le contenu des pièces jointes n'entre dans **aucun** index : une facture en PDF ne se
-    /// trouve pas par son montant. Cette commande est ce qui permet d'aller le lire soi-même.
+    /// `mail search` trouve le texte des PDF joints, une fois lus en tâche de fond. Les autres
+    /// pièces — images, tableurs, PDF numérisés — ne se cherchent pas par leur contenu.
     Attach {
         /// L'identifiant du message, tel que `mail search` le rend.
         #[arg(long)]
@@ -695,20 +695,26 @@ fn main() -> Result<()> {
         // frontière de processus, et une commande qui ferait croire le contraire écrirait
         // ailleurs que là où l'utilisateur regarde.
         (Command::Attach { .. }, Some(_)) => anyhow::bail!(
-            "les pièces jointes vivent dans le store du démon, et s'enregistreraient sur sa  machine. Lancer `mail attach` sur la machine du démon, sans --daemon."
+            "la pièce jointe s'enregistrerait sur la machine du démon, pas sur celle-ci. Lancer \
+             `mail attach` sur la machine du démon, sans --daemon."
         ),
         (Command::Model { .. }, Some(_)) => anyhow::bail!(
             "le modèle s'installe sur la machine du démon, dans son store : c'est elle qui \
              vectorise. Lancer `mail model install` sur cette machine, sans --daemon."
         ),
         (Command::Vectors { .. }, Some(_)) => anyhow::bail!(
-            "la vectorisation vit du côté du démon : c'est son store qui porte les messages et  sa machine qui porte le modèle. Lancer `mail vectors` sur la machine du démon,  sans --daemon."
+            "la vectorisation vit du côté du démon : c'est son store qui porte les messages et \
+             sa machine qui porte le modèle. Lancer `mail vectors` sur la machine du démon, \
+             sans --daemon."
         ),
         (Command::Contacts { .. }, Some(_)) => anyhow::bail!(
-            "le carnet vit dans le store du démon : c'est lui qui le reconstruit. Lancer  `mail contacts` sur la machine du démon, sans --daemon."
+            "le carnet vit dans le store du démon : c'est lui qui le reconstruit. Lancer \
+             `mail contacts` sur la machine du démon, sans --daemon."
         ),
         (Command::Send { .. } | Command::Outbox { .. }, Some(_)) => anyhow::bail!(
-            "l'envoi vit du côté du démon : c'est son trousseau qui porte le secret et son  store qui porte la file d'envoi. Lancer `mail send` sur la machine du démon,  sans --daemon."
+            "l'envoi vit du côté du démon : c'est son trousseau qui porte le secret et son \
+             store qui porte la file d'envoi. Lancer `mail send` sur la machine du démon, \
+             sans --daemon."
         ),
         (Command::Account { .. }, Some(_)) => anyhow::bail!(
             "ce qui touche à un compte vit du côté du démon : c'est lui qui se connecte au \

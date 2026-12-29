@@ -448,7 +448,7 @@ fn an_unknown_refusal_says_so_rather_than_inventing_advice() {
 
     assert_eq!(left.state, SendState::Failed);
     assert!(
-        left.message.contains("sans que la raison soit reconnue"),
+        left.message.contains("Le serveur a refusé le message."),
         "{}",
         left.message
     );

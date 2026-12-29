@@ -670,7 +670,7 @@ impl TextPreview {
         let mut said = Vec::new();
         if self.truncated {
             said.push(format!(
-                "Aperçu limité aux {} premières lignes : enregistrer la pièce pour la lire en entier.",
+                "Aperçu limité aux {} premières lignes : enregistrez la pièce pour la lire en entier.",
                 self.lines
             ));
         }
@@ -678,13 +678,10 @@ impl TextPreview {
             said.push("Des lignes très longues sont repliées.".to_owned());
         }
         if self.neutralised > 0 {
-            said.push(format!(
-                "{} caractère(s) de contrôle rendu(s) visible(s).",
-                self.neutralised
-            ));
+            said.push("Des caractères invisibles sont montrés.".to_owned());
         }
         if self.invalid > 0 {
-            said.push(format!("{} séquence(s) illisible(s).", self.invalid));
+            said.push("Des caractères sont illisibles.".to_owned());
         }
         (!said.is_empty()).then(|| said.join(" "))
     }

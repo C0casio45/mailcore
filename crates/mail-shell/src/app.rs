@@ -35,7 +35,6 @@ use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
 use dates::{appointment_span, full_date, header_date, list_date, wall_offset, zone_said};
 use egui::gui_zoom::kb_shortcuts as zooms;
-use mailapi::human;
 
 /// Les dates écrites à l'écran et dans les citations.
 #[path = "dates.rs"]
@@ -237,7 +236,7 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("Suppr", "Mettre à la corbeille"),
     ("D", "Déplacer"),
     ("X, Ctrl+clic, Maj+clic", "Choisir plusieurs messages"),
-    ("Ctrl Z", "Annuler le dernier rangement"),
+    ("Ctrl+Z", "Annuler le dernier rangement"),
     ("C", "Écrire"),
     ("R", "Répondre"),
     ("A", "Répondre à tous"),
@@ -1447,7 +1446,7 @@ impl Shell {
                             self.body.clear();
                             self.thread.clear();
                             self.open_error =
-                                Some("ce message n'existe plus dans le store".to_owned());
+                                Some("ce message n'est plus dans votre courrier".to_owned());
                         }
                     }
                 }
@@ -1494,8 +1493,7 @@ impl Shell {
                     {
                         view.found = *found;
                         if view.found.is_none() {
-                            view.error =
-                                Some("introuvable, ou son contenu manque du magasin".to_owned());
+                            view.error = Some("le contenu de ce message manque".to_owned());
                         }
                     }
                 }
@@ -1708,8 +1706,9 @@ impl Shell {
                     // numéro serait alors celui d'un autre brouillon.
                     let said = if self.flight.deleted(id) {
                         format!(
-                            "Ce message est en file, mais son brouillon est resté : ne le renvoyez \
-                             pas, supprimez-le — {message}"
+                            "Ne le renvoyez pas : ce message va partir. Son brouillon est resté, \
+                             supprimez-le ({}).",
+                            message.trim_end_matches('.')
                         )
                     } else {
                         format!("Brouillon non supprimé — {message}")
@@ -1836,11 +1835,13 @@ impl Shell {
                         self.worker.ask(Request::Drafts { opening: None });
                         continue;
                     }
-                    let said = format!(
-                        "Message en file d'envoi ({} destinataire(s), {}).",
-                        queued.recipients.len(),
-                        human::bytes(queued.size),
-                    );
+                    let first = queued.recipients.first().map_or("", String::as_str);
+                    let said = match queued.recipients.len().saturating_sub(1) {
+                        0 => format!("Envoi à {first}."),
+                        more => {
+                            format!("Envoi à {first} et {}.", plural(more, "autre", "autres"))
+                        }
+                    };
                     self.is_leaving(queued.id, queued.hold, said);
                     self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
@@ -2071,8 +2072,8 @@ impl Shell {
             self.closing.maybe_sent(cause);
             self.not_queued();
             format!(
-                "{cause} pendant « Envoyer » : ce message est peut-être déjà en file. Regardez \
-                 « Boîte d'envoi » avant de le renvoyer."
+                "Regardez « Boîte d'envoi » avant de le renvoyer : ce message est peut-être déjà \
+                 en train de partir ({cause} pendant « Envoyer »)."
             )
         };
         self.say(theme::Tone::Failed, said);
@@ -2120,8 +2121,8 @@ impl Shell {
                 self.undone.push((id, None));
             }
             self.say_even_closing(
-                "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
-                 n'est pas dans les brouillons.",
+                "Envoi annulé. Le texte du message n'a pas pu être récupéré : il n'est pas dans les \
+                 brouillons.",
             );
             return;
         };
@@ -2176,8 +2177,8 @@ impl Shell {
             return;
         }
         self.say_even_closing(
-            "Ce message n'est plus en file : il a déjà été annulé ou retiré, peut-être depuis un autre \
-             poste. Regardez dans les brouillons.",
+            "Regardez dans les brouillons : ce message n'attend plus de partir. Il a déjà été annulé \
+             ou retiré, peut-être depuis un autre ordinateur.",
         );
     }
 
@@ -3015,7 +3016,10 @@ impl Shell {
         if pieces > 0 {
             self.say(
                 theme::Tone::Info,
-                format!("Transfert : reprise de {pieces} pièce(s) jointe(s) en cours…"),
+                match pieces {
+                    1 => "Ajout de la pièce jointe…".to_owned(),
+                    many => format!("Ajout des {many} pièces jointes…"),
+                },
             );
             for part in 0..pieces {
                 self.flight.attach(next.window);
@@ -3130,7 +3134,7 @@ impl Shell {
         if self.outbox.is_empty() {
             empty_state(
                 ui,
-                "La file d'envoi est vide.",
+                "Rien n'attend de partir.",
                 "Un message envoyé passe ici le temps de partir, et y reste s'il est refusé.",
             );
             return;
@@ -3167,7 +3171,7 @@ impl Shell {
                 // L'état en premier, dans la couleur de ce qu'il demande : l'ambre pour le doute
                 // — une décision à prendre —, le rouge pour le refus, le gris pour l'attente.
                 let (state, color) = if line.doubtful {
-                    ("ÉTAT INCERTAIN", theme::warn(ui.ctx()))
+                    ("À VÉRIFIER", theme::warn(ui.ctx()))
                 } else if line.in_flight {
                     // `committing` pendant tout le transfert du corps, et pas douteuse pour
                     // autant : son remettant est vivant. Voir `dto::Outgoing::in_flight`.
@@ -3175,7 +3179,7 @@ impl Shell {
                 } else {
                     match line.state.as_str() {
                         "queued" => ("EN ATTENTE", ui.visuals().weak_text_color()),
-                        "sending" => ("EN COURS", ui.visuals().weak_text_color()),
+                        "sending" => ("ENVOI EN COURS", ui.visuals().weak_text_color()),
                         // Sans refus définitif, personne n'a dit non : le mot ne l'accuse pas.
                         "failed" if line.resendable => ("NON ENVOYÉ", theme::error(ui.ctx())),
                         "failed" => ("REFUSÉ", theme::error(ui.ctx())),
@@ -3225,10 +3229,7 @@ impl Shell {
                     if ui
                         .push_id(line.id, undo)
                         .inner
-                        .on_hover_text(
-                            "Retire le message de la file. Sans effet si le facteur l'a pris \
-                             entre-temps.",
-                        )
+                        .on_hover_text("Le message ne partira pas, s'il n'est pas déjà en route.")
                         .clicked()
                     {
                         cancel = Some(line.id);
@@ -3266,7 +3267,7 @@ impl Shell {
                     if ui
                         .push_id(line.id, done)
                         .inner
-                        .on_hover_text("Le marque envoyé, sans rien envoyer. Aucun octet ne part.")
+                        .on_hover_text("Le range parmi les envoyés, sans rien renvoyer.")
                         .clicked()
                     {
                         decision = Some((line.id, "accept"));
@@ -3301,9 +3302,10 @@ impl Shell {
                 });
             }
             if done.len() > shown {
+                let more = done.len().saturating_sub(shown);
                 ui.weak(format!(
-                    "… et {} autres envoyés",
-                    done.len().saturating_sub(shown)
+                    "… et {}",
+                    plural(more, "autre envoyé", "autres envoyés")
                 ));
             }
         }
@@ -3338,7 +3340,7 @@ impl Shell {
         self.attention_body(ui);
         section(ui, "Tâches");
         if self.jobs.is_empty() {
-            ui.weak("Aucune tâche depuis le démarrage du service.");
+            ui.weak("Aucune tâche pour l'instant.");
         }
         let mut repair = false;
         for job in &self.jobs {
@@ -3426,10 +3428,12 @@ impl Shell {
 
         section(ui, "Importer");
         if self.sources.is_empty() {
-            ui.weak(
-                "Aucun profil Thunderbird détecté sur cette machine. Rien à importer : la \
-                 coquille ne lit que ce que le service a déclaré.",
-            );
+            ui.weak(if self.worker.is_remote() {
+                "Thunderbird n'a pas été trouvé sur l'ordinateur du service mailcore : rien à \
+                 importer."
+            } else {
+                "Thunderbird n'a pas été trouvé sur cet ordinateur : rien à importer."
+            });
         }
         for source in self.sources.clone() {
             ui.horizontal(|ui| {
@@ -3445,34 +3449,34 @@ impl Shell {
         // **Toujours là.** Le bouton n'apparaissait qu'avec une source à importer : sur une
         // machine sans Thunderbird, un index perdu ne se reconstruisait pas depuis la coquille —
         // et la barre d'état disait justement de le reconstruire.
-        section(ui, "Recherche plein texte");
+        section(ui, "Recherche");
         ui.horizontal(|ui| {
             ui.set_height(ROW_HEIGHT);
             if ui.button("Reconstruire l'index").clicked() {
                 self.worker.ask(Request::StartIndex);
                 self.worker.ask(Request::Jobs);
             }
-            ui.weak("relit tout le courrier rangé et refait l'index des mots");
+            ui.weak("relit tout le courrier ; cela peut être long");
         });
 
         // **Le bouton qui rend le cache acceptable.** `docs/PRIVACY.md` §8 : les sujets et les
         // expéditeurs d'une boîte sont presque aussi révélateurs que le courrier. Un cache
         // qu'on ne peut pas effacer est une trace qu'on ne peut pas retirer.
         if let Some(host) = self.cache_host.clone() {
-            section(ui, "Cache de lecture");
+            section(ui, "Courrier gardé pour l'ouverture rapide");
             ui.horizontal(|ui| {
                 ui.set_height(ROW_HEIGHT);
                 let label = if self.cache_disabled {
-                    "Cache purgé — plus rien n'est écrit"
+                    "Effacé"
                 } else {
-                    "Purger le cache de lecture"
+                    "Effacer"
                 };
                 if ui
                     .add_enabled(!self.cache_disabled, egui::Button::new(label))
                     .clicked()
                 {
                     match crate::cache::purge(&host) {
-                        Ok(path) => {
+                        Ok(_) => {
                             // **La purge vaut pour toute la session.** Sans ce drapeau, la
                             // réponse suivante du démon réécrivait le fichier quelques dizaines
                             // de millisecondes plus tard : le bouton n'effaçait alors que
@@ -3481,21 +3485,21 @@ impl Shell {
                             self.cache_saved = None;
                             self.say(
                                 theme::Tone::Done,
-                                format!(
-                                    "Cache effacé : {path}. Plus rien ne sera écrit jusqu'au \
-                                     prochain lancement."
-                                ),
+                                "Effacé. Plus rien ne sera gardé jusqu'au prochain lancement.",
                             );
                             // La liste à l'écran, elle, ne bouge pas : elle vient du démon, pas
                             // du cache. La vider donnerait l'impression d'avoir perdu son
                             // courrier pour avoir nettoyé un fichier.
                         }
                         Err(source) => {
-                            self.say(theme::Tone::Failed, format!("Cache non effacé : {source}"));
+                            self.say(
+                                theme::Tone::Failed,
+                                format!("L'effacement a échoué : {source}"),
+                            );
                         }
                     }
                 }
-                ui.weak("sujets et expéditeurs gardés hors ligne, pour ce démon");
+                ui.weak("les objets et les expéditeurs, gardés sur cet ordinateur");
             });
         }
     }
@@ -3687,11 +3691,7 @@ impl Shell {
                                 if shown < body.len() {
                                     ui.add_space(6.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.weak(format!(
-                                            "{} blocs affichés sur {} —",
-                                            shown,
-                                            body.len()
-                                        ));
+                                        ui.weak("Le début du message est affiché —");
                                         if ui.button("afficher la suite").clicked() {
                                             more = true;
                                         }
@@ -3700,7 +3700,7 @@ impl Shell {
                             }
                             if message.body_truncated {
                                 ui.add_space(6.0);
-                                ui.weak("[corps tronqué par le service]");
+                                ui.weak("La fin de ce message, trop long, n'est pas affichée.");
                             }
                         });
                     }
@@ -4867,10 +4867,8 @@ fn image_banner(ui: &mut egui::Ui, message: &dto::Message, images_shown: bool) -
 /// Une seule fonction plutôt que trois littéraux : trois emplacements finiraient par porter
 /// trois formulations, et l'utilisateur ne reconnaîtrait pas que c'est la même chose.
 fn source_button(ui: &mut egui::Ui) -> egui::Response {
-    // `{ }` et plus `⛭` : ce dernier se lisait comme l'engrenage des paramètres, à côté de
-    // l'engrenage des paramètres.
-    ui.small_button("{ } Source")
-        .on_hover_text("Les octets du message, tels qu'ils sont : rien n'est décodé")
+    ui.small_button("Voir la source")
+        .on_hover_text("Le message brut, tel qu'il circule")
 }
 
 /// Le contenu de la fenêtre de source : les réserves, puis les en-têtes, puis le corps.
@@ -4883,19 +4881,13 @@ fn source_body(ui: &mut egui::Ui, source: &dto::MessageSource) {
         if source.invalid_sequences > 0 {
             ui.colored_label(
                 theme::warn(ui.ctx()),
-                format!(
-                    "{} séquence(s) non UTF-8, rendues par « \u{fffd} »",
-                    source.invalid_sequences
-                ),
+                "Des caractères illisibles sont remplacés par « \u{fffd} ».",
             );
         }
         if source.escaped_controls > 0 {
             ui.colored_label(
                 theme::warn(ui.ctx()),
-                format!(
-                    "{} caractère(s) de contrôle rendus visibles",
-                    source.escaped_controls
-                ),
+                "Des caractères invisibles sont montrés.",
             );
         }
         if source.headers_truncated {
@@ -4960,7 +4952,7 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
                 // par construction : cette coquille n'a aucun code capable d'aller chercher
                 // une ressource distante.
                 let label = match (alt.trim().is_empty(), source) {
-                    (true, Some(Source::Embedded)) => "[image embarquée]".to_owned(),
+                    (true, Some(Source::Embedded)) => "[image jointe au message]".to_owned(),
                     (true, Some(Source::Remote)) => "[image distante, non chargée]".to_owned(),
                     (true, None) => "[image bloquée]".to_owned(),
                     (false, Some(Source::Embedded)) => format!("[image : {alt}]"),
@@ -5238,10 +5230,8 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                         });
                     }
                     if invitation.attendees.len() > shown {
-                        ui.weak(format!(
-                            "… et {} autres",
-                            invitation.attendees.len() - shown
-                        ));
+                        let more = invitation.attendees.len() - shown;
+                        ui.weak(format!("… et {}", plural(more, "autre", "autres")));
                     }
                 });
                 ui.end_row();
@@ -5253,7 +5243,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                 // — ce qui déplacerait un rendez-vous. Traduire la règle en français est un
                 // travail à part, qui commence par savoir laquelle des vingt formes on gère.
                 ui.label(egui::RichText::new(rows::brief(rule, 3)).monospace().small())
-                    .on_hover_text("La règle du fichier, affichée telle quelle : aucune occurrence n'est calculée.");
+                    .on_hover_text("La répétition telle que l'organisateur l'a écrite. mailcore ne calcule pas les dates suivantes.");
                 ui.end_row();
             }
         });
@@ -5505,11 +5495,12 @@ fn key_hint(key: &str) -> egui::RichText {
 fn job_label(job: &dto::Job) -> String {
     match job.kind.as_str() {
         "import" => "Import",
-        "index" => "Index plein texte",
-        "thread" => "Fils de discussion",
+        "index" => "Recherche",
+        "thread" => "Échanges",
         "contacts" => "Carnet d'adresses",
         "sync" => "Synchronisation",
         "follow" => "Texte des PDF joints",
+        "filter" => "Filtre",
         other => other,
     }
     .to_owned()
@@ -5735,13 +5726,13 @@ fn doubt_explained(line: &dto::Outgoing) -> String {
             "Après avoir reçu le message entier, le serveur a répondu : « {said} ». Il l'a \
              peut-être gardé quand même."
         ),
-        None => "La coupure est tombée entre la fin de l'envoi et la réponse du serveur : il a \
+        None => "La connexion a coupé juste après l'envoi, avant la réponse du serveur : il a \
                  peut-être le message."
             .to_owned(),
     };
     format!(
-        "{what} Vérifier dans les messages envoyés du fournisseur : renvoyé à tort, il arrive deux \
-         fois. Puis :"
+        "{what} Demandez au destinataire, ou regardez les messages envoyés chez votre \
+         fournisseur : renvoyé à tort, il arrive deux fois. Puis :"
     )
 }
 
@@ -5761,14 +5752,14 @@ mod tests {
         // Un service d'avant n'a pas le champ, et sa phrase conseille de renvoyer : elle reste tue.
         let before = doubt_explained(&line);
         assert!(
-            before.contains("coupure") && !before.contains("renvoyez"),
+            before.contains("a coupé") && !before.contains("renvoyez"),
             "{before}"
         );
         line.server_reply = Some("554 5.7.1 non".to_owned());
         let said = doubt_explained(&line);
         assert!(said.contains("« 554 5.7.1 non »"), "{said}");
         assert!(
-            !said.contains("coupure") && said.contains("Vérifier"),
+            !said.contains("a coupé") && said.contains("Demandez"),
             "{said}"
         );
     }
@@ -6254,7 +6245,7 @@ mod tests {
         shell.cancelled(7, true, None);
         let (_, said) = shell.status.clone().unwrap();
         assert!(
-            said.contains("ne partira pas") && said.contains("pas pu être rendu"),
+            said.contains("Envoi annulé") && said.contains("pas pu être récupéré"),
             "{said}"
         );
         assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
@@ -7430,7 +7421,7 @@ mod compose_form_tests {
         assert!(!keys(&mut draft));
         let (asked, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Envoyer"]);
         assert!(!asked.0, "parti sans destinataire");
-        assert!(has(&texts, "Au moins un destinataire."));
+        assert!(has(&texts, "Il manque un destinataire."));
     }
 
     /// Le service joindra peut-être une signature que l'écran n'a pas lue : il le dit, on peut
@@ -7439,7 +7430,7 @@ mod compose_form_tests {
     fn a_signature_not_read_yet_is_said_and_never_overwritten() {
         let shell = super::tests::reading();
         let mut draft = a_draft();
-        let unknown = "Signature pas encore lue : jointe si ce compte en a une.";
+        let unknown = "Signature pas encore lue";
         let (_, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Plus"]);
         assert!(has(&texts, unknown), "{texts:?}");
         assert!(!has(&texts, "Ajouter une signature…"), "{texts:?}");

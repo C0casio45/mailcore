@@ -195,7 +195,7 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
     use mailvec::pass::Explicit;
 
     const WORDS_ONLY: &str = "Les résultats viennent des mots seuls.";
-    const LOG: &str = "le journal du démon dit pourquoi.";
+    const LOG: &str = "le journal dit pourquoi.";
     let said = |state, sentence: String, gesture: Option<&str>| mailapi::dto::Semantic {
         state,
         sentence,
@@ -206,7 +206,7 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
     if !facts.enabled || facts.failure == Some(Unavailable::Disabled) {
         return said(
             State::Disabled,
-            format!("Ce démon ne propose pas la recherche par le sens. {WORDS_ONLY}"),
+            format!("La recherche par le sens est désactivée. {WORDS_ONLY}"),
             None,
         );
     }
@@ -225,8 +225,7 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
     if facts.operators {
         return said(
             State::Ready,
-            "Requête à opérateurs : les résultats viennent des mots seuls, comme demandé."
-                .to_owned(),
+            "Les résultats viennent des mots seuls, comme demandé.".to_owned(),
             None,
         );
     }
@@ -288,13 +287,12 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
         )),
         // Rien ne tourne : la phrase dit quand ça tournera, pas que ça tourne.
         Some(Status::Deferred { pending }) => Some(format!(
-            "{} sans vecteur : la passe de fond s'en chargera cinq minutes après la dernière \
-             recherche, quand la recherche par le sens aura rendu sa mémoire.",
+            "{} à préparer pour la recherche par le sens : ce sera fait cinq minutes après la \
+             dernière recherche.",
             messages(pending)
         )),
         Some(Status::Busy) => Some(
-            "Une passe de vectorisation est en cours : le courrier le plus récent n'est pas encore \
-             cherchable par le sens."
+            "Les derniers messages ne se cherchent pas encore par le sens : ils se préparent."
                 .to_owned(),
         ),
         _ => None,
@@ -306,7 +304,7 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
             }
             (Some(_), _) => said(
                 State::Working,
-                format!("Le courrier est en cours de vectorisation. {WORDS_ONLY}"),
+                format!("La recherche par le sens se prépare. {WORDS_ONLY}"),
                 None,
             ),
             // Depuis le 2026-10-19, la passe de fond fait aussi la première passe : le délai du
@@ -315,14 +313,13 @@ pub fn describe(facts: &Facts) -> mailapi::dto::Semantic {
             (None, Some(Status::Waiting | Status::Paused)) => said(
                 State::Working,
                 format!(
-                    "Le courrier n'a pas encore été vectorisé ; la passe de fond s'en charge dès que \
-                     le démon est libre. {WORDS_ONLY}"
+                    "La recherche par le sens sera préparée dès que mailcore sera libre. {WORDS_ONLY}"
                 ),
                 None,
             ),
             (None, _) => said(
                 State::NeedsPass,
-                format!("Le courrier n'a pas encore été vectorisé. {WORDS_ONLY}"),
+                format!("La recherche par le sens n'est pas prête. {WORDS_ONLY}"),
                 Some("mail vectors --bert"),
             ),
         };
@@ -1252,7 +1249,7 @@ mod tests {
             },
         ] {
             let said = super::describe(&facts);
-            assert!(said.sentence.contains("opérateurs"), "{}", said.sentence);
+            assert!(said.sentence.contains("comme demandé"), "{}", said.sentence);
             assert_eq!(said.gesture, None);
         }
         // Mais un modèle absent reste dit : c'est un état de l'installation, pas de la requête.

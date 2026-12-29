@@ -54,7 +54,7 @@ const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// L'adresse ne peut pas être résolue.
-    #[error("adresse du démon illisible : {0}")]
+    #[error("l'adresse du service mailcore n'est pas valable : {0}")]
     Address(String),
 
     /// Le client refuse d'envoyer un jeton en clair hors de la machine.
@@ -67,7 +67,7 @@ pub enum Error {
     WouldSendTokenInClear(String),
 
     /// Le démon est injoignable.
-    #[error("démon injoignable sur {address}")]
+    #[error("le service mailcore ne répond pas sur {address}")]
     Unreachable {
         /// L'adresse tentée.
         address: String,
@@ -85,13 +85,11 @@ pub enum Error {
     Status(u16),
 
     /// Le fichier dépasse [`crate::MAX_ATTACHMENT`]. Dit avant d'envoyer le premier octet.
-    #[error("ce fichier dépasse {} Mo, la limite du démon", crate::MAX_ATTACHMENT / 1_048_576)]
+    #[error("ce fichier dépasse {} Mio, la limite", crate::MAX_ATTACHMENT / 1_048_576)]
     TooLarge,
 
     /// Le fichier n'a plus la taille annoncée : quelqu'un l'écrit pendant qu'on l'envoie.
-    #[error(
-        "le fichier a changé pendant l'envoi : réessayer quand il n'est plus en cours d'écriture"
-    )]
+    #[error("le fichier a changé pendant l'envoi : réessayez quand plus rien ne l'écrit")]
     Changed,
 
     /// Le démon ne sait pas rendre les pièces jointes : il est plus ancien que ce client.
@@ -104,14 +102,14 @@ pub enum Error {
 
     /// La pièce dépasse [`crate::MAX_ATTACHMENT`] : dite par le démon, ou annoncée par lui.
     #[error(
-        "cette pièce jointe dépasse {} Mo, la limite",
+        "cette pièce jointe dépasse {} Mio, la limite",
         crate::MAX_ATTACHMENT / 1_048_576
     )]
     PartTooLarge,
 
     /// Les octets reçus ne sont pas ceux qui étaient annoncés. **Rien n'est rendu** : une pièce
     /// tronquée ressemble à une pièce.
-    #[error("la pièce jointe est arrivée incomplète : réessayer")]
+    #[error("la pièce jointe est arrivée incomplète : réessayez")]
     Incomplete,
 
     /// Le téléchargement n'avance plus, ou dure depuis trop longtemps.
@@ -123,7 +121,7 @@ pub enum Error {
     Cancelled,
 
     /// La réponse n'est pas exploitable.
-    #[error("réponse illisible du démon")]
+    #[error("le service mailcore a répondu autre chose que prévu")]
     Malformed,
 
     /// Le démon a rendu une erreur JSON-RPC.
@@ -135,9 +133,9 @@ pub enum Error {
 fn status_message(status: u16) -> String {
     match status {
         401 => "le démon refuse le jeton : `mail daemon login` en dépose un autre".to_owned(),
-        404 | 405 => "le démon ne connaît pas cette demande : le mettre à jour".to_owned(),
-        413 => "la demande est trop grosse pour le démon".to_owned(),
-        other => format!("le démon a répondu {other}"),
+        404 | 405 => "le service mailcore est trop ancien : mettez-le à jour".to_owned(),
+        413 => "la demande est trop grosse pour le service mailcore".to_owned(),
+        other => format!("le service mailcore a répondu {other}"),
     }
 }
 

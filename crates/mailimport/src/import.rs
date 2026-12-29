@@ -233,12 +233,15 @@ impl ImportStats {
     }
 }
 
-/// Une phrase par motif dont le compte n'est pas nul.
+/// Une phrase par motif dont le compte n'est pas nul, chaque « (s) » accordé au compte.
 fn phrases(counts: &[(u64, &str)]) -> Vec<String> {
     counts
         .iter()
         .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
+        .map(|(count, what)| {
+            let what = what.replace("(s)", if *count > 1 { "s" } else { "" });
+            format!("{count} {what}")
+        })
         .collect()
 }
 
@@ -774,7 +777,7 @@ mod tests {
         assert_eq!(stats.oversized, 1);
         assert_eq!(stats.aborted_files, 0);
         assert!(stats.is_incomplete());
-        assert_eq!(stats.reserves(), ["1 message(s) trop gros, sauté(s)"]);
+        assert_eq!(stats.reserves(), ["1 message trop gros, sauté"]);
         assert!(ImportStats::default().reserves().is_empty());
     }
 
@@ -930,7 +933,7 @@ mod tests {
         assert!(!stats.is_incomplete());
         assert_eq!(
             stats.reserves(),
-            ["1 message(s) dont Thunderbird n'a que les en-têtes"]
+            ["1 message dont Thunderbird n'a que les en-têtes"]
         );
     }
 
@@ -953,8 +956,8 @@ mod tests {
         assert_eq!(
             stats.reserves(),
             [
-                "1 dossier(s) au format maildir, que mailcore ne lit pas",
-                "1 compte(s) rangé(s) hors du profil, non importé(s)"
+                "1 dossier au format maildir, que mailcore ne lit pas",
+                "1 compte rangé hors du profil, non importé"
             ]
         );
     }

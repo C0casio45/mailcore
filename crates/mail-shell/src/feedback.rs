@@ -105,8 +105,6 @@ const EXCUSED: &[(&str, &str, &str, &str)] = &[
     ("*", "Joindre un fichier", OFF, "aucun sélecteur de fichiers hors de Windows ; un bouton ordinaire"),
     ("écrire, menu Plus", "Signature…", OFF, "pas encore lue ; jouée sur « écrire, signature, menu Plus »"),
     ("écrire, pièce perdue", "Envoyer", OFF, "il faut d'abord trancher ; joué sur « écrire »"),
-    // Un défaut de disposition, noté dans la relecture du 29/12 et pas corrigé ici.
-    ("écrire, pièce perdue", "sans nom, 115 × 30", "hors de la vue", "« Jeter le brouillon », poussé hors du volet ; joué sur « écrire »"),
     ("répondre", "Claire Fontaine", MUTE, "un champ d'adresses au repos : comme tout champ, il répond par le curseur du texte"),
     ("adresse connue", "Continuer", OFF, "rien n'est tapé ; un bouton ordinaire"),
     ("aperçu d'une image", "←", OFF, "la première pièce ; joué sur « aperçu »"),

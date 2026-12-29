@@ -789,7 +789,7 @@ mod tests {
                 window.wait();
                 window.wait();
                 let drawn = window.wait();
-                assert!(!drawn.closed && drawn.says("ne le renvoyez pas"));
+                assert!(!drawn.closed && drawn.says("Ne le renvoyez pas"));
             }
         }
     }
@@ -1034,7 +1034,7 @@ mod tests {
                 Reply::Unsure { what: "annulation" },
                 Some("part peut-être quand même"),
             ),
-            (answered(true, None, &[]), Some("n'a pas pu être rendu")),
+            (answered(true, None, &[]), Some("n'a pas pu être récupéré")),
             (
                 answered(true, Some(back()), &["devis.pdf"]),
                 Some("sans sa pièce devis.pdf"),
@@ -1043,7 +1043,7 @@ mod tests {
                 answered(true, Some(back()), &[dto::PARTLY_READ]),
                 Some("pas pu être relu en entier"),
             ),
-            (Reply::CancelGone { id: 3 }, Some("n'est plus en file")),
+            (Reply::CancelGone { id: 3 }, Some("n'attend plus de partir")),
             // Le contrôle : annulé et rendu entier, il n'y a rien à dire.
             (answered(true, Some(back()), &[]), None),
         ] {

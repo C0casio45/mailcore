@@ -1098,8 +1098,8 @@ impl Link {
     /// est celui de la machine du démon, et un secret ne traverse pas le réseau pour aller s'y
     /// ranger. Un texte partagé, parce que quatre refus rédigés séparément finiraient par dire
     /// quatre choses.
-    const REMOTE_REFUSAL: &'static str = "les comptes se déclarent sur la machine du démon : c'est son trousseau qui porte le \
-         secret";
+    const REMOTE_REFUSAL: &'static str = "les comptes se règlent sur l'ordinateur qui relève le courrier : c'est lui qui garde \
+         leurs mots de passe";
 
     /// Le store local, ou le refus qui explique pourquoi il n'y en a pas.
     fn local(&mut self) -> Result<&std::sync::Arc<std::sync::Mutex<mailcore::Mailbox>>, String> {
@@ -1122,9 +1122,8 @@ impl Link {
         let guard = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let unreadable = |source| format!("comptes illisibles : {source}");
-        let accounts = guard.store().usable_accounts().map_err(unreadable)?;
-        let named = guard.store().accounts().map_err(unreadable)?;
+        let accounts = guard.store().usable_accounts().map_err(unread)?;
+        let named = guard.store().accounts().map_err(unread)?;
         drop(guard);
 
         // Un compte sans serveur lisible — repris des fichiers de Thunderbird, il n'en a pas — se
@@ -1193,17 +1192,17 @@ impl Link {
         let host = form.host.trim();
         let username = form.username.trim();
         if host.is_empty() || username.is_empty() {
-            return Err("un serveur et un identifiant, au minimum".to_owned());
+            return Err("il manque l'adresse ou le serveur".to_owned());
         }
         let security = Security::parse(&form.security)
-            .map_err(|_| format!("chiffrement `{}` : attendu tls ou starttls", form.security))?;
+            .map_err(|_| "choisissez un chiffrement dans la liste".to_owned())?;
         let auth = AuthKind::parse(&form.auth)
             .map_err(|_| format!("mécanisme `{}` : attendu password ou oauth2", form.auth))?;
         let port = match form.port.trim() {
             "" => security.default_port(),
             given => given
                 .parse()
-                .map_err(|_| format!("port `{given}` : attendu un nombre"))?,
+                .map_err(|_| "le port doit être un nombre".to_owned())?,
         };
 
         let server = Server {
@@ -1221,14 +1220,15 @@ impl Link {
             .map(|it| submission_server(it, username, auth))
             .transpose()?;
 
+        // À distance, refusé avant le coffre : le mot de passe n'a rien à faire dans celui-ci.
+        self.local()?;
         let already = mailauth::session::has_secret(host, username, auth.as_str());
         let secret = form.secret.trim();
         let note = match (auth, already, secret.is_empty()) {
             // Un secret tapé l'emporte sur celui du trousseau : c'est le chemin du mot de passe
             // qui vient d'être changé chez le fournisseur.
             (AuthKind::Password, _, false) => {
-                mailauth::store(host, username, secret)
-                    .map_err(|source| format!("trousseau : {source}"))?;
+                mailauth::store(host, username, secret).map_err(vault_silent)?;
                 "secret enregistré dans le trousseau"
             }
             (AuthKind::Password, true, true) => "secret déjà dans le trousseau, réutilisé",
@@ -1250,26 +1250,21 @@ impl Link {
         let guard = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let writer = guard
-            .store()
-            .writer()
-            .map_err(|source| format!("store non inscriptible : {source}"))?;
+        let writer = guard.store().writer().map_err(not_kept)?;
         let account = writer
             .upsert_imap_account(username, &server)
-            .map_err(|source| format!("écriture du compte : {source}"))?;
+            .map_err(not_kept)?;
         // Redéclarer un compte le réactive : y reposer un secret veut dire qu'on veut qu'il
         // remarche. La même règle que `mail account add`.
         writer
             .set_account_enabled(account, true)
-            .map_err(|source| format!("réactivation : {source}"))?;
+            .map_err(not_kept)?;
         if let Some(submission) = &submission {
             writer
                 .set_submission(account, Some(submission))
-                .map_err(|source| format!("écriture du serveur d'envoi : {source}"))?;
+                .map_err(not_kept)?;
         }
-        writer
-            .commit()
-            .map_err(|source| format!("validation : {source}"))?;
+        writer.commit().map_err(not_kept)?;
         drop(guard);
 
         tracing::info!(compte = account.0, secret = note, "compte enregistré");
@@ -1290,10 +1285,7 @@ impl Link {
         let guard = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let accounts = guard
-            .store()
-            .usable_accounts()
-            .map_err(|source| format!("comptes illisibles : {source}"))?;
+        let accounts = guard.store().usable_accounts().map_err(unread)?;
         let account = accounts
             .iter()
             .find(|it| it.id.0 == form.account)
@@ -1307,25 +1299,14 @@ impl Link {
         // tous les fournisseurs du corpus. Le chiffrement, jamais : voir plus haut.
         let submission = submission_server(form, &reading.username, reading.auth)?;
 
-        let writer = guard
-            .store()
-            .writer()
-            .map_err(|source| format!("store non inscriptible : {source}"))?;
+        let writer = guard.store().writer().map_err(not_kept)?;
         writer
             .set_submission(account.id, Some(&submission))
-            .map_err(|source| format!("écriture du serveur d'envoi : {source}"))?;
-        writer
-            .commit()
-            .map_err(|source| format!("validation : {source}"))?;
+            .map_err(not_kept)?;
+        writer.commit().map_err(not_kept)?;
         drop(guard);
 
-        Ok(format!(
-            "Compte #{} : envoi par {}:{} {}. Rien n'a été envoyé.",
-            form.account,
-            submission.host,
-            submission.port,
-            submission.security.as_str(),
-        ))
+        Ok("Serveur d'envoi enregistré. Rien n'a été envoyé.".to_owned())
     }
 
     /// Oublie le secret d'un compte et met sa synchronisation en pause.
@@ -1334,10 +1315,7 @@ impl Link {
         let guard = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let accounts = guard
-            .store()
-            .usable_accounts()
-            .map_err(|source| format!("comptes illisibles : {source}"))?;
+        let accounts = guard.store().usable_accounts().map_err(unread)?;
         let account = accounts
             .iter()
             .find(|it| it.id.0 == id)
@@ -1350,34 +1328,29 @@ impl Link {
         // **Les deux entrées, quel que soit le mécanisme déclaré.** Un compte a pu passer du
         // mot de passe applicatif à OAuth2 ; n'effacer que celle du jour laisserait l'autre au
         // trousseau, où personne ne pensera à la chercher après avoir lu « secret oublié ».
-        mailauth::forget(&server.host, &server.username)
-            .map_err(|source| format!("trousseau : {source}"))?;
-        mailauth::session::forget_oauth2(&server.host, &server.username)
-            .map_err(|source| format!("trousseau : {source}"))?;
+        mailauth::forget(&server.host, &server.username).map_err(vault_silent)?;
+        mailauth::session::forget_oauth2(&server.host, &server.username).map_err(vault_silent)?;
 
         let oauth = server.auth == mailcore::AuthKind::OAuth2;
-        let writer = guard
-            .store()
-            .writer()
-            .map_err(|source| format!("store non inscriptible : {source}"))?;
+        let writer = guard.store().writer().map_err(not_kept)?;
         writer
             .set_account_enabled(account.id, false)
-            .map_err(|source| format!("mise en pause : {source}"))?;
-        writer
-            .commit()
-            .map_err(|source| format!("validation : {source}"))?;
+            .map_err(not_kept)?;
+        writer.commit().map_err(not_kept)?;
         drop(guard);
 
-        let mut said = format!(
-            "Compte #{id} : secret oublié, synchronisation en pause. Le courrier déjà \
-             téléchargé reste."
-        );
+        let what = if oauth {
+            "L'autorisation est oubliée"
+        } else {
+            "Le mot de passe est oublié"
+        };
+        let mut said = format!("{what} et le compte est en pause. Le courrier déjà reçu reste.");
         if oauth {
             // Le dire, parce que l'inverse se croit facilement : « j'ai retiré le compte, donc
             // l'application n'a plus accès ». Le jeton reste valide côté fournisseur.
             said.push_str(
-                " Le jeton reste valide chez le fournisseur : le révoquer se fait dans son \
-                 écran de sécurité.",
+                " L'autorisation existe encore chez le fournisseur : retirez-la dans ses réglages \
+                 de sécurité.",
             );
         }
         Ok(said)
@@ -1795,8 +1768,8 @@ fn spawn_consent(
             // contrepartie visible de ce choix : le rendre configurable serait le moyen le plus
             // simple de faire envoyer un jeton de rafraîchissement ailleurs.
             let _ = outbox.send(failed(format!(
-                "aucun fournisseur OAuth2 connu pour {host}. Utiliser un mot de passe \
-                 applicatif avec le mécanisme `password`."
+                "{host} ne s'ouvre pas par le navigateur. Choisissez « mot de passe » dans « Réglages \
+                 avancés »."
             )));
             wake(&context);
             return;
@@ -1833,7 +1806,7 @@ fn spawn_consent(
                          le navigateur, la connexion sera refusée. Si ce compte est en pause, \
                          « Reconnecter… » le réactive sans rien redemander."
                     )),
-                    Err(source) => failed(format!("trousseau : {source}")),
+                    Err(source) => failed(vault_silent(source)),
                 }
             }
             Err(source) => failed(source.to_string()),
@@ -1844,6 +1817,19 @@ fn spawn_consent(
     });
 }
 
+fn vault_silent(source: mailauth::Error) -> String {
+    format!("le coffre des mots de passe de cet ordinateur n'a pas répondu ({source})")
+}
+
+/// Une écriture que le store refuse : la phrase d'abord, sa raison ensuite.
+fn not_kept(source: mailcore::Error) -> String {
+    format!("le réglage n'a pas pu être enregistré ({source})")
+}
+
+fn unread(source: mailcore::Error) -> String {
+    format!("les comptes n'ont pas pu être lus ({source})")
+}
+
 /// Le serveur d'envoi d'un formulaire. **Le chiffrement n'est jamais deviné** : absent, il est refusé.
 fn submission_server(
     form: &crate::settings::SubmissionForm,
@@ -1852,15 +1838,15 @@ fn submission_server(
 ) -> Result<mailcore::Server, String> {
     let host = form.host.trim();
     if host.is_empty() {
-        return Err("un serveur d'envoi, au minimum".to_owned());
+        return Err("il manque le serveur d'envoi".to_owned());
     }
     let security = mailcore::Security::parse(&form.security)
-        .map_err(|_| format!("chiffrement `{}` : attendu tls ou starttls", form.security))?;
+        .map_err(|_| "choisissez un chiffrement dans la liste".to_owned())?;
     let port = match form.port.trim() {
         "" => security.submission_port(),
         given => given
             .parse()
-            .map_err(|_| format!("port `{given}` : attendu un nombre"))?,
+            .map_err(|_| "le port doit être un nombre".to_owned())?,
     };
     Ok(mailcore::Server {
         host: host.to_owned(),
@@ -2738,9 +2724,12 @@ pub(crate) mod tests {
             remote().forget_account(1).unwrap_err(),
             remote().accounts_detail().unwrap_err(),
         ] {
-            // Le refus nomme le trousseau, donc la raison. « Non disponible » ferait chercher
+            // Le refus dit qui garde les mots de passe, donc la raison. « Non disponible » ferait chercher
             // une panne là où il y a une règle.
-            assert!(refusal.contains("trousseau"), "refus muet : {refusal}");
+            assert!(
+                refusal.contains("garde leurs mots de passe"),
+                "refus muet : {refusal}"
+            );
             // Et il ne répète jamais ce qu'on lui a donné à écrire.
             assert!(!refusal.contains("jamais-transmis"));
         }
@@ -3147,7 +3136,7 @@ pub(crate) mod tests {
             ..AccountForm::new()
         };
         let refusal = remote().declare_account(&form).unwrap_err();
-        assert!(refusal.contains("tls"), "{refusal}");
+        assert!(refusal.contains("choisissez un chiffrement"), "{refusal}");
     }
 
     #[test]

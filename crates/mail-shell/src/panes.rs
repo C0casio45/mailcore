@@ -615,9 +615,9 @@ impl Shell {
                 entry(ui, can_send, "Transférer", FORWARD_KEY, Answer::Forward);
                 if let Some(unread) = unread {
                     let label = if unread {
-                        "Marquer comme lu"
+                        "Marquer lu"
                     } else {
-                        "Marquer comme non lu"
+                        "Marquer non lu"
                     };
                     entry(ui, true, label, UNREAD_KEY, Answer::ToggleRead);
                 }
@@ -658,7 +658,7 @@ impl Shell {
                 }
                 if ui
                     .button("Voir la source")
-                    .on_hover_text("Les octets du message, tels qu'ils sont")
+                    .on_hover_text("Le message brut, tel qu'il circule")
                     .clicked()
                 {
                     wanted = Some(Answer::Source);
@@ -926,10 +926,7 @@ impl Shell {
         if let Some(id) = self.cancellable
             && ui
                 .button("Annuler l'envoi")
-                .on_hover_text(
-                    "Retire le message de la file. Ne marche que tant que le facteur ne l'a pas \
-                     pris.",
-                )
+                .on_hover_text("Le message ne partira pas, s'il n'est pas déjà en route.")
                 .clicked()
         {
             // La ligne ne décide de rien : elle demande, et c'est le store qui tranche. Le bouton
@@ -943,10 +940,10 @@ impl Shell {
             Some(Offer::Undo { gesture, hold }) => {
                 let hint = if hold > 0 {
                     format!(
-                        "Ctrl Z. Le fournisseur n'en saura rien avant {hold} s ; après, le message est ramené."
+                        "Ctrl+Z. Le fournisseur n'en saura rien avant {hold} s ; après, le message est ramené."
                     )
                 } else {
-                    "Ctrl Z. Le message est ramené.".to_owned()
+                    "Ctrl+Z. Le message est ramené.".to_owned()
                 };
                 if ui.button("Annuler").on_hover_text(hint).clicked() {
                     self.undo(Some(gesture));
@@ -969,7 +966,7 @@ impl Shell {
             Some(Offer::Tossed)
                 if ui
                     .button("Annuler")
-                    .on_hover_text("Ctrl Z. Le brouillon revient dans la liste.")
+                    .on_hover_text("Ctrl+Z. Le brouillon revient dans la liste.")
                     .clicked() =>
             {
                 self.keep_tossed();

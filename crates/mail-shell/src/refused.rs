@@ -170,8 +170,7 @@ impl Desk {
                     && ui
                         .button("Renvoyer tel quel")
                         .on_hover_text(
-                            "Le serveur n'a pas pris le message : le renvoyer ne peut pas faire de \
-                             doublon. Il repart en file, le compteur de tentatives remis à zéro.",
+                            "Le serveur n'a pas pris le message : il n'arrivera pas en double.",
                         )
                         .clicked()
                 {

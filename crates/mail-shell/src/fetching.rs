@@ -608,7 +608,7 @@ impl Fetcher {
                     ticket.order.key(),
                     (
                         Reason::Refused,
-                        "le système refuse un fil de plus".to_owned(),
+                        "l'ordinateur est trop chargé : réessayez".to_owned(),
                     ),
                 );
             }
