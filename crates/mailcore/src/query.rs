@@ -105,7 +105,7 @@ pub struct Mailbox {
     search: Arc<OnceLock<Option<Searcher>>>,
     /// **Pour une boîte ouverte en lecture**, l'index trouvé après l'ouverture — voir
     /// [`Self::late_searcher`]. Vide pour les autres, qui créent l'index à l'ouverture.
-    late: std::cell::OnceCell<Searcher>,
+    late: std::cell::OnceCell<SearchReady>,
     /// L'état de `search/` au dernier essai d'ouverture d'un lecteur : un essai qui a échoué ne
     /// se refait que si quelque chose y a changé depuis.
     tried: std::cell::Cell<Option<Footprint>>,
@@ -519,6 +519,13 @@ impl SearchReady {
     pub fn wait(&self) {
         let _ = self.0.wait();
     }
+
+    /// L'index, **sans la boîte** : une recherche qui sait se passer d'elle ne prend son verrou que le
+    /// temps de copier ceci. Attend la fin de l'ouverture ; `None` si l'index manque.
+    #[must_use]
+    pub fn searcher(&self) -> Option<&Searcher> {
+        self.0.wait().as_ref()
+    }
 }
 
 /// La place du chercheur, **toujours remplie quand elle est lâchée** : une panique dans tantivy
@@ -707,8 +714,8 @@ impl Mailbox {
         if !self.store.is_reader() {
             return None;
         }
-        if let Some(searcher) = self.late.get() {
-            return Some(searcher);
+        if let Some(late) = self.late.get() {
+            return late.searcher();
         }
         let dir = index::answering_dir(&self.store);
         let now = Footprint::of(&dir);
@@ -718,7 +725,8 @@ impl Mailbox {
         self.tried.set(Some(now));
         let searcher = open_searcher(&dir, true)?;
         tracing::info!("index plein texte apparu après l'ouverture : la recherche répond");
-        Some(self.late.get_or_init(|| searcher))
+        let late = SearchReady(Arc::new(OnceLock::from(Some(searcher))));
+        self.late.get_or_init(|| late).searcher()
     }
 
     /// De quoi attendre l'index **sans tenir la boîte** : une recherche qui arrive pendant
@@ -728,6 +736,17 @@ impl Mailbox {
     #[must_use]
     pub fn search_ready(&self) -> SearchReady {
         SearchReady(Arc::clone(&self.search))
+    }
+
+    /// L'index qui répond **maintenant**, celui qu'un lecteur a trouvé après coup compris. Attend la fin
+    /// de l'ouverture : le démon attend d'abord [`Self::search_ready`], sans tenir la boîte.
+    #[must_use]
+    pub fn search_handle(&self) -> SearchReady {
+        let _ = self.searcher();
+        self.late
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.search_ready())
     }
 
     /// Où en est l'index plein texte. Ne bloque jamais — et ne réessaie pas : c'est une

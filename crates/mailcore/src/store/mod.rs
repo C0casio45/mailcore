@@ -32,6 +32,7 @@ pub mod outbox;
 pub mod pdfs;
 pub mod read;
 pub mod recall;
+pub mod souvenir;
 pub mod threads;
 pub mod write;
 

@@ -830,7 +830,7 @@ fn harvest(parsed: &mail_parser::Message<'_>, seen: &mut Vec<Seen>, date: i64, o
 /// `full_accounts` refuse tous les comptes dès qu'un est incohérent ; le carnet prend ceux qui se
 /// lisent (`usable_accounts`). Il est moins bon pour le compte fautif — son adresse n'est pas
 /// reconnue comme « soi » — et juste pour les autres.
-fn own_addresses(store: &Store) -> Result<std::collections::HashSet<String>> {
+pub(crate) fn own_addresses(store: &Store) -> Result<std::collections::HashSet<String>> {
     match store.usable_accounts() {
         Ok(accounts) => Ok(accounts
             .iter()

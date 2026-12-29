@@ -59,14 +59,15 @@ pub fn uses_operators(query: &str) -> bool {
 /// « rendez-vous », `2026-118` ou une adresse, qui se cherchent alors **à la suite**, comme le fait
 /// la grammaire de tantivy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Word {
-    parts: Vec<String>,
+pub(super) struct Word {
+    pub(super) parts: Vec<String>,
     /// Une référence, une adresse, un domaine : un chiffre, une arobase, un point au milieu. Ils
     /// n'ont pas de variante.
     fixed: bool,
 }
 
 /// Les analyseurs d'un index, pour découper la saisie comme les documents.
+#[derive(Clone)]
 pub(super) struct Analyzers {
     pub(super) exact: TextAnalyzer,
     pub(super) stemmed: TextAnalyzer,
@@ -84,38 +85,50 @@ pub(super) struct Plan {
     pub(super) broad: Option<Box<dyn Query>>,
 }
 
-/// Découpe une saisie. Les mots-outils sont retirés, sauf si elle n'est faite que d'eux.
-fn read(text: &str, exact: &mut TextAnalyzer) -> Vec<Word> {
-    let mut words: Vec<Word> = Vec::new();
-    // L'apostrophe sépare : « l'achat » est « l » puis « achat », comme dans l'index.
-    for chunk in text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}')) {
+/// Où la saisie se coupe. L'apostrophe sépare : « l'achat » est « l » puis « achat », comme dans
+/// l'index.
+pub(super) fn is_gap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\'' | '\u{2019}')
+}
+
+impl Word {
+    /// Un morceau de la saisie, entre deux blancs. `None` s'il n'a rien à chercher.
+    pub(super) fn of(chunk: &str, exact: &mut TextAnalyzer) -> Option<Self> {
         let chunk = chunk.trim_matches(|c: char| !c.is_alphanumeric() && c != '@');
         let parts = tokens(exact, chunk);
-        if parts.is_empty() {
-            continue;
-        }
         let fixed = chunk
             .chars()
             .any(|c| c.is_numeric() || !(c.is_alphabetic() || c == '-'));
-        let word = Word { parts, fixed };
+        (!parts.is_empty()).then_some(Self { parts, fixed })
+    }
+
+    /// Faux pour « est-ce », qui n'est fait que de mots-outils ; « rendez-vous » garde les siens.
+    pub(super) fn is_telling(&self) -> bool {
+        !self.parts.iter().all(|part| is_function_word(part))
+    }
+}
+
+/// Découpe une saisie. Les mots-outils sont retirés, sauf si elle n'est faite que d'eux.
+fn read(text: &str, exact: &mut TextAnalyzer) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    for word in text.split(is_gap).filter_map(|it| Word::of(it, exact)) {
         // « devis devis » n'est pas deux fois plus « devis ».
         if !words.contains(&word) {
             words.push(word);
         }
     }
-    // « est-ce » n'est fait que de mots-outils ; « rendez-vous » garde les siens.
-    let telling = |word: &Word| !word.parts.iter().all(|part| is_function_word(part));
-    if words.iter().any(telling) {
-        words.retain(telling);
+    if words.iter().any(Word::is_telling) {
+        words.retain(Word::is_telling);
     }
     words
 }
 
-/// Compose la requête, ou `None` si la saisie n'a aucun mot.
+/// Compose la requête, ou `None` si la saisie n'a aucun mot. Sans champs tolérants — un index
+/// d'avant eux —, un mot n'a que sa forme exacte.
 pub(super) fn plan(
     text: &str,
     fields: &Fields,
-    tolerant: &Tolerant,
+    tolerant: Option<&Tolerant>,
     analyzers: &mut Analyzers,
 ) -> Option<Plan> {
     let words = read(text, &mut analyzers.exact);
@@ -124,17 +137,8 @@ pub(super) fn plan(
     }
     let (mut exact, mut broad, mut all) = (Vec::new(), Vec::new(), Vec::new());
     for word in &words {
-        let as_typed = literally(word, fields);
-        exact.push((Occur::Must, as_typed.box_clone()));
-        let any_form: Box<dyn Query> = match variants(word, tolerant, analyzers) {
-            // Le **maximum** et non la somme : un message qui porte le mot exact ne gagne rien à en
-            // porter aussi la racine, qu'il porte toujours.
-            Some(variants) => Box::new(DisjunctionMaxQuery::new(vec![
-                as_typed,
-                Box::new(BoostQuery::new(variants, VARIANT)),
-            ])),
-            None => as_typed,
-        };
+        let any_form = any_form(word, fields, tolerant, analyzers);
+        exact.push((Occur::Must, literally(word, fields)));
         broad.push((Occur::Should, any_form.box_clone()));
         all.push((Occur::Must, any_form));
     }
@@ -145,8 +149,27 @@ pub(super) fn plan(
     })
 }
 
+/// Le mot sous n'importe quelle forme : l'exact, ou la variante à la moitié de son poids.
+pub(super) fn any_form(
+    word: &Word,
+    fields: &Fields,
+    tolerant: Option<&Tolerant>,
+    analyzers: &mut Analyzers,
+) -> Box<dyn Query> {
+    let as_typed = literally(word, fields);
+    match tolerant.and_then(|it| variants(word, it, analyzers)) {
+        // Le **maximum** et non la somme : un message qui porte le mot exact ne gagne rien à en
+        // porter aussi la racine, qu'il porte toujours.
+        Some(variants) => Box::new(DisjunctionMaxQuery::new(vec![
+            as_typed,
+            Box::new(BoostQuery::new(variants, VARIANT)),
+        ])),
+        None => as_typed,
+    }
+}
+
 /// Le mot tel qu'il est tapé, dans l'un des quatre champs exacts.
-fn literally(word: &Word, fields: &Fields) -> Box<dyn Query> {
+pub(super) fn literally(word: &Word, fields: &Fields) -> Box<dyn Query> {
     either(fields.searched(), |field| {
         let mut terms: Vec<Term> = word
             .parts

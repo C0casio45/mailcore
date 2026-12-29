@@ -22,7 +22,7 @@ use tantivy::{Index, IndexReader, TantivyError};
 use crate::error::Result;
 use crate::index::directory::Readonly;
 use crate::index::plan::{self, Analyzers, Plan, uses_operators};
-use crate::index::schema::{self, Fields, Tolerant};
+use crate::index::schema::{self, Fields};
 use crate::model::{FolderId, MessageId};
 use crate::store::Store;
 
@@ -78,9 +78,8 @@ pub struct Searcher {
     reader: IndexReader,
     fields: Fields,
     parser: QueryParser,
-    /// De quoi composer une saisie ordinaire, ou `None` sur un index d'avant les champs tolérants :
-    /// la recherche y répond alors comme avant eux.
-    tolerance: Option<(Tolerant, Mutex<Analyzers>)>,
+    /// De quoi découper une saisie comme les documents.
+    analyzers: Mutex<Analyzers>,
 }
 
 impl Searcher {
@@ -99,23 +98,26 @@ impl Searcher {
         parser.set_field_boost(fields.subject, plan::SUBJECT);
         parser.set_field_boost(fields.from, plan::FROM);
 
-        let tolerance = match fields.tolerant {
-            Some(tolerant) => {
-                let analyzers = Analyzers {
-                    exact: index.tokenizer_for_field(fields.subject)?,
-                    stemmed: index.tokenizer_for_field(tolerant.subject)?,
-                    folded: index.tokenizer_for_field(tolerant.from)?,
-                };
-                Some((tolerant, Mutex::new(analyzers)))
-            }
-            None => None,
+        // Les analyseurs tolérants existent même quand l'index n'a pas leurs champs : ils replient
+        // aussi les noms du carnet (`super::recollect`).
+        super::tolerant::register(index);
+        let named = |name: &str| {
+            index
+                .tokenizers()
+                .get(name)
+                .ok_or_else(|| TantivyError::SchemaError(format!("analyseur {name} absent")))
         };
+        let analyzers = Mutex::new(Analyzers {
+            exact: index.tokenizer_for_field(fields.subject)?,
+            stemmed: named(super::tolerant::STEMMED)?,
+            folded: named(super::tolerant::FOLDED)?,
+        });
 
         Ok(Self {
             reader,
             fields,
             parser,
-            tolerance,
+            analyzers,
         })
     }
 
@@ -188,22 +190,36 @@ impl Searcher {
         let query = &without_elisions(query);
         // Une chaîne citée d'apostrophes survit aux élisions, et se veut exacte comme une autre.
         let quoted = query.matches('\'').count() >= 2;
-        if let Some((tolerant, analyzers)) = &self.tolerance
+        if let Some(tolerant) = &self.fields.tolerant
             && !quoted
             && !uses_operators(query)
         {
-            // Un verrou empoisonné vient d'une panique au milieu d'un découpage, qui recommence de
-            // zéro à chaque texte.
-            let mut analyzers = analyzers.lock().unwrap_or_else(PoisonError::into_inner);
-            let plan = plan::plan(query, &self.fields, tolerant, &mut analyzers);
+            let mut analyzers = self.analyzers();
+            let plan = plan::plan(query, &self.fields, Some(tolerant), &mut analyzers);
             drop(analyzers);
             return match (plan, limit) {
                 (None, _) | (_, 0) => Ok(Vec::new()),
                 (Some(plan), _) => self.search_plan(&plan, limit, order),
             };
         }
-        let parsed = match self.parse(store, query) {
-            Ok(parsed) => parsed,
+        let parsed = self.grammar(store, query)?;
+        // Zéro résultat demandé, zéro rendu. Sans ce retour, `TopDocs::with_limit(0)` **panique**
+        // dans tantivy (`assert_ne!(limit, 0)`) — et la limite vient d'un client, donc d'une entrée
+        // qu'on ne maîtrise pas. Trouvé par la relecture du 2026-09-23.
+        //
+        // **Après** l'analyse et non avant : une requête mal formée reste une erreur quelle que soit
+        // la limite. La placer en tête — ce que faisait la première version — faisait taire le refus
+        // de `subject:(` dès que la limite valait zéro.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.collect(parsed.as_ref(), limit, order)
+    }
+
+    /// Une requête dont l'utilisateur a voulu la grammaire, ou un index d'avant les champs tolérants.
+    pub(super) fn grammar(&self, store: Option<&Store>, query: &str) -> Result<Box<dyn Query>> {
+        match self.parse(store, query) {
+            Ok(parsed) => Ok(parsed),
             Err(refused @ crate::Error::Query(_)) => {
                 // **Le repli est étroit, et il doit le rester.** Neutraliser toute la syntaxe
                 // ferait rendre des résultats à `subject:(` — une saisie où quelqu'un a
@@ -221,21 +237,22 @@ impl Searcher {
                     caracteres = query.chars().count(),
                     "requête relue sans ses apostrophes"
                 );
-                self.parse(store, &plain)?
+                self.parse(store, &plain)
             }
-            Err(other) => return Err(other),
-        };
-        // Zéro résultat demandé, zéro rendu. Sans ce retour, `TopDocs::with_limit(0)` **panique**
-        // dans tantivy (`assert_ne!(limit, 0)`) — et la limite vient d'un client, donc d'une entrée
-        // qu'on ne maîtrise pas. Trouvé par la relecture du 2026-09-23.
-        //
-        // **Après** l'analyse et non avant : une requête mal formée reste une erreur quelle que soit
-        // la limite. La placer en tête — ce que faisait la première version — faisait taire le refus
-        // de `subject:(` dès que la limite valait zéro.
-        if limit == 0 {
-            return Ok(Vec::new());
+            Err(other) => Err(other),
         }
-        self.collect(parsed.as_ref(), limit, order)
+    }
+
+    pub(super) const fn reader(&self) -> &IndexReader {
+        &self.reader
+    }
+
+    /// Un verrou empoisonné vient d'une panique au milieu d'un découpage, qui recommence de zéro à
+    /// chaque texte.
+    pub(super) fn analyzers(&self) -> std::sync::MutexGuard<'_, Analyzers> {
+        self.analyzers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Analyse une requête déjà bornée et débarrassée de ses élisions.
@@ -275,7 +292,7 @@ impl Searcher {
     }
 
     /// Pose une requête, et rend au plus `limit` messages. `limit` vaut au moins un.
-    fn collect(
+    pub(super) fn collect(
         &self,
         query: &dyn tantivy::query::Query,
         limit: usize,
@@ -486,7 +503,7 @@ const MAX_NESTING: usize = 8;
 ///
 /// Une fermante citée ou échappée ne referme rien. Plutôt que de refaire la grammaire pour le
 /// savoir, dès que la requête porte de quoi citer, plus aucune fermante ne compte.
-fn refuse_costly(query: &str) -> Result<()> {
+pub(super) fn refuse_costly(query: &str) -> Result<()> {
     if query.chars().nth(MAX_QUERY).is_some() {
         return Err(QueryParserError::UnsupportedQuery(format!(
             "requête trop longue, {MAX_QUERY} caractères au plus"
@@ -580,7 +597,7 @@ fn names_a_field(before: &str) -> bool {
 /// **acceptée** et relue de travers : `facture d'Anna pour l'eau` cherchait la phrase
 /// « Anna pour l », et plus « Anna ». Le repli de [`without_apostrophes`] ne voit que les refus.
 /// Une chaîne voulue commence après une espace ou un deux-points, et reste intacte.
-fn without_elisions(query: &str) -> String {
+pub(super) fn without_elisions(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut chars = query.chars();
     let mut quoted: Option<char> = None;
@@ -761,7 +778,7 @@ mod tests {
         crate::index::upgrade::create_former_in(&before).unwrap();
         let (former, _) = crate::index::open_or_create_in(&before).unwrap();
         let both = [&current, &former].map(|it| Searcher::open(it).unwrap());
-        assert!(both[0].tolerance.is_some() && both[1].tolerance.is_none());
+        assert!(both[0].fields.tolerant.is_some() && both[1].fields.tolerant.is_none());
 
         // Le contrôle : ce que la garde écarte arrête vraiment l'analyseur.
         let stopped = std::panic::catch_unwind(|| tantivy::query_grammar::parse_query("*\""));

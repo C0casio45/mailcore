@@ -11,6 +11,7 @@ pub mod coverage;
 pub(crate) mod directory;
 mod place;
 mod plan;
+pub mod recollect;
 pub mod schema;
 pub mod searcher;
 pub mod tolerant;
