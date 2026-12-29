@@ -309,6 +309,43 @@ fn is_article(key: &str) -> bool {
     )
 }
 
+/// Les mots qui nomment une voie. Une rue porte le nom de quelqu'un ou une date, et n'est ni l'un ni
+/// l'autre : « avenue du 8 mai 1945 ». « Place » n'y est pas, c'est aussi un billet.
+fn streets(tokens: &[Token]) -> Vec<bool> {
+    let key = |at: usize| tokens.get(at).map_or("", |it| it.key.as_str());
+    let is_count = |at: usize| key(at).starts_with(|c: char| c.is_ascii_digit());
+    let mut out = vec![false; tokens.len()];
+    for at in 0..tokens.len() {
+        if !matches!(
+            key(at),
+            "rue" | "avenue" | "boulevard" | "bd" | "allee" | "impasse" | "quai" | "faubourg"
+        ) {
+            continue;
+        }
+        let mut name = at + 1;
+        while links(key(name)) {
+            name += 1;
+        }
+        let mut end = name + 1;
+        if is_count(name) {
+            if period::is_calendar_word(key(end)) {
+                end += 1;
+                end += usize::from(is_count(end));
+            }
+        } else if !is_count(end)
+            && !period::is_calendar_word(key(end))
+            && tokens.get(end).is_some_and(Token::is_telling)
+        {
+            // Un prénom et un nom.
+            end += 1;
+        }
+        if let Some(name) = out.get_mut(name..end.min(tokens.len())) {
+            name.fill(true);
+        }
+    }
+    out
+}
+
 /// Ce que dit la préposition devant un nom.
 fn role_of(key: &str) -> Option<Role> {
     Some(match key {
@@ -391,6 +428,7 @@ pub(super) fn read(
     let tokens = Token::all(text, analyzers);
     let mut reader = Reader {
         used: vec![false; tokens.len()],
+        street: streets(&tokens),
         found: Vec::new(),
         tokens: &tokens,
     };
@@ -426,6 +464,8 @@ pub(super) fn read(
 struct Reader<'a> {
     tokens: &'a [Token],
     used: Vec<bool>,
+    /// Les mots qui nomment une voie : ils restent des mots.
+    street: Vec<bool>,
     /// Ce qui a été compris, et les mots que ça prend.
     found: Vec<(Range<usize>, What, bool)>,
 }
@@ -437,7 +477,7 @@ impl Reader<'_> {
 
     /// Vrai si le mot existe et n'est pris par rien.
     fn free(&self, at: usize) -> bool {
-        self.used.get(at) == Some(&false)
+        self.used.get(at) == Some(&false) && !self.street[at]
     }
 
     fn take(&mut self, range: Range<usize>, what: What, clear: bool) {
@@ -998,6 +1038,11 @@ mod tests {
             "devis",
         );
         check(
+            "facture rue Volta en mars 2024 avec Paul",
+            &["Period « en mars 2024 »", "With paul « avec Paul »"],
+            "facture rue Volta",
+        );
+        check(
             "contrat dans la corbeille",
             &["Folder Corbeille « dans la corbeille »"],
             "contrat",
@@ -1018,6 +1063,10 @@ mod tests {
             ("dossier 2024-118", "dossier 2024-118"),
             ("payment received", "payment received"),
             ("mail", "mail"),
+            ("travaux rue Paul Durand", "travaux rue Paul Durand"),
+            ("avenue du 8 mai 1945", "avenue 8 mai 1945"),
+            ("boulevard de la Volta", "boulevard Volta"),
+            ("rue", "rue"),
         ] {
             assert_eq!(told(text), (Vec::new(), words.to_owned()), "{text}");
         }

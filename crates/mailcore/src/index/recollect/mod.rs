@@ -12,6 +12,7 @@
 //!
 //! Une requête à opérateurs n'est jamais interprétée ([`uses_operators`]).
 
+mod among;
 pub mod period;
 mod reading;
 
@@ -20,12 +21,14 @@ use std::ops::{Bound, Range};
 
 use tantivy::Term;
 use tantivy::collector::{Count, TopDocs};
+use tantivy::fastfield::Column;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur,
-    PhraseQuery, Query, RangeQuery, TermQuery, TermSetQuery,
+    PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
+use self::among::Among;
 use self::period::{Clock, Day, Period};
 pub use self::reading::{Kind, Piece, Role, Someone, Understood, What};
 use super::plan::{self, Analyzers, Word, uses_operators};
@@ -412,11 +415,12 @@ impl Searcher {
         }
         let searcher = self.reader().searcher();
         let top = searcher.search(query, &TopDocs::with_limit(limit).order_by_score())?;
+        let (ids, dates) = (columns(&searcher, "id")?, columns(&searcher, "date")?);
         let mut out = Vec::with_capacity(top.len());
         for (score, doc) in top {
-            let fast = searcher.segment_reader(doc.segment_ord).fast_fields();
-            let date = fast.i64("date")?.first(doc.doc_id).unwrap_or(0);
-            if let Some(id) = fast.i64("id")?.first(doc.doc_id) {
+            let segment = doc.segment_ord as usize;
+            let date = dates[segment].first(doc.doc_id).unwrap_or(0);
+            if let Some(id) = ids[segment].first(doc.doc_id) {
                 out.push((score, date, MessageId(id)));
             }
         }
@@ -436,10 +440,10 @@ impl Searcher {
         let searcher = self.reader().searcher();
         let top =
             TopDocs::with_limit(limit).order_by_fast_field::<i64>("date", tantivy::Order::Desc);
+        let ids = columns(&searcher, "id")?;
         let mut out = Vec::new();
         for (date, doc) in searcher.search(query, &top)? {
-            let fast = searcher.segment_reader(doc.segment_ord).fast_fields();
-            if let Some(id) = fast.i64("id")?.first(doc.doc_id) {
+            if let Some(id) = ids[doc.segment_ord as usize].first(doc.doc_id) {
                 out.push((date, MessageId(id)));
             }
         }
@@ -456,11 +460,18 @@ impl Searcher {
         if ids.is_empty() {
             return Box::new(EmptyQuery);
         }
-        let field = self.fields().id;
-        Box::new(TermSetQuery::new(
-            ids.iter().map(|id| Term::from_field_i64(field, id.0)),
-        ))
+        Box::new(Among::new(ids))
     }
+}
+
+/// Cette colonne, segment par segment. Ouverte une fois par passage et non par message : sur cinq mille
+/// lignes, l'ouvrir coûtait plus que chercher.
+fn columns(searcher: &tantivy::Searcher, name: &str) -> Result<Vec<Column<i64>>> {
+    Ok(searcher
+        .segment_readers()
+        .iter()
+        .map(|it| it.fast_fields().i64(name))
+        .collect::<tantivy::Result<_>>()?)
 }
 
 /// De quoi traduire un morceau en requête.
@@ -763,5 +774,7 @@ fn flagged(ids: Vec<MessageId>, complete: usize) -> Vec<Found> {
         .collect()
 }
 
+#[cfg(test)]
+mod exhaustive;
 #[cfg(test)]
 mod tests;

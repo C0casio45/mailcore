@@ -580,8 +580,8 @@ lecture est donc faite à part, et voici ce qui la tient.
   rang et son état — jamais un nom de fichier, une empreinte ou un extrait. Ce que l'enfant écrit
   sur sa sortie d'erreur est recopié coupé à deux kilo-octets la ligne, deux cents lignes par
   minute au plus.
-- **Le texte ne sort par aucune méthode d'API.** Il ne sert qu'à composer le document de l'index
-  et le texte vectorisé ; l'index ne range que des identifiants, donc aucun extrait n'en revient. **Mais
+- **Le texte ne sort par aucune méthode d'API.** Il compose le document de l'index et le texte
+  vectorisé, et `search.excerpts` y vérifie si un mot cherché s'y trouve, pour répondre oui ou non (§8 octies) ; l'index ne range que des identifiants, donc aucun extrait n'en revient. **Mais
   une recherche dit qu'un mot y est** : elle rend le message dont un PDF contient le mot cherché, à
   l'écran comme par `search_mail`. Un assistant peut donc savoir qu'un mot est dans une pièce qu'il ne
   peut pas ouvrir.
@@ -765,6 +765,27 @@ un compte avec son courrier.** Voici ce qui reste, et ce qui marche.
 Les pièces enregistrées dans Téléchargements ne sont pas suivies : elles sont à l'utilisateur. Et sous
 Windows, `%APPDATA%` est le profil **itinérant** : sur un poste d'entreprise qui le synchronise, le store y
 part aussi. `--store` le met ailleurs.
+
+## 8 octies. Un extrait ne montre que ce que l'écran montre — 2026-12-29
+
+La recherche porte sur tous les mots d'un message, ceux qu'un HTML cache et ceux d'un PDF compris. Sous un
+résultat, `search.excerpts` rend un passage et la place des mots trouvés. C'est une nouvelle sortie pour du
+courrier, donc :
+
+- **Le corps visible seulement** : le HTML assaini, sans ses éléments cachés ni l'adresse de ses liens (§6
+  bis). Un mot que le message cache le fait encore sortir de la recherche ; l'extrait, lui, ne montre rien.
+- **Jamais le texte d'un PDF.** Un mot absent du corps et présent dans un PDF joint donne
+  `in_attachment: true`, sans rang, sans nom et sans passage. C'est ce que la recherche disait déjà.
+- **Dans le doute, rien.** D'un message de plus de 4 Mio, seul le début est lu ; s'il n'y a qu'une partie texte
+  dans ce début, l'écran montrerait peut-être un HTML resté derrière : pas d'extrait.
+- **Rien ne commande l'écran.** Les caractères de contrôle, les signes invisibles et ceux qui retournent une
+  ligne sont retirés du passage.
+- **Rien au journal**, ni les mots, ni le passage, ni le numéro d'un message qui ne se lit pas. Un test
+  l'écoute au niveau le plus bavard (`crates/maild/tests/excerpts_journal.rs`). Seule exception : une
+  bibliothèque qui panique y laisse l'endroit du code, jamais le message (§8).
+- **Aucune requête réseau** : le HTML est assaini puis réduit à du texte, rien ne se charge.
+- **Aucun outil MCP ne l'appelle.** Un client qui a le jeton de lecture du démon le peut, comme il peut
+  déjà ouvrir chaque message.
 
 ## Test de non-régression obligatoire
 

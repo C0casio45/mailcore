@@ -101,6 +101,9 @@ pub mod method {
     pub const MESSAGES_SOURCE: &str = "messages.source";
     /// Recherche plein texte.
     pub const SEARCH_QUERY: &str = "search.query";
+    /// Où les mots d'une recherche se trouvent dans des messages : voir [`crate::souvenir::Excerpts`].
+    /// Servie par le transport, hors de la boîte. Aucun outil MCP ne l'appelle.
+    pub const SEARCH_EXCERPTS: &str = "search.excerpts";
     /// Où en est la recherche par le sens, hors de toute recherche — la même phrase que
     /// `server.hello`, sans les statistiques du store qui la rendent trop chère pour être
     /// redemandée. `null` quand le démon ne la propose pas. Servie par le transport : c'est le
@@ -228,6 +231,7 @@ pub mod method {
         FILTERS_COUNT,
         MESSAGES_SOURCE,
         SEARCH_QUERY,
+        SEARCH_EXCERPTS,
         SEMANTIC_STATUS,
         STORE_STATS,
         STORE_REVISION,
@@ -261,6 +265,8 @@ pub mod method {
     /// les intercepte avant [`super::call`].
     pub const SERVED_BY_TRANSPORT: &[&str] = &[
         STORE_WAIT,
+        // Lire et assainir vingt messages ne se fait pas en tenant la boîte.
+        SEARCH_EXCERPTS,
         SEMANTIC_STATUS,
         JOBS_SOURCES,
         JOBS_START,

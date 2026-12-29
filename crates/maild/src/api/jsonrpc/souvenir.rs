@@ -4,14 +4,19 @@
 //! les lignes se lisent par une connexion SQLite à part, en lecture seule.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use mailapi::jsonrpc::{self, Error};
-use mailapi::souvenir::{self, List, Params, Recollected};
+use mailapi::souvenir::{self, Excerpt, Excerpts, ExcerptsParams, List, Params, Recollected};
 use mailcore::Store;
 use serde_json::Value;
 
 use super::{Api, encode, held};
+
+/// Le temps donné aux extraits d'une demande. Ceux qui restent sont rendus à redemander.
+const PATIENCE: Duration = Duration::from_millis(300);
 
 /// Combien de listes attendent leur page suivante. Une liste pleine pèse moins de cent kilo-octets.
 const KEPT: usize = 16;
@@ -22,6 +27,9 @@ pub(super) struct Shelf {
     /// La connexion à part, ouverte à la première demande.
     store: Mutex<Option<Store>>,
     lists: Mutex<Lists>,
+    /// Celle des extraits, à eux : ils lisent des messages entiers, et une recherche n'attend pas
+    /// derrière. Son verrou n'en laisse passer qu'une demande à la fois.
+    messages: Arc<tokio::sync::Mutex<Option<Store>>>,
 }
 
 #[derive(Default)]
@@ -147,6 +155,63 @@ impl Api {
         encode(&page)
     }
 
+    /// `search.excerpts` : le passage à montrer sous chaque résultat.
+    ///
+    /// La boîte n'est prise que pour une poignée sur l'index. Un message qui fait paniquer une
+    /// bibliothèque ne montre rien, et les autres si ; le journal n'en garde que l'endroit du code.
+    pub(super) async fn excerpts(&self, params: Value) -> Result<Value, Error> {
+        let params: ExcerptsParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        if params.ids.len() > souvenir::EXCERPTS {
+            return Err(Error::invalid_params(format!(
+                "{} messages au plus",
+                souvenir::EXCERPTS
+            )));
+        }
+        self.index_ready().await;
+        // Attendu ici, pas sur un fil : un client parti ne laisse personne derrière lui.
+        let mut slot = Arc::clone(&self.shelf.messages).lock_owned().await;
+        let said = self
+            .apart(move |mailbox| {
+                let search = held(mailbox).search_handle();
+                let mut out = Excerpts::default();
+                let Some(searcher) = search.searcher() else {
+                    out.pending = params.ids;
+                    return Ok(out);
+                };
+                let mut marker = searcher
+                    .marker(&params.words)
+                    .map_err(|_| Error::invalid_params("trop de mots"))?;
+                if marker.is_empty() {
+                    out.excerpts = params.ids.into_iter().map(nothing_in).collect();
+                    return Ok(out);
+                }
+                if slot.is_none() {
+                    let root = held(mailbox).store().root().to_owned();
+                    *slot = Some(Store::open_reader(&root).map_err(mailapi::dispatch::opaque)?);
+                }
+                let Some(store) = slot.as_ref() else {
+                    return Err(Error::new(jsonrpc::INTERNAL_ERROR, "store illisible"));
+                };
+                let started = Instant::now();
+                for id in params.ids {
+                    // Le premier est toujours regardé : redemander les autres avance à chaque fois.
+                    if !out.excerpts.is_empty() && started.elapsed() > PATIENCE {
+                        out.pending.push(id);
+                        continue;
+                    }
+                    let look = || marker.look(store, mailcore::MessageId(id));
+                    out.excerpts.push(
+                        catch_unwind(AssertUnwindSafe(look))
+                            .map_or_else(|_| nothing_in(id), |seen| Excerpt::new(id, seen)),
+                    );
+                }
+                Ok(out)
+            })
+            .await?;
+        encode(&said)
+    }
+
     /// La réponse d'avant, et où chaque message est rangé : sans la boîte, une lecture par ligne.
     ///
     /// Des dossiers illisibles ne coûtent pas la recherche : les lignes n'en disent rien, comme celles
@@ -209,6 +274,13 @@ impl Shelf {
     }
 }
 
+fn nothing_in(id: i64) -> Excerpt {
+    Excerpt {
+        id,
+        ..Excerpt::default()
+    }
+}
+
 /// Sans index : une liste vide, et `search_available` le dit.
 fn nothing() -> Recollected {
     Recollected {
@@ -223,5 +295,60 @@ fn nothing() -> Recollected {
         complete: None,
         next: None,
         by_meaning: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// La **première** page non plus ne tient pas la boîte pendant qu'elle calcule : retenue au milieu,
+    /// elle laisse répondre une autre demande. Le contrôle : elle est bien partie, et finit ensuite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_page_does_not_hold_the_mailbox_while_it_computes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mailbox = Arc::new(Mutex::new(mailcore::Mailbox::open(&root).unwrap()));
+        let jobs = crate::jobs::Jobs::start(
+            Arc::clone(&mailbox),
+            root,
+            crate::jobs::Sources::new(Vec::new()),
+        );
+        let api = Api::new(Arc::clone(&mailbox), jobs);
+        let ask = serde_json::json!({"query": "facture de Paul", "interpret": true});
+        // La connexion à part s'ouvre à la première demande, qui prend la boîte pour en lire la place.
+        api.recollect(ask.clone()).await.unwrap();
+
+        // Tout le calcul se fait derrière ce verrou-ci : le tenir l'arrête en plein milieu.
+        let shelf = Arc::clone(&api.shelf);
+        let (stopped, wait) = std::sync::mpsc::channel();
+        let (free, freed) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _store = lock(&shelf.store);
+            stopped.send(()).unwrap();
+            let _ = freed.recv();
+        });
+        wait.recv().unwrap();
+        let searching = {
+            let api = api.clone();
+            tokio::spawn(async move { api.recollect(ask).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !searching.is_finished(),
+            "la recherche n'est pas passée par là"
+        );
+        let read = mailapi::jsonrpc::Request {
+            jsonrpc: None,
+            id: Some(serde_json::json!(1)),
+            method: mailapi::method::FOLDERS_LIST.to_owned(),
+            params: Value::Null,
+        };
+        let other = tokio::time::timeout(Duration::from_secs(10), api.handle(read)).await;
+        free.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(other.is_ok(), "la boîte était tenue pendant le calcul");
+        searching.await.unwrap().unwrap();
     }
 }

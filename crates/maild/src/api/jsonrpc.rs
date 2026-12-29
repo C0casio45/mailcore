@@ -153,6 +153,7 @@ impl std::fmt::Debug for Api {
 /// nomme les lectures et non les écritures : une méthode ajoutée sans y penser est contrôlée.
 const READS: &[&str] = &[
     mailapi::method::STORE_WAIT,
+    mailapi::method::SEARCH_EXCERPTS,
     mailapi::method::SEMANTIC_STATUS,
     mailapi::method::JOBS_SOURCES,
     mailapi::method::JOBS_LIST,
@@ -393,6 +394,7 @@ impl Api {
 
         match method {
             m::STORE_WAIT => self.wait(params).await,
+            m::SEARCH_EXCERPTS => self.excerpts(params).await,
             m::SEMANTIC_STATUS => encode(&self.describe_semantic(None, false)),
             m::JOBS_SOURCES => self.job_sources(),
             m::JOBS_START => self.job_start(params),

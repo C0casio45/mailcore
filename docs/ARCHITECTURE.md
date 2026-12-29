@@ -309,6 +309,7 @@ peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que li
 | `outbox.reopen` / `outbox.discard` | un envoi refusé revient en brouillon, ou se jette |
 | `outbox.source` | les octets **qu'on a composés**, tels qu'ils ont été remis au `DATA` — voir `docs/PRIVACY.md` §6 bis |
 | `search.query` | recherche, par les mots et par le sens |
+| `search.excerpts` | où les mots d'une recherche se trouvent dans vingt messages au plus, hors du verrou de la boîte (`docs/PRIVACY.md`, §8 octies) |
 | `semantic.status` | où en est la recherche par le sens |
 | `accounts.list` | les comptes, et lesquels peuvent envoyer — ni hôte, ni port |
 | `accounts.signature` / `accounts.set_signature` | lit et écrit la signature d'un compte |

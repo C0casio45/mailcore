@@ -76,6 +76,10 @@ aucune horloge. Une période est un intervalle de jours, fin exclue.
 | « il y a deux ans », « il y a trois mois », « il y a quinze jours » | l'année civile, et six mois autour de la date ; le mois, et quinze jours ; la semaine autour |
 | « depuis », « après », « avant », « entre … et … », « de … à … » | « après 2023 » commence le 1ᵉʳ janvier 2024 |
 
+**Une voie n'est ni quelqu'un ni une date** : derrière « rue », « avenue », « boulevard », « allée », « quai »,
+« impasse », « faubourg », le nom reste des mots — « avenue du 8 mai 1945 ». « Place » n'y est pas, c'est
+aussi un billet.
+
 Ne sont pas des périodes : « mais » ; « a été », « ont été » ; « mai » ou « avril » dans le nom d'une
 personne connue ; « may » sans « in » ni année ; « la dernière année ».
 
@@ -116,8 +120,7 @@ tant que les anciens existent. À joindre au prochain changement d'index, pas à
 **Ce que ça coûte**, en opérations : une demande qui peut nommer quelqu'un lit tout le carnet une fois ;
 « une pièce », « envoyé », un dossier ou « sans la corbeille » lisent chacun la liste des numéros de
 message concernés, puis l'index la parcourt — une part de la boîte, pas quelques lignes. Une demande
-comprise fait jusqu'à sept passages dans l'index au lieu d'un à trois. **Le temps reste à mesurer, machine
-au repos**, sur une grande boîte.
+comprise fait jusqu'à sept passages dans l'index au lieu d'un à trois. Le temps est mesuré au § 5.
 
 Aucune dépendance nouvelle dans `mailcore`. Le fuseau est lu avec `jiff`, déjà au graphe et déjà
 employé par la coquille : le décalage d'un jour dépend des règles d'été de son année.
@@ -156,7 +159,7 @@ adresses par personne, cinq mille résultats par recherche. Au-delà, la répons
 | `rows[].places` | les dossiers du message, avec leur compte et l'état lu, le plus parlant d'abord |
 | `by_meaning` | sur la première page, les messages trouvés par le sens seul |
 
-`server.hello` annonce `search_features: ["interpret", "filters", "pages", "places"]`. **Un démon ancien ignore
+`server.hello` annonce `search_features: ["interpret", "filters", "pages", "places", "excerpts"]`. **Un démon ancien ignore
 ce qu'il ne connaît pas** : il rendrait toute la boîte sous l'étiquette « 2023 ». D'où l'annonce, et
 l'écho dans chaque réponse. Un démon ancien n'a ni l'un ni l'autre, et le client retombe sur la
 recherche d'avant.
@@ -175,10 +178,9 @@ client redemande la première page.
   `complete` est donc le nombre à afficher, et `total` celui de tout ce que la liste contient ;
 - *« Le sens ne s'ajoute qu'en bas »* : en bas de cinq mille lignes, personne ne le verrait. Il a son
   propre tableau, `by_meaning`, et ne déplace aucune ligne. Un message peut être dans les deux ;
-- **pas faits ici** : les extraits (B2), les nombres par année ou par personne (B3), ce que donnerait
-  le retrait d'un filtre (B4), les noms mal tapés (C). Les extraits demandent de relire le contenu
-  visible de chaque message : un appel à part, avec les règles de `docs/PRIVACY.md` § 6 bis et 8 bis —
-  jamais le texte d'un PDF, jamais celui qu'un HTML cache.
+- **pas faits ici** : les nombres par année ou par personne (B3), ce que donnerait
+  le retrait d'un filtre (B4), les noms mal tapés (C). Les
+  extraits (B2) ont leur appel, § 2.6.
 
 Entrée ou recherche à chaque lettre : l'API permet les deux, chaque demande étant indépendante. Les
 recherches récentes sont l'affaire du client ; le démon n'en écrit aucune.
@@ -198,6 +200,30 @@ d'`interpretation`, et la commande le dit.
 Le code d'une liste oubliée est `-32010`. Un champ inconnu dans `filters` est refusé. Une limite :
 filtrer par destinataire compare l'adresse morceau par morceau, donc `paul@exemple.invalid` garde aussi
 `jean.paul@exemple.invalid` ; par expéditeur, la comparaison est exacte.
+
+### 2.6 Les extraits
+
+`search.excerpts {ids, words}` : vingt messages au plus, un de plus est refusé. `words` est
+`interpretation.words`, ou la demande entière en un seul morceau quand elle emploie la grammaire. La
+réponse est `excerpts`, une ligne par message regardé, dans l'ordre demandé :
+
+| | |
+|---|---|
+| `text` | un passage de deux cents octets environ, sur une ligne, là où il y a le plus de mots différents. Absent : rien à montrer |
+| `marks` | la place des mots dans `text`, en octets UTF-8, fin exclue. Les formes sont celles du moteur : « facture » marque « Factures » ; une phrase entre guillemets, elle seule |
+| `before`, `after` | du texte précède, ou suit |
+| `in_attachment` | un mot absent du corps est dans un PDF joint |
+
+`pending` porte les messages que le temps imparti — trois dixièmes de seconde — n'a pas laissé regarder : ce
+n'est pas « rien trouvé », il faut les redemander. Le premier est toujours regardé, donc redemander avance.
+
+Un message absent, illisible, trop lourd ou qui fait paniquer une bibliothèque rend une ligne vide, et ne
+change rien aux autres. Bornes : 4 Mio lus par message, 1 Mio de HTML, 256 Kio de texte, trente-deux mots.
+Les extraits ont leur propre connexion SQLite et passent un appel à la fois : ni la boîte ni la recherche
+n'attendent derrière. Ce qui en est montré, et ce qui ne l'est jamais : `docs/PRIVACY.md`, § 8 octies.
+
+Deux limites. Un mot trouvé dans le sujet, le nom ou une partie cachée ne se dit pas : la ligne est vide.
+Et « dans une pièce jointe » ne connaît que les PDF.
 
 ## 3. Le banc et la règle, gelés
 
@@ -268,8 +294,8 @@ La recherche d'avant rend le même relevé tolérant, ligne à ligne, qu'avant c
 **Contrôles négatifs du banc**, tous refusés : dates échangées, 51 dans les dix et 33 premières ;
 personnes échangées, 30 et 27 ; aujourd'hui décalé d'un an, 68 et 53, 54 comprises.
 
-**Ce qui rate encore.** Six pièges sur seize sont mal lus, sans que la cible sorte des trois premiers où
-elle était : « rue Paul Bert » et « martin pêcheur » nomment quelqu'un, « place de mai », « été comme
+**Ce qui rate encore.** Cinq pièges sur seize sont mal lus, sans que la cible sorte des trois premiers où
+elle était : « martin pêcheur » nomme quelqu'un, « place de mai », « été comme
 hiver » et « commande barres mars » une époque. La phrase « compris » y est donc fausse, d'où
 « peut-être » et le bouton qui rend à la lettre. « La facture de mars », reçue en avril, passe de la
 cinquième à la neuvième place : la règle ne protège que les trois premières. « Photos -nadia » rend la
@@ -283,3 +309,48 @@ sans la bonne lecture du côté : « travaux chez paul lemoine », « ce que m'a
 
 Un sans-faute sur un jeu et un moteur du même auteur dit que les mécanismes marchent, pas que la
 recherche est bonne : il faut maintenant de vraies demandes.
+
+## 5. Le temps, relevé du 2026-12-29
+
+`cargo xtask measure-souvenir-speed` : une boîte inventée de 75 000 messages, trois comptes, 60 dossiers,
+neuf mille correspondants, 18 720 messages avec pièce jointe dont 6 364 PDF, dans un store jetable. Chaque
+demande passe par `search.query`. Trois tours, le premier jeté.
+
+**Ce que ça vaut.** Un serveur Linux partagé, chargé de 7 à 14 pendant les relevés, pas le PC ; des
+messages courts ; aucun modèle du sens. L'écart avant-après, d'un facteur un et demi à
+quatre, dépasse la dispersion ; le deuxième chiffre des millisecondes, non. « Un service neuf » veut dire processus neuf,
+**pas disque froid** : le cache du système était chaud.
+
+Médianes en millisecondes, tours 2 et 3 ; la dernière colonne est la dispersion après correction.
+
+| Demande | Avant | Après | min – max |
+|---|---|---|---|
+| mots seuls | 22 / 26 | 7,4 / 10,0 | 6,8 – 16 |
+| une personne | 58 / 63 | 28 / 30 | 25 – 40 |
+| une période | 23 / 29 | 15 / 13 | 12 – 26 |
+| un PDF | 51 / 61 | 13 / 18 | 12 – 23 |
+| une pièce jointe | 80 / 90 | 22 / 22 | 20 – 45 |
+| envoyé | 80 / 92 | 26 / 25 | 25 – 39 |
+| un dossier | 43 / 47 | 16 / 16 | 14 – 23 |
+| tout ensemble | 114 / 123 | 46 / 44 | 41 – 68 |
+| filtres sans un mot (année et pièce) | 22 | 11 / 9 | 7 – 21 |
+| triée par date | 18 / 20 | 11 / 9 | 9 – 18 |
+| page suivante | 0,7 / 0,5 | 0,6 / 0,6 | 0,5 – 3,2 |
+| première demande d'un service neuf | 56 / 88 | 43 / 38 | — |
+
+La cible, moins de 100 ms à chaud, est tenue partout. La recherche à la lettre, sur les mêmes mots, prend
+1 à 4 ms.
+
+**Ce que la mesure accusait.** Ni le carnet (1,7 ms) ni la liste des pièces jointes (11 ms au plus) : les
+cinq passages qui notent les messages, 60 ms, et les deux comptes, 33. Deux corrections, donc : les
+listes de numéros sont traduites en documents une fois par demande au lieu d'une fois par passage
+(`recollect::among`), et les colonnes de l'index s'ouvrent une fois par passage au lieu d'une fois par
+message.
+
+**Ce qu'elle a trouvé sans le chercher : tantivy 0.26.1 se trompait de messages.** La même boîte, indexée
+trois fois, rendait 4 791, 4 514 puis 4 551 messages à la même demande, et 24 261, 29 493 puis 29 435 à une
+autre. C'est son défaut n° 3086, corrigé en 0.26.2 : avec elle, deux boîtes donnent toutes deux 4 792 et
+32 647. Le banc gelé, à huit mille messages, rend le même relevé dans les deux versions : il ne pouvait
+pas le voir. `recollect::exhaustive` le montre sur une demande de trois messages : 0.26.1 en rend un quatrième. Les colonnes « avant » et « après »
+ci-dessus n'ont donc pas tout à fait le même travail : après, il y a plus de messages à noter. Avec
+0.26.1, les mêmes corrections donnaient 33 ms pour tout ensemble : la version ou la charge, non départagé.
