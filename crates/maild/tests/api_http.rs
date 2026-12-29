@@ -377,7 +377,9 @@ fn the_token_of_mcp_opens_mcp_and_nothing_else() {
     let start = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"essai","version":"1"}}}"#;
     let session = ask("/mcp", READER, start);
     assert!(session.starts_with("HTTP/1.1 200"), "{session}");
-    let refused = ask("/api", READER, &hello);
+    // Sans corps : refusée avant d'avoir lu le sien, la demande ferait fermer la connexion, et Windows
+    // la coupe alors sous la suivante.
+    let refused = ask("/api", READER, "");
     assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
     // Le contrôle : la même connexion, avec le jeton du démon.
     let served = ask("/api", &token, &hello);
