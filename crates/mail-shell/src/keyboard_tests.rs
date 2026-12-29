@@ -618,3 +618,36 @@ fn the_check_sees_a_field_without_a_name() {
     };
     assert_eq!(look(&mut bare), 3);
 }
+
+impl Hands {
+    /// Ce qui se dit tout seul, et si cela coupe la parole.
+    fn aloud(&self) -> Vec<(String, bool)> {
+        self.nodes
+            .iter()
+            .filter_map(|it| {
+                let live = it.node.live()?;
+                let said = it.node.value()?.to_owned();
+                Some((said, live == accesskit::Live::Assertive))
+            })
+            .collect()
+    }
+}
+
+/// La phrase du bas se dit sans qu'on la cherche ; un échec coupe la parole.
+#[test]
+fn what_happens_is_said_aloud() {
+    let mut hands = Hands::on(played());
+    assert!(hands.aloud().is_empty(), "le témoin");
+    for (tone, urgent) in [(theme::Tone::Done, false), (theme::Tone::Failed, true)] {
+        hands.it.shell.say(tone, "Une phrase.");
+        hands.rest();
+        assert_eq!(hands.aloud(), [("Une phrase.".to_owned(), urgent)]);
+    }
+    // Un compte à rebours se dit une fois, pas à chaque seconde.
+    for left in [9, 8, 7] {
+        let said = format!("Il partira dans {left} s.");
+        hands.it.shell.say(theme::Tone::Done, said);
+        hands.rest();
+        assert_eq!(hands.aloud()[0].0, "Il partira dans 9 s.");
+    }
+}

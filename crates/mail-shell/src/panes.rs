@@ -735,7 +735,9 @@ impl Shell {
                 ui.spacing_mut().button_padding.x = 14.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.colored_label(theme::warn(ui.ctx()), format!("⚠ {what}"));
+                    let _ = ui
+                        .colored_label(theme::warn(ui.ctx()), format!("⚠ {what}"))
+                        .announced(&what, false);
                     let then = ui.label(then);
                     // Le détail technique au survol : il sert à qui cherche la panne.
                     if let Some(reason) = &self.offline {
@@ -902,7 +904,10 @@ impl Shell {
             theme::Tone::Attention | theme::Tone::Failed => tone.color(ui.ctx()),
         };
         let shown = super::rows::cut(ui, &said, font, color, ui.available_width() - room);
-        ui.add(egui::Label::new(shown)).on_hover_text(&text);
+        let _ = ui
+            .add(egui::Label::new(shown))
+            .on_hover_text(&text)
+            .announced(&text, tone == theme::Tone::Failed);
         if let Some(id) = self.cancellable
             && ui
                 .button("Annuler l'envoi")

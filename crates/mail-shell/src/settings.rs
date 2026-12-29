@@ -375,7 +375,9 @@ impl Page {
             } else {
                 ui.visuals().text_color()
             };
-            ui.colored_label(color, message);
+            let _ = ui
+                .colored_label(color, message)
+                .announced(message, self.failed);
             ui.add_space(8.0);
         }
 

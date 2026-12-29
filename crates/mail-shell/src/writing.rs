@@ -1044,7 +1044,7 @@ impl Shell {
                 if turning {
                     ui.spinner();
                 }
-                ui.weak(text);
+                let _ = ui.weak(&text).announced(&text, false);
             }
         });
         ui.add_space(8.0);
