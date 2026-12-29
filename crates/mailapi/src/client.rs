@@ -250,12 +250,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// La connexion est **réutilisée** d'un appel à l'autre. Ouvrir un TCP par requête ajouterait
 /// une poignée de main à chaque appel, ce qui se verrait sur une liste paginée.
-#[derive(Debug)]
 pub struct Client {
     stream: BufReader<TcpStream>,
     host: String,
     token: String,
     next_id: u64,
+}
+
+/// Écrit à la main : dérivé, il afficherait le jeton, qui ouvre tout le démon.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("host", &self.host)
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -599,6 +608,17 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_is_never_displayed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let client = Client::connect(&host, "un-jeton-secret").unwrap();
+        let said = format!("{client:?} {client:#?}");
+        assert!(!said.contains("un-jeton-secret"), "{said}");
+        // Le contrôle inverse : c'est bien le client qui est affiché.
+        assert!(said.contains(&host), "{said}");
+    }
 
     #[test]
     fn a_non_local_host_is_refused_before_anything_is_sent() {

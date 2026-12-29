@@ -197,7 +197,7 @@ Clé = **BLAKE3 des octets RFC 5322 bruts**, en hex, shardé sur 2 octets.
 Écriture atomique : temporaire hors de l'arborescence des blobs mais **sur le même volume**
 (`<root>/tmp/`), `fsync`, `rename`. Le même volume est ce qui rend le `rename` atomique ;
 un temporaire dans le répertoire système du même nom ne le serait pas. Un blob n'est jamais
-modifié — seulement créé, ou supprimé quand plus aucune référence n'y pointe.
+modifié — seulement créé, ou supprimé, sur demande (`mail doctor --purge-orphans`), quand plus rien ne le désigne.
 
 La dédup logique (même `Message-ID` mais en-têtes `Received` différents) se fait au
 niveau de l'index, pas du blob. On ne perd jamais d'octet reçu.
