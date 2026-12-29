@@ -628,12 +628,16 @@ pseudonymisées.
   dossier, vider la corbeille ;
 - le déplacement **entre deux comptes** (`APPEND` puis purge : deux serveurs, aucune atomicité) ;
 - déplacer un message **sans copie serveur** (import mbox) — le store n'a rien à pousser ;
-- les règles de tri automatique ;
 - renommer ou supprimer un dossier ;
-- l'interface de la coquille, et l'affichage d'un refus sur le message réapparu ;
 - le suivi des déplacements par le champ « dossier » de l'index plein texte.
 
+*Note du 2026-12-29.* Deux points de la liste d'origine sont faits depuis. Les règles de tri sont les
+filtres (`SCHEMA_V20`, `docs/design-filtres.md`). La coquille a ses gestes de rangement et montre les
+refus : « Les gestes d'une interface », plus haut.
+
 ## Ce qu'il faudra réécrire en même temps que le code
+
+*Liste écrite avant le code, gardée pour ce qu'elle dit de la conception.*
 
 La décision de la phase 2 est écrite à plusieurs endroits, qui mentiraient :
 

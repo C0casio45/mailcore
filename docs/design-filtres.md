@@ -45,8 +45,8 @@ clic. La réconciliation, à écrire dans `docs/PRIVACY.md` avant le code :
   courrier qui filtre, et c'est la raison de la règle précédente : un filtre ne fait **que**
   ranger, ce qui se rattrape, jamais supprimer ni répondre.
 
-Le §8 quater de `docs/PRIVACY.md` dit aujourd'hui « un déplacement est toujours un geste de
-l'utilisateur, un clic ou une commande ». La version 20 le corrige : *ou une règle qu'il a
+Le §8 quater de `docs/PRIVACY.md` disait « un déplacement est toujours un geste de
+l'utilisateur, un clic ou une commande ». La version 20 l'a corrigé : *ou une règle qu'il a
 écrite*.
 
 ## Ce qu'est une arrivée
@@ -180,7 +180,7 @@ la valeur de la condition, le nom du dossier et le sujet du message — la forme
   filtre — le chemin d'une cible supprimée, et le message reste visible.
 - **Aucun outil MCP.** Un filtre déplace : la liste des outils reste close, et son test le
   vérifie déjà.
-- **La coquille** : une section « Filtres » dans les paramètres, par compte — la liste, le
+- **La coquille** : la rubrique « Filtres » des « Paramètres », par compte — la liste, le
   formulaire (nom, conditions, toutes ou l'une, dossier cible, actif), et « Appliquer à la boîte
   de réception », qui dit combien de messages partiraient avant de demander. Elle passe par
   l'API : c'est le démon distant qui tient le store.
