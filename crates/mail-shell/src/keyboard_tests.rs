@@ -530,6 +530,13 @@ const SCENES: &[Scene] = &[
     }),
     ("aperçu d'un texte", &[], |it| {
         read(it);
+        let notes = dto::Attachment {
+            name: Some("notes.txt".to_owned()),
+            mime: "text/plain".to_owned(),
+            size: 9,
+            content_id: None,
+        };
+        it.parts.reset(2, &[notes], &[]);
         it.parts.open(0);
         it.parts
             .arrived(2, 0, crate::parts::tests::a_text("notes.txt"));
