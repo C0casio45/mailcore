@@ -143,6 +143,7 @@ adresses par personne, cinq mille résultats par recherche. Au-delà, la répons
 | `zone`, ou `utc_offset` | le fuseau du client, qui n'est pas celui du démon |
 | `sort: "date"` | les messages où tout y est, d'une lecture ou de l'autre, du plus récent au plus ancien ; sans date, à la fin |
 | `after` | le curseur de la page précédente |
+| `places: true` | seul, sans comprendre ni filtrer : la réponse d'avant, dans son ordre, plus `rows[].places`. Pour un écran qui veut le dossier sans rien changer d'autre |
 
 | Réponse | |
 |---|---|
@@ -155,7 +156,7 @@ adresses par personne, cinq mille résultats par recherche. Au-delà, la répons
 | `rows[].places` | les dossiers du message, avec leur compte et l'état lu, le plus parlant d'abord |
 | `by_meaning` | sur la première page, les messages trouvés par le sens seul |
 
-`server.hello` annonce `search_features: ["interpret", "filters", "pages"]`. **Un démon ancien ignore
+`server.hello` annonce `search_features: ["interpret", "filters", "pages", "places"]`. **Un démon ancien ignore
 ce qu'il ne connaît pas** : il rendrait toute la boîte sous l'étiquette « 2023 ». D'où l'annonce, et
 l'écho dans chaque réponse. Un démon ancien n'a ni l'un ni l'autre, et le client retombe sur la
 recherche d'avant.

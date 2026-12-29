@@ -146,6 +146,47 @@ impl Api {
         }
         encode(&page)
     }
+
+    /// La réponse d'avant, et où chaque message est rangé : sans la boîte, une lecture par ligne.
+    ///
+    /// Des dossiers illisibles ne coûtent pas la recherche : les lignes n'en disent rien, comme celles
+    /// d'un démon plus ancien.
+    pub(super) async fn with_places(&self, mut found: Value) -> Value {
+        let ids: Vec<Option<i64>> = found["rows"]
+            .as_array()
+            .map(|rows| rows.iter().map(|it| it["id"].as_i64()).collect())
+            .unwrap_or_default();
+        let shelf = Arc::clone(&self.shelf);
+        let read = self
+            .apart(move |mailbox| {
+                shelf.read(mailbox, |store| {
+                    ids.iter()
+                        .map(|id| id.map_or(Ok(Vec::new()), |id| souvenir::places(store, id)))
+                        .collect::<Result<Vec<_>, Error>>()
+                })
+            })
+            .await;
+        let places = match read {
+            Ok(places) => places,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code,
+                    "les dossiers des résultats ne se lisent pas"
+                );
+                return found;
+            }
+        };
+        if let Some(rows) = found["rows"].as_array_mut() {
+            for (row, places) in rows.iter_mut().zip(places) {
+                if let (Some(row), Ok(places)) = (row.as_object_mut(), encode(&places))
+                    && places.as_array().is_some_and(|it| !it.is_empty())
+                {
+                    row.insert("places".to_owned(), places);
+                }
+            }
+        }
+        found
+    }
 }
 
 impl Shelf {

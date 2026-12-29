@@ -235,3 +235,31 @@ async fn filters_apply_or_are_refused() {
         Some(i64::from(mailapi::jsonrpc::INVALID_PARAMS))
     );
 }
+
+/// Le dossier de chaque résultat, demandé seul : la réponse d'avant ne change en rien d'autre, dans les
+/// deux ordres, et un client d'avant la lit toujours.
+#[tokio::test]
+async fn the_folder_of_each_result_is_an_addition_and_nothing_else() {
+    let it = served();
+    for sort in ["relevance", "date"] {
+        let plain = json!({"query": "facture", "limit": 40, "sort": sort});
+        let before = call(&it.api, "search.query", plain.clone()).await["result"].clone();
+        let mut asked = plain;
+        asked["places"] = json!(true);
+        let mut after = call(&it.api, "search.query", asked).await["result"].clone();
+        let read: Recollected = serde_json::from_value(after.clone()).unwrap();
+        assert_eq!(read.rows.len(), 31);
+        for row in &read.rows {
+            assert_eq!(row.places.len(), 1);
+            assert_eq!(row.places[0].path, "INBOX");
+            assert_eq!(row.places[0].kind, "inbox");
+            assert_eq!(row.places[0].account, "Personnel");
+        }
+        let former: Result<mailapi::dto::Results, _> = serde_json::from_value(after.clone());
+        assert_eq!(former.unwrap().count, 31);
+        for row in after["rows"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("places");
+        }
+        assert_eq!(after, before);
+    }
+}

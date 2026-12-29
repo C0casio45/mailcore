@@ -310,6 +310,9 @@ impl Api {
     ///
     /// `None` pour une notification : elle est exécutée, sa réponse est jetée.
     pub async fn handle(&self, request: Request) -> Option<Response> {
+        let placed = request.method == mailapi::method::SEARCH_QUERY
+            && !wants_more(&request.params)
+            && request.params.get("places") == Some(&Value::Bool(true));
         let outcome = if mailapi::method::SERVED_BY_TRANSPORT.contains(&request.method.as_str()) {
             self.transport_method(&request.method, request.params.clone())
                 .await
@@ -352,6 +355,10 @@ impl Api {
                 }
                 other => other,
             }
+        };
+        let outcome = match outcome {
+            Ok(found) if placed => Ok(self.with_places(found).await),
+            other => other,
         };
 
         // Le nom de la méthode se journalise, ses paramètres non : un identifiant de message

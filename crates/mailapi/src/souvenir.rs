@@ -27,7 +27,7 @@ use crate::dto::{Row, Semantic};
 use crate::jsonrpc::Error;
 
 /// Ce que `server.hello` annonce dans `search_features`.
-pub const FEATURES: [&str; 3] = ["interpret", "filters", "pages"];
+pub const FEATURES: [&str; 4] = ["interpret", "filters", "pages", "places"];
 
 /// La longueur d'une liste : au-delà, le total se compte et la suite ne se lit pas.
 pub const LONGEST: usize = 5_000;
@@ -67,6 +67,10 @@ pub struct Params {
     /// Le décalage du client, en secondes à l'est de Greenwich, quand il n'a pas de nom de fuseau.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utc_offset: Option<i32>,
+    /// Dire où chaque message est rangé, **sans rien demander d'autre** : la réponse d'avant, dans son
+    /// ordre, plus [`FoundRow::places`]. Une demande comprise, filtrée ou poursuivie le dit toujours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub places: bool,
     /// La page qui suit : [`Recollected::next`] de la précédente, avec les mêmes paramètres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -700,17 +704,30 @@ fn row(store: &Store, id: MessageId, matched: Match) -> Result<Option<FoundRow>,
     Ok(Some(FoundRow {
         row,
         matched: Some(matched),
-        places: places
-            .into_iter()
-            .map(|it| Place {
-                folder: it.folder.id.0,
-                path: it.folder.path,
-                kind: it.folder.kind.as_str().to_owned(),
-                account: it.account,
-                account_id: it.folder.account.0,
-            })
-            .collect(),
+        places: shown(places),
     }))
+}
+
+/// Où un message est rangé, le dossier le plus parlant d'abord. Vide s'il n'est nulle part.
+///
+/// # Errors
+///
+/// `-32603` si le store ne se lit pas.
+pub fn places(store: &Store, id: i64) -> Result<Vec<Place>, Error> {
+    store.places(MessageId(id)).map(shown).map_err(opaque)
+}
+
+fn shown(places: Vec<mailcore::store::souvenir::Place>) -> Vec<Place> {
+    places
+        .into_iter()
+        .map(|it| Place {
+            folder: it.folder.id.0,
+            path: it.folder.path,
+            kind: it.folder.kind.as_str().to_owned(),
+            account: it.account,
+            account_id: it.folder.account.0,
+        })
+        .collect()
 }
 
 /// Ce que le modèle doit lire : les mots, sans l'époque ni la pièce, qu'il ne sait pas vérifier.
