@@ -130,6 +130,7 @@ fn a_search_that_did_not_run_does_not_say_that_nothing_matches() {
         it.shell.searching = Some("facture".to_owned());
         it.say(Reply::Search {
             query: "facture".to_owned(),
+            newest: false,
             results: Box::new(results),
         });
         shown(|ui| it.shell.list_pane(ui))
