@@ -33,6 +33,7 @@
 //! est frappée, le layouter voit le tampon **un caractère en avance** sur le document. La borne
 //! est là pour que ce décalage soit invisible plutôt que fatal.
 
+use crate::spoken::Spoken as _;
 use mailhtml::rich::{Block, Document, Style};
 
 /// De combien une ligne à puce est décalée, en points.
@@ -308,6 +309,7 @@ impl Editor {
                 .layouter(&mut layouter)
                 .show(ui)
         };
+        let _ = output.response.response.clone().named("Signature").first();
 
         // La sélection, relevée **après** le dessin : c'est le champ qui sait où elle est, et
         // elle est en index de caractères là-bas.
@@ -356,7 +358,8 @@ impl Editor {
                 egui::TextEdit::singleline(&mut self.target)
                     .desired_width(190.0)
                     .hint_text("https://exemple.fr"),
-            );
+            )
+            .named("Adresse du lien");
             // Un lien demande une sélection à porter, et une cible **qui peut sortir**.
             //
             // **C'est ici que se joue l'honnêteté de l'éditeur.** La sortie HTML écarte une

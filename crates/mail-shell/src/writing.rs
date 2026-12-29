@@ -27,6 +27,7 @@ use super::{
     BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View, elide, insertable,
     is_a_crowd, last_fragment, own_address, replace_last, rows_for, signature_preview,
 };
+use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
 use crate::worker::{Compose, Request};
 
@@ -144,12 +145,13 @@ fn people(
     id: egui::Id,
     text: &mut String,
     ink: egui::Color32,
-    hint: &str,
+    (name, hint): (&str, &str),
 ) -> egui::Response {
     let boxes = addresses::split(text);
     let shown: Vec<(bool, String)> = boxes.iter().map(|it| person(it)).collect();
     if ui.memory(|it| it.has_focus(id)) || !shown.iter().any(|it| it.0) {
-        return ui.add(plain(text, ink).id(id).hint_text(hint.to_owned()));
+        let field = plain(text, ink).id(id).hint_text(hint.to_owned());
+        return ui.add(field).named(name);
     }
     let size = egui::vec2(ui.available_width(), CONTROL);
     let rect = ui.allocate_exact_size(size, egui::Sense::hover()).0;
@@ -158,7 +160,9 @@ fn people(
     let names = names.join(", ");
     let enabled = ui.is_enabled();
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, text.as_str())
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, name);
+        info.current_text_value = Some(text.clone());
+        info
     });
     let font = egui::FontId::proportional(theme::BODY_SIZE);
     let names = super::rows::cut(ui, &names, font, ink, rect.width());
@@ -884,7 +888,7 @@ impl Shell {
                     to_id,
                     &mut draft.to,
                     ink,
-                    "adresse, ou un nom du carnet",
+                    ("À", "adresse, ou un nom du carnet"),
                 )
             })
             .inner
@@ -895,18 +899,18 @@ impl Shell {
         watch(Field::To, &draft.to, to);
         if copies {
             let cc = line(ui, label, "Copie", |ui| {
-                people(ui, cc_id, &mut draft.cc, ink, "")
+                people(ui, cc_id, &mut draft.cc, ink, ("Copie", ""))
             });
             watch(Field::Cc, &draft.cc, cc);
             let bcc = line(ui, label, "Copie cachée", |ui| {
                 let hint = "invisible pour les autres destinataires";
-                people(ui, bcc_id, &mut draft.bcc, ink, hint)
+                people(ui, bcc_id, &mut draft.bcc, ink, ("Copie cachée", hint))
             });
             watch(Field::Bcc, &draft.bcc, bcc);
         }
         if subject {
             line(ui, label, "Objet", |ui| {
-                ui.add(plain(&mut draft.subject, ink))
+                ui.add(plain(&mut draft.subject, ink)).named("Objet")
             });
         }
         ui.data_mut(|it| {
@@ -965,7 +969,8 @@ impl Shell {
                         // De quoi remplir la place : le clic dans le vide place le curseur.
                         .desired_rows(rows_for(height - under - 20.0))
                         .hint_text("Votre message"),
-                );
+                )
+                .named("Message");
                 if let Some(signature) = shown {
                     signature_preview(ui, signature);
                 }
@@ -986,7 +991,8 @@ impl Shell {
                         ui.small(format!("{name}, {}", human::bytes(it.size)))
                             .on_hover_text(format!("{} une fois encodée", human::bytes(sent)));
                         ui.add_space(6.0);
-                        if ui.add(bare(ui, "Retirer")).clicked() {
+                        let remove = ui.add(bare(ui, "Retirer"));
+                        if remove.named(&format!("Retirer {name}")).clicked() {
                             pending.detach = Some(index);
                         }
                     });

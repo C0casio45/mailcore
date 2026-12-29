@@ -18,6 +18,7 @@ use super::{
     elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
 };
 use crate::problem::{Fix, Problem};
+use crate::spoken::Spoken as _;
 use crate::theme;
 use crate::worker::Request;
 
@@ -484,7 +485,7 @@ impl Shell {
             })
             .vertical_align(egui::Align::Center)
             .hint_text(hint);
-        let field = ui.add_sized([width, CONTROL], edit);
+        let field = ui.add_sized([width, CONTROL], edit).named("Rechercher");
         if !field.has_focus() {
             let stroke = egui::Stroke::new(1.0, theme::border(ui.ctx()));
             ui.painter().rect_stroke(
@@ -964,6 +965,7 @@ impl Shell {
         }
         if ui
             .add(theme::quiet(ui, "×", false))
+            .named("Effacer ce message")
             .on_hover_text("Effacer ce message")
             .clicked()
         {

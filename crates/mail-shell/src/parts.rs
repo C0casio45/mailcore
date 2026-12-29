@@ -26,6 +26,7 @@ use mailview::Link;
 use crate::fetching::{Order, Outcome, PartBytes, Piece, Reason};
 use crate::page::{Mode, Page};
 use crate::pieces::{self, Class, Danger, Kind, TextPreview, WebPage};
+use crate::spoken::Spoken as _;
 use crate::studio::{Decoded, Laid, PageJob, Sheet};
 use crate::theme::{self, Tone};
 
@@ -1751,7 +1752,7 @@ fn show_image(
             .show(ui, |ui| {
                 let (rect, response) = ui.allocate_exact_size(natural, egui::Sense::click());
                 paint(ui, rect);
-                pictured(ui, rect, &response);
+                pictured(ui, rect, &response, "Image, cliquer pour l'ajuster au volet");
                 response
                     .on_hover_cursor(egui::CursorIcon::ZoomOut)
                     .clicked()
@@ -1764,19 +1765,22 @@ fn show_image(
         at = at.translate(egui::vec2(0.0, frame.top() - at.top()));
         paint(ui, at);
         let response = ui.interact(at, ui.id().with("image"), egui::Sense::click());
-        pictured(ui, at, &response);
+        pictured(ui, at, &response, "Image, cliquer pour l'agrandir");
         response.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked()
     }
 }
 
 /// Une image qui se clique : un bord sous la souris, un voile quand on la presse.
-fn pictured(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
+fn pictured(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response, name: &str) {
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ImageButton, ui.is_enabled(), name)
+    });
     let accent = theme::accent(ui.ctx());
     if response.is_pointer_button_down_on() {
         ui.painter()
             .rect_filled(rect, 0, accent.gamma_multiply(0.2));
     }
-    if response.hovered() {
+    if response.hovered() || response.has_focus() {
         let edge = egui::Stroke::new(1.0, accent);
         ui.painter()
             .rect_stroke(rect, 0, edge, egui::StrokeKind::Inside);
@@ -1805,7 +1809,8 @@ fn show_text(ui: &mut egui::Ui, text: &TextPreview) {
                 egui::TextEdit::multiline(&mut shown)
                     .font(egui::FontId::monospace(13.0))
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .named("Texte de la pièce jointe");
         });
 }
 

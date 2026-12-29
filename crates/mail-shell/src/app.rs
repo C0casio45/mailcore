@@ -29,6 +29,7 @@ use mailapi::sender::honest_name;
 use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
+use crate::spoken::Spoken as _;
 use crate::theme::{self, ROW_HEIGHT};
 use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
@@ -4840,7 +4841,8 @@ fn monospace(ui: &mut egui::Ui, text: &str) {
             .font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY)
             .interactive(true),
-    );
+    )
+    .named("Source du message");
 }
 
 fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {

@@ -501,7 +501,11 @@ pub fn entry_for<'a, T: PartialEq>(
 }
 
 /// Une liste déroulante, et la main dessus.
-pub fn drop_list(ui: &mut egui::Ui, list: egui::ComboBox, body: impl FnOnce(&mut egui::Ui)) {
+pub fn drop_list(
+    ui: &mut egui::Ui,
+    list: egui::ComboBox,
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let shown = list.show_ui(ui, body);
     // Ouverte, elle a un fond fixe chez egui, et un clic la referme encore.
     if shown.inner.is_some() {
@@ -512,9 +516,9 @@ pub fn drop_list(ui: &mut egui::Ui, list: egui::ComboBox, body: impl FnOnce(&mut
             veil(ui, button.rect, 0.07);
         }
     }
-    let _ = shown
+    shown
         .response
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Un voile sur ce qui est déjà peint, là où egui ne laisse pas choisir le fond.

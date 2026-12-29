@@ -19,6 +19,7 @@
 //! bouton grisé est celui qu'on ne saurait pas même envoyer : un filtre sans dossier cible.
 
 use crate::names::Names;
+use crate::spoken::Spoken as _;
 use mailapi::dto;
 use mailcore::store::filters::{Field, Operator};
 
@@ -411,7 +412,8 @@ impl Page {
                         *outcome = Outcome::Load(it.id);
                     }
                 }
-            });
+            })
+            .named("Compte");
         });
         ui.add_space(6.0);
     }
@@ -909,7 +911,9 @@ fn simple(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) -> bool {
         let field = egui::TextEdit::singleline(&mut value)
             .desired_width(210.0)
             .hint_text("adresse, domaine ou nom");
-        crate::theme::field(ui, field);
+        crate::theme::field(ui, field)
+            .named("Ce qui vient de")
+            .first();
         ui.label("va dans");
         target_choice(ui, &mut form.target, targets);
     });
@@ -946,7 +950,8 @@ fn target_choice(ui: &mut egui::Ui, target: &mut Option<i64>, targets: &[Target]
         for (id, name) in targets {
             crate::theme::entry_for(ui, target, Some(*id), name);
         }
-    });
+    })
+    .named("Dossier où ranger");
 }
 
 /// Tous les réglages d'un filtre.
@@ -956,7 +961,9 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
         crate::theme::field(
             ui,
             egui::TextEdit::singleline(&mut form.name).hint_text("Lettres d'information"),
-        );
+        )
+        .named("Nom")
+        .first();
     });
     ui.add_space(8.0);
 
@@ -981,14 +988,16 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
                 for (field, label) in FIELDS {
                     crate::theme::entry_for(ui, &mut condition.field, field, label);
                 }
-            });
+            })
+            .named(&format!("Champ de la condition {}", rank + 1));
             let list = egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
                 .selected_text(operator_label(condition.operator));
             crate::theme::drop_list(ui, list, |ui| {
                 for (operator, label) in OPERATORS {
                     crate::theme::entry_for(ui, &mut condition.operator, operator, label);
                 }
-            });
+            })
+            .named(&format!("Comparaison de la condition {}", rank + 1));
             crate::theme::field(
                 ui,
                 egui::TextEdit::singleline(&mut condition.value)
@@ -997,10 +1006,12 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
                         Field::Subject => "un mot du sujet",
                         _ => "adresse, domaine ou nom",
                     }),
-            );
+            )
+            .named(&format!("Valeur de la condition {}", rank + 1));
             if !single
                 && ui
                     .small_button("✕")
+                    .named(&format!("Retirer la condition {}", rank + 1))
                     .on_hover_text("Retirer cette condition")
                     .clicked()
             {

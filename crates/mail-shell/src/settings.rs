@@ -29,6 +29,8 @@
 //! demander quoi que ce soit à l'utilisateur, et un compte dont le secret est là se réadopte
 //! sans qu'on lui demande rien.
 
+use crate::spoken::Spoken as _;
+
 /// La largeur d'un champ seul sur sa ligne.
 const FIELD: f32 = 420.0;
 
@@ -499,7 +501,8 @@ impl Page {
                 .font(egui::TextStyle::Monospace)
                 .desired_width(f32::INFINITY)
                 .desired_rows(3),
-        );
+        )
+        .named("Adresse à ouvrir dans le navigateur");
         ui.add_space(12.0);
     }
 
@@ -524,6 +527,8 @@ impl Page {
                     ui,
                     egui::TextEdit::singleline(&mut form.client_id).desired_width(f32::INFINITY),
                 )
+                .named("Identifiant client")
+                .first()
                 .on_hover_text(
                     // Dit, parce que l'inverse se suppose : un champ à côté d'un champ masqué a
                     // l'air d'un secret qu'on aurait oublié de masquer.
@@ -538,7 +543,8 @@ impl Page {
                         .password(true)
                         .hint_text("vide si le fournisseur n'en donne pas (Microsoft)")
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .named("Secret client");
                 ui.end_row();
             });
         // Les étapes, ici plutôt que dans un lien : quelqu'un qui en est là n'a pas envie de
@@ -568,7 +574,8 @@ impl Page {
                         ui,
                         egui::TextEdit::singleline(&mut form.redirect_port)
                             .hint_text("vide dans le cas normal"),
-                    );
+                    )
+                    .named("Port de redirection");
                 });
             },
         );
@@ -835,7 +842,9 @@ impl Page {
                 egui::TextEdit::singleline(&mut form.secret)
                     .password(!entry.visible)
                     .desired_width(FIELD),
-            );
+            )
+            .named("Mot de passe")
+            .first();
             if entry.has_password(form) {
                 ui.weak("Un mot de passe est déjà enregistré ; laissez vide pour le garder.");
                 ui.add_space(4.0);
@@ -946,7 +955,9 @@ impl Page {
         let field = egui::TextEdit::singleline(&mut form.username)
             .desired_width(FIELD)
             .hint_text("marie@exemple.fr");
-        let field = crate::theme::field(ui, field);
+        let field = crate::theme::field(ui, field)
+            .named("Adresse e-mail")
+            .first();
         ui.add_space(8.0);
         let ready = !form.username.trim().is_empty();
         let entered = field.lost_focus() && ui.input(|it| it.key_pressed(egui::Key::Enter));
@@ -1018,7 +1029,9 @@ impl Page {
                 crate::theme::field(
                     ui,
                     egui::TextEdit::singleline(&mut form.host).hint_text("smtp.exemple.fr"),
-                );
+                )
+                .named("Serveur d'envoi")
+                .first();
                 ui.end_row();
 
                 // **Jamais replié** : le mode de chiffrement n'est pas déduit, il se choisit. Le
@@ -1033,6 +1046,7 @@ impl Page {
                     egui::TextEdit::singleline(&mut form.port)
                         .hint_text(sending_port(&form.security)),
                 )
+                .named("Port")
                 .on_hover_text("Vide : 465 en TLS, 587 en STARTTLS. Jamais 25.");
                 ui.end_row();
             });
@@ -1105,7 +1119,8 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
             crate::theme::field(
                 ui,
                 egui::TextEdit::singleline(&mut form.host).hint_text("imap.exemple.fr"),
-            );
+            )
+            .named("Serveur de réception");
             ui.end_row();
 
             ui.label("Identifiant");
@@ -1113,6 +1128,7 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
                 ui,
                 egui::TextEdit::singleline(&mut form.username).hint_text("marie@exemple.fr"),
             )
+            .named("Identifiant")
             .on_hover_text("L'adresse, ou ce que votre fournisseur vous a donné.");
             ui.end_row();
         });
@@ -1169,7 +1185,8 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
                         ui,
                         egui::TextEdit::singleline(&mut form.port)
                             .hint_text(reading_port(&form.security)),
-                    );
+                    )
+                    .named("Port");
                     ui.end_row();
 
                     ui.label("Connexion");

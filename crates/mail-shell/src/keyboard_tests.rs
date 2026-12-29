@@ -405,3 +405,216 @@ fn a_letter_acts_only_when_it_is_what_was_typed() {
     assert!(wrong.is_empty(), "archivé par : {wrong:?}");
 }
 
+
+/// Un écran d'essai, et les clics qui l'ouvrent.
+type Scene = (&'static str, &'static [&'static str], fn(&mut Shell));
+
+fn read(shell: &mut Shell) {
+    let mut message = super::tests::opened(
+        "a@exemple.invalid",
+        Some("Claire Fontaine"),
+        &["moi@exemple.invalid", "b@exemple.invalid", "c@exemple.invalid"],
+        "Bonjour.",
+    );
+    message.row.id = 2;
+    message.attachments = vec![dto::Attachment {
+        name: Some("devis.pdf".to_owned()),
+        mime: "application/pdf".to_owned(),
+        size: 1_000,
+        content_id: None,
+    }];
+    shell.parts.reset(2, &message.attachments, &[]);
+    shell.thread = (2..=4).map(super::moving::tests::row).collect();
+    shell.message = Some(Box::new(message));
+}
+
+fn write(shell: &mut Shell) {
+    shell.close_message();
+    shell.accounts.push(dto::Account {
+        id: 2,
+        name: "compte-b".to_owned(),
+        address: Some("autre@exemple.invalid".to_owned()),
+        can_send: true,
+        enabled: true,
+    });
+    let mut draft = written("Bonjour", None, 1);
+    draft.cc = "c@exemple.invalid".to_owned();
+    shell.open_compose(draft);
+}
+
+fn settings(shell: &mut Shell, page: crate::settings::Page) {
+    shell.settings = Some(page);
+    shell.show_page(super::pages::Tab::Accounts);
+}
+
+fn filter(shell: &mut Shell, detailed: bool) {
+    shell.show_page(super::pages::Tab::Filters);
+    let page = shell.filters.as_mut().unwrap();
+    page.account = Some(1);
+    page.filters = Some(Vec::new());
+    page.detailed = detailed;
+    let mut form = crate::filters::Form::new(1);
+    if detailed {
+        form.conditions.extend(form.conditions.clone());
+    }
+    page.editing = Some(form);
+}
+
+const SCENES: &[Scene] = &[
+    ("liste", &[], |it| it.close_message()),
+    ("message", &[], read),
+    ("menu Plus", &["Plus"], read),
+    ("choix du dossier", &["Déplacer"], read),
+    ("choisir", &[], |it| {
+        it.close_message();
+        it.pick(3);
+        it.pick(5);
+    }),
+    ("écrire", &["Objet"], write),
+    ("répondre", &[], |it| {
+        read(it);
+        it.start_reply(false);
+    }),
+    ("signature", &["Lien…"], |it| {
+        write(it);
+        it.editor = Some(crate::signature::Editor::new(1, None));
+    }),
+    ("brouillons", &[], |it| {
+        it.close_message();
+        it.view = View::Drafts;
+        it.unsaved = vec![written("perdu", None, 9)];
+        it.drafts = vec![listed(1, "x"), listed(2, "x")];
+    }),
+    ("recherche", &[], |it| {
+        it.close_message();
+        it.query = "devis".to_owned();
+        it.results = Some(it.rows.clone());
+    }),
+    ("une phrase en bas", &[], |it| {
+        it.close_message();
+        it.say(theme::Tone::Attention, "Une phrase.");
+    }),
+    ("général", &[], |it| it.show_page(super::pages::Tab::General)),
+    ("clavier", &[], |it| it.show_page(super::pages::Tab::Keyboard)),
+    ("entretien", &[], |it| it.show_page(super::pages::Tab::Upkeep)),
+    ("comptes", &[], |it| settings(it, crate::settings::Page::default())),
+    ("compte, adresse", &["＋ Ajouter un compte…"], |it| {
+        settings(it, crate::settings::Page::default());
+    }),
+    ("compte, serveur", &[], |it| {
+        let page = crate::settings::Page {
+            declaring: Some(crate::settings::AccountForm::new()),
+            ..crate::settings::Page::default()
+        };
+        settings(it, page);
+    }),
+    ("compte, envoi", &[], |it| {
+        let page = crate::settings::Page {
+            submitting: Some(crate::settings::SubmissionForm::default()),
+            ..crate::settings::Page::default()
+        };
+        settings(it, page);
+    }),
+    ("compte, navigateur", &["Réglages avancés"], |it| {
+        let page = crate::settings::Page {
+            consenting: Some(crate::settings::ConsentForm::default()),
+            consent_url: Some("https://a.invalid/".to_owned()),
+            ..crate::settings::Page::default()
+        };
+        settings(it, page);
+    }),
+    ("filtre", &[], |it| filter(it, false)),
+    ("filtre, tous les réglages", &[], |it| filter(it, true)),
+    ("lien", &[], |it| {
+        read(it);
+        it.follow("https://a.invalid/", &[]);
+    }),
+    ("fermer", &[], |it| {
+        read(it);
+        it.parts.pretend_saving(7, &["devis.pdf"]);
+        it.pretend_closing();
+    }),
+];
+
+fn scene((name, path, set): &Scene) -> Hands {
+    let mut it = played();
+    it.shell.message = None;
+    set(&mut it.shell);
+    let mut hands = Hands::on(it);
+    for label in *path {
+        hands.click(label);
+    }
+    assert!(hands.nodes.len() > 5, "{name} : écran vide");
+    hands
+}
+
+impl Hands {
+    /// Ce qui se saisit ou se clique, et n'a pas de nom qu'on puisse dire.
+    fn unnamed(&self) -> Vec<String> {
+        use accesskit::{Action, Role};
+        // Les bords des volets : egui les met dans l'ordre de Tab, sans nom ni geste au clavier.
+        let edges: Vec<_> = ["dossiers", "liste"]
+            .map(|it| egui::Id::new(it).with("__resize").accesskit_id())
+            .into();
+        self.nodes
+            .iter()
+            .filter(|it| !edges.contains(&it.id))
+            .filter(|it| {
+                let field = matches!(
+                    it.node.role(),
+                    Role::TextInput
+                        | Role::MultilineTextInput
+                        | Role::PasswordInput
+                        | Role::SearchInput
+                        | Role::ComboBox
+                );
+                field || it.node.supports_action(Action::Click)
+            })
+            .filter(|it| !self.name(&it.node).chars().any(char::is_alphabetic))
+            .map(|it| {
+                let (role, value) = (it.node.role(), it.node.value());
+                format!("{role:?} {:?} {value:?} {:?}", self.name(&it.node), it.node.bounds())
+            })
+            .collect()
+    }
+}
+
+/// Aucun champ, aucun bouton n'arrive sans nom à un lecteur d'écran, sur aucun écran.
+#[test]
+fn everything_that_answers_has_a_name() {
+    let mut wrong = Vec::new();
+    let mut fields = 0;
+    for it in SCENES {
+        let hands = scene(it);
+        let is_field = |it: &&Node| it.node.role() == accesskit::Role::TextInput;
+        fields += hands.nodes.iter().filter(is_field).count();
+        wrong.extend(hands.unnamed().into_iter().map(|what| format!("{} : {what}", it.0)));
+    }
+    // Un contrôle qui ne voit aucun champ ne prouve rien.
+    assert!(fields > 40, "{fields} champs vus");
+    assert!(wrong.is_empty(), "sans nom :\n{}", wrong.join("\n"));
+}
+
+/// Le contrôle du contrôle : un champ comme egui le laisse, et une image qui se clique.
+#[test]
+fn the_check_sees_a_field_without_a_name() {
+    let mut hands = Hands::on(played());
+    let mut look = |draw: &mut dyn FnMut(&mut egui::Ui)| {
+        let mut output = hands
+            .ctx
+            .run_ui(egui::RawInput::default(), |ui| draw(ui));
+        let update = output.platform_output.accesskit_update.take().unwrap();
+        let nodes = update.nodes.into_iter();
+        hands.nodes = nodes.map(|(id, node)| Node { id, node }).collect();
+        output.drop_without_applying_deltas();
+        hands.unnamed().len()
+    };
+    let mut text = String::new();
+    let mut bare = |ui: &mut egui::Ui| {
+        ui.label("Nom");
+        ui.add(egui::TextEdit::singleline(&mut text).hint_text("exemple"));
+        let _ = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::click());
+        let _ = ui.button("×");
+    };
+    assert_eq!(look(&mut bare), 3);
+}

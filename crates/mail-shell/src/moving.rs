@@ -30,6 +30,7 @@ use mailcore::store::filing::FILE_LIMIT;
 use super::{Shell, View, dates::list_date, elide, section, with_key};
 use crate::filing::{Answer, Ask};
 use crate::side;
+use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
 use crate::worker::{HOME, Request};
 
@@ -1620,7 +1621,9 @@ impl Choosing {
             egui::Popup::close_id(ui.ctx(), chooser_id());
             return;
         }
-        let field = ui.add_sized([ui.available_width(), super::panes::CONTROL], edit);
+        let field = ui
+            .add_sized([ui.available_width(), super::panes::CONTROL], edit)
+            .named("Chercher un dossier");
         ui.painter().rect_stroke(
             field.rect,
             egui::CornerRadius::ZERO,

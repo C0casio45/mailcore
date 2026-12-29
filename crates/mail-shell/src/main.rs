@@ -78,6 +78,7 @@ mod settle;
 mod side;
 mod signature;
 mod spans;
+mod spoken;
 mod studio;
 mod theme;
 mod typed;
