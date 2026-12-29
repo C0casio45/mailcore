@@ -64,6 +64,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod sentinel;
 mod session;
 pub mod stranger;
 mod wire;

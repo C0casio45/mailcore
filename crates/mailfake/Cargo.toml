@@ -24,6 +24,8 @@ tracing.workspace = true
 # Le certificat que personne ne garantit, fabriqué au démarrage : `stranger`.
 ring = "0.17"
 rustls.workspace = true
+# Le journal capté des essais de secrets : `sentinel`.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -5074,6 +5074,7 @@ dependencies = [
  "ring",
  "rustls",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
