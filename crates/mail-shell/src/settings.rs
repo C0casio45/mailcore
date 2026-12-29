@@ -338,7 +338,7 @@ pub fn suggested_submission(imap_host: &str) -> Option<String> {
 
 /// Le début du refus du service distant, `worker::Link::REMOTE_REFUSAL` : la page le dit déjà en
 /// tête, avec des mots plus simples.
-const REMOTE_REFUSAL: &str = "les comptes se déclarent sur la machine du démon";
+const REMOTE_REFUSAL: &str = "les comptes se règlent sur l'ordinateur qui relève le courrier";
 
 impl Entry {
     /// Ce compte a déjà son mot de passe, et le formulaire n'en désigne pas un autre.
@@ -457,23 +457,17 @@ impl Page {
                 ui.add_space(4.0);
             }
             let Some(path) = &self.journal else {
-                ui.label(
-                    "Ce lancement n'a pas pu ouvrir de journal sur disque : son répertoire ne \
-                         se crée pas, ou le fichier ne s'ouvre pas.",
-                );
+                ui.label("Le journal n'a pas pu être créé cette fois.");
                 return;
             };
             ui.label(
                 "mailcore note ce qu'il fait dans un journal, un fichier par lancement. Le \
                      plus récent est à joindre à un rapport de panne.",
             );
-            // Les phrases d'échec du service disent « voir le journal du démon » : il faut
-            // savoir lequel c'est.
-            ui.label(if self.remote {
-                "Le journal du démon, lui, est sur la machine du démon."
-            } else {
-                "C'est aussi lui que les messages appellent « le journal du démon »."
-            });
+            // Une tâche en échec renvoie au journal : à distance, ce n'est pas celui-ci.
+            if self.remote {
+                ui.label("Le service mailcore a son propre journal, sur son ordinateur.");
+            }
             // Ce que le journal contient, sans promettre plus que ce qui est tenu : la phrase
             // d'un refus n'y est pas, celle d'une erreur du système ou du réseau y est.
             ui.label(
@@ -595,7 +589,7 @@ impl Page {
             let ready = !form.client_id.trim().is_empty();
             if ui
                 .add_enabled(ready, crate::theme::primary("Ouvrir le navigateur"))
-                .on_disabled_hover_text("L'identifiant client, au minimum.")
+                .on_disabled_hover_text("Il manque l'identifiant client.")
                 .clicked()
             {
                 *outcome = Outcome::Consent(Box::new(form.clone()));
@@ -713,9 +707,9 @@ impl Page {
                     egui::Button::new("Synchroniser"),
                 )
                 .on_disabled_hover_text(if account.secret {
-                    "Ce compte est en pause : le reconnecter le réactive."
+                    "Ce compte est en pause : « Reconnecter… » le remet en marche."
                 } else {
-                    "Rien pour ouvrir la boîte : la connexion échouerait."
+                    "Il manque le mot de passe ou l'autorisation de ce compte."
                 })
                 .on_hover_text(
                     "Relève le courrier maintenant. La progression s'affiche dans « Entretien ».",
@@ -886,14 +880,14 @@ impl Page {
             let ready = !form.host.trim().is_empty() && !form.username.trim().is_empty();
             if ui
                 .add_enabled(ready, crate::theme::primary(save))
-                .on_disabled_hover_text("Une adresse et un serveur, au minimum.")
+                .on_disabled_hover_text("Il manque l'adresse ou le serveur.")
                 .clicked()
             {
                 *outcome = Outcome::Declare(Box::new(form.clone()));
             }
             cancel = ui.add(crate::theme::link(ui, leave)).clicked();
             if !ready {
-                ui.weak("Une adresse et un serveur, au minimum.");
+                ui.weak("Il manque l'adresse ou le serveur.");
             }
         });
         if cancel && adding {
@@ -1008,7 +1002,7 @@ impl Page {
         let known = self.accounts.iter().find(|it| it.id == form.account);
 
         ui.strong(known.map_or_else(
-            || format!("Serveur d'envoi du compte #{}", form.account),
+            || "Serveur d'envoi du compte".to_owned(),
             |it| format!("Serveur d'envoi de {}", names.short(Some(it.id), &it.name)),
         ));
         ui.add_space(6.0);
@@ -1064,7 +1058,7 @@ impl Page {
             let ready = !form.host.trim().is_empty();
             if ui
                 .add_enabled(ready, crate::theme::primary("Enregistrer"))
-                .on_disabled_hover_text("Un serveur, au minimum.")
+                .on_disabled_hover_text("Il manque le serveur.")
                 .clicked()
             {
                 *outcome = Outcome::Submission(Box::new(form.clone()));
@@ -1207,7 +1201,7 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
                             ui,
                             &mut form.auth,
                             "oauth2".to_owned(),
-                            "par le navigateur (OAuth2)",
+                            "par le navigateur",
                         );
                     });
                     ui.end_row();
@@ -1257,9 +1251,9 @@ fn details(ui: &mut egui::Ui, account: &AccountDetail) {
     ));
     ui.weak(format!("Identifiant : {}", account.username));
     ui.weak(match (account.auth.as_str(), account.secret) {
-        ("oauth2", true) => "Autorisation OAuth2 dans le coffre du système",
-        ("oauth2", false) => "Aucune autorisation OAuth2 enregistrée",
-        (_, true) => "Mot de passe dans le coffre du système",
+        ("oauth2", true) => "Autorisation enregistrée",
+        ("oauth2", false) => "Aucune autorisation enregistrée",
+        (_, true) => "Mot de passe enregistré",
         (_, false) => "Aucun mot de passe enregistré",
     });
     ui.weak(match &account.submission {
@@ -1651,7 +1645,7 @@ mod tests {
             "imap.gmail.com:993",
             "TLS",
             "Identifiant : marie@exemple.fr",
-            "Autorisation OAuth2",
+            "Autorisation enregistrée",
             "smtp.gmail.com:587",
             "Compte n° 1",
         ] {
@@ -1985,7 +1979,7 @@ mod tests {
         assert!(said.contains(title), "{said}");
         assert!(!said.contains("Chiffrement"), "{said}");
         after(&mut page, &[title, "STARTTLS"]);
-        let (_, said) = after(&mut page, &["par le navigateur (OAuth2)"]);
+        let (_, said) = after(&mut page, &["par le navigateur"]);
         let form = page.declaring.as_ref().unwrap();
         assert_eq!(
             (form.security.as_str(), form.auth.as_str()),

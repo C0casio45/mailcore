@@ -3340,7 +3340,7 @@ impl Shell {
         self.attention_body(ui);
         section(ui, "Tâches");
         if self.jobs.is_empty() {
-            ui.weak("Aucune tâche depuis le démarrage du service.");
+            ui.weak("Aucune tâche pour l'instant.");
         }
         let mut repair = false;
         for job in &self.jobs {
@@ -3428,10 +3428,12 @@ impl Shell {
 
         section(ui, "Importer");
         if self.sources.is_empty() {
-            ui.weak(
-                "Aucun profil Thunderbird détecté sur cette machine. Rien à importer : la \
-                 coquille ne lit que ce que le service a déclaré.",
-            );
+            ui.weak(if self.worker.is_remote() {
+                "Thunderbird n'a pas été trouvé sur l'ordinateur du service mailcore : rien à \
+                 importer."
+            } else {
+                "Thunderbird n'a pas été trouvé sur cet ordinateur : rien à importer."
+            });
         }
         for source in self.sources.clone() {
             ui.horizontal(|ui| {
@@ -3447,34 +3449,34 @@ impl Shell {
         // **Toujours là.** Le bouton n'apparaissait qu'avec une source à importer : sur une
         // machine sans Thunderbird, un index perdu ne se reconstruisait pas depuis la coquille —
         // et la barre d'état disait justement de le reconstruire.
-        section(ui, "Recherche plein texte");
+        section(ui, "Recherche");
         ui.horizontal(|ui| {
             ui.set_height(ROW_HEIGHT);
             if ui.button("Reconstruire l'index").clicked() {
                 self.worker.ask(Request::StartIndex);
                 self.worker.ask(Request::Jobs);
             }
-            ui.weak("relit tout le courrier rangé et refait l'index des mots");
+            ui.weak("relit tout le courrier ; cela peut être long");
         });
 
         // **Le bouton qui rend le cache acceptable.** `docs/PRIVACY.md` §8 : les sujets et les
         // expéditeurs d'une boîte sont presque aussi révélateurs que le courrier. Un cache
         // qu'on ne peut pas effacer est une trace qu'on ne peut pas retirer.
         if let Some(host) = self.cache_host.clone() {
-            section(ui, "Cache de lecture");
+            section(ui, "Courrier gardé pour l'ouverture rapide");
             ui.horizontal(|ui| {
                 ui.set_height(ROW_HEIGHT);
                 let label = if self.cache_disabled {
-                    "Cache purgé — plus rien n'est écrit"
+                    "Effacé"
                 } else {
-                    "Purger le cache de lecture"
+                    "Effacer"
                 };
                 if ui
                     .add_enabled(!self.cache_disabled, egui::Button::new(label))
                     .clicked()
                 {
                     match crate::cache::purge(&host) {
-                        Ok(path) => {
+                        Ok(_) => {
                             // **La purge vaut pour toute la session.** Sans ce drapeau, la
                             // réponse suivante du démon réécrivait le fichier quelques dizaines
                             // de millisecondes plus tard : le bouton n'effaçait alors que
@@ -3483,21 +3485,21 @@ impl Shell {
                             self.cache_saved = None;
                             self.say(
                                 theme::Tone::Done,
-                                format!(
-                                    "Cache effacé : {path}. Plus rien ne sera écrit jusqu'au \
-                                     prochain lancement."
-                                ),
+                                "Effacé. Plus rien ne sera gardé jusqu'au prochain lancement.",
                             );
                             // La liste à l'écran, elle, ne bouge pas : elle vient du démon, pas
                             // du cache. La vider donnerait l'impression d'avoir perdu son
                             // courrier pour avoir nettoyé un fichier.
                         }
                         Err(source) => {
-                            self.say(theme::Tone::Failed, format!("Cache non effacé : {source}"));
+                            self.say(
+                                theme::Tone::Failed,
+                                format!("L'effacement a échoué : {source}"),
+                            );
                         }
                     }
                 }
-                ui.weak("sujets et expéditeurs gardés hors ligne, pour ce démon");
+                ui.weak("les objets et les expéditeurs, gardés sur cet ordinateur");
             });
         }
     }
@@ -5493,11 +5495,12 @@ fn key_hint(key: &str) -> egui::RichText {
 fn job_label(job: &dto::Job) -> String {
     match job.kind.as_str() {
         "import" => "Import",
-        "index" => "Index plein texte",
-        "thread" => "Fils de discussion",
+        "index" => "Recherche",
+        "thread" => "Échanges",
         "contacts" => "Carnet d'adresses",
         "sync" => "Synchronisation",
         "follow" => "Texte des PDF joints",
+        "filter" => "Filtre",
         other => other,
     }
     .to_owned()
