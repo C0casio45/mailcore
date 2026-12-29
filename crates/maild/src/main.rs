@@ -178,15 +178,14 @@ fn main() -> Result<()> {
         });
     {
         use tracing_subscriber::prelude::*;
-        tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-            .with(filter)
-            // `RUST_LOG` choisit ce qu'on veut lire ; la barrière, ce qui ne s'écrit jamais.
-            .with(maild::logging::barrier())
-            .init();
+        // `RUST_LOG` choisit ce qu'on veut lire ; la barrière, ce qui ne s'écrit jamais.
+        // Une panique n'y laisse que son emplacement : voir `maild::panics`.
+        maild::logging::start(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .with(filter),
+        );
     }
-    // Une panique n'y laisse que son emplacement : voir `maild::panics`.
-    maild::panics::install();
 
     match cli.command {
         Command::Token => {

@@ -272,3 +272,21 @@ fn no_level_puts_what_the_api_serves_in_the_journal() {
         );
     }
 }
+
+/// Une panique **du vrai programme** : la sortie est un tuyau que personne ne lit plus, et `println!`
+/// panique avec un message formaté. `tests/panique.rs` essaie la règle ; ici, que `main` la pose.
+#[test]
+fn a_panic_of_the_real_program_leaves_only_its_place() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let ended = Command::new(env!("CARGO_BIN_EXE_maild"))
+        .arg("token")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(!ended.status.success());
+    let journal = String::from_utf8_lossy(&ended.stderr);
+    assert!(journal.contains("non recopié"), "{journal}");
+    assert!(!journal.contains("failed printing"), "{journal}");
+}

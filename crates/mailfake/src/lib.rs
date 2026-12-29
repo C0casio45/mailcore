@@ -64,6 +64,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod sentinel;
 mod session;
 pub mod stranger;
 mod wire;
@@ -339,6 +340,12 @@ pub enum Fault {
     /// deviennent faux d'un coup, et un client qui ne le remarque pas retélécharge — ou
     /// pire, croit avoir déjà tout.
     UidvalidityChangesOnSelect,
+
+    /// Ne dit pas l'`UIDVALIDITY` au `SELECT`.
+    ///
+    /// La RFC 3501 l'exige, et un serveur qui l'omet ne promet donc aucun UID stable : rien ne doit
+    /// y être écrit en désignant un message par son numéro.
+    OmitsUidvalidity,
 
     /// Annonce `CONDSTORE` dans `CAPABILITY`, puis refuse `ENABLE` et `CHANGEDSINCE`.
     ///

@@ -43,11 +43,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::Write;
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
 
 use mailcore::Store;
+use mailfake::sentinel::{Captured, assert_the_search_sees, leaks_in_system_temp, leaks_under};
 use mailfake::{Config, Server};
 use mailsync::client::Client;
 
@@ -61,116 +60,11 @@ use mailsync::client::Client;
 /// son test dans `client`.
 const SENTINEL: &str = "SENTINELLE-b7f3a91c2e5d4806-MOTDEPASSE";
 
-/// Plafond de lecture d'un fichier, pour le balayage du répertoire temporaire.
-///
-/// 8 Mio. Le répertoire temporaire du système contient ce que les autres applications y
-/// laissent, parfois des images disque : les lire en entier ferait durer le test des minutes.
-/// La limite est une concession, et elle est nommée — un secret de quarante octets n'a aucune
-/// raison de n'apparaître qu'après le huitième mégaoctet d'un fichier.
-const SCAN_LIMIT: u64 = 8 * 1024 * 1024;
-
-/// Un tampon de journal partagé, branché sur `tracing`.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Captured {
-    fn text(&self) -> String {
-        let guard = self.0.lock().unwrap_or_else(|it| it.into_inner());
-        String::from_utf8_lossy(&guard).into_owned()
-    }
-}
-
-impl Write for Captured {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.0.lock().unwrap_or_else(|it| it.into_inner());
-        guard.extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Les fichiers d'une arborescence qui contiennent la sentinelle.
-///
-/// Les fichiers sont lus **en octets et en entier**. Un secret peut se retrouver dans une page
-/// libérée de SQLite, dans un fragment d'index tantivy, dans un temporaire d'écriture — donc
-/// pas seulement là où on penserait à regarder.
-fn leaks_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let needle = SENTINEL.as_bytes();
-    let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Ok(bytes) = std::fs::read(&path)
-                && bytes.windows(needle.len()).any(|window| window == needle)
-            {
-                found.push(path);
-            }
-        }
-    }
-    found
-}
-
-/// Les fichiers du répertoire temporaire du système qui contiennent la sentinelle.
-///
-/// ## Pourquoi chercher la sentinelle plutôt que les fichiers apparus
-///
-/// La première version comparait la liste des fichiers avant et après. C'est **faux par
-/// construction** : deux tests en parallèle, ou n'importe quelle autre application de la
-/// machine, y créent des fichiers pendant la fenêtre de mesure. Le test échouait sur le
-/// répertoire temporaire d'un autre test.
-///
-/// Chercher la sentinelle n'a pas ce défaut : **aucun autre processus ne connaît cette
-/// chaîne**. La trouver, c'est une fuite d'ici, et ne pas la trouver ne dépend de personne
-/// d'autre.
-///
-/// Non récursif et plafonné : voir [`SCAN_LIMIT`].
-fn leaks_in_system_temp() -> Vec<std::path::PathBuf> {
-    let needle = SENTINEL.as_bytes();
-    std::fs::read_dir(std::env::temp_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|it| {
-            it.metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= SCAN_LIMIT)
-        })
-        .filter(|it| {
-            std::fs::read(it.path())
-                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
-        })
-        .map(|it| it.path())
-        .collect()
-}
-
 /// **Un seul test dans ce fichier**, et c'est structurel : voir l'en-tête du module. Un
 /// deuxième fil sans abonné `tracing` ferait passer la vérification des journaux à vide.
 #[test]
 fn a_password_never_reaches_the_store_the_logs_or_a_temporary_file() {
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(captured.clone())
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("aucun abonné global ne doit être posé avant celui-ci");
+    let captured = Captured::install();
 
     let dir = tempfile::tempdir().unwrap();
     let root = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
@@ -194,18 +88,7 @@ fn a_password_never_reaches_the_store_the_logs_or_a_temporary_file() {
     };
 
     // --- contrôle positif du chercheur de fichiers, avant toute chose ---
-    let control = dir.path().join("controle-positif.txt");
-    std::fs::write(&control, SENTINEL.as_bytes()).unwrap();
-    assert!(
-        leaks_under(dir.path()).contains(&control),
-        "le chercheur ne trouve pas une sentinelle qu'on vient d'écrire : \
-         son zéro ne prouverait rien"
-    );
-    std::fs::remove_file(&control).unwrap();
-    assert!(
-        leaks_under(dir.path()).is_empty(),
-        "le contrôle positif n'a pas été retiré"
-    );
+    assert_the_search_sees(dir.path(), &[SENTINEL]);
 
     // --- le vrai chemin, avec le vrai secret ---
     let server = Server::start(Config {
@@ -238,7 +121,7 @@ fn a_password_never_reaches_the_store_the_logs_or_a_temporary_file() {
     );
 
     // --- les trois vérifications ---
-    let found = leaks_under(dir.path());
+    let found = leaks_under(dir.path(), &[SENTINEL]);
     assert!(
         found.is_empty(),
         "le mot de passe est dans le store : {found:?}"
@@ -265,7 +148,7 @@ fn a_password_never_reaches_the_store_the_logs_or_a_temporary_file() {
         "le compte n'est pas journalisé : le diagnostic serait impossible.\n{logs}"
     );
 
-    let temp = leaks_in_system_temp();
+    let temp = leaks_in_system_temp(&[SENTINEL]);
     assert!(
         temp.is_empty(),
         "le mot de passe est dans un fichier temporaire du système : {temp:?}"

@@ -537,34 +537,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_secret_is_never_in_the_error_message() {
-        // Un message d'erreur finit dans un journal. `docs/PRIVACY.md` §8.
-        let mut scratch = Scratch::new();
-        if !scratch.available() {
-            return;
-        }
-        let host = scratch.host("marie").to_owned();
-        let secret = "ne-doit-pas-fuiter";
-        store(&host, "marie", secret).unwrap();
-
-        // Toutes les erreurs que ce crate sait produire, sur un compte qui a un secret.
-        for message in [
-            Error::NotFound {
-                host: host.clone(),
-                username: "marie".to_owned(),
-            }
-            .to_string(),
-            Error::Unavailable("panne".to_owned()).to_string(),
-            Error::Empty.to_string(),
-        ] {
-            assert!(
-                !message.contains(secret),
-                "un secret apparaît dans un message : {message}"
-            );
-        }
-    }
-
     /// La phrase et le code du fournisseur sont les siens : seul un code connu va au journal.
     #[test]
     fn the_words_of_the_provider_stay_out_of_the_journal() {

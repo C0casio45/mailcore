@@ -255,16 +255,14 @@ fn main() -> Result<()> {
             .with_writer(journal.clone())
             .with_filter(tracing_subscriber::EnvFilter::new(journal::FILTER))
     });
-    tracing_subscriber::registry()
+    let output = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_filter(filter),
         )
-        .with(file_layer)
-        .with(maild::logging::barrier())
-        .init();
-    maild::panics::install();
+        .with(file_layer);
+    maild::logging::start(output);
     // Le répertoire, pas le fichier : le fichier change à chaque mégaoctet, et la page de
     // paramètres montrerait un chemin effacé.
     let journal = journal.map(|(_, dir)| dir);

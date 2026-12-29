@@ -174,7 +174,7 @@ fn dial(server: &Server) -> Result<TcpStream> {
 }
 
 /// Passe un flux en TLS.
-fn handshake(server: &Server, stream: TcpStream) -> Result<Encrypted> {
+fn handshake(server: &Server, mut stream: TcpStream) -> Result<Encrypted> {
     let name = rustls::pki_types::ServerName::try_from(server.host.clone()).map_err(|_| {
         Error::InvalidHost {
             host: server.host.clone(),
@@ -182,13 +182,31 @@ fn handshake(server: &Server, stream: TcpStream) -> Result<Encrypted> {
     })?;
 
     let config = client_config()?;
-    let connection =
+    let mut connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|source| Error::Tls {
             reason: source.to_string(),
         })?;
+    // **Menée à son terme ici**, comme dans `mailsmtp::tls` : à la première lecture, un certificat
+    // refusé se dirait « réseau coupé ».
+    while connection.is_handshaking() {
+        connection.complete_io(&mut stream).map_err(broken)?;
+    }
     Ok(Encrypted {
         inner: rustls::StreamOwned::new(connection, stream),
     })
+}
+
+/// Pourquoi la poignée de main n'a pas abouti : un refus de TLS, que `rustls` range **dans** l'erreur
+/// d'entrée-sortie, ou une coupure.
+fn broken(source: std::io::Error) -> Error {
+    let verdict = source
+        .get_ref()
+        .and_then(|it| it.downcast_ref::<rustls::Error>())
+        .map(ToString::to_string);
+    match verdict {
+        Some(reason) => Error::Tls { reason },
+        None => Error::Network(source),
+    }
 }
 
 /// La configuration TLS : magasin du système, aucune dérogation.

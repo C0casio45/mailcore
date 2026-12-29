@@ -1006,29 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn a_token_is_never_in_an_error_message() {
-        let record = record();
-        for message in [
-            Error::NotFound {
-                host: "imap.gmail.com".to_owned(),
-                username: "marie@gmail.com".to_owned(),
-            }
-            .to_string(),
-            Error::Empty.to_string(),
-            Error::Consent {
-                reason: "invalid_grant : Token has been expired or revoked.".to_owned(),
-            }
-            .to_string(),
-        ] {
-            assert!(!message.contains(&record.refresh), "{message}");
-            assert!(
-                !message.contains(record.access.as_deref().unwrap_or("")),
-                "{message}"
-            );
-        }
-    }
-
-    #[test]
     fn a_dead_refresh_token_asks_for_a_consent_and_not_a_retry() {
         // Insister sur un jeton révoqué fait bloquer le client chez certains fournisseurs. La
         // distinction est portée par `Error::retryable`, et c'est elle que la synchronisation

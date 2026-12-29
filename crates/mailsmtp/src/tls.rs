@@ -231,7 +231,7 @@ fn network(source: std::io::Error) -> Error {
 }
 
 /// Passe un flux en TLS.
-fn handshake(server: &Server, stream: TcpStream) -> Result<Encrypted> {
+fn handshake(server: &Server, mut stream: TcpStream) -> Result<Encrypted> {
     let name = rustls::pki_types::ServerName::try_from(server.host.clone()).map_err(|_| {
         Error::InvalidHost {
             host: server.host.clone(),
@@ -239,13 +239,39 @@ fn handshake(server: &Server, stream: TcpStream) -> Result<Encrypted> {
     })?;
 
     let config = client_config()?;
-    let connection =
+    let mut connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|source| Error::Tls {
             reason: source.to_string(),
         })?;
+    // **Menée à son terme ici.** `rustls` la ferait à la première lecture, et un certificat refusé
+    // remonterait alors comme une panne du réseau : l'utilisateur chercherait sa connexion au lieu
+    // de son serveur.
+    while connection.is_handshaking() {
+        connection
+            .complete_io(&mut stream)
+            .map_err(|source| broken(server.security, source))?;
+    }
     Ok(Encrypted {
         inner: rustls::StreamOwned::new(connection, stream),
     })
+}
+
+/// Pourquoi la poignée de main n'a pas abouti : un refus de TLS — le certificat, le plus souvent —, ou
+/// une coupure. `rustls` range son verdict **dans** l'erreur d'entrée-sortie, et rien d'autre ne l'y
+/// met.
+fn broken(security: Security, source: std::io::Error) -> Error {
+    let verdict = source
+        .get_ref()
+        .and_then(|it| it.downcast_ref::<rustls::Error>())
+        .map(ToString::to_string);
+    match (verdict, security) {
+        (Some(reason), _) => Error::Tls { reason },
+        (None, Security::Tls) => network(source),
+        (None, Security::StartTls) => Error::Network {
+            stage: Stage::StartTls,
+            source,
+        },
+    }
 }
 
 /// La configuration TLS : magasin du système, aucune dérogation.

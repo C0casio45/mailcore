@@ -19,6 +19,14 @@ fn connect(port: u16, security: Security) -> mailsync::Error {
     mailsync::connect(&server).err().unwrap()
 }
 
+/// L'erreur dit que **le certificat** est refusé, pas que le réseau a lâché.
+fn assert_refused(error: &mailsync::Error) {
+    assert!(
+        matches!(error, mailsync::Error::Tls { reason } if reason.contains("certificate")),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn an_unknown_certificate_is_refused_before_a_word() {
     let server = Stranger::start(&[], "* OK [CAPABILITY IMAP4rev1] pret\r\n");
@@ -26,8 +34,7 @@ fn an_unknown_certificate_is_refused_before_a_word() {
     let seen = server.seen();
     assert!(!seen.accepted, "le certificat a été accepté : {seen:?}");
     // Refusé pour **ça**, et non pour une panne du serveur d'essai.
-    let why = format!("{refused:?}");
-    assert!(why.contains("InvalidCertificate"), "{why}");
+    assert_refused(&refused);
 }
 
 #[test]
@@ -42,6 +49,16 @@ fn an_unknown_certificate_after_starttls_is_refused_too() {
     assert!(!seen.accepted, "le certificat a été accepté : {seen:?}");
     assert_eq!(seen.clear.len(), 1, "{seen:?}");
     assert!(seen.clear[0].ends_with(" STARTTLS"), "{seen:?}");
-    let why = format!("{refused:?}");
-    assert!(why.contains("InvalidCertificate"), "{why}");
+    assert_refused(&refused);
+}
+
+/// Le contrôle inverse : un serveur qui raccroche n'est pas un certificat refusé.
+#[test]
+fn a_cut_during_the_handshake_is_an_outage() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || drop(listener.accept()));
+    let cut = connect(port, Security::Tls);
+    server.join().unwrap();
+    assert!(matches!(cut, mailsync::Error::Network(_)), "{cut:?}");
 }
