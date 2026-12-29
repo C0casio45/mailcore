@@ -6669,45 +6669,64 @@ mod tests {
     /// Tout ce que l'organisateur écrit est borné, en signes et en lignes.
     #[test]
     fn an_endless_invitation_is_cut_where_it_is_drawn() {
-        let text = |c: &str| c.repeat(500_000);
         let person = |text: &str| dto::Participant {
             name: Some(text.to_owned()),
             address: Some(text.to_owned()),
             answer: "accepte".to_owned(),
             required: true,
         };
-        let endless = |text: String| dto::Invitation {
+        let plain = dto::Invitation {
             kind: "invitation".to_owned(),
-            summary: Some(text.clone()),
+            summary: None,
             start_wall: Some("2026-12-30 14:00".to_owned()),
             start_unix: None,
             end_wall: None,
             end_unix: None,
-            zone: Some(text.clone()),
+            zone: None,
             all_day: false,
-            location: Some(text.clone()),
-            organizer: Some(person(&text)),
-            attendees: vec![person(&text)],
-            status: Some(text.clone()),
-            recurrence: Some(text.clone()),
-            urls: vec![text.clone()],
-            caveats: vec![text],
+            location: None,
+            organizer: None,
+            attendees: Vec::new(),
+            status: None,
+            recurrence: None,
+            urls: Vec::new(),
+            caveats: Vec::new(),
             refused: false,
             extra_events: 0,
         };
-        for (it, longest) in [("é", 2 * rows::LONGEST + 60), ("a\n", 60)] {
-            let invitation = endless(text(it));
-            let mut screen = crate::settle::tests::Screen::new();
-            // La grille ne se dessine qu'à la seconde image.
-            screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
-            let texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
-            // Titre, fuseau, lieu, organisateur, participant, répétition, lien, réserve.
-            assert_eq!(texts.iter().filter(|it| it.0.contains('…')).count(), 8);
-            for (said, _) in &texts {
-                assert!(said.chars().count() < longest, "{}", said.chars().count());
-                assert!(said.lines().count() <= 8);
+        // Un champ à la fois : ce qui sort du bas de l'écran n'est pas dessiné, donc pas contrôlé.
+        type Set<'a> = &'a dyn Fn(&mut dto::Invitation, String);
+        let fields: [(&str, Set); 8] = [
+            ("titre", &|it, text| it.summary = Some(text)),
+            ("fuseau", &|it, text| it.zone = Some(text)),
+            ("lieu", &|it, text| it.location = Some(text)),
+            ("organisateur", &|it, text| {
+                it.organizer = Some(person(&text))
+            }),
+            ("participant", &|it, text| {
+                it.attendees = vec![person(&text)]
+            }),
+            ("répétition", &|it, text| it.recurrence = Some(text)),
+            ("lien", &|it, text| it.urls = vec![text]),
+            ("réserve", &|it, text| it.caveats = vec![text]),
+        ];
+        let mut wrong = Vec::new();
+        for (text, longest) in [("é", 2 * rows::LONGEST + 60), ("a\n", 60)] {
+            for (name, set) in fields {
+                let mut invitation = plain.clone();
+                set(&mut invitation, text.repeat(20_000));
+                let mut screen = crate::settle::tests::Screen::new();
+                // La grille ne se dessine qu'à la seconde image.
+                screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+                let texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+                let cut = texts.iter().filter(|it| it.0.contains('…')).count();
+                let fits = |it: &str| it.chars().count() <= longest && it.split('\n').count() <= 8;
+                if cut != 1 || !texts.iter().all(|it| fits(&it.0)) {
+                    wrong.push((name, text, cut));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// Une source, telle que `messages.source` la rend.

@@ -1271,12 +1271,12 @@ fn an_endless_reply_to_never_fills_the_field() {
             .map(|it| format!("\"Un nom\" <b{it}@z.invalid>"))
             .collect()
     };
-    let (to, notice) = answered("a@exemple.fr", many(100_000));
+    let (to, notice) = answered("a@exemple.invalid", many(100_000));
     assert_eq!(to.len(), ANSWERS_READ);
     assert_eq!(to[99], "b99@z.invalid");
     assert!(notice.contains("elles ne sont pas reprises"), "{notice}");
     // Le contrôle : cent tout juste, rien n'est laissé, et rien ne le prétend.
-    let (to, notice) = answered("a@exemple.fr", many(ANSWERS_READ));
+    let (to, notice) = answered("a@exemple.invalid", many(ANSWERS_READ));
     assert_eq!(to.len(), ANSWERS_READ);
     assert!(!notice.contains("reprises"), "{notice}");
 }
@@ -1285,10 +1285,10 @@ fn an_endless_reply_to_never_fills_the_field() {
 #[test]
 fn an_endless_answer_address_is_left_out_and_said() {
     let to = vec![endless(), "b@z.invalid".to_owned()];
-    let (to, notice) = answered("a@exemple.fr", to);
+    let (to, notice) = answered("a@exemple.invalid", to);
     assert_eq!(to, ["b@z.invalid"]);
     assert!(notice.contains("elles ne sont pas reprises"), "{notice}");
-    let (to, notice) = answered("a@exemple.fr", vec![endless()]);
+    let (to, notice) = answered("a@exemple.invalid", vec![endless()]);
     assert!(to.is_empty() && notice.contains("à vous de choisir"));
 }
 
