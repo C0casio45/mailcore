@@ -1575,6 +1575,7 @@ fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
 pub(crate) fn secret_fate(error: &mailauth::Error, auth: mailcore::AuthKind) -> Fate {
     match (error, auth) {
         (mailauth::Error::Network(_), _) => Fate::Network,
+        (mailauth::Error::Tls { .. }, _) => Fate::Insecure,
         (mailauth::Error::Consent { .. }, _)
         | (mailauth::Error::NotFound { .. } | mailauth::Error::Empty, mailcore::AuthKind::OAuth2) => {
             Fate::Access
@@ -1590,6 +1591,7 @@ pub(crate) fn sync_fate(error: &mailsync::Error, auth: mailcore::AuthKind) -> Fa
         (mailsync::Unreached::Refused, mailcore::AuthKind::OAuth2) => Fate::Access,
         (mailsync::Unreached::Refused, mailcore::AuthKind::Password) => Fate::Password,
         (mailsync::Unreached::Network, _) => Fate::Network,
+        (mailsync::Unreached::Insecure, _) => Fate::Insecure,
         (mailsync::Unreached::Other, _) => Fate::Other,
     }
 }
@@ -1600,6 +1602,8 @@ fn nobody(fates: &[Fate]) -> &'static str {
     if all(&[Fate::Network]) {
         "le courrier n'a pas pu être relevé : les serveurs ne répondent pas, vérifiez la connexion à \
          Internet"
+    } else if all(&[Fate::Insecure]) {
+        "le courrier n'a pas pu être relevé : la connexion sécurisée avec le serveur a échoué"
     } else if all(&[Fate::Password, Fate::Access, Fate::Missing]) {
         "le courrier n'a pas pu être relevé : le mot de passe ou l'autorisation est à redonner"
     } else {
@@ -2024,6 +2028,14 @@ mod tests {
         let timeout = || std::io::Error::from(std::io::ErrorKind::TimedOut);
         let cut = mailsync::Error::Network(timeout());
         assert_eq!(sync_fate(&cut, Password), Fate::Network);
+        let stranger = mailsync::Error::Tls {
+            reason: String::new(),
+        };
+        assert_eq!(sync_fate(&stranger, Password), Fate::Insecure);
+        let stranger = mailauth::Error::Tls {
+            reason: String::new(),
+        };
+        assert_eq!(secret_fate(&stranger, OAuth2), Fate::Insecure);
 
         let cut = mailauth::Error::Network(timeout());
         assert_eq!(secret_fate(&cut, OAuth2), Fate::Network);
@@ -2040,6 +2052,7 @@ mod tests {
         // Et la phrase d'un échec complet n'accuse que ce que tous les comptes ont en commun.
         assert!(nobody(&[Fate::Network, Fate::Network]).contains("connexion à Internet"));
         assert!(nobody(&[Fate::Password, Fate::Access]).contains("mot de passe"));
+        assert!(nobody(&[Fate::Insecure]).contains("connexion sécurisée"));
         for mixed in [
             &[Fate::Network, Fate::Password][..],
             &[Fate::Other],

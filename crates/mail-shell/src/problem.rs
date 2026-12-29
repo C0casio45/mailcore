@@ -118,6 +118,7 @@ pub fn gravest(
         let why = match first.fate {
             Fate::Password => "mot de passe refusé",
             Fate::Missing => "mot de passe manquant",
+            Fate::Insecure => "connexion sécurisée impossible",
             _ => "accès pas autorisé",
         };
         return Some(Problem {
@@ -257,6 +258,13 @@ mod tests {
             let (what, _) = said(&two, &jobs).unwrap_or_else(|| panic!("rien n'est dit"));
             assert!(what.starts_with(expected), "{what}");
         }
+        // Un serveur dont l'identité ne se vérifie pas n'est ni une coupure ni un mauvais mot de passe.
+        let jobs = [told(5, "done", &[(1, "read"), (2, "insecure")])];
+        let expected = "Compte 2 : connexion sécurisée impossible. Rien n'arrive plus.";
+        assert_eq!(
+            said(&two, &jobs),
+            Some((expected.to_owned(), Fix::Accounts))
+        );
         // Une coupure n'accuse aucun mot de passe.
         let jobs = [told(5, "failed", &[(1, "network"), (2, "network")])];
         let (what, _) = said(&two, &jobs).unwrap_or_else(|| panic!("rien n'est dit"));

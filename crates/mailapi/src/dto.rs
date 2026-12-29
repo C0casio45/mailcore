@@ -625,6 +625,9 @@ pub enum Fate {
     Access,
     /// Le serveur, ou le fournisseur, n'a pas pu être joint.
     Network,
+    /// Joint, sans connexion sécurisée possible : le plus souvent un certificat refusé. Rien de secret
+    /// n'est parti.
+    Insecure,
     /// Autre chose, ou une raison qu'un démon plus récent a ajoutée.
     #[serde(other)]
     Other,
@@ -662,6 +665,7 @@ mod tests {
         for (written, fate) in [
             ("password", Fate::Password),
             ("network", Fate::Network),
+            ("insecure", Fate::Insecure),
             ("un sort de demain", Fate::Other),
         ] {
             let job = read(serde_json::json!([{"account": 4, "fate": written}]));

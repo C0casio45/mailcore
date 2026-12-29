@@ -189,6 +189,7 @@ impl Error {
         match self {
             Self::AuthRefused { reason } if blames_the_secret(reason) => Unreached::Refused,
             Self::Network(_) | Self::Disconnected { .. } => Unreached::Network,
+            Self::Tls { .. } => Unreached::Insecure,
             _ => Unreached::Other,
         }
     }
@@ -262,6 +263,8 @@ pub enum Unreached {
     Refused,
     /// Pas de réponse : le réseau, ou un serveur éteint.
     Network,
+    /// La connexion n'a pas pu être sécurisée.
+    Insecure,
     /// Autre chose, ou on ne sait pas.
     Other,
 }
@@ -428,6 +431,10 @@ mod tests {
         }
         let cut = Error::Network(std::io::ErrorKind::TimedOut.into());
         assert_eq!(cut.unreached(), Unreached::Network);
+        let stranger = Error::Tls {
+            reason: "certificat inconnu".to_owned(),
+        };
+        assert_eq!(stranger.unreached(), Unreached::Insecure);
         let refused = Error::Refused {
             command: "SELECT".to_owned(),
             reason: "LOGIN failed.".to_owned(),
