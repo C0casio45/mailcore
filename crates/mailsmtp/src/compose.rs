@@ -1042,14 +1042,14 @@ fn list(addresses: &[Address]) -> String {
         .join(", ")
 }
 
-/// Une frontière `multipart`, imprévisible.
+/// Une frontière `multipart`, imprévisible, et qui ne dit pas quel logiciel l'a écrite.
 fn boundary() -> Result<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Unsendable {
         reason: "le système ne fournit pas d'aléa pour une frontière MIME".to_owned(),
     })?;
     let hex: String = bytes.iter().map(|it| format!("{it:02x}")).collect();
-    Ok(format!("----mailcore-{hex}"))
+    Ok(format!("----{hex}"))
 }
 
 #[cfg(test)]
@@ -2183,7 +2183,10 @@ mod attachment_tests {
         let closing = out.lines().last().expect("un message a au moins une ligne");
         assert!(closing.starts_with("--"), "{closing}");
         assert!(closing.ends_with("--"), "{closing}");
-        assert!(closing.contains("mailcore-"), "{closing}");
+        assert!(
+            !out.contains("mailcore"),
+            "le message nomme son logiciel : {out}"
+        );
     }
 
     #[test]
