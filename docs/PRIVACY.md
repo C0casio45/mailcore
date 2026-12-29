@@ -352,8 +352,8 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
 - **Le transfert et l'assistant voient les adresses des liens**, entre chevrons après leur texte :
   aucun des deux n'a le HTML, et un lien trompeur s'y lit comme tel. La citation d'une réponse n'en
   porte pas. Transférer un message transmet donc ses liens de suivi, en clair. Les signes invisibles ou
-  qui retournent la ligne sont ôtés du texte du lien — sauf le liant d'un émoji composé, ou d'un mot
-  persan ou hindi — et encodés dans l'adresse. Si les adresses rendent
+  qui retournent la ligne sont ôtés du texte du lien — sauf le liant d'un émoji composé, ou d'une
+  écriture qui s'en sert, comme le persan ou le hindi — et encodés dans l'adresse. Si les adresses rendent
   le corps trop long, elles sont toutes laissées de côté, et une phrase le dit : le texte passe d'abord.
 - **Un corps sans texte le dit** entre crochets — que des images, trop lourd, aucun texte — et signale la
   version en texte que l'écran ne montre pas, sans la donner. Une réponse et un transfert reprennent
