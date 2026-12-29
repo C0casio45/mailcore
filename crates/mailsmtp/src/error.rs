@@ -362,7 +362,7 @@ impl Refusal {
             }
             Self::AuthUnavailable => "Le serveur n'arrive pas à authentifier en ce moment.",
             Self::Sender => "Le serveur refuse d'expédier depuis cette adresse.",
-            Self::Other => "Le serveur a refusé le message sans que la raison soit reconnue.",
+            Self::Other => "Le serveur a refusé le message.",
         }
     }
 

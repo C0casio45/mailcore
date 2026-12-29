@@ -1340,7 +1340,10 @@ impl Shell {
         if self.flight.is_sending() {
             Some((true, "Préparation de l'envoi…".to_owned()))
         } else if awaited > 0 {
-            let text = format!("{awaited} pièce(s) en route : l'envoi les attend.");
+            let text = match awaited {
+                1 => "La pièce jointe arrive : l'envoi l'attend.".to_owned(),
+                many => format!("{many} pièces jointes arrivent : l'envoi les attend."),
+            };
             Some((true, text))
         } else if self.asks_files(draft.window) {
             Some((false, "Choix d'un fichier…".to_owned()))
@@ -1352,7 +1355,7 @@ impl Shell {
             };
             Some((false, text.to_owned()))
         } else if !draft.is_sendable() {
-            Some((false, "Au moins un destinataire.".to_owned()))
+            Some((false, "Il manque un destinataire.".to_owned()))
         } else {
             None
         }
@@ -1386,7 +1389,7 @@ impl Shell {
                         button = button.announced(&suggestion.label, false);
                     }
                     let button = button.on_hover_text(format!(
-                        "{} envoyé(s), {} reçu(s)",
+                        "Envoyés : {}, reçus : {}",
                         suggestion.seen_to, suggestion.seen_from
                     ));
                     if button.clicked() {

@@ -35,7 +35,6 @@ use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
 use dates::{appointment_span, full_date, header_date, list_date, wall_offset, zone_said};
 use egui::gui_zoom::kb_shortcuts as zooms;
-use mailapi::human;
 
 /// Les dates écrites à l'écran et dans les citations.
 #[path = "dates.rs"]
@@ -1708,8 +1707,9 @@ impl Shell {
                     // numéro serait alors celui d'un autre brouillon.
                     let said = if self.flight.deleted(id) {
                         format!(
-                            "Ce message est en file, mais son brouillon est resté : ne le renvoyez \
-                             pas, supprimez-le — {message}"
+                            "Ne le renvoyez pas : ce message va partir. Son brouillon est resté, \
+                             supprimez-le ({}).",
+                            message.trim_end_matches('.')
                         )
                     } else {
                         format!("Brouillon non supprimé — {message}")
@@ -1836,11 +1836,13 @@ impl Shell {
                         self.worker.ask(Request::Drafts { opening: None });
                         continue;
                     }
-                    let said = format!(
-                        "Message en file d'envoi ({} destinataire(s), {}).",
-                        queued.recipients.len(),
-                        human::bytes(queued.size),
-                    );
+                    let first = queued.recipients.first().map_or("", String::as_str);
+                    let said = match queued.recipients.len().saturating_sub(1) {
+                        0 => format!("Envoi à {first}."),
+                        more => {
+                            format!("Envoi à {first} et {}.", plural(more, "autre", "autres"))
+                        }
+                    };
                     self.is_leaving(queued.id, queued.hold, said);
                     self.last_sent = self.sending.take().map(|it| (queued.id, it));
                     self.worker.ask(Request::Outbox);
@@ -2071,8 +2073,8 @@ impl Shell {
             self.closing.maybe_sent(cause);
             self.not_queued();
             format!(
-                "{cause} pendant « Envoyer » : ce message est peut-être déjà en file. Regardez \
-                 « Boîte d'envoi » avant de le renvoyer."
+                "Regardez « Boîte d'envoi » avant de le renvoyer : ce message est peut-être déjà \
+                 en train de partir ({cause} pendant « Envoyer »)."
             )
         };
         self.say(theme::Tone::Failed, said);
@@ -2120,8 +2122,8 @@ impl Shell {
                 self.undone.push((id, None));
             }
             self.say_even_closing(
-                "Envoi annulé : le message ne partira pas. Son texte n'a pas pu être rendu : il \
-                 n'est pas dans les brouillons.",
+                "Envoi annulé. Le texte du message n'a pas pu être récupéré : il n'est pas dans les \
+                 brouillons.",
             );
             return;
         };
@@ -2176,8 +2178,8 @@ impl Shell {
             return;
         }
         self.say_even_closing(
-            "Ce message n'est plus en file : il a déjà été annulé ou retiré, peut-être depuis un autre \
-             poste. Regardez dans les brouillons.",
+            "Regardez dans les brouillons : ce message n'attend plus de partir. Il a déjà été annulé \
+             ou retiré, peut-être depuis un autre ordinateur.",
         );
     }
 
@@ -3015,7 +3017,10 @@ impl Shell {
         if pieces > 0 {
             self.say(
                 theme::Tone::Info,
-                format!("Transfert : reprise de {pieces} pièce(s) jointe(s) en cours…"),
+                match pieces {
+                    1 => "Ajout de la pièce jointe…".to_owned(),
+                    many => format!("Ajout des {many} pièces jointes…"),
+                },
             );
             for part in 0..pieces {
                 self.flight.attach(next.window);
@@ -3130,7 +3135,7 @@ impl Shell {
         if self.outbox.is_empty() {
             empty_state(
                 ui,
-                "La file d'envoi est vide.",
+                "Rien n'attend de partir.",
                 "Un message envoyé passe ici le temps de partir, et y reste s'il est refusé.",
             );
             return;
@@ -3167,7 +3172,7 @@ impl Shell {
                 // L'état en premier, dans la couleur de ce qu'il demande : l'ambre pour le doute
                 // — une décision à prendre —, le rouge pour le refus, le gris pour l'attente.
                 let (state, color) = if line.doubtful {
-                    ("ÉTAT INCERTAIN", theme::warn(ui.ctx()))
+                    ("À VÉRIFIER", theme::warn(ui.ctx()))
                 } else if line.in_flight {
                     // `committing` pendant tout le transfert du corps, et pas douteuse pour
                     // autant : son remettant est vivant. Voir `dto::Outgoing::in_flight`.
@@ -3175,7 +3180,7 @@ impl Shell {
                 } else {
                     match line.state.as_str() {
                         "queued" => ("EN ATTENTE", ui.visuals().weak_text_color()),
-                        "sending" => ("EN COURS", ui.visuals().weak_text_color()),
+                        "sending" => ("ENVOI EN COURS", ui.visuals().weak_text_color()),
                         // Sans refus définitif, personne n'a dit non : le mot ne l'accuse pas.
                         "failed" if line.resendable => ("NON ENVOYÉ", theme::error(ui.ctx())),
                         "failed" => ("REFUSÉ", theme::error(ui.ctx())),
@@ -3225,10 +3230,7 @@ impl Shell {
                     if ui
                         .push_id(line.id, undo)
                         .inner
-                        .on_hover_text(
-                            "Retire le message de la file. Sans effet si le facteur l'a pris \
-                             entre-temps.",
-                        )
+                        .on_hover_text("Le message ne partira pas, s'il n'est pas déjà en route.")
                         .clicked()
                     {
                         cancel = Some(line.id);
@@ -3266,7 +3268,7 @@ impl Shell {
                     if ui
                         .push_id(line.id, done)
                         .inner
-                        .on_hover_text("Le marque envoyé, sans rien envoyer. Aucun octet ne part.")
+                        .on_hover_text("Le range parmi les envoyés, sans rien renvoyer.")
                         .clicked()
                     {
                         decision = Some((line.id, "accept"));
@@ -3301,9 +3303,10 @@ impl Shell {
                 });
             }
             if done.len() > shown {
+                let more = done.len().saturating_sub(shown);
                 ui.weak(format!(
-                    "… et {} autres envoyés",
-                    done.len().saturating_sub(shown)
+                    "… et {}",
+                    plural(more, "autre envoyé", "autres envoyés")
                 ));
             }
         }
@@ -5735,13 +5738,13 @@ fn doubt_explained(line: &dto::Outgoing) -> String {
             "Après avoir reçu le message entier, le serveur a répondu : « {said} ». Il l'a \
              peut-être gardé quand même."
         ),
-        None => "La coupure est tombée entre la fin de l'envoi et la réponse du serveur : il a \
+        None => "La connexion a coupé juste après l'envoi, avant la réponse du serveur : il a \
                  peut-être le message."
             .to_owned(),
     };
     format!(
-        "{what} Vérifier dans les messages envoyés du fournisseur : renvoyé à tort, il arrive deux \
-         fois. Puis :"
+        "{what} Demandez au destinataire, ou regardez les messages envoyés chez votre \
+         fournisseur : renvoyé à tort, il arrive deux fois. Puis :"
     )
 }
 
@@ -5761,14 +5764,14 @@ mod tests {
         // Un service d'avant n'a pas le champ, et sa phrase conseille de renvoyer : elle reste tue.
         let before = doubt_explained(&line);
         assert!(
-            before.contains("coupure") && !before.contains("renvoyez"),
+            before.contains("a coupé") && !before.contains("renvoyez"),
             "{before}"
         );
         line.server_reply = Some("554 5.7.1 non".to_owned());
         let said = doubt_explained(&line);
         assert!(said.contains("« 554 5.7.1 non »"), "{said}");
         assert!(
-            !said.contains("coupure") && said.contains("Vérifier"),
+            !said.contains("a coupé") && said.contains("Demandez"),
             "{said}"
         );
     }
@@ -6254,7 +6257,7 @@ mod tests {
         shell.cancelled(7, true, None);
         let (_, said) = shell.status.clone().unwrap();
         assert!(
-            said.contains("ne partira pas") && said.contains("pas pu être rendu"),
+            said.contains("Envoi annulé") && said.contains("pas pu être récupéré"),
             "{said}"
         );
         assert!(shell.compose.is_none(), "une fenêtre vide s'est ouverte");
@@ -7430,7 +7433,7 @@ mod compose_form_tests {
         assert!(!keys(&mut draft));
         let (asked, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Envoyer"]);
         assert!(!asked.0, "parti sans destinataire");
-        assert!(has(&texts, "Au moins un destinataire."));
+        assert!(has(&texts, "Il manque un destinataire."));
     }
 
     /// Le service joindra peut-être une signature que l'écran n'a pas lue : il le dit, on peut

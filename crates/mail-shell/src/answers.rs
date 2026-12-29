@@ -1007,7 +1007,7 @@ fn an_unreadable_answer_to_a_send_is_said_as_unknown_and_sends_nothing_again() {
     it.shell.last_sent = None;
     it.say(Reply::Unsure { what: "envoi" });
     let said = told(&it);
-    assert!(said.contains("peut-être déjà en file"), "{said}");
+    assert!(said.contains("peut-être déjà en train de partir"), "{said}");
     assert!(
         said.contains("« Boîte d'envoi » avant de le renvoyer"),
         "{said}"
@@ -1069,7 +1069,7 @@ fn a_sent_draft_that_could_not_be_deleted_is_said() {
             .as_ref()
             .unwrap()
             .1
-            .contains("ne le renvoyez pas")
+            .contains("Ne le renvoyez pas")
     );
     assert_eq!(it.shell.cancellable, Some(3), "l'envoi s'annule encore");
     // Une seule demande : la première a pu aboutir sans le dire.
@@ -1871,7 +1871,7 @@ fn a_send_being_prepared_is_shown_without_any_gesture() {
     assert!(
         preparing.contains("EN PRÉPARATION") && preparing.contains("Attendez avant de le renvoyer")
     );
-    let gestures = ["Annuler l'envoi", "Source"];
+    let gestures = ["Annuler l'envoi", "Voir la source"];
     assert!(
         !gestures.iter().any(|it| preparing.contains(it)),
         "{preparing}"
@@ -2003,7 +2003,7 @@ fn a_message_cancelled_from_elsewhere_is_not_said_to_be_leaving() {
     it.serve_the_rest();
     let said = it.said();
     assert!(!said.contains("Trop tard"), "{said}");
-    assert!(said.contains("n'est plus en file"), "{said}");
+    assert!(said.contains("n'attend plus de partir"), "{said}");
     assert!(!it.it.shell.flight.is_cancelling());
     assert_eq!(it.bodies().len(), 1, "le brouillon rendu à l'autre poste");
 }
