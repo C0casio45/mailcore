@@ -67,7 +67,7 @@ pub mod tls;
 pub use client::{
     Client, Fetched, LINE_LIMIT, MESSAGE_LIMIT, MailboxStatus, Resynced, Selected, Timed,
 };
-pub use error::{Error, Result};
+pub use error::{Error, Result, Unreached};
 pub use moves::{MovesReport, push_account};
 pub use sync::{
     AccountReport, Credential, Discovered, Enabled, Plan, Report, discover, enable, harvest,

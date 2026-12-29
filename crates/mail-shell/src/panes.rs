@@ -710,8 +710,13 @@ impl Shell {
             (Some(_), since) => since,
         };
         let since = self.offline_since.map(list_date);
-        let found =
-            crate::problem::gravest(since.as_deref(), &self.details, &self.jobs, &self.names);
+        let found = crate::problem::gravest(
+            since.as_deref(),
+            &self.accounts,
+            &self.details,
+            &self.jobs,
+            &self.names,
+        );
         let Some(Problem { what, then, fix }) = found else {
             return;
         };

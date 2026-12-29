@@ -1542,7 +1542,10 @@ impl Api {
             let answer = |reopened: bool, draft: Option<mailapi::dto::Draft>, unreadable: bool| {
                 encode(&json!({"reopened": reopened, "draft": draft, "unreadable": unreadable}))
             };
-            let started = held(mailbox).store().start_correction(id).map_err(refused)?;
+            let started = held(mailbox)
+                .store()
+                .start_correction(id)
+                .map_err(refused)?;
             let Some(started) = started else {
                 return answer(false, None, false);
             };
@@ -1550,7 +1553,10 @@ impl Api {
             let reread = started.reread();
             let guard = held(mailbox);
             let store = guard.store();
-            match store.finish_correction(reread, unix_now()).map_err(refused)? {
+            match store
+                .finish_correction(reread, unix_now())
+                .map_err(refused)?
+            {
                 mailcore::Corrected::NotFailed => answer(false, None, false),
                 mailcore::Corrected::Unreadable => answer(false, None, true),
                 mailcore::Corrected::Draft(id) => {
@@ -2170,6 +2176,7 @@ fn job(snapshot: &crate::jobs::Snapshot) -> mailapi::dto::Job {
         queued_at: snapshot.queued_at,
         finished_at: snapshot.finished_at,
         filter: snapshot.filter.clone(),
+        accounts: snapshot.accounts.clone(),
     }
 }
 

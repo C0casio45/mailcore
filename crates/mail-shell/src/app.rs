@@ -119,6 +119,9 @@ const SEMANTIC_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Intervalle de relève des tâches de fond, tant qu'il y en a une active.
 const JOBS_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Au repos, sans tâche connue : de quoi voir un compte refusé en fond, sans peser.
+const JOBS_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Au-delà, le banc de démarrage renonce à attendre une ligne : le store est vide.
 const STARTUP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2352,6 +2355,16 @@ impl Shell {
             .iter()
             .any(|job| job.state == "running" || job.state == "queued");
         if !active && !self.catching_up() && !self.pages.shows(pages::Tab::Upkeep) {
+            // Au ralenti, jamais à l'arrêt : le service relève le courrier de lui-même, et un mot de
+            // passe refusé en fond n'était vu de personne tant qu'aucune page ne le demandait.
+            let last = *self.jobs_polled.get_or_insert_with(Instant::now);
+            let left = JOBS_IDLE.saturating_sub(last.elapsed());
+            if left.is_zero() && !self.jobs_waited && self.offline.is_none() {
+                self.jobs_waited = true;
+                self.jobs_polled = Some(Instant::now());
+                self.worker.ask(Request::Jobs);
+            }
+            ctx.request_repaint_after(if left.is_zero() { JOBS_IDLE } else { left });
             return;
         }
         let due = self
@@ -7265,6 +7278,7 @@ mod accounts_tests {
             queued_at: 1,
             finished_at: Some(2),
             filter: None,
+            accounts: Vec::new(),
         };
         let button = "Vérifier les comptes…";
         let mut it = Played::new();

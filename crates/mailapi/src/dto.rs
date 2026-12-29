@@ -589,6 +589,41 @@ pub struct Job {
     /// est la faute que `outbox.resendable` évite déjà.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterApplied>,
+    /// Le sort de chaque compte d'une synchronisation (`kind` `sync`), une fois finie. Vide pour les
+    /// autres, et d'un démon plus ancien : on ne sait alors pas.
+    ///
+    /// Typé pour la même raison : un mot de passe refusé et une coupure ne demandent pas le même
+    /// geste, et `message` ne se fouille pas. Ni hôte, ni texte du serveur.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountFate>,
+}
+
+/// Comment un compte s'est sorti d'une synchronisation. Voir [`Job::accounts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountFate {
+    /// Le compte, tel que `accounts.list` le rend.
+    pub account: i64,
+    /// Ce qui lui est arrivé.
+    pub fate: Fate,
+}
+
+/// Le sort d'un compte : seulement ce que le démon **sait**, le doute allant dans [`Fate::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fate {
+    /// Joint, et il a laissé entrer.
+    Read,
+    /// Le serveur a refusé le mot de passe.
+    Password,
+    /// Aucun mot de passe n'est enregistré.
+    Missing,
+    /// L'accès donné dans le navigateur manque, a expiré, ou a été retiré.
+    Access,
+    /// Le serveur, ou le fournisseur, n'a pas pu être joint.
+    Network,
+    /// Autre chose, ou une raison qu'un démon plus récent a ajoutée.
+    #[serde(other)]
+    Other,
 }
 
 /// La réponse à `store.wait` : le mécanisme d'abonnement aux changements.
@@ -606,6 +641,29 @@ pub struct Change {
 mod tests {
     use super::*;
     use mailcore::{BlobHash, MessageId};
+
+    /// Deux versions se croisent : un sort inconnu ne fait pas échouer toute la liste des tâches, et un
+    /// démon d'avant n'en dit aucun.
+    #[test]
+    fn a_job_reads_across_versions() {
+        let read = |accounts: serde_json::Value| -> Job {
+            let mut job = serde_json::json!({"id": 1, "kind": "sync", "state": "done",
+                "done": 0, "total": 0, "queued_at": 1});
+            if !accounts.is_null() {
+                job["accounts"] = accounts;
+            }
+            serde_json::from_value(job).unwrap()
+        };
+        assert!(read(serde_json::Value::Null).accounts.is_empty());
+        for (written, fate) in [
+            ("password", Fate::Password),
+            ("network", Fate::Network),
+            ("un sort de demain", Fate::Other),
+        ] {
+            let job = read(serde_json::json!([{"account": 4, "fate": written}]));
+            assert_eq!(job.accounts, [AccountFate { account: 4, fate }]);
+        }
+    }
 
     fn item(flags: MessageFlags) -> ListItem {
         ListItem {

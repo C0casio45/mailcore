@@ -179,6 +179,20 @@ impl Error {
         }
     }
 
+    /// Pourquoi le compte n'a pas pu être joint, **quand on en est sûr**.
+    ///
+    /// `NO` à l'authentification n'est pas toujours un mauvais mot de passe : un serveur en panne ou
+    /// trop sollicité répond `NO [UNAVAILABLE]` ou `NO [LIMIT]` (RFC 5530), et Gmail dit « trop de
+    /// connexions » sous `[ALERT]`. Accuser le mot de passe ferait le changer pour rien.
+    #[must_use]
+    pub fn unreached(&self) -> Unreached {
+        match self {
+            Self::AuthRefused { reason } if blames_the_secret(reason) => Unreached::Refused,
+            Self::Network(_) | Self::Disconnected { .. } => Unreached::Network,
+            _ => Unreached::Other,
+        }
+    }
+
     /// Ce qu'un journal a le droit de dire de cette erreur.
     ///
     /// ## Jamais le texte du serveur
@@ -239,6 +253,29 @@ impl Error {
             .to_ascii_uppercase()
             .contains(&format!("[{}", code.to_ascii_uppercase()))
     }
+}
+
+/// Ce qu'une erreur dit d'un compte. Voir [`Error::unreached`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreached {
+    /// Le serveur a refusé le mot de passe, ou l'autorisation.
+    Refused,
+    /// Pas de réponse : le réseau, ou un serveur éteint.
+    Network,
+    /// Autre chose, ou on ne sait pas.
+    Other,
+}
+
+/// Vrai si ce refus d'authentification parle du secret. Sans code de réponse, c'est son sens ordinaire ;
+/// avec un code, seuls ceux qui le disent comptent.
+fn blames_the_secret(reason: &str) -> bool {
+    if !reason.trim_start().starts_with('[') {
+        return true;
+    }
+    matches!(
+        response_code(reason),
+        Some("AUTHENTICATIONFAILED" | "AUTHORIZATIONFAILED" | "EXPIRED")
+    )
 }
 
 /// Le code de réponse d'un refus, s'il est **de cette liste** : un serveur écrit ce qu'il veut
@@ -357,5 +394,44 @@ mod tests {
             reason: "littéral tronqué".to_owned(),
         };
         assert!(!error.retryable());
+    }
+
+    /// Un serveur en panne refuse aussi l'authentification : ce n'est pas le mot de passe.
+    #[test]
+    fn only_a_refusal_that_blames_the_secret_is_said_to() {
+        for (reason, expected) in [
+            (
+                "[AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+                Unreached::Refused,
+            ),
+            ("LOGIN failed.", Unreached::Refused),
+            (
+                "{\"status\":\"400\"} — [AUTHENTICATIONFAILED]",
+                Unreached::Refused,
+            ),
+            ("[EXPIRED] Password expired", Unreached::Refused),
+            (
+                "[UNAVAILABLE] Temporary authentication failure",
+                Unreached::Other,
+            ),
+            (
+                "[ALERT] Too many simultaneous connections. (Failure)",
+                Unreached::Other,
+            ),
+            ("[LIMIT] Trop de tentatives", Unreached::Other),
+            ("[UN-CODE-INCONNU] ?", Unreached::Other),
+        ] {
+            let refused = Error::AuthRefused {
+                reason: reason.to_owned(),
+            };
+            assert_eq!(refused.unreached(), expected, "{reason}");
+        }
+        let cut = Error::Network(std::io::ErrorKind::TimedOut.into());
+        assert_eq!(cut.unreached(), Unreached::Network);
+        let refused = Error::Refused {
+            command: "SELECT".to_owned(),
+            reason: "LOGIN failed.".to_owned(),
+        };
+        assert_eq!(refused.unreached(), Unreached::Other);
     }
 }
