@@ -225,3 +225,60 @@ fn nothing() -> Recollected {
         by_meaning: Vec::new(),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// La **première** page non plus ne tient pas la boîte pendant qu'elle calcule : retenue au milieu,
+    /// elle laisse répondre une autre demande. Le contrôle : elle est bien partie, et finit ensuite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_page_does_not_hold_the_mailbox_while_it_computes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mailbox = Arc::new(Mutex::new(mailcore::Mailbox::open(&root).unwrap()));
+        let jobs = crate::jobs::Jobs::start(
+            Arc::clone(&mailbox),
+            root,
+            crate::jobs::Sources::new(Vec::new()),
+        );
+        let api = Api::new(Arc::clone(&mailbox), jobs);
+        let ask = serde_json::json!({"query": "facture de Paul", "interpret": true});
+        // La connexion à part s'ouvre à la première demande, qui prend la boîte pour en lire la place.
+        api.recollect(ask.clone()).await.unwrap();
+
+        // Tout le calcul se fait derrière ce verrou-ci : le tenir l'arrête en plein milieu.
+        let shelf = Arc::clone(&api.shelf);
+        let (stopped, wait) = std::sync::mpsc::channel();
+        let (free, freed) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _store = lock(&shelf.store);
+            stopped.send(()).unwrap();
+            let _ = freed.recv();
+        });
+        wait.recv().unwrap();
+        let searching = {
+            let api = api.clone();
+            tokio::spawn(async move { api.recollect(ask).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !searching.is_finished(),
+            "la recherche n'est pas passée par là"
+        );
+        let read = mailapi::jsonrpc::Request {
+            jsonrpc: None,
+            id: Some(serde_json::json!(1)),
+            method: mailapi::method::FOLDERS_LIST.to_owned(),
+            params: Value::Null,
+        };
+        let other = tokio::time::timeout(Duration::from_secs(10), api.handle(read)).await;
+        free.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(other.is_ok(), "la boîte était tenue pendant le calcul");
+        searching.await.unwrap().unwrap();
+    }
+}

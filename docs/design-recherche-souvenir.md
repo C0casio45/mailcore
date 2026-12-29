@@ -116,8 +116,7 @@ tant que les anciens existent. À joindre au prochain changement d'index, pas à
 **Ce que ça coûte**, en opérations : une demande qui peut nommer quelqu'un lit tout le carnet une fois ;
 « une pièce », « envoyé », un dossier ou « sans la corbeille » lisent chacun la liste des numéros de
 message concernés, puis l'index la parcourt — une part de la boîte, pas quelques lignes. Une demande
-comprise fait jusqu'à sept passages dans l'index au lieu d'un à trois. **Le temps reste à mesurer, machine
-au repos**, sur une grande boîte.
+comprise fait jusqu'à sept passages dans l'index au lieu d'un à trois. Le temps est mesuré au § 5.
 
 Aucune dépendance nouvelle dans `mailcore`. Le fuseau est lu avec `jiff`, déjà au graphe et déjà
 employé par la coquille : le décalage d'un jour dépend des règles d'été de son année.
@@ -283,3 +282,48 @@ sans la bonne lecture du côté : « travaux chez paul lemoine », « ce que m'a
 
 Un sans-faute sur un jeu et un moteur du même auteur dit que les mécanismes marchent, pas que la
 recherche est bonne : il faut maintenant de vraies demandes.
+
+## 5. Le temps, relevé du 2026-12-29
+
+`cargo xtask measure-souvenir-speed` : une boîte inventée de 75 000 messages, trois comptes, 60 dossiers,
+neuf mille correspondants, 18 720 messages avec pièce jointe dont 6 364 PDF, dans un store jetable. Chaque
+demande passe par `search.query`. Trois tours, le premier jeté.
+
+**Ce que ça vaut.** Un serveur Linux partagé, chargé de 7 à 14 pendant les relevés, pas le PC ; des
+messages courts ; aucun modèle du sens. L'écart avant-après, d'un facteur un et demi à
+quatre, dépasse la dispersion ; le deuxième chiffre des millisecondes, non. « Un service neuf » veut dire processus neuf,
+**pas disque froid** : le cache du système était chaud.
+
+Médianes en millisecondes, tours 2 et 3 ; la dernière colonne est la dispersion après correction.
+
+| Demande | Avant | Après | min – max |
+|---|---|---|---|
+| mots seuls | 22 / 26 | 7,4 / 10,0 | 6,8 – 16 |
+| une personne | 58 / 63 | 28 / 30 | 25 – 40 |
+| une période | 23 / 29 | 15 / 13 | 12 – 26 |
+| un PDF | 51 / 61 | 13 / 18 | 12 – 23 |
+| une pièce jointe | 80 / 90 | 22 / 22 | 20 – 45 |
+| envoyé | 80 / 92 | 26 / 25 | 25 – 39 |
+| un dossier | 43 / 47 | 16 / 16 | 14 – 23 |
+| tout ensemble | 114 / 123 | 46 / 44 | 41 – 68 |
+| filtres sans un mot (année et pièce) | 22 | 11 / 9 | 7 – 21 |
+| triée par date | 18 / 20 | 11 / 9 | 9 – 18 |
+| page suivante | 0,7 / 0,5 | 0,6 / 0,6 | 0,5 – 3,2 |
+| première demande d'un service neuf | 56 / 88 | 43 / 38 | — |
+
+La cible, moins de 100 ms à chaud, est tenue partout. La recherche à la lettre, sur les mêmes mots, prend
+1 à 4 ms.
+
+**Ce que la mesure accusait.** Ni le carnet (1,7 ms) ni la liste des pièces jointes (11 ms au plus) : les
+cinq passages qui notent les messages, 60 ms, et les deux comptes, 33. Deux corrections, donc : les
+listes de numéros sont traduites en documents une fois par demande au lieu d'une fois par passage
+(`recollect::among`), et les colonnes de l'index s'ouvrent une fois par passage au lieu d'une fois par
+message.
+
+**Ce qu'elle a trouvé sans le chercher : tantivy 0.26.1 se trompait de messages.** La même boîte, indexée
+trois fois, rendait 4 791, 4 514 puis 4 551 messages à la même demande, et 24 261, 29 493 puis 29 435 à une
+autre. C'est son défaut n° 3086, corrigé en 0.26.2 : avec elle, deux boîtes donnent toutes deux 4 792 et
+32 647. Le banc gelé, à huit mille messages, rend le même relevé dans les deux versions : il ne pouvait
+pas le voir. `recollect::exhaustive` le montre sur une demande de trois messages : 0.26.1 en rend un quatrième. Les colonnes « avant » et « après »
+ci-dessus n'ont donc pas tout à fait le même travail : après, il y a plus de messages à noter. Les mêmes
+corrections, relevées avec 0.26.1 sur une machine un peu moins chargée, donnaient 33 ms pour tout ensemble.

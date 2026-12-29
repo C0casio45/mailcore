@@ -14,6 +14,8 @@
 //! pas de pièce, l'autre sens. Ce que ça établit : des mécanismes. Ce que ça n'établit pas : ce que
 //! les gens tapent, et la part de leurs recherches qui y gagne.
 
+pub mod speed;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};

@@ -161,6 +161,20 @@ enum Command {
         understood: bool,
     },
 
+    /// Le temps d'une demande comprise, à côté de l'ancienne recherche, sur une grande boîte inventée. En
+    /// `--release`, sans compiler ; le premier tour se jette.
+    MeasureSouvenirSpeed {
+        /// Où créer le répertoire jetable.
+        #[arg(long, default_value = "target/measure-souvenir-speed")]
+        work: Utf8PathBuf,
+        /// La taille de la boîte.
+        #[arg(long, default_value_t = 75_000)]
+        messages: usize,
+        /// Combien de tours.
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+    },
+
     /// Retrouver un ancien message avec ce dont on se souvient : une personne, une époque, une pièce,
     /// quelques mots — 98 requêtes gelées sur dix ans de courrier inventé, et la règle qui juge.
     ///
@@ -1228,6 +1242,11 @@ fn run() -> Result<()> {
         Command::MeasureReplies { store, limit } => replies::measure(&store, limit),
         Command::MeasureFollowup { messages } => followup::measure(messages),
         Command::MeasureFilters { messages } => filters::measure(messages),
+        Command::MeasureSouvenirSpeed {
+            work,
+            messages,
+            rounds,
+        } => souvenir::speed::measure(&work, messages, rounds),
         Command::MeasureSouvenir {
             work,
             reserve,
