@@ -4144,7 +4144,7 @@ mod tests {
     async fn a_refused_send_comes_back_as_a_draft_or_is_thrown_away() {
         let (_dir, api, root) = api_that_can_send();
         let store = Store::open(&root).unwrap();
-        let send = json!({"account": 1, "to": ["jean@ailleurs.fr"], "subject": "devis",
+        let send = json!({"account": 1, "to": ["jean@ailleurs.invalid"], "subject": "devis",
             "text": "Bonjour.", "in_reply_to": "b@x.invalid"});
         for method in ["outbox.reopen", "outbox.discard"] {
             let queued = call(&api, "outbox.send", send.clone()).await;
@@ -4164,7 +4164,7 @@ mod tests {
             if method == "outbox.reopen" {
                 let draft = done["draft"].take();
                 assert_eq!(draft["subject"], "devis");
-                assert_eq!(draft["to"], "jean@ailleurs.fr");
+                assert_eq!(draft["to"], "jean@ailleurs.invalid");
                 assert_eq!(draft["in_reply_to"], "b@x.invalid");
                 assert_eq!(draft["id"], json!(store.drafts().unwrap()[0].id.unwrap().0));
             }
