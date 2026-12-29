@@ -114,7 +114,7 @@ const JOB_PATIENCE: Duration = Duration::from_secs(20);
 ///
 /// Composée à un seul endroit : les tâches, l'API et le journal disent la même chose.
 pub(crate) const UPDATED: &str = "mailcore a été mis à jour pendant que ce programme tournait : \
-                                  fermez et rouvrez l'application, ou redémarrez maild. D'ici là, \
+                                  fermez et rouvrez mailcore. D'ici là, \
                                   rien n'est reçu, envoyé ni enregistré.";
 
 impl Service {

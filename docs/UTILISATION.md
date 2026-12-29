@@ -89,7 +89,7 @@ déplace pas.
 | `Ctrl Entrée` | envoyer |
 | `E` · `Suppr` · `D` | archiver · corbeille · déplacer |
 | `X`, `Ctrl` clic, `Maj` clic | choisir plusieurs messages |
-| `Ctrl Z` | annuler le dernier rangement |
+| `Ctrl+Z` | annuler le dernier rangement |
 | `U` | lu, non lu |
 | `M` | mise en page, ou texte |
 | `V` · `S` · `←` `→` | aperçu d'une pièce · l'enregistrer · pièce voisine |

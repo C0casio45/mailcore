@@ -197,7 +197,7 @@ async fn a_query_with_operators_is_answered_by_the_words_alone() {
     );
     let semantic = results.semantic.unwrap();
     assert!(
-        semantic.sentence.contains("opérateurs"),
+        semantic.sentence.contains("comme demandé"),
         "{}",
         semantic.sentence
     );

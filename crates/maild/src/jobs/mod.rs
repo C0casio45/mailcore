@@ -750,8 +750,8 @@ impl Jobs {
 }
 
 /// Ce que l'utilisateur lit sur un job qui a paniqué.
-const PANICKED: &str = "la tâche s'est arrêtée sur une erreur interne et n'est pas relancée : voir le \
-                        journal du démon";
+const PANICKED: &str = "la tâche s'est arrêtée sur une erreur interne et n'est pas relancée : le \
+                        journal dit pourquoi";
 
 /// Une passe de suivi d'une moisson, isolée des autres : `Err(())` si elle a échoué ou paniqué, la
 /// raison étant alors au journal.
@@ -1083,7 +1083,7 @@ impl Worker {
 
                 let stats = import_profile(&store, &options, progress).map_err(|source| {
                     tracing::error!(%source, "import en échec");
-                    "l'import a échoué : voir le journal du démon".to_owned()
+                    "l'import a échoué : le journal dit pourquoi".to_owned()
                 })?;
                 Ok(imported(&stats))
             }
@@ -1091,7 +1091,7 @@ impl Worker {
             Kind::Index => {
                 let stats = mailcore::index::rebuild(&store, progress).map_err(|source| {
                     tracing::error!(%source, "indexation en échec");
-                    "l'indexation a échoué : voir le journal du démon".to_owned()
+                    "l'indexation a échoué : le journal dit pourquoi".to_owned()
                 })?;
 
                 // **Le point de tout ça.** Sans ce rechargement, le démon annoncerait
@@ -1114,8 +1114,8 @@ impl Worker {
             Kind::Upgrade => {
                 let ready = mailcore::index::upgrade::finish(&store, progress).map_err(|source| {
                     tracing::error!(%source, "index tolérant non mis en service");
-                    "l'index n'a pas pu être amélioré, l'ancien reste en service : voir le journal \
-                     du démon"
+                    "l'index n'a pas pu être amélioré, l'ancien reste en service : le journal dit \
+                     pourquoi"
                         .to_owned()
                 })?;
                 if ready {
@@ -1132,9 +1132,9 @@ impl Worker {
             Kind::Thread => {
                 let stats = mailcore::thread::rebuild(&store, progress).map_err(|source| {
                     tracing::error!(%source, "threading en échec");
-                    "le threading a échoué : voir le journal du démon".to_owned()
+                    "les échanges n'ont pas pu être regroupés : le journal dit pourquoi".to_owned()
                 })?;
-                Ok(format!("{} fils reconstruits", stats.threads))
+                Ok(format!("{} échanges regroupés", stats.threads))
             }
 
             // **Une reconstruction complète, demandée explicitement.** La moisson, elle, avance le
@@ -1144,7 +1144,8 @@ impl Worker {
             Kind::Contacts => {
                 let stats = mailcore::contacts::rebuild(&store, progress).map_err(|source| {
                     tracing::error!(%source, "carnet en échec");
-                    "le carnet a échoué : voir le journal du démon".to_owned()
+                    "le carnet d'adresses n'a pas pu être refait : le journal dit pourquoi"
+                        .to_owned()
                 })?;
                 // Les envois sont dits, parce que c'est le contrôle du carnet : un zéro veut
                 // dire que le classement n'a plus qu'un signal sur deux.
@@ -1159,15 +1160,15 @@ impl Worker {
             Kind::Follow => {
                 let stats = mailcore::index::update(&store, progress).map_err(|source| {
                     tracing::error!(%source, "index non mis à jour après la lecture des PDF");
-                    "l'index n'a pas pu prendre le texte des PDF : voir le journal du démon"
+                    "le texte des PDF joints n'est pas entré dans la recherche : le journal dit pourquoi"
                         .to_owned()
                 })?;
                 if stats.indexed > 0 {
                     self.reload_search();
                 }
                 Ok(format!(
-                    "{} message(s) indexés avec le texte de leurs PDF",
-                    stats.indexed
+                    "le texte des PDF de {} entre dans la recherche",
+                    counted(stats.indexed, "message", "messages")
                 ))
             }
 
@@ -1205,8 +1206,8 @@ impl Worker {
                     Ok(stats) => {
                         if stats.staged > 0 {
                             said.push_str(&format!(
-                                " — {} message(s) rangé(s) par les filtres",
-                                stats.staged
+                                " — {} par les filtres",
+                                counted(stats.staged, "message rangé", "messages rangés")
                             ));
                         }
                         for pushed in stats.accounts {
@@ -1224,7 +1225,7 @@ impl Worker {
                         }
                     }
                     Err(()) => {
-                        said.push_str(" — filtres non appliqués, voir le journal");
+                        said.push_str(" — filtres non appliqués, le journal dit pourquoi");
                     }
                 }
 
@@ -1237,17 +1238,27 @@ impl Worker {
                         // Sans ce rechargement, le démon continuerait de chercher dans
                         // l'ancien index jusqu'à son redémarrage. Le même point que `Kind::Index`.
                         self.reload_search();
-                        said.push_str(&format!(
-                            " — {} message(s) indexés{}",
-                            stats.indexed,
-                            unreadable(stats.unreadable)
-                        ));
+                        tracing::info!(
+                            messages = stats.indexed,
+                            illisibles = stats.unreadable,
+                            "index mis à jour"
+                        );
+                        if stats.unreadable > 0 {
+                            said.push_str(&format!(
+                                " — {}",
+                                counted(
+                                    stats.unreadable,
+                                    "contenu illisible, trouvable par son seul en-tête",
+                                    "contenus illisibles, trouvables par leurs seuls en-têtes"
+                                )
+                            ));
+                        }
                     }
                     Ok(_) => {}
                     // Aucune des trois passes de suivi ne fait échouer la moisson : le courrier
                     // est arrivé, et c'est ce que l'utilisateur attendait. Le dire, et continuer.
                     Err(()) => {
-                        said.push_str(" — index non mis à jour, voir le journal");
+                        said.push_str(" — recherche non mise à jour, le journal dit pourquoi");
                     }
                 }
 
@@ -1258,34 +1269,32 @@ impl Worker {
                 // Elle est plus qu'un rattrapage des nouveaux — un fil se calcule à partir de
                 // messages qui arrivent **après** celui qu'on traite — donc elle recalcule le
                 // voisinage touché. Voir `mailcore::thread::update`. Quand ce voisinage est trop
-                // large, elle refait tout et le dit : c'est ce que `full_pass` porte, et il est
-                // rapporté parce qu'une passe qui a coûté une minute ne doit pas passer pour une
+                // large, elle refait tout et le dit : c'est ce que `full_pass` porte, et le journal
+                // le garde parce qu'une passe qui a coûté une minute ne doit pas passer pour une
                 // passe qui a coûté un millième de seconde.
                 match shielded("fils", || mailcore::thread::update(&store, progress)) {
                     Ok(stats) if stats.messages > 0 => {
-                        said.push_str(&format!(
-                            " — {} message(s) rattachés{}",
-                            stats.messages,
-                            if stats.full_pass {
-                                ", par une reconstruction complète"
-                            } else {
-                                ""
-                            }
-                        ));
+                        tracing::info!(
+                            messages = stats.messages,
+                            complete = stats.full_pass,
+                            "échanges mis à jour"
+                        );
                     }
                     Ok(_) => {}
                     Err(()) => {
-                        said.push_str(" — fils non mis à jour, voir le journal");
+                        said.push_str(" — échanges non mis à jour, le journal dit pourquoi");
                     }
                 }
 
                 match shielded("carnet", || mailcore::contacts::update(&store, progress)) {
                     Ok(stats) if stats.scanned > 0 => {
-                        said.push_str(&format!(" — carnet : {} adresses", stats.addresses));
+                        tracing::info!(adresses = stats.addresses, "carnet mis à jour");
                     }
                     Ok(_) => {}
                     Err(()) => {
-                        said.push_str(" — carnet non mis à jour, voir le journal");
+                        said.push_str(
+                            " — carnet d'adresses non mis à jour, le journal dit pourquoi",
+                        );
                     }
                 }
                 // Décidé **après** les passes : ce qu'une moisson précédente a laissé se range et
@@ -1364,14 +1373,32 @@ fn count_draft(
     if progress.is_cancelled() {
         return Ok(("comptage annulé".to_owned(), numbers));
     }
-    Ok((
-        format!(
-            "{} message(s) de la boîte de réception correspondraient, {} partiraient si le \
-             filtre leur était appliqué",
-            numbers.matched, numbers.staged
-        ),
-        numbers,
-    ))
+    Ok((format!("{}, sans rien ranger", matching(&numbers)), numbers))
+}
+
+fn accounts_down(n: usize) -> String {
+    counted(n, "compte en échec", "comptes en échec")
+}
+
+fn folders_down(n: usize) -> String {
+    counted(n, "dossier en échec", "dossiers en échec")
+}
+
+/// Un nombre et son nom, accordé.
+fn counted(n: impl std::fmt::Display + PartialEq + From<u8>, one: &str, many: &str) -> String {
+    let name = if n == 1_u8.into() { one } else { many };
+    format!("{n} {name}")
+}
+
+/// Ce qu'un comptage a trouvé.
+fn matching(numbers: &mailapi::dto::FilterApplied) -> String {
+    let matched = "correspond à ce filtre, dans la boîte de réception";
+    let many = "correspondent à ce filtre, dans la boîte de réception";
+    counted(
+        numbers.matched,
+        &format!("message {matched}"),
+        &format!("messages {many}"),
+    )
 }
 
 /// Un refus du store est une phrase pour l'utilisateur, rendue telle quelle ; tout autre échec
@@ -1383,7 +1410,7 @@ fn filter_refusal(source: mailcore::Error) -> String {
         }
         other => {
             tracing::error!(source = %other, "filtre en échec");
-            "le filtre n'a pas pu être appliqué : voir le journal du démon".to_owned()
+            "le filtre n'a pas pu être appliqué : le journal dit pourquoi".to_owned()
         }
     }
 }
@@ -1391,11 +1418,10 @@ fn filter_refusal(source: mailcore::Error) -> String {
 /// Le bilan d'un import, ce qu'il a laissé de côté compris.
 fn imported(stats: &mailimport::import::ImportStats) -> String {
     let mut said = format!(
-        "{} messages lus, {} contenus stockés, {} doublons ({:.1} %)",
-        stats.messages_read,
-        stats.blobs_created,
-        stats.duplicates,
-        stats.dedup_ratio()
+        "{}, {}, {} déjà là",
+        counted(stats.messages_read, "message lu", "messages lus"),
+        counted(stats.blobs_created, "nouveau", "nouveaux"),
+        stats.duplicates
     );
     for reserve in stats.reserves() {
         said.push_str(" — ");
@@ -1428,8 +1454,8 @@ fn apply_filter(
         let accounts = store.usable_accounts().map_err(filter_refusal)?;
         if accounts.iter().any(|it| it.id == account && !it.enabled) {
             return Err(
-                "le compte de ce filtre est en pause : redéclarez-le dans Paramètres pour \
-                 appliquer le filtre"
+                "le compte de ce filtre est en pause : reconnectez-le dans Paramètres → \
+                 Comptes pour appliquer le filtre"
                     .to_owned(),
             );
         }
@@ -1447,26 +1473,19 @@ fn apply_filter(
     // drapeau — une annulation arrivée après la mise en file laisse des messages hors de la liste.
     if progress.is_cancelled() {
         let said = if dry_run || numbers.staged == 0 {
-            "annulé avant toute mise en file".to_owned()
+            "annulé, aucun message n'a bougé".to_owned()
         } else {
             format!(
-                "{} message(s) mis en file par le filtre — poussée annulée, elle partira à la \
-                 prochaine synchronisation",
-                numbers.staged
+                "{}{LATER}",
+                counted(numbers.staged, "message rangé", "messages rangés")
             )
         };
         return Ok((said, numbers));
     }
     if dry_run {
-        return Ok((
-            format!(
-                "{} message(s) de la boîte de réception correspondent, {} partiraient",
-                numbers.matched, numbers.staged
-            ),
-            numbers,
-        ));
+        return Ok((format!("{}, sans rien ranger", matching(&numbers)), numbers));
     }
-    let mut said = format!("{} message(s) mis en file par le filtre", numbers.staged);
+    let mut said = counted(numbers.staged, "message rangé", "messages rangés");
     // **Poussé dans le même job**, comme le second passage d'une synchronisation : sans lui, les
     // messages quittaient la liste et attendaient la prochaine arrivée pour partir chez le
     // serveur. Les jobs sont sériels, donc aucune autre synchronisation ne tourne en même temps.
@@ -1474,9 +1493,7 @@ fn apply_filter(
         && let Some(account) = account
     {
         match push(account.0) {
-            Ok(_) if progress.is_cancelled() => {
-                said.push_str(" — poussée annulée, elle partira à la prochaine synchronisation")
-            }
+            Ok(_) if progress.is_cancelled() => said.push_str(LATER),
             // **La phrase se compose sur ce qui reste, pas sur le succès de la synchronisation** :
             // elle réussit aussi quand un dossier a refusé, ou quand le compte n'avait rien à
             // synchroniser.
@@ -1484,13 +1501,13 @@ fn apply_filter(
                 Ok(left) => said.push_str(&pushed(left)),
                 Err(source) => {
                     tracing::warn!(%source, "reste d'un filtre illisible");
-                    said.push_str(" — ce que le serveur en a fait n'a pas pu être relu");
+                    said.push_str(" ici — ce que le fournisseur en a fait n'a pas pu être relu");
                 }
             },
             Err(reason) => {
                 tracing::warn!(compte = account.0, "application d'un filtre non poussée");
                 said.push_str(&format!(
-                    " — poussée en attente de la prochaine synchronisation ({reason})"
+                    " ici — le fournisseur le saura à la prochaine synchronisation ({reason})"
                 ));
             }
         }
@@ -1498,20 +1515,27 @@ fn apply_filter(
     Ok((said, numbers))
 }
 
+/// La fin d'une phrase « n messages rangés », quand l'annulation a précédé la poussée.
+const LATER: &str = " ici — annulé avant de le dire au fournisseur, qui le saura à la prochaine \
+                     synchronisation";
+
 /// Ce qu'on dit d'une poussée, sur ce qu'elle a laissé.
 fn pushed(left: mailcore::store::filters::Leftovers) -> String {
     if left.waiting == 0 && left.refused == 0 {
-        return ", puis poussés chez le serveur".to_owned();
+        return ", chez le fournisseur aussi".to_owned();
     }
-    let mut said = String::new();
+    let mut said = " ici".to_owned();
     if left.waiting > 0 {
         said.push_str(&format!(
-            " — {} attend(ent) encore de partir chez le serveur, à la prochaine synchronisation",
+            " — {} encore à dire au fournisseur, à la prochaine synchronisation",
             left.waiting
         ));
     }
     if left.refused > 0 {
-        said.push_str(&format!(" — {} refusé(s) par le serveur", left.refused));
+        said.push_str(&format!(
+            " — {} par le fournisseur",
+            counted(left.refused, "refusé", "refusés")
+        ));
     }
     said
 }
@@ -1682,7 +1706,7 @@ fn sync_each(
     // en base est écarté, les autres se synchronisent. Voir `Store::usable_accounts`.
     let accounts = store.usable_accounts().map_err(|source| {
         tracing::error!(%source, "lecture des comptes");
-        "les comptes sont illisibles : voir le journal du démon".to_owned()
+        "les comptes sont illisibles : le journal dit pourquoi".to_owned()
     })?;
 
     let wanted: Vec<&mailcore::Account> = accounts
@@ -1752,12 +1776,7 @@ fn sync_each(
                 if !report.cancelled {
                     tell(account.id.0, How::reached(&report), Fate::Read);
                 }
-                total.folders += report.folders;
-                total.skipped += report.skipped;
-                total.fetched += report.fetched;
                 total.stored += report.stored;
-                total.duplicates += report.duplicates;
-                total.vanished += report.vanished;
                 cancelled |= report.cancelled;
                 if !report.failures.is_empty() {
                     // Un compte, pas les phrases : chacune commence par le nom du dossier, écrit
@@ -1778,6 +1797,7 @@ fn sync_each(
                     evites = report.skipped,
                     recus = report.fetched,
                     nouveaux = report.stored,
+                    doublons = report.duplicates,
                     "compte synchronisé"
                 );
             }
@@ -1803,37 +1823,33 @@ fn sync_each(
         return Err(nobody(&failed).to_owned());
     }
 
-    let dedup = total
-        .dedup_ratio()
-        .map_or_else(String::new, |it| format!(", dédup {it:.1} %"));
     let interrupted = if cancelled { ", interrompu" } else { "" };
     let notes = match (failed.len(), total.unread) {
         (0, 0) => String::new(),
-        (comptes, 0) => format!(", {comptes} compte(s) en échec"),
-        (0, dossiers) => format!(", {dossiers} dossier(s) en échec"),
+        (comptes, 0) => format!(", {}", accounts_down(comptes)),
+        (0, dossiers) => format!(", {}", folders_down(dossiers)),
         (comptes, dossiers) => {
-            format!(", {comptes} compte(s) et {dossiers} dossier(s) en échec")
+            format!(", {} et {}", accounts_down(comptes), folders_down(dossiers))
         }
     };
     // Des messages que le serveur a et que l'application ne montre pas : ce n'est pas un échec, et
     // ça ne se tait pas.
     let absent: usize = total.missing.iter().map(|(_, count)| count).sum();
     let absent = if absent > 0 {
-        format!(", {absent} message(s) que le serveur n'a pas rendus")
+        format!(
+            ", {} que le serveur n'a pas rendus",
+            counted(absent, "message", "messages")
+        )
     } else {
         String::new()
     };
-    // Les dossiers évités sont dits, pas tus : « 80 dossiers en 5 s » sans explication ferait
-    // douter du chiffre, et « 78 déjà à jour » le rend lisible.
-    let avoided = if total.skipped > 0 {
-        format!(" ({} déjà à jour)", total.skipped)
+    // Ce que chaque compte a reçu, sauté et dédoublonné est au journal, compte par compte.
+    let new = if total.stored == 0 {
+        "rien de nouveau".to_owned()
     } else {
-        String::new()
+        counted(total.stored, "nouveau message", "nouveaux messages")
     };
-    Ok(format!(
-        "{} dossier(s){avoided}, {} message(s) reçus, {} nouveau(x){dedup}{absent}{notes}{interrupted}",
-        total.folders, total.fetched, total.stored
-    ))
+    Ok(format!("{new}{absent}{notes}{interrupted}"))
 }
 
 /// L'instant présent en secondes Unix.
@@ -1977,7 +1993,7 @@ mod tests {
                 fate: Fate::Password,
             },
         ];
-        for said in [Ok("1 dossier(s)".to_owned()), Err("rien".to_owned())] {
+        for said in [Ok("rien de nouveau".to_owned()), Err("rien".to_owned())] {
             let told = accounts.clone();
             let (failed, given) = (said.is_err(), said.clone());
             let (_dir, jobs) = harvesting(move |_| Synced {
@@ -2109,14 +2125,14 @@ mod tests {
     #[test]
     fn a_sync_that_brought_nothing_from_any_folder_is_not_done() {
         let (_dir, jobs) = harvesting(|_| Synced {
-            said: Ok("3 dossier(s), 3 dossier(s) en échec".to_owned()),
+            said: Ok("rien de nouveau, 3 dossiers en échec".to_owned()),
             barren: true,
             ..reached()
         });
         let id = jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
         let ended = wait_final(&jobs, id);
         assert_eq!(ended.state, State::Failed);
-        assert!(ended.message.unwrap().contains("3 dossier(s) en échec"));
+        assert!(ended.message.unwrap().contains("3 dossiers en échec"));
     }
 
     #[test]
@@ -2258,12 +2274,12 @@ mod tests {
         // que dans son texte, que l'application du filtre jetait.
         let (_dir, store, _, filter) = filtered();
         let (said, numbers) = apply_filter(&store, filter, false, &Progress::new(), |_| {
-            Ok("2 dossier(s), 1 dossier(s) en échec".to_owned())
+            Ok("rien de nouveau, 1 dossier en échec".to_owned())
         })
         .unwrap();
         assert_eq!(numbers.staged, 2, "{said}");
-        assert!(!said.contains("poussés"), "{said}");
-        assert!(said.contains("2 attend(ent) encore"), "{said}");
+        assert!(!said.contains("fournisseur aussi"), "{said}");
+        assert!(said.contains("2 encore à dire"), "{said}");
 
         // Une partie refusée, le reste parti.
         let (_dir, store, _, filter) = filtered();
@@ -2274,9 +2290,9 @@ mod tests {
             Ok(String::new())
         })
         .unwrap();
-        assert!(!said.contains("poussés"), "{said}");
+        assert!(!said.contains("fournisseur aussi"), "{said}");
         assert!(
-            said.contains("1 refusé(s)") && !said.contains("attend"),
+            said.contains("1 refusé par") && !said.contains("encore"),
             "{said}"
         );
 
@@ -2289,7 +2305,10 @@ mod tests {
             Ok(String::new())
         })
         .unwrap();
-        assert!(said.contains("puis poussés chez le serveur"), "{said}");
+        assert!(
+            said.contains("2 messages rangés, chez le fournisseur aussi"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -2619,8 +2638,8 @@ mod tests {
         stats.oversized = 1;
         stats.aborted_files = 2;
         let said = imported(&stats);
-        assert!(said.contains("1 message(s) trop gros"), "{said}");
-        assert!(said.contains("2 dossier(s) abandonné(s)"), "{said}");
+        assert!(said.contains("1 message trop gros"), "{said}");
+        assert!(said.contains("2 dossiers abandonnés"), "{said}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Parce que **deux** surfaces l'affichent : la CLI et la coquille. Une copie chacune serait
 //! sans danger — une divergence sur une étiquette d'octets est cosmétique, pas corruptrice,
 //! contrairement au doublage des points — mais elle serait quand même deux endroits à corriger
-//! le jour où on préfère « 4,1 Mo » à « 4.1 Mio ».
+//! le jour où on préfère « 4,1 Mo » à « 4,1 Mio ».
 //!
 //! `mailapi` porte déjà les types que ces deux surfaces affichent, donc c'est là que la mise en
 //! forme de ces types appartient.
@@ -49,7 +49,7 @@ pub fn bytes(value: u64) -> String {
     if unit == 0 {
         format!("{value} o")
     } else {
-        format!("{scaled:.1} {}", UNITS[unit])
+        format!("{scaled:.1} {}", UNITS[unit]).replace('.', ",")
     }
 }
 
@@ -70,9 +70,9 @@ mod tests {
     fn scales_to_binary_units() {
         assert_eq!(bytes(0), "0 o");
         assert_eq!(bytes(1023), "1023 o");
-        assert_eq!(bytes(1024), "1.0 Kio");
-        assert_eq!(bytes(1_500_000), "1.4 Mio");
-        assert_eq!(bytes(10_871_635_968), "10.1 Gio");
+        assert_eq!(bytes(1024), "1,0 Kio");
+        assert_eq!(bytes(1_500_000), "1,4 Mio");
+        assert_eq!(bytes(10_871_635_968), "10,1 Gio");
     }
 
     #[test]
