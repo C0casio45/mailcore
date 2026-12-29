@@ -85,6 +85,9 @@ const NAMES: usize = 6;
 
 impl Shell {
     /// Retient la fermeture tant qu'un enregistrement n'est pas fini, et ferme ensuite.
+    ///
+    /// Un message qui attend dans la file de **cette** application la retient aussi : fermée, il
+    /// attendrait le prochain lancement, et rien ne le disait.
     pub(super) fn guard_closing(&mut self, ctx: &egui::Context) {
         // Ni un banc ni une capture n'enregistrent, et personne n'y répondrait.
         if self.closing.decided || self.bench != Bench::None || self.capturing {
@@ -102,6 +105,7 @@ impl Shell {
                 && self.unsaved.is_empty()
                 && self.unfinished().is_empty()
                 && self.typed().is_empty()
+                && self.waiting_here() == 0
             {
                 return;
             }
@@ -118,7 +122,8 @@ impl Shell {
         self.save_the_open_message();
         self.closing.lost.extend(self.parts.take_lost());
         let silent = self.closing.lost.is_empty() && self.closing.failures.is_empty();
-        let settled = self.unfinished().is_empty() && self.typed().is_empty();
+        let settled =
+            self.unfinished().is_empty() && self.typed().is_empty() && self.waiting_here() == 0;
         if self.parts.saving() == 0 && silent && settled {
             self.leave(ctx);
             return;
@@ -219,6 +224,7 @@ impl Shell {
         let pending = self.parts.saving_names();
         let unfinished = self.unfinished();
         let typed = self.typed();
+        let queued = self.waiting_here();
         let frame = egui::Frame::popup(&ctx.global_style())
             .corner_radius(0)
             .inner_margin(16);
@@ -226,7 +232,7 @@ impl Shell {
             .backdrop_color(egui::Color32::from_black_alpha(60))
             .frame(frame)
             .show(ctx, |ui| {
-                closing_body(ui, &pending, &unfinished, &typed, &self.closing)
+                closing_body(ui, &pending, &unfinished, &typed, queued, &self.closing)
             });
         let (stay, leave) = shown.inner;
         if leave {
@@ -237,12 +243,13 @@ impl Shell {
     }
 }
 
-/// Rend « Annuler » et « Fermer ».
+/// Rend « Ne pas fermer » et « Fermer ». `queued` : combien de messages attendent d'être remis d'ici.
 fn closing_body(
     ui: &mut egui::Ui,
     pending: &[String],
     unfinished: &[&str],
     typed: &[&str],
+    queued: usize,
     closing: &Closing,
 ) -> (bool, bool) {
     let lost = &closing.lost;
@@ -277,6 +284,16 @@ fn closing_body(
         names(ui, pending);
         ui.add_space(8.0);
     }
+    if queued > 0 {
+        ui.label(egui::RichText::new(not_gone(queued)).strong().size(17.0));
+        ui.add_space(4.0);
+        ui.label(if queued == 1 {
+            "Si vous fermez maintenant, il attendra le prochain lancement de mailcore."
+        } else {
+            "Si vous fermez maintenant, ils attendront le prochain lancement de mailcore."
+        });
+        ui.add_space(8.0);
+    }
     if !typed.is_empty() {
         ui.colored_label(
             crate::theme::warn(ui.ctx()),
@@ -299,9 +316,10 @@ fn closing_body(
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let stay = ui.button("Annuler").clicked();
+        // Pas « Annuler » : à côté de « l'envoi d'un message », il se lisait « annuler l'envoi ».
+        let stay = ui.button("Ne pas fermer").clicked();
         // La question peut changer sous le pointeur : elle se relit.
-        let label = if waits || !typed.is_empty() || !closing.failures.is_empty() {
+        let label = if waits || queued > 0 || !typed.is_empty() || !closing.failures.is_empty() {
             "Fermer quand même"
         } else {
             "Fermer"
@@ -309,6 +327,13 @@ fn closing_body(
         (stay, crate::settle::button(ui, ("fermer", label), label))
     })
     .inner
+}
+
+fn not_gone(count: usize) -> String {
+    match count {
+        1 => "Un message n'est pas encore parti".to_owned(),
+        many => format!("{many} messages ne sont pas encore partis"),
+    }
 }
 
 fn waiting_title(count: usize) -> String {
@@ -590,7 +615,7 @@ mod tests {
         assert!(drawn.says("n'a pas pu être rangé"), "{:?}", drawn.texts);
         assert!(service.saved().is_empty(), "redemandé en boucle");
         // On reste : le message est toujours là, une seule fois.
-        assert!(!window.press("Annuler").closed);
+        assert!(!window.press("Ne pas fermer").closed);
         assert!(!window.shell.is_closing());
         assert_eq!(
             window.shell.compose.as_ref().unwrap().text,
@@ -644,6 +669,10 @@ mod tests {
             service.says.send(reply).unwrap();
             window.wait();
             if accepted {
+                // Mis en file n'est pas parti : elle attend que cette application l'ait remis.
+                assert!(!window.wait().closed, "fermée avant la remise");
+                let gone = Reply::Outbox(vec![in_queue("sent")]);
+                service.says.send(gone).unwrap();
                 assert!(window.wait().closed || !window.close().cancelled);
             } else {
                 // Il croyait l'avoir envoyé : partir sans un mot serait lui mentir.
@@ -677,7 +706,7 @@ mod tests {
             "{:?}",
             drawn.texts
         );
-        assert!(!window.press("Annuler").closed);
+        assert!(!window.press("Ne pas fermer").closed);
         assert!(window.shell.editor.is_some());
         window.close();
         assert!(window.press("Fermer quand même").closed);
@@ -749,6 +778,8 @@ mod tests {
                 }
             };
             service.says.send(reply).unwrap();
+            let gone = Reply::Outbox(vec![in_queue("sent")]);
+            service.says.send(gone).unwrap();
             if deleted {
                 assert!(window.wait().closed || window.wait().closed);
             } else {
@@ -850,7 +881,7 @@ mod tests {
     fn the_two_answers_are_obeyed() {
         let mut window = Window::saving();
         window.close();
-        assert!(!window.press("Annuler").closed);
+        assert!(!window.press("Ne pas fermer").closed);
         assert!(!window.shell.is_closing() && window.shell.parts.saving() == 2);
         // Restée ouverte, elle ne se ferme pas toute seule après coup.
         window.shell.parts.arrived(7, 0, done());
@@ -861,6 +892,89 @@ mod tests {
         window.close();
         assert!(window.press("Fermer quand même").closed);
         assert!(!window.close().cancelled);
+    }
+
+    fn in_queue(state: &str) -> dto::Outgoing {
+        serde_json::from_value(serde_json::json!({
+            "id": 3, "account": 1, "sender": "a@exemple.invalid",
+            "recipients": ["b@exemple.invalid"], "state": state,
+            "doubtful": state == "committing", "attempts": 0, "queued_at": 1,
+            "last_error": null, "resendable": false,
+        }))
+        .unwrap()
+    }
+
+    /// Fermé dans les dix secondes qui suivent « Envoyer », le message attendait le prochain lancement
+    /// sans que rien ne le dise.
+    #[test]
+    fn a_message_still_in_the_queue_here_holds_the_window_until_it_leaves() {
+        let (mut window, service) = writing("");
+        window.shell.compose = None;
+        window.shell.outbox = vec![in_queue("queued")];
+        assert!(window.close().cancelled, "fermée sans rien dire");
+        window.wait();
+        let drawn = window.wait();
+        assert!(!drawn.closed);
+        assert!(
+            drawn.says("Un message n'est pas encore parti"),
+            "{:?}",
+            drawn.texts
+        );
+        assert!(
+            drawn.says("il attendra le prochain lancement"),
+            "{:?}",
+            drawn.texts
+        );
+        assert!(
+            !drawn.says("abandonne"),
+            "rien n'est perdu : {:?}",
+            drawn.texts
+        );
+        // Il part : elle se ferme seule.
+        let gone = Reply::Outbox(vec![in_queue("sent")]);
+        service.says.send(gone).unwrap();
+        assert!(window.wait().closed);
+
+        // Et l'on peut ne pas attendre.
+        let mut window = Window::new(super::super::tests::reading());
+        window.shell.outbox = vec![in_queue("queued"), in_queue("queued")];
+        window.close();
+        window.wait();
+        assert!(window.wait().says("2 messages ne sont pas encore partis"));
+        assert!(window.press("Fermer quand même").closed);
+    }
+
+    /// À peine envoyé, la file relue ne l'a pas encore : l'annonce du bas suffit.
+    #[test]
+    fn a_message_just_sent_holds_the_window_before_the_queue_is_read_again() {
+        let mut window = Window::new(super::super::tests::reading());
+        window
+            .shell
+            .is_leaving(3, 10, "Message en file.".to_owned());
+        assert!(window.close().cancelled);
+    }
+
+    /// Rien n'attend, ou ce n'est pas cet ordinateur qui remet : aucune question.
+    #[test]
+    fn nothing_waiting_here_means_no_question() {
+        for state in ["sent", "failed", "committing", "sending"] {
+            let mut window = Window::new(super::super::tests::reading());
+            window.shell.outbox = vec![in_queue(state)];
+            assert!(!window.close().cancelled, "{state}");
+        }
+        // Son compte est à réparer : attendre ici ne le ferait pas partir.
+        let mut held = in_queue("queued");
+        held.last_error = Some("Le mot de passe de ce compte manque.".to_owned());
+        let mut window = Window::new(super::super::tests::reading());
+        window.shell.outbox = vec![held];
+        assert!(!window.close().cancelled, "le compte est à réparer");
+        let mut window = Window::new(super::super::tests::reading());
+        window.shell.worker = crate::worker::Worker::far();
+        window.shell.outbox = vec![in_queue("queued")];
+        window
+            .shell
+            .is_leaving(4, 10, "Message en file.".to_owned());
+        assert!(!window.close().cancelled, "le service distant le remet");
     }
 
     /// Une pièce qui se lit pour être enregistrée compte aussi, puis la question qu'elle pose.

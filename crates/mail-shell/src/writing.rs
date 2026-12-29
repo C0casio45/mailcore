@@ -989,8 +989,8 @@ impl Shell {
             let send = ui
                 .add_enabled(ready, theme::primary("Envoyer"))
                 .on_hover_text(format!(
-                    "Le message partira {} — {SEND_KEY}",
-                    self.sent_while()
+                    "Le message part quelques secondes après, {} — {SEND_KEY}",
+                    self.sent_while().clause()
                 ));
             pending.send |= send.clicked() || (ready && shortcut);
             let join = ui

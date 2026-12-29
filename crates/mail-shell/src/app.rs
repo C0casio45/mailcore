@@ -2023,11 +2023,11 @@ impl Shell {
     }
 
     /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.
-    fn sent_while(&self) -> &'static str {
+    fn sent_while(&self) -> departure::SentWhile {
         if self.worker.is_remote() {
-            "même si vous fermez mailcore"
+            departure::SentWhile::Always
         } else {
-            "tant que mailcore est ouvert"
+            departure::SentWhile::Open
         }
     }
 
