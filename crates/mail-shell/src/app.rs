@@ -2553,11 +2553,12 @@ impl Shell {
                         // L'étiquette vient du service : un brouillon sans sujet est le cas
                         // ordinaire, et trois clients qui choisiraient chacun leur repli
                         // afficheraient trois listes différentes.
-                        if ui
-                            .link(elide(&draft.label, 90))
-                            .on_hover_text("Rouvrir ce brouillon")
-                            .clicked()
-                        {
+                        let label = elide(&draft.label, 90);
+                        let link = ui.add(theme::link(ui, &label));
+                        link.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &label)
+                        });
+                        if link.on_hover_text("Rouvrir ce brouillon").clicked() {
                             to_open = Some(draft.clone());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
