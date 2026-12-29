@@ -76,6 +76,31 @@ fn the_menus_of_a_message_answer() {
     window("choix du dossier", &["Déplacer"], open);
 }
 
+/// La ligne que désigne le clavier, dans le choix du dossier, répond par son fond, comme une entrée
+/// choisie de n'importe quelle liste : au survol, puis à l'appui.
+#[test]
+fn the_current_folder_of_the_chooser_changes_its_ground() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let mut it = played();
+        it.shell.message = None;
+        open(&mut it.shell);
+        let size = egui::vec2(1_280.0, 1_000.0);
+        let draw = move |ui: &mut egui::Ui| {
+            it.shell.panes(ui);
+        };
+        let mut probe = crate::feedback::Probe::new(theme, size, draw);
+        probe.click("Déplacer");
+        let rect = probe.button("Entrée");
+        let press = crate::settle::tests::mouse(rect.center(), true);
+        let mut ground = |events| probe.look(rect, events).0.grounds[0].1;
+        let rest = ground(vec![egui::Event::PointerGone]);
+        let over = ground(vec![egui::Event::PointerMoved(rect.center())]);
+        let down = ground(press);
+        let gaps = [(rest, over), (over, down)].map(|it| crate::feedback::gap(it.0, it.1));
+        assert!(gaps.iter().all(|it| *it >= 3.0), "{theme:?} : {gaps:.1?}");
+    }
+}
+
 #[test]
 fn the_choice_of_several_messages_answers() {
     window("choisir", &[], |shell| {
@@ -102,6 +127,28 @@ fn writing_answers() {
     window("écrire", &[], compose);
     window("écrire, menu Plus", &["Plus"], compose);
     window("écrire, compte", &["compte-1 moi@exemple.invalid"], compose);
+    // La signature du compte est connue : sa case, son aperçu, et l'entrée du menu s'allume.
+    let signed = |shell: &mut Shell| {
+        let mut draft = written("Bonjour", None, 1);
+        draft.attachments = vec![dto::Attached {
+            filename: "devis.pdf".to_owned(),
+            blob: "0".repeat(64),
+            size: 1_000,
+        }];
+        shell.close_message();
+        shell
+            .signatures
+            .insert(1, Some(mailhtml::rich::Document::plain("Cordialement")));
+        shell.open_compose(draft);
+    };
+    window("écrire, signature", &[], signed);
+    window("écrire, signature, menu Plus", &["Plus"], signed);
+    window("écrire, pièce perdue", &[], |shell| {
+        let mut draft = written("Bonjour", None, 1);
+        draft.missing = vec!["devis.pdf".to_owned()];
+        shell.close_message();
+        shell.open_compose(draft);
+    });
     window("répondre", &[], |shell| {
         open(shell);
         shell.start_reply(false);
@@ -156,6 +203,8 @@ fn the_bottom_of_the_window_answers() {
         ),
         ("voir l'entretien", Offer::Attention),
         ("reprendre", Offer::Draft { id: 3, under: None }),
+        ("voir la boîte d'envoi", Offer::Outbox),
+        ("reprendre le jeté", Offer::Thrown),
     ] {
         window(name, &[], move |shell| {
             shell.close_message();
@@ -194,11 +243,84 @@ fn the_pages_answer() {
     }
 }
 
+/// « Entretien » quand il y a de quoi faire : un rangement refusé, une relève ratée, un import.
+#[test]
+fn the_upkeep_with_something_to_do_answers() {
+    window("entretien chargé", &[], |shell| {
+        shell.show_page(Tab::Upkeep);
+        shell.moving.attention = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "folder": 1, "message": 2, "state": "refused", "target": 5,
+                "in_progress": false, "cancellable": true, "retryable": true, "asked_at": 1,
+                "last_error": "Refusé.", "subject": "Devis", "from_addr": "a@exemple.invalid",
+            }))
+            .unwrap(),
+        ];
+        shell.jobs = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "kind": "sync", "state": "failed", "done": 1, "total": 2,
+                "queued_at": 1, "finished_at": 2, "message": "refus",
+            }))
+            .unwrap(),
+        ];
+        shell.sources = vec![dto::Source {
+            id: 0,
+            path: "profil".to_owned(),
+        }];
+        shell.cache_host = Some("demon.invalid".to_owned());
+    });
+}
+
 #[test]
 fn the_source_window_answers() {
     window("source", &[], |shell| {
         open(shell);
         shell.open_source(crate::worker::SourceOf::Message(2), "Le sujet".to_owned());
+    });
+}
+
+/// La source arrivée : tout ce qu'elle a en plus est du texte à sélectionner.
+#[test]
+fn the_source_that_arrived_answers() {
+    window("source arrivée", &[], |shell| {
+        open(shell);
+        shell.open_source(crate::worker::SourceOf::Message(2), "Le sujet".to_owned());
+        shell.source.as_mut().unwrap().found = Some(dto::MessageSource {
+            headers: "Subject: devis\r\nFrom: a@exemple.invalid\r\n".to_owned(),
+            body: "Bonjour".to_owned(),
+            total: 60,
+            headers_truncated: false,
+            body_truncated: false,
+            invalid_sequences: 0,
+            escaped_controls: 0,
+        });
+    });
+}
+
+#[test]
+fn a_message_that_is_long_or_refused_answers() {
+    window("message long", &[], |shell| {
+        open(shell);
+        shell.body = mailhtml::blocks::blocks("<p>un</p><p>deux</p><p>trois</p>");
+        shell.body_shown = 1;
+    });
+    window("message refusé", &[], |shell| {
+        shell.close_message();
+        shell.selected = Some(2);
+        shell.open_error = Some("le service n'a pas répondu".to_owned());
+        shell.page_refused = Some("la base est occupée".to_owned());
+    });
+}
+
+#[test]
+fn the_folders_of_an_account_unfolded_answer() {
+    window("compte déplié", &[], |shell| {
+        shell.close_message();
+        let keys: Vec<String> = shell.side.iter().map(|it| it.key.clone()).collect();
+        for key in keys {
+            shell.folds.toggle(&key);
+        }
+        shell.lay_the_column();
     });
 }
 
@@ -238,6 +360,9 @@ fn a_small_window_answers() {
         shell.close_message();
     });
     window_in(small, "petite, message", &[], open);
+    window_in(small, "petite, réglages", &[], |shell| {
+        shell.show_page(Tab::General);
+    });
 }
 
 #[test]
@@ -256,6 +381,7 @@ fn many_recipients_and_trackers_answer() {
         );
     };
     window("destinataires, traceurs", &[], crowded);
+    window("destinataires dépliés", &["+5 autres"], crowded);
 }
 
 #[test]
@@ -281,5 +407,58 @@ fn a_link_in_a_text_answers() {
         assert_eq!(probe.link_answers(egui::pos2(110.0, 10.0)), (true, true));
         // À côté du lien, le texte se sélectionne et ne prétend pas se cliquer.
         assert!(!probe.link_answers(egui::pos2(15.0, 10.0)).0);
+    }
+}
+
+/// Sélectionner du texte à travers un lien ne le presse pas. Un vrai appui, si.
+#[test]
+fn a_link_crossed_by_a_selection_is_not_veiled() {
+    use crate::settle::tests::mouse;
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        // Un clic qui dure plus longtemps n'en est plus un : le temps ne doit pas trancher ici.
+        let veils = |events: &[Vec<egui::Event>]| {
+            let mut blocks = mailhtml::blocks::blocks(
+                "<p>Voir <a href=\"https://a.example/\">le long texte de ce lien</a> ici</p>",
+            );
+            let block = blocks.swap_remove(0);
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.set_theme(theme);
+            let veil = theme::accent(&ctx).gamma_multiply(0.2);
+            let mut time = 10.0;
+            let mut seen = 0;
+            let still = std::iter::once(Vec::new());
+            let all = still.clone().chain(events.iter().cloned()).chain(still);
+            for events in all {
+                time += 0.05;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 200.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    paragraph(ui, &block, None, false, 0.0);
+                });
+                let is_veil = |it: &&egui::epaint::ClippedShape| matches!(&it.shape, egui::Shape::Rect(it) if it.fill == veil);
+                seen = output.shapes.iter().filter(is_veil).count();
+                output.drop_without_applying_deltas();
+            }
+            seen
+        };
+        let moved = |x| vec![egui::Event::PointerMoved(egui::pos2(x, 10.0))];
+        let press = |x| mouse(egui::pos2(x, 10.0), true);
+        // Du texte jusqu'au lien, puis d'un bout à l'autre du lien.
+        assert_eq!(
+            veils(&[moved(15.0), press(15.0), moved(60.0), moved(110.0)]),
+            0
+        );
+        assert_eq!(veils(&[moved(60.0), press(60.0), moved(110.0)]), 0);
+        // Un appui, et le tremblement de la main n'y change rien.
+        assert_eq!(veils(&[moved(110.0), press(110.0)]), 1);
+        assert_eq!(veils(&[moved(110.0), press(110.0), moved(112.0)]), 1);
     }
 }

@@ -749,7 +749,8 @@ impl Page {
                 }
             }
 
-            ui.menu_button("Plus", |ui| {
+            let more = ui.button("Plus");
+            crate::theme::menu(&more).show(|ui| {
                 ui.set_min_width(180.0);
                 if writable {
                     self.rare(ui, account);
@@ -2109,11 +2110,64 @@ mod tests {
             ..an_account()
         };
         let listed = || with(an_account());
+        let known = || Known {
+            address: "marie@exemple.invalid".to_owned(),
+            form: AccountForm {
+                host: "imap.exemple.invalid".to_owned(),
+                username: "marie@exemple.invalid".to_owned(),
+                submission: Some(SubmissionForm {
+                    host: "smtp.exemple.invalid".to_owned(),
+                    security: "tls".to_owned(),
+                    ..SubmissionForm::default()
+                }),
+                ..AccountForm::new()
+            },
+            stored: false,
+        };
         type State<'a> = (&'a str, &'a [&'a str], &'a dyn Fn() -> Page);
-        let states: [State; 7] = [
+        let states: [State; 13] = [
             ("comptes", &[], &listed),
             ("comptes, menu", &["Plus"], &listed),
             ("compte en pause", &[], &|| with(paused())),
+            ("compte à mot de passe", &[], &|| {
+                with(AccountDetail {
+                    auth: "password".to_owned(),
+                    ..an_account()
+                })
+            }),
+            ("adresse connue", &[], &|| {
+                let mut page = Page::default();
+                page.stage_new(known(), false);
+                page
+            }),
+            ("mot de passe", &[], &|| {
+                let mut page = Page::default();
+                page.stage_new(known(), true);
+                page
+            }),
+            ("serveurs", &[], &|| {
+                let mut page = Page::default();
+                page.stage_new(known(), true);
+                page.entry.servers = true;
+                page
+            }),
+            (
+                "réglages avancés",
+                &["Réglages avancés (TLS, port 993, mot de passe)"],
+                &|| {
+                    let mut page = Page::default();
+                    page.stage_new(known(), true);
+                    page.entry.servers = true;
+                    page
+                },
+            ),
+            ("autorisation prête", &[], &|| Page {
+                consenting: Some(ConsentForm {
+                    client_id: "x".to_owned(),
+                    ..ConsentForm::default()
+                }),
+                ..listed()
+            }),
             ("oublier", &[], &|| Page {
                 forgetting: Some(1),
                 message: Some("un refus".to_owned()),

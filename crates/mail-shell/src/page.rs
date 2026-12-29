@@ -480,9 +480,7 @@ pub fn switch(ui: &mut egui::Ui, mode: &mut Mode, choices: [(Mode, &str); 2], ke
             choices.reverse();
         }
         for (value, label) in choices {
-            let button = theme::marked(ui, egui::Button::new(label), *mode == value);
-            if ui
-                .add(button)
+            if theme::marked(ui, egui::Button::new(label), *mode == value)
                 .on_hover_text(format!("Changer : {key}"))
                 .clicked()
             {

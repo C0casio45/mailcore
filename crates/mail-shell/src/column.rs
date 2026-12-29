@@ -272,7 +272,7 @@ impl Shell {
         }
         let said = format!("{name}, {unread} non lus. Changer de dossier");
         let response = drop_button(ui, text, &said);
-        egui::Popup::menu(&response)
+        theme::menu(&response)
             .id(floating())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .frame(egui::Frame::menu(ui.style()).inner_margin(0))

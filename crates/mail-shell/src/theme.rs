@@ -459,23 +459,35 @@ pub fn by_default(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// Un bouton qui peut être celui qu'on a choisi. Choisi, egui lui donne un fond fixe : il répond
 /// ici comme une ligne choisie.
-pub fn marked<'a>(ui: &egui::Ui, button: egui::Button<'a>, chosen: bool) -> egui::Button<'a> {
+pub fn marked(ui: &mut egui::Ui, button: egui::Button<'_>, chosen: bool) -> egui::Response {
     use egui::widget_style::WidgetState::{Active, Hovered};
     let button = button.selected(chosen);
-    if !chosen {
-        return button;
-    }
     let state = pointer_state(ui);
+    if !chosen || !matches!(state, Active | Hovered) {
+        return ui.add(button);
+    }
     let rows = if ui.visuals().dark_mode {
         ROW_DARK
     } else {
         ROW_LIGHT
     };
-    match state {
-        Hovered => button.fill(rows[2]),
-        Active => button.fill(rows[3]),
-        _ => button,
-    }
+    let fill = rows[if state == Active { 3 } else { 2 }];
+    // egui écrit le libellé dans l'accent, qui ne se lit plus assez sur ces fonds.
+    let ink = ui.visuals().strong_text_color();
+    let accent = std::mem::replace(&mut ui.visuals_mut().selection.stroke.color, ink);
+    let response = ui.add(button.fill(fill));
+    ui.visuals_mut().selection.stroke.color = accent;
+    response
+}
+
+/// Le menu qu'ouvre ce bouton. egui y retire tout bord : l'entrée qui a le focus du clavier ne
+/// se voyait plus.
+pub fn menu(button: &egui::Response) -> egui::Popup<'_> {
+    egui::Popup::menu(button).style(|style: &mut egui::Style| {
+        egui::containers::menu::menu_style(style);
+        let accent = style.visuals.hyperlink_color;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+    })
 }
 
 /// Une entrée d'une liste, choisie ou non.
@@ -484,8 +496,7 @@ pub fn entry<'a>(
     chosen: bool,
     label: impl egui::IntoAtoms<'a>,
 ) -> egui::Response {
-    let button = marked(ui, egui::Button::selectable(chosen, label), chosen);
-    ui.add(button)
+    marked(ui, egui::Button::selectable(chosen, label), chosen)
 }
 
 /// [`entry`], pour cette valeur : la choisir l'écrit.
@@ -553,7 +564,12 @@ impl egui::Widget for Bare {
         if matches!(state, Active | Hovered) {
             text = text.underline();
         }
-        ui.add(egui::Button::new(text).frame(false))
+        let response = ui.add(egui::Button::new(text).frame(false));
+        // Foncer un texte déjà sombre ne se voit pas.
+        if state == Active {
+            veil(ui, response.rect, 0.14);
+        }
+        response
     }
 }
 
@@ -970,6 +986,100 @@ mod tests {
                     assert!(gap >= 3.0, "{theme:?} : {what} d'un {name} = {gap:.1}");
                 }
             }
+        }
+    }
+
+    /// Un écran d'essai dans un thème, et la souris posée où on veut.
+    fn painted(
+        theme: egui::Theme,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> crate::feedback::Probe<impl FnMut(&mut egui::Ui)> {
+        crate::feedback::Probe::new(theme, egui::vec2(400.0, 300.0), draw)
+    }
+
+    /// L'entrée choisie d'une liste se lit sous la souris et pressée, telle qu'elle est peinte.
+    #[test]
+    fn a_chosen_entry_reads_in_every_state() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let measured = |ours: bool| {
+                let mut probe = painted(theme, move |ui: &mut egui::Ui| {
+                    if ours {
+                        entry(ui, true, "choisie");
+                    } else {
+                        // Avant : le même fond, et le libellé laissé dans l'accent.
+                        let rows = [ROW_LIGHT, ROW_DARK][usize::from(ui.visuals().dark_mode)];
+                        let button = egui::Button::selectable(true, "choisie");
+                        ui.add(match pointer_state(ui) {
+                            egui::widget_style::WidgetState::Hovered => button.fill(rows[2]),
+                            egui::widget_style::WidgetState::Active => button.fill(rows[3]),
+                            _ => button,
+                        });
+                    }
+                });
+                let rect = probe.button("choisie");
+                let spot = rect.center();
+                let press = crate::settle::tests::mouse(spot, true);
+                [
+                    vec![egui::Event::PointerGone],
+                    vec![egui::Event::PointerMoved(spot)],
+                    press,
+                ]
+                .map(|events| probe.look(rect, events).0.reads("choisie"))
+            };
+            let found = measured(true);
+            assert!(found.iter().all(|it| *it >= 4.5), "{theme:?} : {found:.2?}");
+            // Le contrôle : la même mesure refuse ce qu'on avait.
+            let found = measured(false);
+            assert!(found[1] < 4.5 && found[2] < 4.5, "{theme:?} : {found:.2?}");
+        }
+    }
+
+    /// Dans un menu et dans une liste, l'entrée qui a le focus du clavier se voit : trois pour un
+    /// contre le fond du menu, ce que WCAG demande à ce qui n'est pas du texte.
+    #[test]
+    fn the_keyboard_is_seen_in_a_menu() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Ours,
+            Egui,
+            List,
+        }
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let measured = |kind: Kind| {
+                let mut probe = painted(theme, move |ui: &mut egui::Ui| {
+                    let body = |ui: &mut egui::Ui| {
+                        let _ = ui.button("Premier");
+                        let _ = ui.button("Second");
+                    };
+                    let list = egui::ComboBox::from_id_salt("liste").selected_text("Plus");
+                    if kind == Kind::List {
+                        drop_list(ui, list, body);
+                        return;
+                    }
+                    let more = ui.button("Plus");
+                    if kind == Kind::Ours {
+                        menu(&more).show(body);
+                    } else {
+                        egui::Popup::menu(&more).show(body);
+                    }
+                });
+                probe.click("Plus");
+                let (first, second) = (probe.button("Premier"), probe.button("Second"));
+                probe.focus("Second");
+                let around = probe.look(first, Vec::new()).0.grounds[0].1;
+                let shown = probe.look(second, Vec::new()).0;
+                (shown.stands_out(around), shown.reads("Second"))
+            };
+            for kind in [Kind::Ours, Kind::List] {
+                let (seen, read) = measured(kind);
+                assert!(
+                    seen >= 3.0 && read >= 4.5,
+                    "{theme:?} : {seen:.2}, {read:.2}"
+                );
+            }
+            // Le contrôle : le menu d'egui, qu'on avait.
+            let (seen, _) = measured(Kind::Egui);
+            assert!(seen < 3.0, "{theme:?} : {seen:.2}");
         }
     }
 

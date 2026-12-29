@@ -485,7 +485,7 @@ impl Page {
                 ui.with_layout(line, |ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     let more = ui.add(crate::theme::link(ui, "Plus"));
-                    egui::Popup::menu(&more).show(|ui| {
+                    crate::theme::menu(&more).show(|ui| {
                         ui.set_min_width(180.0);
                         self.rare(ui, filter, (rank, ids), account, outcome);
                     });
@@ -1670,6 +1670,15 @@ mod tests {
                 }
             });
         }
+        crate::feedback::check("filtres, conditions", &[], || {
+            let mut page = Page {
+                busy: false,
+                ..states().swap_remove(5)
+            };
+            move |ui: &mut egui::Ui| {
+                page.show(ui, &[account()], &folders(), &Names::default());
+            }
+        });
         for at in 0..states().len() {
             let page = || states().swap_remove(at);
             let still = page().filters.is_none() && page().editing.is_none();
