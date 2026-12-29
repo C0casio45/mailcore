@@ -16,7 +16,7 @@ const ACCOUNT: f32 = 78.0;
 const ACCOUNT_MOST: f32 = 116.0;
 const DATE: f32 = 52.0;
 /// « 30 sept. 2023 », dans une recherche.
-const WHOLE_DATE: f32 = 86.0;
+const WHOLE_DATE: f32 = 90.0;
 /// Le blanc entre deux colonnes, et au bout de la ligne.
 const GAP: f32 = 12.0;
 /// Au-delà, le sujet s'éloigne trop de sa date pour qu'on suive la ligne des yeux.

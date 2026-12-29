@@ -214,16 +214,16 @@ fn a_folder_search_and_its_lines_answer() {
 #[test]
 fn results_and_their_order_answer() {
     for (name, newest, ids) in [
-        ("résultats", false, 1..=3),
-        ("résultats par date", true, 1..=3),
-        ("rien par date", true, 1..=0),
+        ("résultats", false, 3),
+        ("résultats par date", true, 3),
+        ("rien par date", true, 0),
     ] {
         window(name, &[], move |shell| {
             shell.close_message();
             shell.query = "sujet".to_owned();
             shell.searched = "sujet".to_owned();
             shell.found.newest = newest;
-            shell.show_results(ids.clone().map(row).collect());
+            shell.show_results((1..=ids).map(row).collect());
         });
     }
 }
