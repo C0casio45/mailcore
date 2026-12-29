@@ -80,6 +80,7 @@ mod signature;
 mod spans;
 mod studio;
 mod theme;
+mod typed;
 mod window;
 mod worker;
 

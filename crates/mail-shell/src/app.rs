@@ -3775,6 +3775,8 @@ impl Shell {
         {
             return;
         }
+        // AltGr+E écrit « € » : il n'archive pas.
+        ctx.input_mut(crate::typed::keep_what_was_typed);
         // Les touches du lecteur visent un message : ni sous la page « Paramètres », ni à côté de ce
         // qu'on écrit.
         let writing = self.compose.is_some() || self.editor.is_some();

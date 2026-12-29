@@ -383,3 +383,25 @@ fn nothing_leaves_under_a_question() {
     assert!(wrong.is_empty(), "parti sous : {wrong:?}");
 }
 
+
+/// AltGr+E écrit « € », et « ^ » puis « e » écrit « ê » : la touche E n'a pas été demandée.
+#[test]
+fn a_letter_acts_only_when_it_is_what_was_typed() {
+    let files = |text: Option<&str>| {
+        let mut hands = Hands::on(played());
+        hands.it.take();
+        hands.strike(egui::Key::E, text);
+        let asked = hands.it.take();
+        asked.iter().any(|it| matches!(it, Request::Moves(_)))
+    };
+    assert!(files(Some("e")), "le témoin");
+    assert!(files(Some("E")), "verrouillage majuscule");
+    // Un clavier sans lettres latines : la place de la touche fait foi.
+    assert!(files(Some("у")), "cyrillique");
+    let wrong: Vec<_> = [Some("€"), Some("ê"), Some("^e"), None]
+        .into_iter()
+        .filter(|it| files(*it))
+        .collect();
+    assert!(wrong.is_empty(), "archivé par : {wrong:?}");
+}
+
