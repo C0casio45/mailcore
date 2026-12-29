@@ -61,15 +61,11 @@ struct Facts {
     year: i16,
 }
 
-/// Rien de choisi. Pas `Chosen::default()`, qui écarte la corbeille et les indésirables.
+/// Rien de choisi.
 fn anything() -> Chosen {
     Chosen {
-        person: None,
-        since: None,
-        until: None,
-        attachment: None,
-        folder: None,
         bin: SHOW_BIN,
+        ..Chosen::default()
     }
 }
 

@@ -211,7 +211,7 @@ impl PieceName {
 
 /// Ce que l'utilisateur a choisi à la main. Un champ inconnu est refusé : ignoré, il laisserait
 /// croire que la liste est filtrée.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chosen {
     /// Une personne.
@@ -236,6 +236,20 @@ pub struct Chosen {
 
 const fn yes() -> bool {
     true
+}
+
+/// Rien de choisi : la même chose que tous les champs absents, corbeille comprise.
+impl Default for Chosen {
+    fn default() -> Self {
+        Self {
+            person: None,
+            since: None,
+            until: None,
+            attachment: None,
+            folder: None,
+            bin: yes(),
+        }
+    }
 }
 
 /// Une personne choisie : l'expéditeur d'un message, ou une adresse.
@@ -816,6 +830,8 @@ mod tests {
     fn the_old_shapes_still_read() {
         let old: Params = serde_json::from_value(json!({"query": "facture", "limit": 5})).unwrap();
         assert!(!old.is_asked());
+        let nothing: Chosen = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(nothing, Chosen::default());
         let answer = json!({"rows": [{"id": 1, "date": 2, "from": "a@b.invalid", "from_name": null,
             "subject": "S", "has_attachments": false, "unread": true, "flagged": false}],
             "count": 1, "truncated": false, "search_available": true});
