@@ -925,10 +925,17 @@ mod tests {
 
     #[test]
     fn every_gesture_of_the_signature_answers_the_mouse() {
-        for path in [&[][..], &["Lien…"][..]] {
-            crate::feedback::check("signature", path, || {
+        for (name, path, chosen) in [
+            ("signature", &[][..], None),
+            ("signature, mots choisis", &[], Some((0, 3))),
+            ("signature, lien", &["Lien…"], Some((0, 3))),
+        ] {
+            crate::feedback::check(name, path, || {
                 let mut it = Editor::new(1, Some(Document::plain("ici")));
                 move |ui: &mut egui::Ui| {
+                    // La sélection suit le champ, que la souris du contrôle ne touche pas.
+                    it.selection = chosen;
+                    "https://a.example/".clone_into(&mut it.target);
                     it.show(ui);
                 }
             });

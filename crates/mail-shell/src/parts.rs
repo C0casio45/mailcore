@@ -2733,6 +2733,19 @@ pub(crate) mod tests {
             let mut parts = opened(&list);
             move |ui: &mut egui::Ui| parts.panel(ui)
         });
+        crate::feedback::check("pièce dangereuse", &[], || {
+            let mut parts = opened(&list);
+            parts.save(2);
+            parts.arrived(1, 2, read("outil.exe", EXE));
+            move |ui: &mut egui::Ui| parts.panel(ui)
+        });
+        crate::feedback::check("aperçu d'une page", &[], || {
+            let mut parts = Parts::default();
+            parts.pretend_page(1, "<p>Bonjour</p>");
+            move |ui: &mut egui::Ui| {
+                draw(&mut parts, ui);
+            }
+        });
         crate::feedback::check("aperçu d'une image", &[], || {
             let mut parts = opened(&list);
             parts.open(0);

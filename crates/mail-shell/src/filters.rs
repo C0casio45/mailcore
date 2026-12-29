@@ -1670,6 +1670,15 @@ mod tests {
                 }
             });
         }
+        crate::feedback::check("filtres, conditions", &[], || {
+            let mut page = Page {
+                busy: false,
+                ..states().swap_remove(5)
+            };
+            move |ui: &mut egui::Ui| {
+                page.show(ui, &[account()], &folders(), &Names::default());
+            }
+        });
         for at in 0..states().len() {
             let page = || states().swap_remove(at);
             let still = page().filters.is_none() && page().editing.is_none();
