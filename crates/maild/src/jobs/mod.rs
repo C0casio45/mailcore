@@ -1682,7 +1682,7 @@ fn sync_each(
                 // plus tard » de « l'utilisateur doit rouvrir son navigateur ».
                 tracing::warn!(
                     compte = account.id.0,
-                    %source,
+                    source = %source.for_log(),
                     reessayable = source.retryable(),
                     "secret indisponible"
                 );

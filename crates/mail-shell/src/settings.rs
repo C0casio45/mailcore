@@ -463,12 +463,12 @@ impl Page {
             } else {
                 "C'est aussi lui que les messages appellent « le journal du démon »."
             });
-            // Ce que le journal contient, sans promettre plus que ce qui est tenu : une
-            // réponse de serveur citée telle quelle peut nommer un identifiant ou un dossier.
+            // Ce que le journal contient, sans promettre plus que ce qui est tenu : la phrase
+            // d'un refus n'y est pas, celle d'une erreur du système ou du réseau y est.
             ui.label(
                 "Relisez-le avant de le joindre : le contenu des messages n'y est pas, mais \
-                     il nomme vos serveurs de courrier et cite leurs réponses, où peut figurer un \
-                     identifiant ou un dossier.",
+                 il nomme vos serveurs de courrier, et une erreur du système peut y citer autre \
+                 chose.",
             );
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(path.as_str());
