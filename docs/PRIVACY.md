@@ -114,8 +114,8 @@ chaîne mal fermée — n'est pas touché. `background` reste hors de la liste b
 **Les blocs `<style>` partent entièrement**, contenu compris. `ammonia` n'assainit pas une
 feuille de style : autoriser la balise laisserait passer `@import url(…)` intact, et écrire
 un demi-analyseur CSS produirait exactement la barrière approximative contre laquelle ce
-document met en garde. Le coût sur les mails très mis en page est assumé ; un vrai
-assainisseur CSS est de phase 2.
+document met en garde. Le coût sur les mails très mis en page est assumé ; le rendu
+mis en page (plus bas) n'y change rien.
 
 **Le déblocage est un nouveau rendu, pas une retouche.** §2 demande « Afficher les images »
 pour ce message seulement, §5 demande qu'aucune URL distante ne sorte : les deux ne tiennent
@@ -192,16 +192,18 @@ est **annoncée** :
 - `[image bloquée]` quand le sanitizer l'a retirée ;
 - `[image embarquée]` pour un `data:` ou un `cid:`, qui ne sortent pas de la machine.
 
-Trois conséquences, dont deux sont des reculs à nommer :
+Trois conséquences **au 2026-09-02**, dont deux étaient des reculs. La première et la troisième ne valent
+plus que pour l'affichage en texte seul : le rendu mis en page, plus bas, montre les images embarquées et la
+mise en forme.
 
-1. **Les images embarquées ne sont pas affichées non plus.** Décoder un `data:` demanderait un
+1. **Les images embarquées n'étaient pas affichées non plus.** Décoder un `data:` demande un
    décodeur d'images sur une entrée hostile — un `image` de plus dans l'arbre de dépendances, et
-   une surface d'attaque nouvelle sur des octets écrits par un inconnu. Phase 2, avec des tests
-   sur des fichiers malformés.
+   une surface d'attaque nouvelle sur des octets écrits par un inconnu. Il fallait des tests sur
+   des fichiers malformés.
 2. **Les liens n'étaient pas cliquables** dans le volet de lecture : un clic ouvrirait une URL
    écrite par l'expéditeur, ce qui est exactement la classe d'action qui doit rester explicite.
    Depuis le 2026-12-22 ils le sont, et un clic demande avant d'ouvrir (§6).
-3. **La fidélité baisse sur le mail très mis en page.** Une newsletter à tables imbriquées se
+3. **La fidélité baissait sur le mail très mis en page.** Une newsletter à tables imbriquées se
    lit en « mode lecture » : les tables deviennent des lignes, le CSS disparaît. Pour la
    correspondance et les listes de diffusion, c'est fidèle.
 
@@ -305,8 +307,10 @@ Elle est maintenant **vérifiable depuis l'application** :
 - `messages.source` fait la même chose d'un message reçu ;
 - `mail source --outbox <ligne>` et un bouton « Source » dans la file de la coquille les
   montrent ;
-- un test compare les noms d'en-têtes de ce que nous composons à une **liste close** de onze.
-  Un en-tête de plus fait tomber le test.
+- des tests comparent les noms d'en-têtes de ce que nous composons à une **liste close** de onze, et
+  ceux de chaque partie à une liste de trois : message simple, copie, réponse, HTML, signature, pièce.
+  Un en-tête de plus les fait tomber. Le nom du logiciel n'est nulle part, pas même dans la ligne qui
+  sépare les parties, où il était jusqu'au 2026-12-29.
 
 Deux propriétés de la vue elle-même, qui sont des règles et non des détails :
 
@@ -329,23 +333,16 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
   `messages.get`, l'outil `get_message` — se tire de ce HTML assaini, par une seule fonction
   (`mailhtml::visible::read`). Un message en texte seul est rendu tel qu'écrit.
 - **Dans le doute, un texte est tenu pour visible.** Perdre une phrase lue à l'écran est pire que citer
-  un texte caché d'une façon rare. Seules les façons courantes de cacher sont donc retirées, et
-  seulement quand la valeur écrite est comprise : `display:none`, une opacité presque nulle, un texte de
-  moins de quatre pixels, une boîte de hauteur nulle dont le contenu est coupé, un bloc — ou la première
-  ligne d'un bloc — poussé à plus de 900 pixels à gauche de la page ou de 5 000 à droite, quand ses
-  lignes sont rangées à gauche. Dans un tableau ou à côté d'une boîte flottante, le seuil de gauche est
-  bien plus loin, parce que le point de départ n'est pas connu.
+  un texte caché d'une façon rare. Seules les façons courantes de cacher sont donc retirées — un élément
+  non affiché, transparent, minuscule, coupé, ou poussé loin hors de la page —, et seulement quand la
+  valeur écrite est comprise.
 - **Ce n'est pas une garantie contre toute mise en page**, ni pour une citation ni pour un modèle qui
-  lit. Restent cités sans se voir, entre autres : une valeur que le lecteur ne comprend pas — calcul,
-  unité rare, faute —, même après une règle qui cachait ; **une phrase entière** poussée hors du bord en
-  deçà de ces seuils, ou dont les lignes ne sont pas rangées à gauche ; un texte poussé qui reprend après
-  un autre bloc ; un texte recouvert par une boîte ou rejeté loin plus bas. Un texte de la couleur de son
-  fond est cité parce que le rendu le rend lisible.
-- **À l'inverse, un texte dessiné peut encore manquer**, dans un cas rare : un retrait au-delà des seuils
-  ci-dessus, ou une marge de plus de 5 000 pixels, qu'un courrier honnête n'écrit que pour cacher. Une
-  ligne qui revient quand même dans la page — après un saut de ligne gardé, sans espace où couper (chinois,
-  japonais, mot très long), ou dans une boîte dont le départ est décalé — se voit alors à l'écran sans être
-  ni citée, ni transférée, ni donnée à l'assistant. Relevé le 2026-12-25, non corrigé.
+  lit : un texte caché autrement peut être cité, transféré ou donné à l'assistant sans se voir. Avant de
+  transférer un message douteux, relire la citation. Un texte de la couleur de son fond est cité parce
+  que le rendu le rend lisible.
+- **À l'inverse, un texte dessiné peut encore manquer**, dans un cas rare : une ligne poussée très loin
+  qui revient quand même dans la page se voit à l'écran sans être ni citée, ni transférée, ni donnée à
+  l'assistant. Relevé le 2026-12-25, non corrigé. Les règles exactes sont dans `mailhtml::visible`.
 - **Le texte de remplacement d'une image distante est à la place de l'image**, comme à l'écran quand
   elle n'est pas chargée, deux cents signes au plus. Il reste après un clic qui la charge. Celui d'une
   image du message n'y est pas, même si l'image manque ou est illisible.
@@ -365,7 +362,19 @@ texte : on pouvait renvoyer à quelqu'un une phrase qu'on n'avait jamais lue.
 
 - Aucune télémétrie. Aucun rapport de plantage sortant. Aucune vérification de
   mise à jour automatique.
-- Le démon ne se connecte qu'aux serveurs mail configurés par l'utilisateur.
+- **Notre code ne se connecte qu'à deux sortes de serveurs** : ceux de courrier que l'utilisateur a
+  configurés et, pour un compte autorisé par le navigateur, celui des autorisations de son fournisseur —
+  `oauth2.googleapis.com` ou `login.microsoftonline.com`. Une fenêtre branchée sur un démon distant
+  joint ce démon. Rien d'autre, et des tests tiennent ces listes (`xtask/tests/reseau.rs`).
+- **Le système, lui, vérifie les certificats auprès de leur autorité.** À l'ouverture d'une connexion
+  chiffrée, Windows peut demander à l'autorité qui a émis le certificat s'il est révoqué. C'est une
+  connexion vers un hôte que personne n'a configuré. L'autorité apprend qu'une machine s'intéresse à un
+  certificat, à cet instant ; ni le compte, ni le message. C'est mesuré, et gardé exprès : sans cette
+  question, un certificat volé puis révoqué resterait accepté (`docs/PHASE-2.md`).
+- **Autoriser un compte ouvre une page du fournisseur dans le navigateur** (`accounts.google.com` ou
+  `login.microsoftonline.com`), sur un geste. L'adresse du compte y est jointe, pour ne pas la
+  redemander. Elle passe donc par la ligne de commande du programme qui ouvre le navigateur, qu'un
+  autre programme de cette machine peut lire à cet instant. Aucun secret n'y est.
 - Les identifiants et jetons OAuth vont dans le trousseau du système
   (Credential Manager sur Windows), jamais dans un fichier du profil.
 
@@ -438,7 +447,7 @@ C'est un déploiement pris en charge dès la phase 1, et il déplace une fronti�
 mail traverse le réseau entre le démon et ses propres clients. Il faut être exact sur
 ce que la garantie couvre alors.
 
-Ce qui ne change pas : **rien ne sort vers un tiers.** Le démon ne parle qu'aux clients
+Ce qui ne change pas : **aucun courrier ne sort vers un tiers.** Le démon ne sert que les clients
 que l'utilisateur a autorisés, et le contenu d'un message ne déclenche jamais de
 requête, où qu'il soit rendu.
 
@@ -460,29 +469,40 @@ Ce que ça ajoute comme obligations :
   avec le jeton du démon, comme avant. Aucun des deux n'est écrit dans un journal ou une erreur.
 - **Joindre un fichier envoie ses octets au démon, et rien d'autre de la machine.** Ni son chemin, ni
   son nom avant l'envoi du message. Le dépôt n'a lieu que sur un geste — déposer le fichier sur la
-  fenêtre —, il suit le même tunnel et le même jeton que le reste, et une pièce retirée du brouillon
+  fenêtre, ou le choisir dans la boîte de dialogue de Windows —, il suit le même tunnel et le même jeton que le reste, et une pièce retirée du brouillon
   reste chez le démon, orpheline : `mail doctor` la compte.
-- **Le cache de lecture du client est une donnée sensible.** Il contient des sujets, des
-  expéditeurs et des dates, donc les métadonnées de toute la boîte. Il vit dans le
+- **Le cache de lecture du client est une donnée sensible.** Il n'existe que pour une fenêtre branchée
+  sur un démon distant. Il contient les noms des comptes et des dossiers, et les sujets, expéditeurs et
+  dates des lignes du haut d'un dossier. Il vit dans le
   répertoire de données de l'utilisateur, jamais dans un emplacement partagé ou
   synchronisé. **Rien ne le supprime avec l'application**, qui n'a pas de désinstalleur : il s'efface
-  par le bouton de purge ou par `--purge-cache`.
+  par le bouton de purge ou par `--purge-cache`. La purge emporte aussi ce qu'une écriture coupée a
+  laissé, et plus rien n'est écrit jusqu'au prochain lancement.
 - **À côté, `plis-<démon ou store>.json`** retient ce que l'utilisateur a déplié dans la colonne de
   gauche : une liste de clés comme `compte-1` ou `dossier-3`. Des numéros internes, ni nom de dossier,
   ni adresse. Il vit dans `%LOCALAPPDATA%\mailcore`, comme le cache ; son nom porte l'hôte du démon ou
   le chemin du store, et la purge du cache ne l'efface pas.
+- **De même, `recents-<démon ou store>.json`** retient les trois derniers dossiers où l'on a rangé du
+  courrier, par compte : des numéros. **`aspect-coquille.json`** retient la taille du texte et les
+  couleurs. Aucun des trois n'est effacé par la purge ; ils se suppriment à la main, sans rien perdre
+  d'autre.
 - **Dans le store, `refused.txt`** retient les messages que le fournisseur annonce et ne rend pas : des
   nombres et rien d'autre, ni nom de dossier, ni adresse. Une sauvegarde peut s'en passer.
 - **Aucun journal de contenu.** Ni sujet, ni corps dans les logs du démon, quel que soit le niveau de
-  `tracing`. Ni adresse que nous y écririons ; les réponses des serveurs, elles, y restent telles
-  quelles et peuvent en citer une — voir plus bas. Un identifiant interne et un compteur suffisent
+  `tracing`. Ni adresse que nous y écririons ; ce qui vient d'un serveur est une autre affaire — voir
+  plus bas. Un identifiant interne et un compteur suffisent
   à déboguer ; un `tracing::debug!` qui recopie un en-tête crée un deuxième exemplaire
   du mail, en clair, dans un fichier que personne ne surveille.
 - **`RUST_LOG` ne passe pas cette règle** (`maild::logging`). À `debug`, la bibliothèque MCP écrit
   chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
   barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
-  demande ; seuls nos propres crates descendent sous `info`. `crates/maild/tests/journal_contenu.rs`
-  ouvre un message par le vrai binaire, à `trace`, et cherche le corps dans le journal.
+  demande ; seuls nos propres crates descendent sous `info`. La règle est dans `mailcore::journal`, et
+  les trois programmes la posent : le démon, la coquille et, depuis le 2026-12-29, la commande `mail`. `crates/maild/tests/journal_contenu.rs`
+  fait tourner le vrai binaire à `trace`, par MCP et par l'API, et cherche dans le journal le corps, le
+  sujet, la recherche, les adresses et le jeton ; `crates/mail-cli/tests/journal.rs` fait de même pour
+  `mail`.
+- **À `debug` et en dessous, nos crates nomment des dossiers et recopient des lignes du serveur IMAP.**
+  C'est un réglage à poser soi-même ; le fichier de la coquille ne descend jamais là.
 
 ### Le journal de la coquille va sur disque — 2026-10-19
 
@@ -494,7 +514,8 @@ ce qui la tient.
 
 - **`info` au plus bas, quoi que dise `RUST_LOG`.** La sortie d'erreur suit la variable ; le
   fichier non. Les enfants du démon — passe de fond, recherche par le sens — tiennent le même
-  plafond, parce que leurs lignes sont recopiées par le parent sans leur niveau.
+  plafond, parce que leurs lignes sont recopiées par le parent sans leur niveau. Chaque ligne y est coupée à deux
+  kilo-octets, et chaque sorte d'enfant en écrit deux cents par minute au plus.
 - **Une panique n'y laisse que son emplacement** (`maild::panics`). Un message écrit dans le
   source est gardé ; un message formaté à l'exécution est remplacé par sa longueur, parce qu'il
   peut citer la donnée en cause.
@@ -510,12 +531,14 @@ et chaque remise sans secret ; **les noms de dossiers**, IMAP et Thunderbird, da
 avertissements de moisson et d'import, remplacés par leur numéro ; **le chemin de l'index**, que
 tantivy écrit en `info` à chaque validation (`tantivy=warn`).
 
-Ce qui y reste, **écrit pour ne pas le croire absent** : les **noms des serveurs** de courrier,
-et les **réponses des serveurs** citées telles quelles — un refus de `SELECT` peut nommer le
-dossier, un refus d'authentification l'identifiant. Ce sont les deux indications sans lesquelles
-une panne de serveur ne se diagnostique pas ; la page de paramètres le dit à côté du chemin du
-journal, et demande de le relire avant de le joindre. Et la barrière du répertoire personnel ne
-voit pas son nom court 8.3 (`C:\Users\CAMILL~1`), qu'aucun appelant connu n'écrit.
+Ce qui y reste, **écrit pour ne pas le croire absent** : les **noms des serveurs** de courrier, et ce
+qu'ils annoncent savoir faire. **La phrase d'un refus n'y est plus recopiée** — elle peut nommer un
+dossier ou un compte : le journal garde la commande et un code connu, pour le courrier comme, depuis
+le 2026-12-29, pour les autorisations. L'écran, lui, la montre en entier. **Le nom du démon distant**
+n'y est plus écrit depuis le même jour. Une erreur du système ou du réseau y garde sa phrase, dont nous
+ne choisissons pas les mots : la page de paramètres demande de relire le journal avant de le joindre,
+et c'est toujours vrai. Et la barrière du répertoire personnel ne
+voit pas son nom court 8.3 (`C:\Users\PRENOM~1`), qu'aucun appelant connu n'écrit.
 
 Ce que la relecture du même soir a corrigé dans la première version : un refus d'arguments
 recopiait la valeur refusée — un fichier glissé sur l'exécutable donnait son nom — et n'est plus
@@ -546,8 +569,8 @@ lecture est donc faite à part, et voici ce qui la tient.
   que la bibliothèque lit (`mailpdf::ENVIRONMENT`), et l'extraction refuse de tourner si celle-là
   est posée quand même.
 - **Aucun document décodé sur disque.** Les octets d'une pièce vivent en mémoire le temps de sa
-  lecture. Le texte vit dans `index.sqlite` (`message_pdfs`, compressé, plafonné), et il part avec
-  son message.
+  lecture. Le texte vit dans `index.sqlite` (`message_pdfs`, compressé, plafonné), aussi longtemps que
+  son message — et un message ne s'efface pas de lui-même : voir « Ce qui reste sur le disque ».
 - **Aucun jeton du démon n'est hérité par un enfant** — ni l'extracteur, ni la passe des
   vecteurs, ni la recherche par le sens. Aucun n'en a l'usage, et une faille dans un analyseur ne
   doit pas trouver de quoi parler à l'API.
@@ -557,7 +580,10 @@ lecture est donc faite à part, et voici ce qui la tient.
   sur sa sortie d'erreur est recopié coupé à deux kilo-octets la ligne, deux cents lignes par
   minute au plus.
 - **Le texte ne sort par aucune méthode d'API.** Il ne sert qu'à composer le document de l'index
-  et le texte vectorisé ; l'index ne range que des identifiants, donc aucun extrait n'en revient.
+  et le texte vectorisé ; l'index ne range que des identifiants, donc aucun extrait n'en revient. **Mais
+  une recherche dit qu'un mot y est** : elle rend le message dont un PDF contient le mot cherché, à
+  l'écran comme par `search_mail`. Un assistant peut donc savoir qu'un mot est dans une pièce qu'il ne
+  peut pas ouvrir.
 
 Ce qui est **écrit pour ne pas le croire absent** : un texte invisible dans un PDF — blanc sur
 blanc, hors de la page — peut faire remonter un message dans une recherche, comme un texte caché
@@ -610,7 +636,8 @@ message qu'il a remis (`docs/ARCHITECTURE.md`, « La copie dans « Envoyés » �
 - **La phrase d'un refus de dépôt n'est pas journalisée.** Elle vient du serveur et peut nommer
   une boîte : `mailsync::sent` ne journalise que le numéro de la ligne de file et le fait du
   refus. Une erreur qui arrête la synchronisation — coupure, taille fausse, dialogue hors
-  protocole — remonte comme toute erreur de synchronisation, avec sa phrase.
+  protocole — remonte comme toute erreur de synchronisation : avec sa phrase à l'écran, sans elle au
+  journal.
 
 ## 8 quater. Le déplacement chez le serveur — 2026-12-04
 
@@ -627,7 +654,8 @@ serveur IMAP »). Ce que ça change pour la confidentialité, et ce que ça ne c
   partie (`crates/mailsync/tests/gestes.rs`). Annulé après, il voit le retour. Et ranger dans les
   indésirables lui apprend ce que vous jugez indésirable : la plupart s'en servent pour leur filtre.
 - **Rien n'est supprimé définitivement.** La corbeille garde le message ; c'est le fournisseur qui
-  la vide selon sa propre rétention, pas mailcore.
+  la vide selon sa propre rétention, pas mailcore. Et ce qu'il efface **reste ici** : voir « Ce qui
+  reste sur le disque ».
 - **La vérification d'une copie perdue ne marque rien lu.** Après une coupure, la reprise lit des
   messages de la cible pour les comparer : elle le fait par `BODY.PEEK[]`. Un `BODY[]` poserait
   `\Seen`, et dirait au fournisseur qu'un message a été lu alors que personne ne l'a ouvert. La
@@ -689,6 +717,9 @@ des pièces lui arrivent tels que l'expéditeur les a écrits.
 
 - **C'est dit partout où du texte reçu sort** : les instructions du serveur, la description de chaque
   outil qui en rend, et un champ `origin` à côté du corps. Un test le vérifie sur la liste des outils.
+- **Il cherche plus loin qu'il ne lit.** `search_mail` cherche aussi dans le texte des PDF joints et dans
+  les parties cachées d'un HTML. Il n'en rend aucun extrait ; il rend le message, donc le fait que le mot
+  y est. Il trouve et ouvre aussi un message que le fournisseur a effacé (§8 septies).
 - **Il lit ce que l'écran montre** (§6 bis) : une consigne cachée dans le HTML, ou écrite dans la seule
   partie texte, ne lui arrive plus par `get_message`.
 - **Il peut n'avoir que la lecture** : avec le second jeton du démon (§8), un modèle détourné ne peut
@@ -696,6 +727,43 @@ des pièces lui arrivent tels que l'expéditeur les a écrits.
 - **Cela réduit le risque et ne le ferme pas.** Rien n'oblige un modèle à suivre cette phrase. Donner
   cette boîte à un agent qui sait aussi écrire, envoyer ou naviguer reste un choix à faire en le
   sachant.
+
+## 8 septies. Ce qui reste sur le disque, et comment l'enlever — 2026-12-29
+
+mailcore est fait pour garder le courrier. **Il n'a aujourd'hui aucun geste pour effacer un message, ni
+un compte avec son courrier.** Voici ce qui reste, et ce qui marche.
+
+- **Un message supprimé reste dans le store.** Mis à la corbeille, il y est rangé ; effacé par le
+  fournisseur ou par un autre client, il quitte les dossiers à l'écran, et rien d'autre. Le message brut
+  avec ses pièces, sa ligne, le texte de ses PDF, sa place dans la recherche et dans le carnet restent. La
+  recherche le trouve encore, et un assistant branché peut le lire.
+- **« Oublier » un compte n'efface que son accès** : le mot de passe ou l'autorisation, dans le trousseau
+  de cette machine, et la relève s'arrête. Son courrier, ses brouillons, ses envois, sa signature et ses
+  filtres restent. Pour un compte autorisé par le navigateur, **l'autorisation reste valable chez le
+  fournisseur** : elle se retire là-bas, dans la page des applications autorisées du compte
+  (`myaccount.google.com/permissions`, `myapplications.microsoft.com`).
+- **Les envois restent dans la file**, copies cachées comprises. `mail outbox --forget <ligne>` en retire
+  un, envoyé ou échoué. Sa copie dans « Envoyés », si elle a été relevée, est un message comme un autre.
+- **Un contenu que plus rien ne désigne** — la pièce d'un brouillon jeté, un envoi retiré — reste jusqu'à
+  `mail doctor --purge-orphans`, application et démon fermés. Cette commande n'efface **pas** un message
+  supprimé chez le fournisseur : sa ligne le désigne toujours.
+- **Une ligne effacée n'est pas récrite aussitôt** : SQLite garde la place, et des octets peuvent rester
+  dans `index.sqlite` ou dans le fichier `-wal` à côté jusqu'à ce qu'elle serve de nouveau.
+
+**Pour tout enlever**, application et démon fermés :
+
+1. effacer le répertoire du store, et ses sauvegardes : par défaut `%APPDATA%\mailcore` sous Windows, ou
+   celui donné à `--store`, ou le volume du démon. Tout y est — messages, recherche, vecteurs, brouillons,
+   file, filtres, signatures. **C'est sans retour** pour ce que le fournisseur n'a plus : courrier repris
+   de Thunderbird, messages effacés chez lui, brouillons ;
+2. effacer `%LOCALAPPDATA%\mailcore` : cache, journal, fichiers du §8 ;
+3. oublier chaque compte **avant** l'étape 1, ou retirer du trousseau les entrées « mailcore » (sous
+   Windows, le Gestionnaire d'identification) : elles survivent au store. `mail daemon logout` retire le
+   jeton d'un démon.
+
+Les pièces enregistrées dans Téléchargements ne sont pas suivies : elles sont à l'utilisateur. Et sous
+Windows, `%APPDATA%` est le profil **itinérant** : sur un poste d'entreprise qui le synchronise, le store y
+part aussi. `--store` le met ailleurs.
 
 ## Test de non-régression obligatoire
 
@@ -708,7 +776,7 @@ requête vers **une destination autre que le démon**, et zéro requête **décl
 le contenu d'un message**, démon inclus. Sans cette précision, le test cesserait d'être
 falsifiable le jour où l'UI devient légitimement bavarde.
 
-### Deux étages, et un seul est écrit — 2026-08-30
+### Deux étages — 2026-08-30, puis 2026-09-02
 
 **Étage 1, fait.** `crates/mailprivacy/tests/sanitiser.rs` — il vivait dans
 `crates/mailhtml/tests/no_network.rs` jusqu'au 2026-09-02, voir plus bas pourquoi il a
