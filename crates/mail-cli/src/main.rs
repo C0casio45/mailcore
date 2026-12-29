@@ -525,14 +525,8 @@ enum Command {
         #[arg(long)]
         out: Option<Utf8PathBuf>,
     },
-    /// Recherche dans le corpus indexé.
-    Search {
-        /// La requête. Syntaxe tantivy : `facture`, `"phrase exacte"`, `from:plombier`.
-        query: Vec<String>,
-        /// Nombre maximum de résultats.
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
+    /// Retrouve un message : `mail search facture de Paul l'an dernier`.
+    Search(commands::search::SearchArgs),
     /// Statistiques du store : blobs, références, taux de dédup.
     Stats,
     /// Diagnostic : cohérence du store, blobs orphelins, dérive de l'index.
@@ -660,9 +654,7 @@ fn main() -> Result<()> {
                 follow: !*detach,
             },
         ),
-        (Command::Search { query, limit }, Some(daemon)) => {
-            commands::remote::search(daemon, &query.join(" "), *limit)
-        }
+        (Command::Search(args), Some(daemon)) => commands::remote::search(daemon, args),
         (
             Command::Source {
                 id,
@@ -824,9 +816,7 @@ fn main() -> Result<()> {
         (Command::Model { command }, None) => match command {
             ModelCommand::Install { from } => commands::model::install(store, from.as_ref()),
         },
-        (Command::Search { query, limit }, None) => {
-            commands::search::run(store, &query.join(" "), *limit)
-        }
+        (Command::Search(args), None) => commands::search::run(store, args),
         (
             Command::Source {
                 id,

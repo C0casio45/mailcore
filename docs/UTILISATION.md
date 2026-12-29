@@ -123,8 +123,19 @@ la fenêtre.
 | `facture -relance`, `devis OR facture` | sans un mot ; l'un ou l'autre |
 
 Un guillemet, un champ ou un opérateur rend toute la recherche exacte
-([`design-recherche-mots.md`](design-recherche-mots.md)). Un message déplacé garde son ancien dossier
-pour `folder:` jusqu'à une réindexation.
+([`design-recherche-mots.md`](design-recherche-mots.md)).
+
+**Avec ce dont on se souvient**, en ligne de commande :
+
+```
+mail search "facture de Paul l'an dernier"
+mail search "ce que j'ai envoyé à Martine cet été"
+mail search "billet de train 2024" --page 2
+```
+
+La réponse dit ce qui a été compris, et `~` marque un message à qui il manque quelque chose. Ce qui est
+compris change l'ordre et n'écarte rien : `--as-words epoque` rend les dates à la lettre. Le nom des
+fichiers joints ne se cherche pas ([`design-recherche-souvenir.md`](design-recherche-souvenir.md)).
 
 **Par le sens**, il faut un modèle sur la machine qui tient le store. mailcore ne télécharge rien :
 

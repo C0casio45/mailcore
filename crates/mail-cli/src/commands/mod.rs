@@ -86,7 +86,16 @@ mod tests {
 
     /// Ce qui ne fait que lire.
     const READERS: &[Command] = &[
-        ("search", |root| search::run(root, "facture", 5)),
+        ("search", |root| {
+            let args = search::SearchArgs {
+                query: vec!["facture".to_owned()],
+                limit: 5,
+                page: 1,
+                sort: search::By::Pertinence,
+                as_words: Vec::new(),
+            };
+            search::run(root, &args)
+        }),
         ("stats", stats::run),
         ("attach", |root| attach::run(root, 1, None, None)),
         ("source", |root| {
