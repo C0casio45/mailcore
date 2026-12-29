@@ -48,6 +48,8 @@ mod plain;
 mod problem;
 #[path = "../src/recent.rs"]
 mod recent;
+#[path = "../src/refused.rs"]
+mod refused;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/settle.rs"]

@@ -157,6 +157,16 @@ pub mod method {
     /// faute du client, c'est une course qu'il a perdue, et l'interface doit pouvoir le dire
     /// sans traiter un cas normal comme une panne.
     pub const OUTBOX_CANCEL: &str = "outbox.cancel";
+    /// Rend en brouillon un envoi **refusé**, pièces et fil compris, et le retire de la file dans la
+    /// même écriture. **Décision de l'utilisateur**, servie par le transport.
+    ///
+    /// Rend `{reopened, draft, unreadable}`. `reopened` faux n'est pas une erreur : la ligne n'est plus
+    /// un envoi refusé, ou — `unreadable` — son contenu ne se relit pas en entier, et elle reste alors
+    /// dans la file. Voir `mailcore::store::refused`.
+    pub const OUTBOX_REOPEN: &str = "outbox.reopen";
+    /// Jette un envoi **refusé**, et aucun autre. Rend `{discarded}`. **Décision de l'utilisateur**,
+    /// servie par le transport.
+    pub const OUTBOX_DISCARD: &str = "outbox.discard";
     /// Les octets RFC 5322 **que nous avons composés**, rendus lisibles.
     ///
     /// ## Pourquoi elle est servie par le répartiteur, contrairement à ses voisines
@@ -236,6 +246,8 @@ pub mod method {
         OUTBOX_DECIDE,
         OUTBOX_RETRY,
         OUTBOX_CANCEL,
+        OUTBOX_REOPEN,
+        OUTBOX_DISCARD,
         OUTBOX_SOURCE,
         DRAFTS_LIST,
         DRAFTS_SAVE,
@@ -264,6 +276,8 @@ pub mod method {
         OUTBOX_DECIDE,
         OUTBOX_RETRY,
         OUTBOX_CANCEL,
+        OUTBOX_REOPEN,
+        OUTBOX_DISCARD,
         // Marquer lu écrit dans le store **et** met une poussée en attente pour le serveur :
         // ce n'est pas une lecture, donc pas le répartiteur. Marquer non lu de même.
         MESSAGES_MARK_READ,
@@ -471,6 +485,13 @@ pub struct DecideParams {
 #[derive(Debug, Deserialize)]
 pub struct CancelParams {
     /// La ligne de file **encore en attente**, telle que `outbox.list` la rend.
+    pub id: i64,
+}
+
+/// Paramètres de `outbox.reopen` et d'`outbox.discard`, servis par le transport.
+#[derive(Debug, Deserialize)]
+pub struct RefusedParams {
+    /// La ligne de file **échouée**, telle que `outbox.list` la rend.
     pub id: i64,
 }
 

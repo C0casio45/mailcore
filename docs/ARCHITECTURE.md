@@ -246,6 +246,7 @@ peut donc tout ce que peut l'utilisateur — les outils MCP, eux, ne font que li
 | `outbox.send` | met un message en file ; le facteur du démon l'envoie |
 | `outbox.list` | la file d'envoi, états compris |
 | `outbox.cancel` / `outbox.retry` / `outbox.decide` | les trois sorties de la file : pas parti, échoué, douteux |
+| `outbox.reopen` / `outbox.discard` | un envoi refusé revient en brouillon, ou se jette |
 | `outbox.source` | les octets **qu'on a composés**, tels qu'ils ont été remis au `DATA` — voir `docs/PRIVACY.md` §6 bis |
 | `search.query` | recherche, par les mots et par le sens |
 | `semantic.status` | où en est la recherche par le sens |

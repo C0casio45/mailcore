@@ -453,6 +453,8 @@ pub struct Shell {
     accounts: Vec<dto::Account>,
     /// La file d'envoi, telle que le démon la voit.
     outbox: Vec<dto::Outgoing>,
+    /// Les gestes en cours sur un envoi refusé.
+    refused: crate::refused::Desk,
     /// Le brouillon en cours, quand la fenêtre de rédaction est ouverte.
     ///
     /// Fermer sa fenêtre, ou l'application, le range dans les brouillons du service. Il n'est
@@ -855,6 +857,7 @@ impl Shell {
             capture,
             accounts: Vec::new(),
             outbox: Vec::new(),
+            refused: crate::refused::Desk::default(),
             compose: None,
             writing: writing::Writing::default(),
             pages: pages::Pages::default(),
@@ -1522,6 +1525,7 @@ impl Shell {
                     });
                 }
                 Reply::Moves(answer) => self.absorb_moves(answer),
+                Reply::Refused(answer) => self.absorb_refused(answer),
                 Reply::FilterDeleted { account, deleted } => {
                     if let Some(page) = &mut self.filters {
                         page.busy = false;
@@ -1766,7 +1770,7 @@ impl Shell {
                                 }
                             }
                             (Some(sent), None) => {
-                                self.bring_back(sent, false);
+                                self.bring_back(sent, false, CALLED_OFF);
                             }
                             (None, _) => {}
                         }
@@ -2061,10 +2065,43 @@ impl Shell {
         };
         // Une réponse revient sous son message.
         back.under = under;
-        let window = self.bring_back(back, known);
+        let window = self.bring_back(back, known, CALLED_OFF);
         if early {
             self.undone.push((id, Some(window)));
         }
+    }
+
+    /// Un envoi refusé a été rouvert ou jeté. **Le message n'est jamais perdu en silence** : ce qui n'a
+    /// pas marché dit où il est.
+    fn absorb_refused(&mut self, answer: crate::refused::Answer) {
+        use crate::refused::Answer;
+        self.refused.asked = false;
+        self.worker.ask(Request::Outbox);
+        let (tone, said) = match answer {
+            Answer::Reopened { id, draft } => {
+                let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+                let Some(draft) = draft else {
+                    self.worker.ask(Request::Drafts { opening: None });
+                    self.say(theme::Tone::Done, "Le message est dans les brouillons.");
+                    return;
+                };
+                let mut back = self.reopened(*draft);
+                back.under = kept.and_then(|(_, it)| it.under);
+                self.bring_back(back, true, "Le message est");
+                return;
+            }
+            Answer::Discarded => (theme::Tone::Done, "Message jeté.".to_owned()),
+            Answer::Unchanged(why) => (theme::Tone::Attention, why.to_owned()),
+            Answer::Failed { message, transport } => {
+                if transport {
+                    self.offline = Some(message.clone());
+                }
+                // Peut-être fait quand même : les brouillons aussi se relisent.
+                self.worker.ask(Request::Drafts { opening: None });
+                (theme::Tone::Failed, message)
+            }
+        };
+        self.say(tone, said);
     }
 
     /// La ligne à annuler n'est plus dans la file. Pas « trop tard » : rien ne dit qu'elle est partie.
@@ -2089,9 +2126,10 @@ impl Shell {
         self.say(theme::Tone::Attention, said);
     }
 
-    /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
-    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte. Rend sa fenêtre.
-    fn bring_back(&mut self, mut back: Compose, known: bool) -> u64 {
+    /// Rouvre un message annulé ou refusé, ou le laisse dans les brouillons si une rédaction est
+    /// ouverte. `known` : le service l'a déjà rangé, sous le numéro que `back` porte. `is` commence la
+    /// phrase qui le dit. Rend sa fenêtre.
+    fn bring_back(&mut self, mut back: Compose, known: bool, is: &str) -> u64 {
         self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
         let window = self.flight.open();
@@ -2116,7 +2154,7 @@ impl Shell {
             }
             "dans les brouillons"
         };
-        let said = format!("Envoi annulé : le message est {place}");
+        let said = format!("{is} {place}");
         match without {
             Some(without) => self.say_even_closing(&format!("{said}, {without}.")),
             None => self.say(theme::Tone::Done, format!("{said}.")),
@@ -3125,24 +3163,11 @@ impl Shell {
                 });
             }
 
-            // Le geste que la phrase demande, à portée de clic. Sans bouton, « renvoyez le
-            // message » n'a qu'une seule réalisation possible dans la coquille : tout
-            // réécrire.
-            if line.resendable {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(12.0);
-                    if ui
-                        .button("Renvoyer tel quel")
-                        .on_hover_text(
-                            "Le serveur n'a pas pris le message : le renvoyer ne peut pas faire \
-                             de doublon. Il repart en file, le compteur de tentatives \
-                             remis à zéro.",
-                        )
-                        .clicked()
-                    {
-                        resend = Some(line.id);
-                    }
-                });
+            // Les gestes que la phrase demande, à portée de clic : voir `crate::refused`.
+            match self.refused.gestures(ui, line) {
+                Some(crate::refused::Choice::Ask(ask)) => self.worker.ask(Request::Refused(ask)),
+                Some(crate::refused::Choice::Resend(id)) => resend = Some(id),
+                None => {}
             }
 
             if line.doubtful {
@@ -5430,6 +5455,9 @@ fn capitalized(text: &str) -> String {
         first.to_uppercase().chain(chars).collect()
     })
 }
+
+/// Le début de la phrase d'un envoi annulé.
+const CALLED_OFF: &str = "Envoi annulé : le message est";
 
 /// L'écran d'arrêt : un désaccord de contrat n'est pas rattrapable côté client.
 fn fatal(ui: &mut egui::Ui, message: &str) {

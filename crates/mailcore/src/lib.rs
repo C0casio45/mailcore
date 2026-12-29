@@ -46,4 +46,5 @@ pub use store::blobs::{BlobStore, PutOutcome};
 pub use store::drafts::{Draft, DraftAttachment, DraftId};
 pub use store::read::{Cursor, ListItem, StoreStats};
 pub use store::recall::{Recall, Recalled, Reread};
+pub use store::refused::Corrected;
 pub use store::write::{NewMessage, Writer};

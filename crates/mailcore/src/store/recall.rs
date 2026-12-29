@@ -100,6 +100,12 @@ impl Reread {
     pub fn is_partial(&self) -> bool {
         self.partial
     }
+
+    /// La ligne, et son brouillon s'il porte **tout** le message.
+    pub(super) fn whole(self) -> (OutboxId, Option<Draft>) {
+        let whole = !self.partial && self.missing.is_empty();
+        (self.id, self.draft.filter(|_| whole))
+    }
 }
 
 impl Store {
@@ -125,8 +131,13 @@ impl Store {
     ///
     /// [`crate::Error`] si le store n'est pas lisible.
     pub fn start_recall(&self, id: OutboxId) -> Result<Option<Recall>> {
+        self.start_reread(id, SendState::Queued)
+    }
+
+    /// De quoi relire une ligne **dans cet état**, et aucun autre.
+    pub(super) fn start_reread(&self, id: OutboxId, state: SendState) -> Result<Option<Recall>> {
         let line = match self.outgoing(id) {
-            Ok(Some(line)) if line.state == SendState::Queued => Some(line),
+            Ok(Some(line)) if line.state == state => Some(line),
             Ok(_) => return Ok(None),
             // La ligne est abîmée : son état ne se lit pas ici, le `WHERE` le lira.
             Err(source @ crate::Error::CorruptRow { .. }) => {

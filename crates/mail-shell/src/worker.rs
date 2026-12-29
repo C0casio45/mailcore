@@ -167,6 +167,8 @@ pub enum Request {
     /// Distinct de `Decide` : un envoi échoué a été refusé, donc le serveur n'a rien pris,
     /// donc le renvoi ne peut pas faire de doublon. Voir `outbox.retry`.
     Retry { id: i64 },
+    /// Corriger ou jeter un envoi **refusé**.
+    Refused(crate::refused::Ask),
     /// Annuler un envoi **pas encore parti**.
     ///
     /// Distinct des deux autres : elle ne sort que de `queued`. Voir `outbox.cancel`.
@@ -565,6 +567,8 @@ pub enum Reply {
     },
     /// La réponse à [`Request::Moves`], échec compris.
     Moves(crate::filing::Answer),
+    /// La réponse à [`Request::Refused`], échec compris.
+    Refused(crate::refused::Answer),
     /// Les brouillons, du plus récemment touché au plus ancien.
     Drafts {
         /// Rendu tel que demandé : voir [`Request::Drafts`].
@@ -1493,6 +1497,9 @@ fn is_broken(reply: &Reply) -> bool {
         } | Reply::Moves(crate::filing::Answer::Failed {
             transport: true,
             ..
+        }) | Reply::Refused(crate::refused::Answer::Failed {
+            transport: true,
+            ..
         })
     )
 }
@@ -1942,6 +1949,10 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
         let (method, params) = ask.call();
         return Reply::Moves(ask.answer(link.call(method, params)));
     }
+    if let Request::Refused(ask) = request {
+        let (method, params) = ask.call();
+        return Reply::Refused(ask.answer(link.call(method, params)));
+    }
 
     let (what, method, params) = describe(&request);
     // Le service a répondu, donc il a pu faire : dire « échec » inviterait à envoyer deux fois.
@@ -2137,6 +2148,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         | Request::Consent(_) => ("compte", m::SERVER_HELLO, Value::Null),
         // Servie par `serve`, qui garde ce que le geste demandait pour rendre son échec.
         Request::Moves(_) => ("rangement", m::SERVER_HELLO, Value::Null),
+        Request::Refused(_) => ("envoi refusé", m::SERVER_HELLO, Value::Null),
         Request::Hello => ("hello", m::SERVER_HELLO, Value::Null),
         Request::Folders => ("dossiers", m::FOLDERS_LIST, Value::Null),
         Request::Page {
@@ -2348,6 +2360,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
         | Request::Moves(_)
+        | Request::Refused(_)
         | Request::Consent(_) => {
             return Err("une demande de compte ne se décode pas ici".to_owned());
         }

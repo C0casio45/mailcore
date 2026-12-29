@@ -83,6 +83,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::SaveFailed { message, .. }
         | Reply::DraftKept { message, .. }
         | Reply::Moves(Answer::Failed { message, .. })
+        | Reply::Refused(crate::refused::Answer::Failed { message, .. })
         | Reply::AccountWritten { said: message, .. } => soften(message),
         Reply::Jobs(jobs) => jobs.iter_mut().for_each(job),
         Reply::Outbox(outbox) => outbox
@@ -119,6 +120,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::KnownAccounts(_)
         | Reply::ConsentUrl(_)
         | Reply::Moves(_)
+        | Reply::Refused(_)
         | Reply::Drafts { .. }
         | Reply::Saved { .. }
         | Reply::DraftDeleted { .. }
