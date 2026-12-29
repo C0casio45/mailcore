@@ -49,7 +49,7 @@
 //! des 0,59 s mesurées le 2026-10-09. Le reste du temps, rien ne change.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +60,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use mailvec::pass::{Explicit, Plan};
 
 use crate::jobs::Activity;
+use crate::relay::Budget;
 
 /// L'argument qui fait d'un exécutable la passe de fond, suivi de la racine du store.
 pub const CHILD_FLAG: &str = "--mailcore-vectorise";
@@ -1090,9 +1091,8 @@ fn spawn_and_wait(
         let _ = std::thread::Builder::new()
             .name("mailcore-vecteurs-journal".to_owned())
             .spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    tracing::info!(enfant = %line, "passe de fond");
-                }
+                static BUDGET: Mutex<Budget> = Mutex::new(Budget::new());
+                crate::relay::copy(stderr, &BUDGET, "passe de fond", |_| {});
             });
     }
     let stdout = child.stdout.take();
@@ -1149,10 +1149,15 @@ fn spawn_and_wait(
 /// doit pas trouver de quoi parler à l'API.
 pub(crate) fn command(program: &std::path::Path, flag: &str, root: &Utf8Path) -> Command {
     let mut command = idle_command(program, flag, root);
+    without_tokens(&mut command);
+    command
+}
+
+/// Ce que tout enfant du démon doit à cette règle, quelle que soit sa priorité.
+pub(crate) fn without_tokens(command: &mut Command) {
     for secret in crate::config::SECRET_VARS {
         command.env_remove(secret);
     }
-    command
 }
 
 fn idle_command(program: &std::path::Path, flag: &str, root: &Utf8Path) -> Command {
@@ -1220,18 +1225,24 @@ mod tests {
     /// inconnu, et une faille dans son analyseur ne doit pas trouver de quoi parler à l'API.
     #[test]
     fn no_background_child_inherits_the_daemon_token() {
-        let command = super::command(
-            std::path::Path::new("programme"),
-            crate::attachments::CHILD_FLAG,
-            camino::Utf8Path::new("racine"),
-        );
-        for secret in ["MAILCORE_TOKEN", "MAILCORE_MCP_TOKEN"] {
-            assert!(
-                command
-                    .get_envs()
-                    .any(|(name, value)| name == secret && value.is_none()),
-                "{secret} n'est pas retiré"
-            );
+        let program = std::path::Path::new("programme");
+        let root = camino::Utf8Path::new("racine");
+        for (child, command) in [
+            (
+                "PDF",
+                super::command(program, crate::attachments::CHILD_FLAG, root),
+            ),
+            ("vecteurs", super::command(program, super::CHILD_FLAG, root)),
+            ("recherche", crate::semantic::command(program, root)),
+        ] {
+            for secret in ["MAILCORE_TOKEN", "MAILCORE_MCP_TOKEN"] {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(name, value)| name == secret && value.is_none()),
+                    "{secret} n'est pas retiré : {child}"
+                );
+            }
         }
     }
 
