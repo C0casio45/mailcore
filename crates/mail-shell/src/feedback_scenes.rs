@@ -100,7 +100,7 @@ fn writing_answers() {
     };
     window("écrire", &[], compose);
     window("écrire, menu Plus", &["Plus"], compose);
-    window("écrire, compte", &["compte-1 moi@exemple.invalid"], compose);
+    window("écrire, compte", &["compte-1 moi@exemple.fr"], compose);
     window("répondre", &[], |shell| {
         open(shell);
         shell.start_reply(false);
