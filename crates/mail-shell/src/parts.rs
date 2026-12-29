@@ -1932,6 +1932,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// Une image se clique : Tab l'atteint, son nom le dit, et un bord le montre.
+    #[test]
+    fn an_image_under_the_keyboard_is_named_and_framed() {
+        for actual_size in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let red = egui::ColorImage::filled([4, 3], egui::Color32::RED);
+            let texture = ctx.load_texture("image", red, egui::TextureOptions::default());
+            let frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 500.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    show_image(ui, &texture, [400, 300], actual_size);
+                });
+                let accent = theme::accent(&ctx);
+                let is_edge = |it: &&egui::epaint::ClippedShape| matches!(&it.shape, egui::Shape::Rect(it) if it.stroke.color == accent && it.stroke.width > 0.0);
+                let edges = output.shapes.iter().filter(is_edge).count();
+                let update = output.platform_output.accesskit_update.take().unwrap();
+                output.drop_without_applying_deltas();
+                let focused = update.nodes.iter().find(|it| it.0 == update.focus);
+                let name = focused.and_then(|it| it.1.label()).unwrap_or_default();
+                (name.to_owned(), edges)
+            };
+            assert_eq!(frame(Vec::new()), (String::new(), 0));
+            frame(vec![crate::settle::tests::key(egui::Key::Tab, true)]);
+            let (name, edges) = frame(Vec::new());
+            assert!(name.starts_with("Image"), "« {name} »");
+            assert_eq!(edges, 1);
+        }
+    }
+
     #[test]
     fn a_panel_nobody_touched_asks_for_nothing_but_thumbnails() {
         let mut parts = opened(&[

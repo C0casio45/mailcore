@@ -697,9 +697,18 @@ fn the_focus_comes_back_after_a_menu_and_a_question() {
     hands.press(egui::Key::Escape);
     assert_eq!(hands.focused().as_deref(), Some("Plus de gestes"));
     // Ouvert à la souris, personne n'avait le focus : il ne tombe nulle part.
-    let mut hands = scene(&("menu", &["Plus"], read));
-    hands.press(egui::Key::Escape);
-    assert_eq!(hands.ctx.memory(egui::Memory::focused), None);
+    // Même quand on écrivait juste avant : le curseur rendu mangerait le raccourci suivant.
+    for writing in [false, true] {
+        let mut hands = scene(&("menu", &[], read));
+        if writing {
+            hands.press(egui::Key::Slash);
+            assert_eq!(hands.focused().as_deref(), Some("Rechercher"));
+        }
+        hands.click("Plus");
+        assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
+        hands.press(egui::Key::Escape);
+        assert_eq!(hands.ctx.memory(egui::Memory::focused), None, "{writing}");
+    }
     // Une question, fermée par Échap ou par son bouton, qui a le focus dès qu'elle s'ouvre.
     for by in [egui::Key::Escape, egui::Key::Enter] {
         for closing in [false, true] {
@@ -830,4 +839,68 @@ fn an_address_is_chosen_with_the_arrows() {
     let mut hands = open();
     hands.press(egui::Key::Enter);
     assert_eq!(to(&hands), "cl");
+}
+
+/// Oublier un compte, retirer un filtre, abandonner une saisie : la question se lit avant de répondre.
+#[test]
+fn what_cannot_be_undone_waits_to_be_read() {
+    let account = |it: &mut Shell| {
+        let page = crate::settings::Page {
+            accounts: vec![crate::settings::AccountDetail {
+                id: 1,
+                name: "a@exemple.invalid".to_owned(),
+                server: "imap.exemple.invalid:993".to_owned(),
+                username: "a@exemple.invalid".to_owned(),
+                security: "tls".to_owned(),
+                auth: "password".to_owned(),
+                secret: true,
+                submission: None,
+                enabled: true,
+            }],
+            forgetting: Some(1),
+            ..crate::settings::Page::default()
+        };
+        settings(it, page);
+    };
+    let listed = |it: &mut Shell| {
+        filter(it, false);
+        let page = it.filters.as_mut().unwrap();
+        page.editing = None;
+        page.deleting = Some(7);
+        let known = serde_json::json!({
+            "id": 7, "account": 1, "name": "lettres", "position": 1, "enabled": true,
+            "match_all": true, "conditions": [
+                {"field": "from", "operator": "is", "value": "a@exemple.invalid"},
+            ],
+            "target": 8, "moved": 0, "refused": 0, "server_refused": 0,
+            "server_last_refusal": null,
+        });
+        page.filters = Some(vec![serde_json::from_value(known).unwrap()]);
+    };
+    let typed = |it: &mut Shell| {
+        filter(it, true);
+        let page = it.filters.as_mut().unwrap();
+        page.editing.as_mut().unwrap().name = "lettres".to_owned();
+        it.leave_page();
+    };
+    let asks: [(&str, fn(&mut Shell), fn(&Shell) -> bool); 3] = [
+        ("Oui, oublier", account, |it| {
+            it.settings.as_ref().unwrap().forgetting.is_some()
+        }),
+        ("Retirer", listed, |it| {
+            it.filters.as_ref().unwrap().deleting.is_some()
+        }),
+        ("Abandonner", typed, |it| it.pages.is_open()),
+    ];
+    for (label, set, waits) in asks {
+        let mut hands = scene(&(label, &[], set));
+        assert!(waits(&hands.it.shell), "{label}");
+        let at = place(&hands.texts, label);
+        hands.frame(click(at));
+        hands.rest();
+        assert!(waits(&hands.it.shell), "{label} : parti avant d'être lu");
+        hands.rest();
+        hands.click(label);
+        assert!(!waits(&hands.it.shell), "{label} : le témoin");
+    }
 }
