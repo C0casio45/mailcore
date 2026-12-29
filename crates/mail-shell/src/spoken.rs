@@ -97,3 +97,54 @@ impl Under {
         }
     }
 }
+
+/// Un lien écrit dans un texte ou une image, pour Tab et pour un lecteur d'écran. Vrai quand on l'a
+/// choisi. Il ne prend **que le focus**, jamais la souris : `around` couvre aussi ses voisins.
+pub fn link(
+    ui: &egui::Ui,
+    id: egui::Id,
+    around: egui::Rect,
+    lines: impl Iterator<Item = egui::Rect>,
+    name: impl Fn() -> String,
+) -> bool {
+    let response = ui.interact(around, id, egui::Sense::focusable_noninteractive());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), name())
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.add_action(egui::accesskit::Action::Click);
+    });
+    if !ui.is_enabled() {
+        return false;
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    // Lu avant `input` : les deux prennent le même verrou.
+    let focused = response.has_focus();
+    if focused {
+        for line in lines {
+            ui.painter().rect_stroke(
+                line.expand(2.0),
+                0,
+                egui::Stroke::new(2.0, crate::theme::accent(ui.ctx())),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+    ui.input(|input| {
+        let fresh = |event: &egui::Event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        };
+        (focused && input.events.iter().any(fresh))
+            || input.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+    })
+}

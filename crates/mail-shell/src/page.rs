@@ -390,53 +390,8 @@ impl Sheet {
             let Some(around) = lines.clone().reduce(egui::Rect::union) else {
                 continue;
             };
-            let response = ui.interact(
-                around,
-                sheet.with(("lien", rank)),
-                egui::Sense::focusable_noninteractive(),
-            );
-            response.widget_info(|| {
-                let name = names.get(rank).map_or("Lien", String::as_str);
-                egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), name)
-            });
-            ui.ctx().accesskit_node_builder(response.id, |node| {
-                node.add_action(egui::accesskit::Action::Click);
-            });
-            if !ui.is_enabled() {
-                continue;
-            }
-            if response.gained_focus() {
-                response.scroll_to_me(None);
-            }
-            // Lu avant `input` : les deux prennent le même verrou.
-            let focused = response.has_focus();
-            if focused {
-                for line in lines {
-                    ui.painter().rect_stroke(
-                        line.expand(2.0),
-                        0,
-                        egui::Stroke::new(2.0, theme::accent(ui.ctx())),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-            }
-            let asked = ui.input(|input| {
-                let fresh = |event: &egui::Event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                };
-                (focused && input.events.iter().any(fresh))
-                    || input
-                        .has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
-            });
-            if asked {
+            let name = || names.get(rank).map_or("Lien", String::as_str).to_owned();
+            if crate::spoken::link(ui, sheet.with(("lien", rank)), around, lines, name) {
                 chosen = Some(link.url.clone());
             }
         }

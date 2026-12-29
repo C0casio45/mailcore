@@ -385,7 +385,7 @@ pub(super) fn spoken_links(links: &[mailview::Link], body: &[Block]) -> Vec<Stri
 /// Le lien d'un bloc de texte sous la souris, et s'il est cliqué.
 ///
 /// `response` est celle du `Label` déjà dessiné, `width` la largeur qu'il avait : la même mise en
-/// page se redemande à egui, qui la garde en cache. Seul le bloc survolé la redemande.
+/// page se redemande à egui, qui la garde en cache.
 pub(super) fn text_link(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -396,9 +396,13 @@ pub(super) fn text_link(
     if block.runs.iter().all(|run| run.style.link.is_none()) {
         return None;
     }
-    let pointer = response.hover_pos()?;
     job.wrap.max_width = width;
     let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    let chosen = keyboard_links(ui, response, block, &galley);
+    if chosen.is_some() {
+        return chosen;
+    }
+    let pointer = response.hover_pos()?;
     let character = character_at(&galley, pointer - response.rect.min)?;
     let url = link_of(block, character)?;
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -411,6 +415,42 @@ pub(super) fn text_link(
     }
     crate::links::hover(response.clone(), url);
     response.clicked().then(|| url.to_owned())
+}
+
+/// Les liens de ce bloc, pour Tab et pour un lecteur d'écran : le texte entier n'est, pour eux, qu'un
+/// texte. Rend celui qu'on a choisi.
+fn keyboard_links(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    block: &Block,
+    galley: &egui::Galley,
+) -> Option<String> {
+    let mut links: Vec<(&str, String)> = Vec::new();
+    for run in &block.runs {
+        let Some(url) = run.style.link.as_deref() else {
+            continue;
+        };
+        // Un lien moitié gras est écrit en deux morceaux.
+        match links.iter_mut().find(|it| it.0 == url) {
+            Some((_, text)) => text.push_str(&run.text),
+            None => links.push((url, run.text.clone())),
+        }
+    }
+    let mut chosen = None;
+    for (rank, (url, text)) in links.into_iter().enumerate() {
+        let lines = link_lines(galley, block, url);
+        let lines = lines
+            .into_iter()
+            .map(|it| it.translate(response.rect.min.to_vec2()));
+        let Some(around) = lines.clone().reduce(egui::Rect::union) else {
+            continue;
+        };
+        let name = || crate::links::spoken(Some(&text), url);
+        if crate::spoken::link(ui, response.id.with(("lien", rank)), around, lines, name) {
+            chosen = Some(url.to_owned());
+        }
+    }
+    chosen
 }
 
 /// Où ce lien est écrit, ligne par ligne, depuis le coin du texte.

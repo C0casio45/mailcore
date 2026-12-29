@@ -697,3 +697,25 @@ fn a_form_waits_for_the_first_letter() {
     hands.rest();
     assert_ne!(hands.focused().as_deref(), Some("Adresse e-mail"));
 }
+
+/// Un lien d'un message en texte s'atteint avec Tab, et ne s'ouvre qu'après la question.
+#[test]
+fn a_link_in_a_text_opens_without_a_mouse() {
+    let linked = |shell: &mut Shell| {
+        read(shell);
+        shell.body = mailhtml::blocks::blocks(
+            "<p>Voir <a href=\"https://a.invalid/\">le <b>devis</b></a> ou \
+             <a href=\"https://b.invalid/\">la suite</a></p>",
+        );
+    };
+    let mut hands = scene(&("texte", &[], linked));
+    hands.tab_to("le devis, lien vers a.invalid");
+    // La touche tenue depuis l'ouverture du message n'ouvre rien.
+    let hold = |hands: &mut Hands| hands.frame(vec![key(egui::Key::Enter, true)]);
+    hands.tab_to("la suite, lien vers b.invalid");
+    assert!(hands.it.shell.following.is_none());
+    hold(&mut hands);
+    hands.rest();
+    assert!(hands.it.shell.following.is_some());
+    assert!(hands.shows("Annuler"));
+}
