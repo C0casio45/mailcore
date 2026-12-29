@@ -347,3 +347,39 @@ fn escape_closes_the_menu_and_nothing_under_it() {
     assert!(wrong.is_empty(), "fermé aussi : {wrong:?}");
 }
 
+fn sends(hands: &Hands) -> bool {
+    let mut asked = hands.it.take().into_iter();
+    asked.any(|it| matches!(it, Request::Send(_)))
+}
+
+/// Ctrl+Entrée n’envoie pas pendant qu’une question ou un menu est à l’écran.
+#[test]
+fn nothing_leaves_under_a_question() {
+    let mut hands = answering();
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(sends(&hands), "le témoin : sans question, il part");
+
+    let mut wrong = Vec::new();
+    let mut hands = answering();
+    hands.it.shell.follow("https://a.example/", &[]);
+    hands.rest();
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    if sends(&hands) {
+        wrong.push("lien");
+    }
+    let mut hands = answering();
+    hands.it.shell.pretend_closing();
+    hands.rest();
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    if sends(&hands) {
+        wrong.push("fermeture");
+    }
+    let mut hands = answering();
+    hands.click("Plus");
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    if sends(&hands) {
+        wrong.push("menu");
+    }
+    assert!(wrong.is_empty(), "parti sous : {wrong:?}");
+}
+
