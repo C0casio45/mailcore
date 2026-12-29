@@ -14,6 +14,10 @@ use mailcore::{FolderKind, MessageFlags, NewMessage, Store};
 const BODY: &str = "SENTINELLECORPS7f3a";
 const SUBJECT: &str = "SENTINELLESUJET91bc";
 const QUERY: &str = "SENTINELLERECHERCHE5d20";
+const FROM: &str = "sentinelle.expediteur@exemple.invalid";
+const USER: &str = "sentinelle.compte@exemple.invalid";
+const TYPED: &str = "sentinelle.destinataire@exemple.invalid";
+const TOKEN: &str = "jeton-sentinelle-suffisamment-long-pour-etre-realiste";
 
 /// Tué et attendu à la fin du test, quoi qu'il arrive.
 struct Maild(Child);
@@ -28,7 +32,7 @@ impl Drop for Maild {
 /// Un store avec un message en HTML : du texte brut n'atteindrait jamais l'analyseur HTML.
 fn store() -> (tempfile::TempDir, Utf8PathBuf, i64) {
     let raw = format!(
-        "Message-ID: <un@exemple.fr>\r\nFrom: expediteur@exemple.fr\r\n\
+        "Message-ID: <un@exemple.fr>\r\nFrom: {FROM}\r\n\
          To: destinataire@exemple.fr\r\nSubject: {SUBJECT}\r\n\
          Content-Type: text/html; charset=utf-8\r\n\r\n\
          <table><p>{BODY}</p></table>\r\n"
@@ -47,7 +51,7 @@ fn store() -> (tempfile::TempDir, Utf8PathBuf, i64) {
             blob,
             rfc822_id: Some("<un@exemple.fr>"),
             date: 1_700_000_000,
-            from_addr: "expediteur@exemple.fr",
+            from_addr: FROM,
             from_name: None,
             subject: SUBJECT,
             size: raw.len() as u64,
@@ -127,6 +131,26 @@ fn journal_of(root: &Utf8Path, message: i64, rust_log: &str) -> String {
     journal.join().unwrap()
 }
 
+/// Rien de ce que les essais lisent, tapent ou présentent n'est dans ce journal.
+fn carries_nothing(journal: &str, rust_log: &str) {
+    for (what, sentinel) in [
+        ("corps", BODY),
+        ("sujet", SUBJECT),
+        ("recherche", QUERY),
+        ("expéditeur", FROM),
+        ("compte", USER),
+        ("destinataire", TYPED),
+        ("jeton", TOKEN),
+    ] {
+        let leaks: Vec<&str> = journal
+            .lines()
+            .filter(|line| line.contains(sentinel))
+            .map(|line| line.get(..160).unwrap_or(line))
+            .collect();
+        assert!(leaks.is_empty(), "{what}, RUST_LOG={rust_log} : {leaks:#?}");
+    }
+}
+
 #[test]
 fn no_level_puts_a_message_in_the_journal() {
     let (_dir, root, message) = store();
@@ -137,14 +161,7 @@ fn no_level_puts_a_message_in_the_journal() {
         "info",
     ] {
         let journal = journal_of(&root, message, rust_log);
-        for (what, sentinel) in [("corps", BODY), ("sujet", SUBJECT), ("recherche", QUERY)] {
-            let leaks: Vec<&str> = journal
-                .lines()
-                .filter(|line| line.contains(sentinel))
-                .map(|line| line.get(..160).unwrap_or(line))
-                .collect();
-            assert!(leaks.is_empty(), "{what}, RUST_LOG={rust_log} : {leaks:#?}");
-        }
+        carries_nothing(&journal, rust_log);
         // Le journal a bien été capté, et la variable règle toujours le niveau de notre code.
         assert_eq!(
             journal.contains("store ouvert en lecture"),
@@ -152,5 +169,106 @@ fn no_level_puts_a_message_in_the_journal() {
             "RUST_LOG={rust_log} :\n{journal}"
         );
         assert!(journal.contains("MCP sur stdio"), "{journal}");
+    }
+}
+
+/// Un compte dont l'identifiant est une adresse, comme chez tout le monde. Sans secret au trousseau :
+/// rien ne part sur le réseau, et chaque relève échoue, ce qui se journalise.
+fn account(root: &Utf8Path) -> i64 {
+    let server = |port| mailcore::Server {
+        host: "courrier.exemple.invalid".to_owned(),
+        port,
+        username: USER.to_owned(),
+        auth: mailcore::AuthKind::Password,
+        security: mailcore::Security::Tls,
+    };
+    let store = Store::open(root).unwrap();
+    let writer = store.writer().unwrap();
+    let id = writer.upsert_imap_account(USER, &server(993)).unwrap();
+    writer.set_submission(id, Some(&server(465))).unwrap();
+    writer.commit().unwrap();
+    id.0
+}
+
+/// La même règle par l'API, celle de la coquille distante : elle sert plus que MCP — une adresse
+/// tapée, un brouillon, un envoi — et ne passe pas par la même bibliothèque.
+#[test]
+fn no_level_puts_what_the_api_serves_in_the_journal() {
+    use serde_json::json;
+
+    let (_dir, root, message) = store();
+    let account = account(&root);
+    for rust_log in ["trace", "info"] {
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let mut maild = Maild(
+            Command::new(env!("CARGO_BIN_EXE_maild"))
+                .args(["--store", root.as_str(), "http", "--listen", &address])
+                .env("RUST_LOG", rust_log)
+                .env("MAILCORE_TOKEN", TOKEN)
+                .env("MAILCORE_VECTORS_DELAY_MS", "3600000")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stderr = maild.0.stderr.take().unwrap();
+        let journal = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        let mut client = (0..6_000)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                mailapi::client::Client::connect(&address, TOKEN).ok()
+            })
+            .expect("le démon n'a pas ouvert sa socket");
+
+        let opened = client
+            .call("messages.get", json!({"id": message}))
+            .unwrap()
+            .to_string();
+        assert!(opened.contains(BODY) && opened.contains(FROM), "{opened}");
+        let accounts = client.call("accounts.list", json!(null)).unwrap();
+        assert!(accounts.to_string().contains(USER), "{accounts}");
+        let typed = json!({"account": account, "to": [TYPED], "subject": SUBJECT, "text": BODY});
+        let queued = client.call("outbox.send", typed).unwrap();
+        client
+            .call("outbox.cancel", json!({"id": queued["id"]}))
+            .unwrap();
+        // Des appels refusés aussi : une erreur est ce qu'on est tenté de journaliser en entier.
+        for (method, params) in [
+            ("search.query", json!({"query": QUERY, "limit": 5})),
+            (
+                "search.query",
+                json!({"query": format!("from:{FROM}"), "limit": 5}),
+            ),
+            ("contacts.complete", json!({"prefix": TYPED, "limit": 5})),
+            ("messages.get", json!({"id": TYPED})),
+            (
+                "outbox.send",
+                json!({"account": 999, "to": [TYPED], "text": BODY}),
+            ),
+            ("inconnue", json!({"query": QUERY})),
+        ] {
+            let _ = client.call(method, params);
+        }
+
+        drop(client);
+        maild.0.kill().unwrap();
+        maild.0.wait().unwrap();
+        let journal = journal.join().unwrap();
+        carries_nothing(&journal, rust_log);
+        assert!(journal.contains("service HTTP"), "{journal}");
+        assert_eq!(
+            journal.contains("appel refusé"),
+            rust_log == "trace",
+            "{journal}"
+        );
     }
 }
