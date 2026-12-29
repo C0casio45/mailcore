@@ -34,7 +34,11 @@ fn open(shell: &mut Shell) {
     let mut message = tests::opened(
         "a@exemple.invalid",
         Some("Claire Fontaine"),
-        &["moi@exemple.invalid", "b@exemple.invalid", "c@exemple.invalid"],
+        &[
+            "moi@exemple.invalid",
+            "b@exemple.invalid",
+            "c@exemple.invalid",
+        ],
         "Bonjour, voici le corps.",
     );
     message.row.id = 2;
@@ -85,6 +89,7 @@ fn the_choice_of_several_messages_answers() {
 fn writing_answers() {
     let compose = |shell: &mut Shell| {
         shell.close_message();
+        shell.accounts[0].address = Some("moi@exemple.invalid".to_owned());
         shell.accounts.push(dto::Account {
             id: 2,
             name: "compte-b".to_owned(),
@@ -204,6 +209,24 @@ fn a_folder_search_and_its_lines_answer() {
         shell.close_message();
         shell.query = "sujet".to_owned();
     });
+}
+
+/// Des résultats, dans un ordre puis dans l'autre, et rien du tout par date.
+#[test]
+fn results_and_their_order_answer() {
+    for (name, newest, ids) in [
+        ("résultats", false, 3),
+        ("résultats par date", true, 3),
+        ("rien par date", true, 0),
+    ] {
+        window(name, &[], move |shell| {
+            shell.close_message();
+            shell.query = "sujet".to_owned();
+            shell.searched = "sujet".to_owned();
+            shell.found.newest = newest;
+            shell.show_results((1..=ids).map(row).collect());
+        });
+    }
 }
 
 /// Une petite fenêtre a ses propres boutons : le retour, et la colonne qui flotte.

@@ -122,6 +122,9 @@ la fenêtre.
 | `from:plombier`, `subject:devis` | dans un champ : `subject`, `body`, `from`, `to`, `folder` |
 | `facture -relance`, `devis OR facture` | sans un mot ; l'un ou l'autre |
 
+Dans l'application, « Trier par date », au-dessus des résultats, met les plus récents d'abord ; il ne
+garde alors que les messages qui ont tous les mots.
+
 Un guillemet, un champ ou un opérateur rend toute la recherche exacte
 ([`design-recherche-mots.md`](design-recherche-mots.md)).
 
@@ -250,12 +253,12 @@ boîte à un agent qui a d'autres outils.
 | `MAILCORE_TOKEN` | `maild` | le jeton du démon : il ouvre tout. Obligatoire pour `http`, 32 caractères au moins |
 | `MAILCORE_MCP_TOKEN` | `maild` | facultatif : un second jeton, qui n'ouvre que `/mcp`. Il doit être différent |
 | `MAILCORE_UI` | `maild` | le front web, comme `--ui-dir` |
-| `RUST_LOG` | tous | le détail du journal. Dans l'application et `maild`, une barrière empêche les bibliothèques d'y écrire le contenu d'un message, quoi que dise la variable ; `mail` ne l'a pas |
+| `RUST_LOG` | tous | le détail du journal. Partout, une barrière empêche les bibliothèques d'y écrire le contenu d'un message, quoi que dise la variable |
 
 Les clients ne lisent aucun jeton dans l'environnement : ils le prennent au trousseau.
 
-`compose.yaml` demande aussi `MAILCORE_STORE_PATH`, le répertoire de l'hôte à monter. Il ne transmet pas
-`MAILCORE_MCP_TOKEN` : l'ajouter sous `environment` pour s'en servir.
+`compose.yaml` demande aussi `MAILCORE_STORE_PATH`, le répertoire de l'hôte à monter. Il transmet
+`MAILCORE_MCP_TOKEN` s'il est posé dans `.env`.
 
 Les autres variables `MAILCORE_…` du code — `MAILCORE_VECTORS_DELAY_MS`, `MAILCORE_UI_BENCH`,
 `MAILCORE_UI_CAPTURE…`, `MAILCORE_TEST_…` — servent aux tests, aux mesures et aux captures. Elles n'ont

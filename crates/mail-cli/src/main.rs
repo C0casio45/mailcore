@@ -582,10 +582,20 @@ fn main() -> Result<()> {
     //
     // Le filtre vise cette cible nommément plutôt que de descendre le niveau global : un
     // avertissement de `mailcore` ou de `mailvec` pendant une passe de six minutes est
-    // exactement ce qu'on veut voir. `RUST_LOG` reprend la main sur le tout.
+    // exactement ce qu'on veut voir. `RUST_LOG` reprend la main, sous la barrière.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,html5ever=error"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(filter)
+            // Ce qui ne s'écrit jamais, quoi que dise `RUST_LOG` : voir `mailcore::journal`.
+            .with(tracing_subscriber::filter::FilterFn::new(
+                mailcore::journal::admits as fn(&tracing::Metadata<'_>) -> bool,
+            ))
+            .init();
+    }
 
     let cli = Cli::parse();
     let store = cli.store.as_ref();

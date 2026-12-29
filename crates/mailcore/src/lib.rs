@@ -19,6 +19,7 @@ pub mod error;
 pub mod filters;
 pub mod fusion;
 pub mod index;
+pub mod journal;
 pub mod mime;
 pub mod model;
 pub mod progress;

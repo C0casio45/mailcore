@@ -40,6 +40,8 @@ services:
       # Obligatoire. Sans lui, le démon refuse de démarrer — ce n'est pas un avertissement,
       # le conteneur s'arrête avec un code d'erreur (critère 10).
       MAILCORE_TOKEN: ${MAILCORE_TOKEN:?jeton absent — voir l en-tête de ce fichier}
+      # Facultatif : un second jeton, différent, qui n'ouvre que `/mcp`, donc la lecture. Vide, il est absent.
+      MAILCORE_MCP_TOKEN: ${MAILCORE_MCP_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-info}
 
     volumes:

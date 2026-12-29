@@ -26,6 +26,11 @@ pub(super) struct Found {
     /// Ceux que cette liste montrait non lus. Le service rend tout résultat « non lu », faute de
     /// dossier où lire le drapeau : croire la réponse mettrait toute la recherche en demi-gras.
     unread: HashSet<i64>,
+    /// Le service a rempli la limite : il y en a sans doute d'autres. Posé avant
+    /// [`Shell::show_results`], et gardé quand une ligne part ou revient.
+    pub(super) cut: bool,
+    /// Du plus récent au plus ancien, et le service l'a vraiment fait.
+    pub(super) newest: bool,
 }
 
 impl Found {
@@ -52,10 +57,19 @@ impl Shell {
     /// Les résultats d'une recherche prennent la place de la liste.
     pub(super) fn show_results(&mut self, mut rows: Vec<dto::Row>) {
         spans::words_first(&mut rows);
-        let groups = spans::groups(&rows, &self.searched);
+        let (cut, newest) = (self.found.cut, self.found.newest);
+        // Une ligne remise par « Annuler » revient à sa date, et pas au rang qu'elle avait dans
+        // l'autre ordre. Trouvée par le sens seul, elle n'est pas de cette liste.
+        if newest {
+            rows.retain(|it| it.found_by != Some(dto::FoundBy::Meaning));
+            rows.sort_by_key(|it| std::cmp::Reverse(it.date));
+        }
+        let groups = spans::groups(&rows, &self.searched, cut, newest);
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
         let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
         self.found = Found {
+            cut,
+            newest,
             spans: Spans::titled(&before),
             groups,
             words: words_of(&self.searched),
@@ -75,6 +89,44 @@ impl Shell {
                 .collect(),
         };
         self.results = Some(rows);
+    }
+
+    /// L'ordre d'une réponse. Un service ancien ignore la demande de tri et rend le plus pertinent
+    /// d'abord : ses lignes ont alors un score, qu'un tri par date ne donne pas. Le dire, et ne pas
+    /// ranger ici : il ne rendrait que les plus pertinents, pas les plus récents.
+    pub(super) fn learn_the_order(&mut self, asked: bool, rows: &[dto::Row]) {
+        self.found.newest = asked && rows.iter().all(|it| it.score.is_none());
+        if asked && !self.found.newest {
+            self.newest = false;
+            self.sort_unknown = true;
+            // La même liste qu'avant : elle ne bouge pas.
+            self.to_top = false;
+            self.say(
+                theme::Tone::Attention,
+                "Le service mailcore doit être mis à jour pour trier par date.",
+            );
+        }
+    }
+
+    /// Refait la recherche affichée, dans l'autre ordre.
+    fn turn_the_order(&mut self) {
+        self.newest = !self.found.newest;
+        self.fresh_search = true;
+        self.ask_search(self.searched.clone());
+    }
+
+    /// Le geste du tri, quand il y a de quoi trier et un service qui sait le faire.
+    fn sort_button(&self, ui: &mut egui::Ui) -> bool {
+        let (what, why) = if self.found.newest {
+            ("Trier par pertinence", "Les plus proches des mots d'abord")
+        } else {
+            ("Trier par date", "Les plus récents d'abord")
+        };
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.spacing_mut().button_padding = egui::vec2(0.0, 2.0);
+        let text = egui::RichText::new(what).size(theme::SMALL_SIZE);
+        let button = theme::quiet(ui, text, false);
+        ui.add(button).on_hover_text(why).clicked()
     }
 
     /// La hauteur de la liste affichée : ce qu'un banc parcourt.
@@ -207,6 +259,19 @@ impl Shell {
             return;
         }
 
+        // Par date, il faut tous les mots : l'autre ordre trouve peut-être ce qui manque ici.
+        if total == 0 && self.results.is_some() && self.found.newest {
+            let margin = egui::Margin {
+                left: 28,
+                top: 12,
+                ..egui::Margin::ZERO
+            };
+            let frame = egui::Frame::NONE.inner_margin(margin);
+            if frame.show(ui, |ui| self.sort_button(ui)).inner {
+                self.turn_the_order();
+            }
+        }
+
         // **Un état vide qui dit quelque chose.** Une zone blanche ne distingue pas « rien
         // trouvé » de « pas encore répondu ».
         // Une recherche a sa réponse même si le dossier qu'elle recouvre se charge encore.
@@ -230,6 +295,8 @@ impl Shell {
         let can_mark = self.results.is_none() && self.current.is_some();
         let mut to_open = None;
         let mut to_toggle = None;
+        let mut to_turn = false;
+        let sortable = self.results.is_some() && total > 1 && !self.sort_unknown;
         let mut need_more = false;
         let mut focused = false;
         let place = self.place_in_list();
@@ -303,9 +370,22 @@ impl Shell {
                 );
                 if ui.is_rect_visible(line) {
                     let builder = egui::UiBuilder::new().max_rect(line);
+                    let text = egui::RichText::new(title).size(theme::SMALL_SIZE).weak();
+                    let title = egui::Label::new(text).truncate();
                     ui.scope_builder(builder, |ui| {
-                        let text = egui::RichText::new(title).size(theme::SMALL_SIZE).weak();
-                        ui.add(egui::Label::new(text).truncate());
+                        if *at > 0 || !sortable {
+                            ui.add(title);
+                            return;
+                        }
+                        // Le geste d'abord, à droite : c'est le titre qui cède la place.
+                        let layout = egui::Layout::right_to_left(egui::Align::Min);
+                        ui.with_layout(layout, |ui| {
+                            ui.add_space(12.0);
+                            to_turn |= self.sort_button(ui);
+                            ui.add_space(12.0);
+                            let layout = egui::Layout::left_to_right(egui::Align::Min);
+                            ui.with_layout(layout, |ui| ui.add(title));
+                        });
                     });
                 }
             }
@@ -318,6 +398,7 @@ impl Shell {
                     selected: !picking && self.selected == Some(row.id),
                     picked: picking && self.picking.has(row.id),
                     can_mark,
+                    whole_date: self.results.is_some(),
                     read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
                     account: self.account_of(row),
                     account_room,
@@ -372,6 +453,9 @@ impl Shell {
         }
         if let Some(id) = to_toggle {
             self.toggle_read(id);
+        }
+        if to_turn {
+            self.turn_the_order();
         }
     }
 }

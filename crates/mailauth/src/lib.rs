@@ -179,7 +179,44 @@ impl Error {
             | Self::UnknownMechanism { .. } => false,
         }
     }
+
+    /// Ce qu'un journal a le droit de dire de cette erreur : **jamais la phrase du fournisseur**.
+    ///
+    /// Elle est écrite par quelqu'un d'autre, et peut nommer le compte ou l'organisation ; un journal
+    /// se joint à un rapport (`docs/PRIVACY.md` §8). Le code suffit à chercher, s'il est connu. Le
+    /// `Display` complet reste ce que l'écran montre. Même règle que `mailsync::Error::for_log`.
+    #[must_use]
+    pub fn for_log(&self) -> String {
+        let (what, said) = match self {
+            Self::Consent { reason } => ("consentement à redonner", reason),
+            Self::Provider { code, .. } => ("le fournisseur a refusé", code),
+            _ => return self.to_string(),
+        };
+        let code = said.split_whitespace().next().unwrap_or_default();
+        let code = CODES.iter().find(|it| **it == code);
+        format!("{what} ({})", code.unwrap_or(&"sans code connu"))
+    }
 }
+
+/// Les codes de refus qu'un journal recopie. Un fournisseur écrit ce qu'il veut dans ce champ.
+const CODES: &[&str] = &[
+    "access_denied",
+    "admin_policy_enforced",
+    "consent_required",
+    "disabled_client",
+    "interaction_required",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_resource",
+    "invalid_scope",
+    "login_required",
+    "org_internal",
+    "redirect_uri_mismatch",
+    "unauthorized_client",
+    "unknown_provider",
+    "unsupported_grant_type",
+];
 
 /// Alias de commodité.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -526,6 +563,28 @@ mod tests {
                 "un secret apparaît dans un message : {message}"
             );
         }
+    }
+
+    /// La phrase et le code du fournisseur sont les siens : seul un code connu va au journal.
+    #[test]
+    fn the_words_of_the_provider_stay_out_of_the_journal() {
+        const SAID: &str = "marie.invalid n'a plus accès";
+        for (body, code) in [
+            ("invalid_grant", "(invalid_grant)"),
+            ("invalid_client", "(invalid_client)"),
+            ("marie.invalid", "(sans code connu)"),
+        ] {
+            let body = format!(r#"{{"error":"{body}","error_description":"{SAID}"}}"#);
+            let error = oauth::parse_token_response(400, &body).unwrap_err();
+            // L'écran, lui, garde tout.
+            assert!(error.to_string().contains(SAID), "{error}");
+            let line = error.for_log();
+            assert!(!line.contains("marie"), "{line}");
+            assert!(line.contains(code), "{line}");
+        }
+        // Ce qui ne vient pas du fournisseur garde de quoi chercher.
+        let other = Error::Unavailable("panne".to_owned());
+        assert_eq!(other.for_log(), other.to_string());
     }
 
     #[test]

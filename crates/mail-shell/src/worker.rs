@@ -142,7 +142,12 @@ pub enum Request {
     /// Le fil de discussion d'un message.
     Thread { id: i64 },
     /// Une recherche plein texte.
-    Search { query: String, limit: u32 },
+    Search {
+        query: String,
+        limit: u32,
+        /// Du plus récent au plus ancien. Un service ancien ignore la demande : la réponse se vérifie.
+        newest: bool,
+    },
     /// Les profils que l'opérateur autorise à importer.
     Sources,
     /// Mettre un import en file. Un rang dans `Sources`, jamais un chemin.
@@ -501,6 +506,8 @@ pub enum Reply {
     /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
     Search {
         query: String,
+        /// L'ordre **demandé**.
+        newest: bool,
         results: Box<dto::Results>,
     },
     Sources(Vec<dto::Source>),
@@ -2170,11 +2177,17 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             SourceOf::Message(id) => ("source", m::MESSAGES_SOURCE, json!({"id": id})),
             SourceOf::Outgoing(id) => ("source", m::OUTBOX_SOURCE, json!({"id": id})),
         },
-        Request::Search { query, limit } => (
-            "recherche",
-            m::SEARCH_QUERY,
-            json!({"query": query, "limit": limit}),
-        ),
+        Request::Search {
+            query,
+            limit,
+            newest,
+        } => {
+            let mut params = json!({"query": query, "limit": limit});
+            if *newest {
+                params["sort"] = json!("date");
+            }
+            ("recherche", m::SEARCH_QUERY, params)
+        }
         Request::Sources => ("sources", m::JOBS_SOURCES, Value::Null),
         Request::StartImport { source } => (
             "import",
@@ -2388,8 +2401,9 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             of,
             found: Box::new(from(result)?),
         },
-        Request::Search { query, .. } => Reply::Search {
+        Request::Search { query, newest, .. } => Reply::Search {
             query,
+            newest,
             results: Box::new(from(result)?),
         },
         Request::Sources => Reply::Sources(from(result)?),
@@ -2599,6 +2613,23 @@ pub(crate) mod tests {
                 ("paul@exemple.invalid", true)
             ]
         );
+    }
+
+    /// Le tri part sous le nom que le service attend, et seulement quand on le demande.
+    #[test]
+    fn a_search_names_its_order_as_the_service_reads_it() {
+        use mailapi::dispatch::{SearchParams, Sort};
+        for (newest, wanted) in [(false, Sort::Relevance), (true, Sort::Date)] {
+            let request = Request::Search {
+                query: "facture".to_owned(),
+                limit: 200,
+                newest,
+            };
+            let (_, _, params) = super::describe(&request);
+            assert_eq!(params.get("sort").is_some(), newest);
+            let read: SearchParams = serde_json::from_value(params).unwrap();
+            assert_eq!((read.sort, read.limit), (wanted, Some(200)));
+        }
     }
 
     /// Une coupure pendant l'ouverture d'un message met hors ligne comme les autres ; un refus, non.

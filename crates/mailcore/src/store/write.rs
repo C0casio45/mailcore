@@ -1407,8 +1407,9 @@ mod tests {
 
     #[test]
     fn removing_a_reference_keeps_the_content() {
-        // Le ramassage des blobs sans référence est une passe distincte, et elle n'existe
-        // pas encore. Supprimer le contenu ici perdrait ce que d'autres dossiers voient.
+        // Le ramassage des blobs sans référence est une passe distincte, et elle ne
+        // tourne que sur demande (`purge_orphan_blobs`). Supprimer le contenu ici
+        // perdrait ce que d'autres dossiers voient.
         let (_dir, store) = store();
         let (folder, message) = imap_fixture(&store);
         let writer = store.writer().unwrap();

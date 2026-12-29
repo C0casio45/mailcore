@@ -511,6 +511,16 @@ impl Shell {
         if field.lost_focus() && ui.input_mut(enter) {
             self.run_search();
         }
+        // Échap aussi, et pour la même raison : il fermait le message ou la rédaction d'à côté, ou
+        // perdait la recherche. Il ne quitte que le champ, qui redit ce qui est cherché.
+        let escape = |input: &mut egui::InputState| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        };
+        if field.lost_focus() && ui.input_mut(escape) {
+            let shown = self.results.is_some().then_some(&self.searched);
+            let asked = self.searching.as_ref().or(shown);
+            self.query = asked.cloned().unwrap_or_default();
+        }
         if !clearing {
             return;
         }

@@ -122,11 +122,11 @@ fn lines(blocks: &[Block], links: bool) -> (String, bool) {
                 link.follow(run.style.link.as_ref(), &mut out);
                 // Un signe qui retourne la ligne ferait lire l'adresse qui suit à l'envers.
                 let inside = run.style.link.is_some();
-                let shown = |c: &char| !(is_bidi(*c) || (inside && is_unseen(*c)));
-                let text: String = run.text.chars().filter(shown).collect();
+                let text = without_tricks(&run.text, inside);
                 link.added |= text.len() < run.text.len();
                 if inside {
-                    link.said.push_str(&text);
+                    // Sans les liants gardés : ils ne font jamais passer ce texte pour l'adresse.
+                    link.said.extend(text.chars().filter(|it| !is_unseen(*it)));
                 }
                 out.push_str(&text);
             } else {
@@ -137,6 +137,33 @@ fn lines(blocks: &[Block], links: bool) -> (String, bool) {
     }
     link.follow(None, &mut out);
     (out, link.added)
+}
+
+/// Le texte sans ce qui retourne la ligne ni, dans un lien, ce qui ne se voit pas.
+///
+/// Sauf un liant entre deux signes qui en ont l'usage : sans lui, « 👨‍👩‍👧 » se défait en trois
+/// personnes, et un mot persan ou hindi change de forme. Le latin, le grec et le cyrillique ne s'en
+/// servent pas, et un signe caché y déguiserait un nom de site : ils sont avant U+0600, sauf leurs
+/// lettres accentuées (U+1E00 à U+1FFF) et de pleine chasse (U+FF00 à U+FFEF).
+fn without_tricks(text: &str, inside: bool) -> String {
+    let joined = |it: Option<char>| {
+        it.is_some_and(|c| {
+            let latin = matches!(c, '\u{1e00}'..='\u{1fff}' | '\u{ff00}'..='\u{ffef}');
+            c >= '\u{600}' && !latin && !c.is_whitespace() && !hides_in_a_link(c)
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut before = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        let joins =
+            matches!(c, '\u{200c}' | '\u{200d}') && joined(before) && joined(rest.peek().copied());
+        if !is_bidi(c) && (!inside || !is_unseen(c) || joins) {
+            out.push(c);
+        }
+        before = Some(c);
+    }
+    out
 }
 
 /// Le lien en cours d'écriture. Un même lien peut couvrir plusieurs fragments et plusieurs lignes : son
@@ -1091,6 +1118,53 @@ mod tests {
             !read("<a href='https://x.invalid/a b&#10;c'>ici</a>")
                 .text
                 .contains('\n')
+        );
+    }
+
+    /// Le texte de ce lien, tel qu'un transfert le montre.
+    fn forwarded(text: &str) -> String {
+        read(&format!("<a href='https://x.invalid/'>{text}</a>"))
+            .text
+            .replace(" <https://x.invalid/>", "")
+    }
+
+    /// Le défaut : un transfert montrait trois personnes au lieu d'une famille.
+    #[test]
+    fn a_composed_emoji_survives_in_a_link() {
+        for whole in [
+            "👨\u{200d}👩\u{200d}👧",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "👩🏽\u{200d}💻",
+            "می\u{200c}خواهم",
+        ] {
+            assert_eq!(forwarded(whole), whole);
+        }
+    }
+
+    /// Ailleurs, un liant ne sert qu'à cacher : dans un nom latin ou cyrillique, au bord, ou répété.
+    #[test]
+    fn a_joiner_without_use_still_leaves_a_link() {
+        for (written, left) in [
+            ("banque\u{200d}.invalid", "banque.invalid"),
+            ("б\u{200d}анк", "банк"),
+            ("ｂ\u{200d}ａ", "ｂａ"),
+            ("ế\u{200d}ế", "ếế"),
+            ("\u{200d}👨\u{200d}", "👨"),
+            ("👨\u{200d}\u{200d}👧", "👨👧"),
+            ("👨\u{200b}👧", "👨👧"),
+            ("👨\u{200d}\u{202e}👧", "👨👧"),
+        ] {
+            assert_eq!(forwarded(written), left);
+        }
+    }
+
+    #[test]
+    fn a_joiner_never_makes_a_text_pass_for_the_address() {
+        let same = "https://x.invalid/👨\u{200d}👧";
+        let text = read(&format!("<a href='{same}'>{same}</a>")).text;
+        assert!(
+            text.ends_with("<https://x.invalid/👨%E2%80%8D👧>"),
+            "{text}"
         );
     }
 

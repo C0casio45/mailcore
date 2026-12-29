@@ -76,6 +76,36 @@ pub(super) fn list_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> 
     }
 }
 
+/// La date d'un résultat de recherche.
+pub(super) fn result_date(unix: i64) -> String {
+    result_date_at(unix, crate::clock::now(), crate::clock::offset)
+}
+
+/// [`result_date`], avec l'instant présent et le fuseau donnés. La semaine passée se dit comme dans la
+/// liste ; au-delà, le mois en lettres et l'année entière quand ce n'est pas celle en cours : des
+/// résultats mêlent les années, et « 14/11/23 » ne les fait pas voir.
+fn result_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> String {
+    let local = unix + offset(unix);
+    let here = now + offset(now);
+    if unix <= 0 || (0..=7).contains(&(here.div_euclid(86_400) - local.div_euclid(86_400))) {
+        return list_date_at(unix, now, offset);
+    }
+    let (year, month, day, _, _) = civil(local);
+    let mois = short_month(month);
+    if year == civil(here).0 {
+        format!("{day} {mois}")
+    } else {
+        format!("{day} {mois} {year}")
+    }
+}
+
+fn short_month(month: u32) -> &'static str {
+    MOIS_COURTS
+        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
+        .copied()
+        .unwrap_or("")
+}
+
 /// La date d'un message ouvert : « aujourd'hui, 09:42 », « hier, 14:05 », « ven. 18 déc., 14:05 ».
 pub(super) fn header_date(unix: i64) -> String {
     header_date_at(unix, crate::clock::now(), crate::clock::offset)
@@ -94,10 +124,7 @@ pub(super) fn header_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -
         0 => "aujourd'hui".to_owned(),
         1 => "hier".to_owned(),
         _ => {
-            let mois = MOIS_COURTS
-                .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
-                .copied()
-                .unwrap_or("");
+            let mois = short_month(month);
             let year = if year == civil(here).0 {
                 String::new()
             } else {
@@ -456,6 +483,22 @@ mod tests {
         assert_eq!(list_date_at(NOW - 8 * 86_400, NOW, utc), "02/09");
         // Une autre année porte la sienne.
         assert_eq!(list_date_at(NOW - 400 * 86_400, NOW, utc), "06/08/25");
+    }
+
+    #[test]
+    fn a_result_names_its_month_and_its_whole_year() {
+        let utc = |_| 0;
+        for (days, said) in [
+            (1, "hier"),
+            (7, "jeu. 3"),
+            (8, "2 sept."),
+            (400, "6 août 2025"),
+        ] {
+            assert_eq!(result_date_at(NOW - days * 86_400, NOW, utc), said);
+        }
+        assert_eq!(result_date_at(0, NOW, utc), "—");
+        // Une horloge en avance chez l'expéditeur : la date, pas une heure d'aujourd'hui.
+        assert_eq!(result_date_at(NOW + 400 * 86_400, NOW, utc), "15 oct. 2027");
     }
 
     #[test]

@@ -36,6 +36,7 @@
 //! prochain démarrage — donc un premier écran vide, exactement ce qu'il devait éviter.
 
 use std::io::Write as _;
+use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use mailapi::dto;
@@ -168,7 +169,6 @@ pub fn load(host: &str) -> Option<Snapshot> {
         return None;
     }
     tracing::debug!(
-        fichier = %path,
         dossiers = snapshot.folders.len(),
         lignes = snapshot.rows.len(),
         "cache de lecture relu"
@@ -184,10 +184,10 @@ pub fn save(host: &str, snapshot: Snapshot) {
     let spawned = std::thread::Builder::new()
         .name("mailcore-shell-cache".to_owned())
         .spawn(move || {
-            if let Err(source) = write(&path, &snapshot) {
+            if let Err(source) = write_unless_purged(&PURGED, &path, &snapshot) {
                 // Un cache non écrit coûte un démarrage plus lent, rien d'autre. Le dire en
                 // `debug` et continuer : ce n'est pas une panne de l'application.
-                tracing::debug!(%source, fichier = %path, "cache non écrit");
+                tracing::debug!(%source, "cache non écrit");
             }
         });
     if let Err(source) = spawned {
@@ -214,6 +214,24 @@ fn write(path: &Utf8Path, snapshot: &Snapshot) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
+/// Les caches purgés dans ce processus : ils ne s'écrivent plus. **Tenu pendant l'écriture**, sinon
+/// une écriture partie avant la purge recréait le fichier après elle.
+static PURGED: Mutex<Vec<Utf8PathBuf>> = Mutex::new(Vec::new());
+
+fn write_unless_purged(
+    purged: &Mutex<Vec<Utf8PathBuf>>,
+    path: &Utf8Path,
+    snapshot: &Snapshot,
+) -> std::io::Result<()> {
+    let purged = purged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if purged.iter().any(|it| it == path) {
+        return Ok(());
+    }
+    write(path, snapshot)
+}
+
 /// Efface le cache d'un démon. **Appelée par le bouton de purge.**
 ///
 /// Rend le chemin effacé, pour que l'interface puisse dire ce qui a disparu.
@@ -221,12 +239,24 @@ pub fn purge(host: &str) -> std::io::Result<Utf8PathBuf> {
     let Some(path) = path(host) else {
         return Err(std::io::Error::other("répertoire de données introuvable"));
     };
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(path),
-        // Un cache déjà absent est un cache purgé : c'est le résultat demandé.
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(path),
-        Err(source) => Err(source),
+    erase(&PURGED, &path)?;
+    Ok(path)
+}
+
+/// Efface le fichier **et** ce qu'une écriture coupée a laissé à côté : les mêmes sujets.
+fn erase(purged: &Mutex<Vec<Utf8PathBuf>>, path: &Utf8Path) -> std::io::Result<()> {
+    let mut purged = purged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for file in [path, &path.with_extension("json.partiel")] {
+        match std::fs::remove_file(file) {
+            // Un cache déjà absent est un cache purgé : c'est le résultat demandé.
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => return Err(source),
+            _ => {}
+        }
     }
+    purged.push(path.to_owned());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -308,6 +338,58 @@ mod tests {
     fn an_empty_snapshot_is_not_written() {
         let snapshot = Snapshot::new(String::new(), Vec::new(), None, &[]);
         assert!(!snapshot.worth_writing());
+    }
+
+    /// Purgé, le cache et son temporaire sont partis, et une écriture en route ne le ramène pas.
+    #[test]
+    fn a_purged_cache_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("cache-x.json")).unwrap();
+        let snapshot = Snapshot::new("r1".to_owned(), Vec::new(), Some(7), &[]);
+        let purged = Mutex::new(Vec::new());
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        write_unless_purged(&purged, &path, &snapshot).unwrap();
+        std::fs::write(path.with_extension("json.partiel"), "un sujet").unwrap();
+        assert_eq!(files(), 2);
+        erase(&purged, &path).unwrap();
+        assert_eq!(files(), 0);
+        write_unless_purged(&purged, &path, &snapshot).unwrap();
+        assert_eq!(files(), 0, "une écriture en retard a ramené le cache");
+        // Un autre démon n'est pas concerné, et purger deux fois n'est pas une erreur.
+        write_unless_purged(&purged, &path.with_file_name("cache-y.json"), &snapshot).unwrap();
+        assert_eq!(files(), 1);
+        erase(&purged, &path).unwrap();
+    }
+
+    /// `docs/PRIVACY.md` nomme chaque fichier que la coquille pose à côté du store.
+    #[test]
+    fn every_file_beside_the_store_is_declared() {
+        let page = include_str!("../../../docs/PRIVACY.md");
+        let code = include_str!("cache.rs");
+        let code = code.split("#[cfg(test)]").next().unwrap();
+        let prefixes: Vec<&str> = code
+            .split("named(\"")
+            .skip(1)
+            .filter_map(|it| it.split('"').next())
+            .collect();
+        assert_eq!(prefixes, ["cache", "plis", "recents", "aspect"]);
+        for prefix in prefixes {
+            assert!(
+                page.contains(&format!("`{prefix}-")),
+                "{prefix} non déclaré"
+            );
+        }
+    }
+
+    /// Le nom du fichier porte celui du démon : aucune ligne de journal ne le donne.
+    #[test]
+    fn no_line_of_the_journal_names_the_cache_file() {
+        let here = include_str!("cache.rs").split("#[cfg(test)]").next();
+        for code in [here.unwrap(), include_str!("main.rs")] {
+            assert!(code.contains("tracing::"));
+            assert!(!code.contains("fichier = %"));
+        }
     }
 
     #[test]

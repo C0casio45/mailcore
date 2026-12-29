@@ -104,6 +104,11 @@ mod answers;
 #[path = "feedback_scenes.rs"]
 mod feedback_scenes;
 
+/// La recherche : la place qu'elle rend, et ce qu'elle annonce.
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -545,6 +550,14 @@ pub struct Shell {
     reveal: Option<i64>,
     /// La liste vient de changer d'objet : elle repart du haut.
     to_top: bool,
+    /// La recherche qu'on attend est neuve : sa réponse repartira du haut. D'ici là, c'est encore la
+    /// liste d'avant qu'on regarde, et elle ne bouge pas.
+    fresh_search: bool,
+    /// L'ordre demandé avec la recherche en cours : par date, ou le plus pertinent d'abord. Celui de la
+    /// liste affichée est dans `found`.
+    newest: bool,
+    /// Le service a ignoré la demande de tri : elle ne se propose plus, jusqu'à son retour.
+    sort_unknown: bool,
     /// Le dernier message refermé : le clavier repart de là.
     left_at: Option<i64>,
     /// Le focus est sur une ligne : les flèches parcourent la liste, pas les boutons.
@@ -765,6 +778,9 @@ impl Shell {
             found: list::Found::default(),
             reveal: None,
             to_top: false,
+            fresh_search: false,
+            newest: false,
+            sort_unknown: false,
             left_at: None,
             row_focused: false,
             follow_focus: false,
@@ -1198,7 +1214,9 @@ impl Shell {
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
         self.reader_front = false;
-        self.to_top = true;
+        self.fresh_search = true;
+        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
+        self.newest = false;
         self.ask_search(query);
     }
 
@@ -1208,6 +1226,7 @@ impl Shell {
         self.worker.ask(Request::Search {
             query,
             limit: RESULTS,
+            newest: self.newest,
         });
     }
 
@@ -1445,9 +1464,14 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search { query, results } => {
-                    // On est passé à autre chose : un dossier, ou une autre recherche.
-                    if self.searching.take_if(|it| *it == query).is_none() {
+                Reply::Search {
+                    query,
+                    newest,
+                    results,
+                } => {
+                    // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
+                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none()
+                    {
                         continue;
                     }
                     if self.bench_state.phase == Phase::Probing {
@@ -1468,8 +1492,11 @@ impl Shell {
                         }
                         _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
                     };
+                    self.to_top |= std::mem::take(&mut self.fresh_search);
                     self.searched = query;
                     self.semantic = results.semantic;
+                    self.found.cut = results.truncated;
+                    self.learn_the_order(newest, &results.rows);
                     if results.search_available {
                         self.show_results(results.rows);
                     } else {
@@ -1861,6 +1888,8 @@ impl Shell {
                     }
                     if what == "recherche" {
                         self.searching = None;
+                        self.fresh_search = false;
+                        self.newest = self.found.newest;
                         // Refusée, elle le serait encore.
                         self.semantic_retry = None;
                     }
@@ -2235,6 +2264,7 @@ impl Shell {
     /// chaque chose où elle était.
     fn ask_what_it_did_not_know(&mut self) {
         self.parts.server_is_back();
+        self.sort_unknown = false;
         if std::mem::take(&mut self.background_unsupported) {
             self.worker.ask(Request::SemanticStatus);
         }
@@ -2476,6 +2506,9 @@ impl Shell {
         self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
+        // Pour des résultats que personne n'a vus : le dossier, lui, garde sa place.
+        self.to_top = false;
+        self.fresh_search = false;
         self.query.clear();
     }
 
@@ -2802,15 +2835,7 @@ impl Shell {
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
-        let elsewhere = answers_elsewhere(message);
-        let to = if elsewhere {
-            // Sans le nom que le message y met : l'écran doit montrer où part la réponse.
-            Compose::recipients(&message.reply_to.join(", "))
-        } else {
-            let name = message.row.from_name.as_deref();
-            let name = name.map(|it| rows::start(it, rows::LONGEST));
-            vec![addresses::write(name.as_deref(), &message.row.from)]
-        };
+        let (to, notice) = writing::answer_to(message);
         let cc = if everyone {
             let others: Vec<String> = self
                 .everyone_else(message, &to)
@@ -2826,13 +2851,7 @@ impl Shell {
             account,
             to: to.join(", "),
             cc,
-            notice: elsewhere.then(|| {
-                format!(
-                    "Ce message demande que la réponse aille à cette adresse, qui n'est pas celle \
-                     de son expéditeur ({}).",
-                    message.row.from
-                )
-            }),
+            notice,
             subject,
             text: quoted(message),
             in_reply_to: threading.in_reply_to,
@@ -5080,7 +5099,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
         };
         ui.label(label);
         if let Some(summary) = &invitation.summary {
-            ui.label(egui::RichText::new(summary).strong());
+            ui.label(egui::RichText::new(rows::brief(summary, 3)).strong());
         }
     });
 
@@ -5098,7 +5117,8 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                     ui.label(appointment_span(start, end, instants));
                     let offset = wall_offset(start, invitation.start_unix);
                     if let Some(zone) = &invitation.zone {
-                        let zone = zone_said(zone, invitation.all_day, offset);
+                        let zone = rows::brief(zone, 1);
+                        let zone = zone_said(&zone, invitation.all_day, offset);
                         // Le fuseau est **toujours** affiché, même quand c'est le nôtre : une
                         // heure sans fuseau est ce qui fait rater un rendez-vous, et
                         // l'utilisateur n'a aucun moyen de savoir lequel a été appliqué.
@@ -5109,7 +5129,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             }
             if let Some(location) = &invitation.location {
                 ui.weak("Où");
-                ui.label(location);
+                ui.label(rows::brief(location, 8));
                 ui.end_row();
             }
             if let Some(organizer) = &invitation.organizer {
@@ -5149,7 +5169,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                 // n'est pas joli, et c'est le prix de ne pas déduire une occurrence de travers
                 // — ce qui déplacerait un rendez-vous. Traduire la règle en français est un
                 // travail à part, qui commence par savoir laquelle des vingt formes on gère.
-                ui.label(egui::RichText::new(rule).monospace().small())
+                ui.label(egui::RichText::new(rows::brief(rule, 3)).monospace().small())
                     .on_hover_text("La règle du fichier, affichée telle quelle : aucune occurrence n'est calculée.");
                 ui.end_row();
             }
@@ -5162,11 +5182,11 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             // Soulignés et **pas cliquables** : contrairement à ceux du corps, ils ne passent pas
             // encore par la confirmation de `crate::links`.
             ui.label(
-                egui::RichText::new(elide(url, 110))
+                egui::RichText::new(elide(&rows::brief(url, 1), 110))
                     .underline()
                     .color(ui.visuals().hyperlink_color),
             )
-            .on_hover_text(url.as_str());
+            .on_hover_text(rows::brief(url, 1));
         }
     }
 
@@ -5176,6 +5196,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             // En couleur d'avertissement, et jamais en erreur : le fichier n'est pas invalide,
             // il est incomplet. La nuance est ce qui permet à quelqu'un de demander la bonne
             // chose à l'organisateur.
+            let caveat = rows::brief(caveat, 3);
             ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {caveat}"));
         }
     }
@@ -5196,8 +5217,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
 /// serveurs qui n'envoient pas de `CN`.
 fn who(person: &dto::Participant) -> String {
     let start = |it: &'_ Option<String>| -> Option<String> {
-        it.as_deref()
-            .map(|it| rows::start(it, rows::LONGEST).into_owned())
+        it.as_deref().map(|it| rows::brief(it, 1).into_owned())
     };
     let (name, address) = (start(&person.name), start(&person.address));
     let address = address.as_deref();
@@ -5476,11 +5496,12 @@ fn elide_address(address: &str, max: usize) -> String {
 /// exactement — deux personnes portent le même — et l'adresse seule se lit mal. Un nom absent
 /// ou vide laisse l'adresse seule.
 fn sender_label(message: &dto::Message) -> String {
+    let from = elide_address(&message.row.from, rows::LONGEST);
     match message.row.from_name.as_deref() {
         Some(name) if !name.trim().is_empty() && name != message.row.from => {
-            format!("{name} <{}>", message.row.from)
+            format!("{} <{from}>", rows::start(name, rows::LONGEST))
         }
-        _ => message.row.from.clone(),
+        _ => from,
     }
 }
 
@@ -5564,13 +5585,27 @@ fn forwarded_to(to: &[String]) -> String {
     let shown: Vec<_> = to
         .iter()
         .take(RECIPIENTS_CROWD)
-        .map(|it| rows::start(it, longest))
+        .map(|it| short_mailbox(it, longest))
         .collect();
     let line = shown.join(", ");
     match to.len().saturating_sub(shown.len()) {
         0 => line,
         more => format!("{line} et {}", plural(more, "autre", "autres")),
     }
+}
+
+/// Une boîte à lire, de `max` signes environ : c'est son nom qu'on coupe d'abord. L'adresse est à la
+/// fin, donc la première perdue par une coupe ordinaire, et c'est elle qui dit qui c'était.
+fn short_mailbox(mailbox: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if mailbox.chars().nth(max).is_none() {
+        return mailbox.into();
+    }
+    let (name, address) = addresses::one(mailbox);
+    let address = elide_address(&address, max);
+    let room = max.saturating_sub(address.chars().count() + " <>…".chars().count());
+    let name = name.filter(|_| room > 0);
+    let name = name.as_deref().map(|it| rows::start(it, room));
+    addresses::write(name.as_deref(), &address).into()
 }
 
 /// Le corps à citer, borné et dit quand il est coupé.
@@ -5871,6 +5906,41 @@ mod tests {
         );
         assert!(text.len() < 20_000, "{}", text.len());
         assert!(text.ends_with("corps"));
+    }
+
+    /// Trop de texte dans les noms : ce sont les noms qui se coupent, et chaque adresse reste.
+    #[test]
+    fn a_forward_cuts_the_names_and_keeps_the_addresses() {
+        let to: Vec<String> = (0..200)
+            .map(|it| format!("{} <a{it}@exemple.invalid>", "é".repeat(300)))
+            .collect();
+        let to: Vec<&str> = to.iter().map(String::as_str).collect();
+        let text = forwarded(&opened("a@exemple.invalid", None, &to, "corps"));
+        for it in 0..200 {
+            assert!(text.contains(&format!("é… <a{it}@exemple.invalid>")));
+        }
+        assert!(text.chars().count() < 200 * (ADDRESS_MAX + 10));
+        // Une adresse démesurée garde sa fin.
+        let long = format!("Paul <{}@pirate.invalid>", "x".repeat(1_000));
+        let short = short_mailbox(&long, ADDRESS_MAX);
+        assert!(short.ends_with("@pirate.invalid"), "{short}");
+        assert!(short.chars().count() <= ADDRESS_MAX);
+        assert_eq!(
+            short_mailbox("Paul <p@c.invalid>", 120),
+            "Paul <p@c.invalid>"
+        );
+    }
+
+    /// Le nom de l'expéditeur est cité dans la réponse comme dans le transfert.
+    #[test]
+    fn an_endless_sender_does_not_fill_the_quote() {
+        let name = "é".repeat(1_000_000);
+        let from = format!("{}@exemple.invalid", "x".repeat(1_000_000));
+        let message = opened(&from, Some(&name), &[], "corps");
+        for text in [quoted(&message), forwarded(&message)] {
+            assert!(text.contains("é… <x") && text.contains("@exemple.invalid>"));
+            assert!(text.chars().count() < 3 * rows::LONGEST);
+        }
     }
 
     /// De bout en bout : ce que la réponse et le transfert citent est ce que l'écran montre. Le transfert
@@ -6627,6 +6697,69 @@ mod tests {
             ..person("")
         };
         assert!(who(&long).chars().count() < rows::LONGEST + 100);
+    }
+
+    /// Tout ce que l'organisateur écrit est borné, en signes et en lignes.
+    #[test]
+    fn an_endless_invitation_is_cut_where_it_is_drawn() {
+        let person = |text: &str| dto::Participant {
+            name: Some(text.to_owned()),
+            address: Some(text.to_owned()),
+            answer: "accepte".to_owned(),
+            required: true,
+        };
+        let plain = dto::Invitation {
+            kind: "invitation".to_owned(),
+            summary: None,
+            start_wall: Some("2026-12-30 14:00".to_owned()),
+            start_unix: None,
+            end_wall: None,
+            end_unix: None,
+            zone: None,
+            all_day: false,
+            location: None,
+            organizer: None,
+            attendees: Vec::new(),
+            status: None,
+            recurrence: None,
+            urls: Vec::new(),
+            caveats: Vec::new(),
+            refused: false,
+            extra_events: 0,
+        };
+        // Un champ à la fois : ce qui sort du bas de l'écran n'est pas dessiné, donc pas contrôlé.
+        type Set<'a> = &'a dyn Fn(&mut dto::Invitation, String);
+        let fields: [(&str, Set); 8] = [
+            ("titre", &|it, text| it.summary = Some(text)),
+            ("fuseau", &|it, text| it.zone = Some(text)),
+            ("lieu", &|it, text| it.location = Some(text)),
+            ("organisateur", &|it, text| {
+                it.organizer = Some(person(&text))
+            }),
+            ("participant", &|it, text| {
+                it.attendees = vec![person(&text)]
+            }),
+            ("répétition", &|it, text| it.recurrence = Some(text)),
+            ("lien", &|it, text| it.urls = vec![text]),
+            ("réserve", &|it, text| it.caveats = vec![text]),
+        ];
+        let mut wrong = Vec::new();
+        for (text, longest) in [("é", 2 * rows::LONGEST + 60), ("a\n", 60)] {
+            for (name, set) in fields {
+                let mut invitation = plain.clone();
+                set(&mut invitation, text.repeat(20_000));
+                let mut screen = crate::settle::tests::Screen::new();
+                // La grille ne se dessine qu'à la seconde image.
+                screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+                let texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+                let cut = texts.iter().filter(|it| it.0.contains('…')).count();
+                let fits = |it: &str| it.chars().count() <= longest && it.split('\n').count() <= 8;
+                if cut != 1 || !texts.iter().all(|it| fits(&it.0)) {
+                    wrong.push((name, text, cut));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// Une source, telle que `messages.source` la rend.
