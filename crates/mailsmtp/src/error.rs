@@ -358,8 +358,7 @@ impl Refusal {
             }
             Self::TooLarge => "Le message est trop gros pour ce serveur.",
             Self::Authentication => {
-                "Le serveur a refusé l'authentification : le mot de passe ou le jeton n'est \
-                 peut-être plus valable."
+                "Le serveur a refusé le mot de passe ou l'autorisation de ce compte."
             }
             Self::AuthUnavailable => "Le serveur n'arrive pas à authentifier en ce moment.",
             Self::Sender => "Le serveur refuse d'expédier depuis cette adresse.",
@@ -376,16 +375,19 @@ impl Refusal {
         match self {
             Self::Quota | Self::AuthUnavailable => "Renvoyez le message plus tard.",
             Self::Recipient => "Vérifiez l'adresse, puis renvoyez le message.",
-            Self::TooLarge => "Retirez une pièce jointe, ou envoyez-la par un autre moyen.",
+            Self::TooLarge => {
+                "Retirez une pièce jointe ou envoyez-la par un autre moyen, puis renvoyez le message."
+            }
             // Les deux cas, parce que cette phrase est lue des deux côtés : la page Paramètres d'un
             // client distant ne touche pas au trousseau de la machine du démon.
             Self::Authentication => {
-                "Redonnez le mot de passe ou refaites le consentement du compte : dans Paramètres \
-                 si le courrier est sur cet ordinateur, sinon par `mail account add … --renew` \
-                 sur la machine du démon. Puis renvoyez le message."
+                "Redonnez-les dans Paramètres → Comptes, sur l'ordinateur qui relève le courrier, ou \
+                 par `mail account add … --renew`. Puis renvoyez le message."
             }
-            Self::Sender => "Vérifiez que le compte est autorisé à envoyer par ce serveur.",
-            Self::Other => "Le détail rendu par le serveur est conservé à côté.",
+            Self::Sender => {
+                "Vérifiez que le compte est autorisé à envoyer par ce serveur, puis renvoyez le message."
+            }
+            Self::Other => "Corrigez le message et renvoyez-le, ou jetez-le.",
         }
     }
 }

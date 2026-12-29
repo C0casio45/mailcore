@@ -180,6 +180,15 @@ mod tests {
         }
     }
 
+    /// Ce qui reste d'un refus, une fois la commande retirée, est une phrase entière.
+    #[test]
+    fn a_refused_password_still_says_what_to_do_without_a_terminal() {
+        let said = words(&mailsmtp::Refusal::Authentication.advice(false));
+        assert!(said.contains("Paramètres → Comptes"), "{said}");
+        assert!(said.ends_with("Puis renvoyez le message."), "{said}");
+        assert!(!said.contains("mail "), "{said}");
+    }
+
     /// Un brouillon qui reste se dit sans commande, comme le reste.
     #[test]
     fn a_draft_that_stays_is_said_without_a_terminal() {

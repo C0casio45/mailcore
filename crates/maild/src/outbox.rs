@@ -370,10 +370,15 @@ fn guarded(store: &Store, id: OutboxId, now: i64, remit: impl FnOnce() -> bool) 
     }
 }
 
+/// Le compte ne sait plus envoyer.
+const NO_SENDING_SERVER: &str = "Ce compte n'a plus de serveur d'envoi : redonnez-en un dans \
+                                 Paramètres → Comptes. Le message repartira ensuite tout seul. Ou \
+                                 annulez-le.";
+
 /// La ligne dont la remise a paniqué avant le corps : le serveur n'a rien.
 const BROKE_BEFORE: &str = "Une erreur interne a interrompu cet envoi avant la remise du message : \
-                            rien n'est parti. Il ne repartira pas de lui-même — « Renvoyer » le \
-                            remet en file.";
+                            rien n'est parti. Il ne repartira pas de lui-même — « Renvoyer tel \
+                            quel » le remet en file.";
 
 /// La ligne dont la remise a paniqué pendant ou après le corps.
 const BROKE_AFTER: &str = "Une erreur interne a interrompu cet envoi pendant la remise : le serveur \
@@ -443,13 +448,7 @@ fn deliver(
             compte = account.id.0,
             "compte sans serveur d'envoi : message laissé en file"
         );
-        hold(
-            store,
-            job,
-            now,
-            "Ce compte n'a plus de serveur d'envoi : Paramètres → Serveur d'envoi, et le message \
-             repartira de lui-même. Ou annulez-le.",
-        );
+        hold(store, job, now, NO_SENDING_SERVER);
         return false;
     };
 
@@ -580,26 +579,27 @@ fn release(store: &Store, job: &Outgoing) {
 fn unauthenticated(error: &mailauth::Error) -> &'static str {
     match error {
         mailauth::Error::Consent { .. } => {
-            "Le jeton de ce compte a expiré ou a été retiré : Paramètres → « Autoriser \
-             l'accès… » si le courrier est sur cet ordinateur, sinon sur la machine du démon, par \
-             `mail account add … --renew`. Le message repartira ensuite de lui-même. Ou annulez-le."
+            "Ce compte n'est plus autorisé : redonnez l'accès dans Paramètres → Comptes → « Autoriser \
+             l'accès… », sur l'ordinateur qui relève le courrier, ou par \
+             `mail account add … --renew`. Le message repartira ensuite tout seul. Ou annulez-le."
         }
         mailauth::Error::NotFound { .. } | mailauth::Error::Empty => {
-            "Aucun secret n'est enregistré pour ce compte : reconnectez-le dans Paramètres si le \
-             courrier est sur cet ordinateur, sinon sur la machine du démon, par \
-             `mail account add`. Le message repartira ensuite de lui-même. Ou annulez-le."
+            "Le mot de passe ou l'autorisation de ce compte manque : redonnez-les dans Paramètres → \
+             Comptes, sur l'ordinateur qui relève le courrier, ou par `mail account add`. Le message \
+             repartira ensuite tout seul. Ou annulez-le."
         }
         mailauth::Error::Network(_) | mailauth::Error::Tls { .. } => {
-            "Le fournisseur n'a pas pu être joint pour renouveler le jeton : le message \
-             réessaiera de lui-même dans quelques minutes."
+            "Le fournisseur n'a pas pu être joint pour confirmer l'accès : le message \
+             réessaiera tout seul dans quelques minutes."
         }
         mailauth::Error::Unavailable(_) => {
-            "Le trousseau du système n'est pas lisible : le message réessaiera dans quelques \
-             minutes. Si ça dure, le journal du démon dit pourquoi."
+            "Le coffre du système n'a pas rendu le mot de passe : le message réessaiera dans \
+             quelques minutes. Si ça dure, le journal dit pourquoi."
         }
         _ => {
             "Le compte n'a pas pu s'authentifier auprès du fournisseur : le message attend. \
-             Dans Paramètres, changez son mot de passe ou redonnez l'accès, ou annulez le message."
+             Dans Paramètres → Comptes, changez son mot de passe ou redonnez l'accès, ou annulez le \
+             message."
         }
     }
 }
@@ -1379,6 +1379,16 @@ mod tests {
             reason: "invalid_grant".to_owned(),
         });
         assert!(consent.contains("« Autoriser l'accès… »"), "{consent}");
+        let missing = super::unauthenticated(&mailauth::Error::Empty);
+        let sentences = [consent, missing, super::NO_SENDING_SERVER];
+        for said in sentences {
+            // Le chemin entier, et où il se trouve quand le courrier est ailleurs.
+            assert!(said.contains("Paramètres → Comptes"), "{said}");
+            for word in ["jeton", "secret", "démon", "consentement"] {
+                assert!(!said.contains(word), "{word} : {said}");
+            }
+        }
+        assert!(super::BROKE_BEFORE.contains("« Renvoyer tel quel »"));
         let network = super::unauthenticated(&mailauth::Error::Network(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
         )));
