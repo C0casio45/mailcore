@@ -336,7 +336,8 @@ fn answering() -> Hands {
 #[test]
 fn escape_closes_the_menu_and_nothing_under_it() {
     let mut wrong = Vec::new();
-    let mut hands = Hands::on(played());
+    let mut hands = scene(&("message", &[], read));
+    assert!(hands.it.shell.selected.is_some());
     hands.click("Plus");
     assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
     hands.press(egui::Key::Escape);
