@@ -18,6 +18,8 @@ mod clock;
 mod drafting;
 #[path = "../src/failure.rs"]
 mod failure;
+#[path = "../src/feedback.rs"]
+mod feedback;
 #[path = "../src/fetching.rs"]
 mod fetching;
 #[path = "../src/filing.rs"]

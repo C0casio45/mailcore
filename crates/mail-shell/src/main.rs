@@ -56,6 +56,9 @@ mod cache;
 mod clock;
 mod drafting;
 mod failure;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::print_stdout)]
+mod feedback;
 mod fetching;
 mod filing;
 mod filters;

@@ -317,4 +317,14 @@ mod tests {
             assert_eq!(outcome, Outcome::Idle, "{explanation:?}");
         }
     }
+
+    #[test]
+    fn every_gesture_of_the_failure_answers_the_mouse() {
+        crate::feedback::check("échec au démarrage", &[], || {
+            let explanation = explain(&anyhow::anyhow!("une panne"));
+            move |ui: &mut egui::Ui| {
+                draw(ui, &explanation);
+            }
+        });
+    }
 }

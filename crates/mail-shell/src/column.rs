@@ -91,7 +91,8 @@ pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
         let what = if open { "Replier" } else { "Déplier" };
         let arrow = ui
             .interact(place, response.id.with("plier"), egui::Sense::click())
-            .on_hover_text(what);
+            .on_hover_text(what)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let said = format!("{what} {}", it.label);
         arrow.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said));
         (arrow, open)
@@ -104,16 +105,15 @@ pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
     );
     let accent = theme::accent(ui.ctx());
     let painter = ui.painter();
+    // Presser la flèche plie : la ligne, elle, n'est pas pressée.
+    let down = response.is_pointer_button_down_on();
+    let ground = theme::row_ground(ui.ctx(), it.here, ui.rect_contains_pointer(rect), down);
+    if let Some(ground) = ground {
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, ground);
+    }
     if it.here {
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::ZERO,
-            ui.visuals().selection.bg_fill,
-        );
         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, height));
         painter.rect_filled(bar, egui::CornerRadius::ZERO, accent);
-    } else if ui.rect_contains_pointer(rect) {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::row_hover(ui.ctx()));
     }
     if response.has_focus() {
         let stroke = egui::Stroke::new(1.0, accent);
@@ -125,7 +125,9 @@ pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
         );
     }
     if let Some((arrow, open)) = &fold {
-        let color = if arrow.hovered() || arrow.has_focus() {
+        let color = if arrow.is_pointer_button_down_on() {
+            accent
+        } else if arrow.hovered() || arrow.has_focus() {
             strong
         } else {
             weak
@@ -165,6 +167,7 @@ pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
     } else {
         response.on_hover_text(hover.join("\n"))
     };
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fold = fold.is_some_and(|(arrow, _)| arrow.clicked());
     Done { response, fold }
 }

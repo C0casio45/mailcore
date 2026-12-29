@@ -99,6 +99,11 @@ pub mod end_to_end;
 #[path = "answers.rs"]
 mod answers;
 
+/// Chaque écran, et tout ce qui s'y clique.
+#[cfg(test)]
+#[path = "feedback_scenes.rs"]
+mod feedback_scenes;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -3666,9 +3671,10 @@ impl Shell {
             return response;
         }
         let none = egui::CornerRadius::ZERO;
-        if response.hovered() || response.has_focus() {
-            ui.painter()
-                .rect_filled(rect, none, theme::row_hover(ui.ctx()));
+        let over = response.hovered() || response.has_focus();
+        let down = response.is_pointer_button_down_on();
+        if let Some(fill) = theme::row_ground(ui.ctx(), false, over, down) {
+            ui.painter().rect_filled(rect, none, fill);
         }
         let (strong, weak) = (
             ui.visuals().strong_text_color(),
@@ -4605,7 +4611,11 @@ fn recipients(ui: &mut egui::Ui, message: &dto::Message, names: &crate::names::N
     let grey = |text: String| egui::RichText::new(text).size(SECONDARY_TEXT).weak();
     let toggle = |ui: &mut egui::Ui, label: String| {
         if ui
-            .add(egui::Button::new(egui::RichText::new(label).size(SECONDARY_TEXT)).frame(false))
+            .add(theme::quiet(
+                ui,
+                egui::RichText::new(label).size(SECONDARY_TEXT),
+                false,
+            ))
             .clicked()
         {
             ui.data_mut(|data| data.insert_temp(key, !open));
@@ -4743,11 +4753,10 @@ fn image_banner(ui: &mut egui::Ui, message: &dto::Message, images_shown: bool) -
             // L'hôte, jamais l'URL — `docs/PRIVACY.md`. Ce qui compte est « qui aurait été
             // prévenu », pas le jeton qui l'aurait identifié.
             let hosts: Vec<&str> = html.trackers.iter().map(|it| it.host.as_str()).collect();
-            egui::CollapsingHeader::new(text)
-                .id_salt(("traceurs", message.row.id))
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(hosts.join(", ")).wrap());
-                });
+            let header = egui::CollapsingHeader::new(text).id_salt(("traceurs", message.row.id));
+            theme::fold(ui, header, |ui| {
+                ui.add(egui::Label::new(hosts.join(", ")).wrap());
+            });
         });
     true
 }
@@ -5363,22 +5372,6 @@ fn kept_panel(
 /// point de départ à l'image suivante.
 fn fill_panel(ui: &mut egui::Ui) {
     ui.set_min_width(ui.available_width());
-}
-
-/// Le bouton de l'action principale d'un écran : plein, dans l'accent. Il n'y en a qu'un par
-/// écran — « Écrire », « Envoyer » —, sinon il ne désigne plus rien.
-fn primary(ui: &egui::Ui, text: &str, key: &str) -> egui::Button<'static> {
-    let accent = theme::accent(ui.ctx());
-    let on_accent = theme::on_accent(ui.visuals().dark_mode);
-    // `right_text` et pas `shortcut_text` : ce dernier passe le texte en faible, c'est-à-dire
-    // en gris — illisible sur l'accent. La touche prend la couleur du libellé, adoucie.
-    let button = egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent));
-    let button = if key.is_empty() {
-        button
-    } else {
-        button.right_text(key_hint(key).color(on_accent.gamma_multiply(theme::KEY_OPACITY)))
-    };
-    button.fill(accent)
 }
 
 /// Une entrée de menu qui porte son raccourci clavier.

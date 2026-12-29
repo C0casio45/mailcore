@@ -82,4 +82,14 @@ mod tests {
         assert_eq!(frame(false, false), (false, false));
         assert_eq!(frame(false, true), (false, false));
     }
+
+    #[test]
+    fn the_question_answers_the_mouse() {
+        crate::feedback::check("abandonner ?", &[], || {
+            let mut leaving = Leaving { asked: true };
+            move |ui: &mut egui::Ui| {
+                leaving.settle(ui, false, true);
+            }
+        });
+    }
 }

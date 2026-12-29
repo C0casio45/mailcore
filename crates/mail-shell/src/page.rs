@@ -356,6 +356,13 @@ impl Sheet {
         let at = (pointer - origin) * self.laid.density;
         let link = link_at(&self.laid.links, at.x, at.y)?;
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if response.is_pointer_button_down_on() {
+            let veil = theme::accent(ui.ctx()).gamma_multiply(0.2);
+            for it in &link.rects {
+                let line = place(it.x, it.y, egui::vec2(it.width as f32, it.height as f32));
+                ui.painter().rect_filled(line, 0, veil);
+            }
+        }
         let clicked = response.clicked();
         crate::links::hover(response, &link.url);
         clicked.then(|| Clicked {
@@ -473,7 +480,7 @@ pub fn switch(ui: &mut egui::Ui, mode: &mut Mode, choices: [(Mode, &str); 2], ke
             choices.reverse();
         }
         for (value, label) in choices {
-            let button = egui::Button::new(label).selected(*mode == value);
+            let button = theme::marked(ui, egui::Button::new(label), *mode == value);
             if ui
                 .add(button)
                 .on_hover_text(format!("Changer : {key}"))

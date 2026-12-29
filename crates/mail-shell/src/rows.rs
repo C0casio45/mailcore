@@ -144,15 +144,15 @@ pub(super) fn row_widget(
     );
     let accent = theme::accent(ui.ctx());
     let lit = around.selected || around.picked;
-    if lit {
+    let down = response.is_pointer_button_down_on();
+    if let Some(ground) = theme::row_ground(ui.ctx(), lit, hovered, down) {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, visuals.selection.bg_fill);
+            .rect_filled(rect, egui::CornerRadius::ZERO, ground);
+    }
+    if lit {
         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
         ui.painter()
             .rect_filled(bar, egui::CornerRadius::ZERO, accent);
-    } else if hovered {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, theme::row_hover(ui.ctx()));
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -256,6 +256,7 @@ pub(super) fn row_widget(
     } else {
         response
     };
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     (response, clicked)
 }
 
@@ -414,7 +415,9 @@ pub(super) fn read_toggle(
         ui.painter()
             .circle_filled(rect.center(), 3.5, theme::accent(ui.ctx()));
     }
-    response.on_hover_text(super::with_key(what, UNREAD_KEY))
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(super::with_key(what, UNREAD_KEY))
 }
 
 #[cfg(test)]

@@ -465,7 +465,7 @@ impl Asking {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let cancel = ui.button("Annuler");
+            let cancel = theme::by_default(ui, "Annuler");
             // Entrée répond « non » : c'est la touche qu'on frappe sans lire.
             if !self.focused {
                 cancel.request_focus();
@@ -794,5 +794,15 @@ pub mod tests {
             frame(&ctx, &mut asking, press(egui::Key::Enter)),
             Answer::Open("https://autre.example/".to_owned())
         );
+    }
+
+    #[test]
+    fn every_gesture_of_the_confirmation_answers_the_mouse() {
+        crate::feedback::check("lien", &[], || {
+            let mut asking = Asking::new(judged("https://autre.example/", "banque.example"));
+            move |ui: &mut egui::Ui| {
+                let _ = asking.show(ui.ctx());
+            }
+        });
     }
 }

@@ -25,7 +25,7 @@ use super::moving::Offer;
 use super::panes::{CONTROL, bare};
 use super::{
     BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View, elide, insertable,
-    is_a_crowd, last_fragment, own_address, primary, replace_last, rows_for, signature_preview,
+    is_a_crowd, last_fragment, own_address, replace_last, rows_for, signature_preview,
 };
 use crate::theme::{self, Tone};
 use crate::worker::{Compose, Request};
@@ -707,7 +707,7 @@ impl Shell {
                 let label = job(ui, &named(account));
                 if account.can_send && account.enabled {
                     let chosen = account.id == draft.account;
-                    if ui.add(egui::Button::selectable(chosen, label)).clicked() {
+                    if theme::entry(ui, chosen, label).clicked() {
                         draft.account = account.id;
                         ui.close();
                     }
@@ -948,10 +948,12 @@ impl Shell {
             ui.set_min_height(LINE);
             ui.spacing_mut().item_spacing.x = 8.0;
             if signature.is_some() {
-                ui.checkbox(&mut draft.sign, "Signature");
+                ui.checkbox(&mut draft.sign, "Signature")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
             } else if known.is_none() {
                 let label = "Signature pas encore lue : jointe si ce compte en a une.";
-                ui.checkbox(&mut draft.sign, label);
+                ui.checkbox(&mut draft.sign, label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
             }
             let said = if self.flight.is_sending() {
                 Some((true, "Préparation de l'envoi…".to_owned()))
@@ -985,7 +987,7 @@ impl Shell {
             ui.spacing_mut().button_padding.x = 14.0;
             ui.spacing_mut().interact_size.y = CONTROL;
             let send = ui
-                .add_enabled(ready, primary(ui, "Envoyer", ""))
+                .add_enabled(ready, theme::primary("Envoyer"))
                 .on_hover_text(format!(
                     "Le message partira {} — {SEND_KEY}",
                     self.sent_while()

@@ -15,7 +15,7 @@ use super::moving::{Goal, MOVE_KEY, Offer, TRASH_KEY};
 use super::pages::Tab;
 use super::{
     Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
-    elide_address, fill_panel, job_label, kept_panel, keyed, primary, with_key,
+    elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
 };
 use crate::problem::{Fix, Problem};
 use crate::theme;
@@ -96,7 +96,7 @@ fn strip(ui: &mut egui::Ui, rect: egui::Rect, contents: impl FnOnce(&mut egui::U
 }
 
 /// Un geste sans fond : il se lit comme un lien.
-pub(super) fn bare(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+pub(super) fn bare(ui: &egui::Ui, text: &str) -> theme::Bare {
     theme::link(ui, text)
 }
 
@@ -118,16 +118,24 @@ fn answer_line(ui: &mut egui::Ui, rect: egui::Rect, label: &str) -> egui::Respon
     ui.painter().rect(
         rect,
         none,
-        visuals.extreme_bg_color,
+        if line.is_pointer_button_down_on() {
+            theme::row_ground(ui.ctx(), false, true, true).unwrap_or(visuals.extreme_bg_color)
+        } else {
+            visuals.extreme_bg_color
+        },
         stroke,
         egui::StrokeKind::Inside,
     );
     let font = egui::FontId::proportional(theme::BODY_SIZE);
-    let color = visuals.weak_text_color();
+    let color = if line.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.weak_text_color()
+    };
     let said = super::rows::cut(ui, label, font, color, rect.width() - 30.0);
     let at = egui::pos2(rect.left() + 15.0, rect.center().y - said.size().y / 2.0);
     ui.painter().galley(at, said, color);
-    line
+    line.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 impl Shell {
@@ -436,7 +444,7 @@ impl Shell {
             "Aucun compte n'a de serveur d'envoi. {}",
             self.where_to_set("Serveur d'envoi…")
         );
-        let button = primary(ui, "Écrire", "");
+        let button = theme::primary("Écrire");
         let clicked = ui
             .add_enabled_ui(self.default_sender().is_some(), |ui| {
                 ui.add_sized([width, CONTROL], button)
@@ -839,10 +847,7 @@ impl Shell {
                 }
             }
             clicked = ui
-                .add(
-                    egui::Label::new(egui::RichText::new(job_label(job)).weak())
-                        .sense(egui::Sense::click()),
-                )
+                .add(theme::quiet(ui, job_label(job), true))
                 .on_hover_text("Voir l'activité")
                 .clicked();
         }
@@ -932,7 +937,7 @@ impl Shell {
             }
         }
         if ui
-            .add(egui::Button::new("×").frame(false))
+            .add(theme::quiet(ui, "×", false))
             .on_hover_text("Effacer ce message")
             .clicked()
         {

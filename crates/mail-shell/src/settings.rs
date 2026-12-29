@@ -331,13 +331,6 @@ pub fn suggested_submission(imap_host: &str) -> Option<String> {
 /// tête, avec des mots plus simples.
 const REMOTE_REFUSAL: &str = "les comptes se déclarent sur la machine du démon";
 
-/// Le bouton du geste principal d'un écran : plein, dans l'accent. Un seul par écran.
-pub fn main_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let on_accent = crate::theme::on_accent(ui.visuals().dark_mode);
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(on_accent))
-        .fill(crate::theme::accent(ui.ctx()))
-}
-
 impl Entry {
     /// Ce compte a déjà son mot de passe, et le formulaire n'en désigne pas un autre.
     fn has_password(&self, form: &AccountForm) -> bool {
@@ -443,48 +436,47 @@ impl Page {
     /// Copier le chemin se fait ici et pas dans un `Outcome` : c'est le presse-papiers, pas une
     /// demande au service, et une page que personne n'a cliquée ne copie rien.
     fn journal(&self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("En cas de problème")
-            .id_salt("mailcore-journal")
-            .show(ui, |ui| {
-                if self.says_it_is_remote()
-                    && let Some(message) = &self.message
-                {
-                    // La phrase du service, entière : elle nomme les commandes.
-                    ui.weak(message);
-                    ui.add_space(4.0);
-                }
-                let Some(path) = &self.journal else {
-                    ui.label(
-                        "Ce lancement n'a pas pu ouvrir de journal sur disque : son répertoire ne \
+        let header = egui::CollapsingHeader::new("En cas de problème").id_salt("mailcore-journal");
+        crate::theme::fold(ui, header, |ui| {
+            if self.says_it_is_remote()
+                && let Some(message) = &self.message
+            {
+                // La phrase du service, entière : elle nomme les commandes.
+                ui.weak(message);
+                ui.add_space(4.0);
+            }
+            let Some(path) = &self.journal else {
+                ui.label(
+                    "Ce lancement n'a pas pu ouvrir de journal sur disque : son répertoire ne \
                          se crée pas, ou le fichier ne s'ouvre pas.",
-                    );
-                    return;
-                };
-                ui.label(
-                    "mailcore note ce qu'il fait dans un journal, un fichier par lancement. Le \
-                     plus récent est à joindre à un rapport de panne.",
                 );
-                // Les phrases d'échec du service disent « voir le journal du démon » : il faut
-                // savoir lequel c'est.
-                ui.label(if self.remote {
-                    "Le journal du démon, lui, est sur la machine du démon."
-                } else {
-                    "C'est aussi lui que les messages appellent « le journal du démon »."
-                });
-                // Ce que le journal contient, sans promettre plus que ce qui est tenu : une
-                // réponse de serveur citée telle quelle peut nommer un identifiant ou un dossier.
-                ui.label(
-                    "Relisez-le avant de le joindre : le contenu des messages n'y est pas, mais \
+                return;
+            };
+            ui.label(
+                "mailcore note ce qu'il fait dans un journal, un fichier par lancement. Le \
+                     plus récent est à joindre à un rapport de panne.",
+            );
+            // Les phrases d'échec du service disent « voir le journal du démon » : il faut
+            // savoir lequel c'est.
+            ui.label(if self.remote {
+                "Le journal du démon, lui, est sur la machine du démon."
+            } else {
+                "C'est aussi lui que les messages appellent « le journal du démon »."
+            });
+            // Ce que le journal contient, sans promettre plus que ce qui est tenu : une
+            // réponse de serveur citée telle quelle peut nommer un identifiant ou un dossier.
+            ui.label(
+                "Relisez-le avant de le joindre : le contenu des messages n'y est pas, mais \
                      il nomme vos serveurs de courrier et cite leurs réponses, où peut figurer un \
                      identifiant ou un dossier.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(path.as_str());
-                    if ui.button("Copier le chemin").clicked() {
-                        ui.ctx().copy_text(path.to_string());
-                    }
-                });
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(path.as_str());
+                if ui.button("Copier le chemin").clicked() {
+                    ui.ctx().copy_text(path.to_string());
+                }
             });
+        });
     }
 
     /// L'attente du navigateur, pendant une autorisation.
@@ -551,19 +543,19 @@ impl Page {
             });
         // Les étapes, ici plutôt que dans un lien : quelqu'un qui en est là n'a pas envie de
         // chercher. C'est le texte de `mail account add`, qui a déjà servi.
-        egui::CollapsingHeader::new("Où les trouver chez Google ?")
-            .id_salt("mailcore-consent-aide")
-            .show(ui, |ui| {
-                ui.label(
-                    "console.cloud.google.com → créer un projet → activer l'API Gmail → écran de \
+        let header = egui::CollapsingHeader::new("Où les trouver chez Google ?")
+            .id_salt("mailcore-consent-aide");
+        crate::theme::fold(ui, header, |ui| {
+            ui.label(
+                "console.cloud.google.com → créer un projet → activer l'API Gmail → écran de \
                      consentement externe, votre adresse en « utilisateur de test » → Identifiants \
                      → ID client OAuth → « Application de bureau ».",
-                );
-                ui.label(
-                    "Tant que cet écran est en mode « test », l'autorisation expire au bout de \
+            );
+            ui.label(
+                "Tant que cet écran est en mode « test », l'autorisation expire au bout de \
                      sept jours.",
-                );
-            });
+            );
+        });
         advanced(
             ui,
             "mailcore-consent-avance",
@@ -586,7 +578,7 @@ impl Page {
         ui.horizontal(|ui| {
             let ready = !form.client_id.trim().is_empty();
             if ui
-                .add_enabled(ready, main_button(ui, "Ouvrir le navigateur"))
+                .add_enabled(ready, crate::theme::primary("Ouvrir le navigateur"))
                 .on_disabled_hover_text("L'identifiant client, au minimum.")
                 .clicked()
             {
@@ -884,7 +876,7 @@ impl Page {
         ui.horizontal(|ui| {
             let ready = !form.host.trim().is_empty() && !form.username.trim().is_empty();
             if ui
-                .add_enabled(ready, main_button(ui, save))
+                .add_enabled(ready, crate::theme::primary(save))
                 .on_disabled_hover_text("Une adresse et un serveur, au minimum.")
                 .clicked()
             {
@@ -939,11 +931,7 @@ impl Page {
                         ui.with_layout(right, |ui| {
                             // Un seul bouton plein par écran.
                             let label = "Reprendre cette adresse";
-                            let button = if rank == 0 {
-                                main_button(ui, label)
-                            } else {
-                                egui::Button::new(label)
-                            };
+                            let button = crate::theme::primary(label).only_if(rank == 0);
                             if ui.add(button).clicked() {
                                 taken = Some((*it).clone());
                             }
@@ -970,11 +958,7 @@ impl Page {
         let entered = field.lost_focus() && ui.input(|it| it.key_pressed(egui::Key::Enter));
         let (mut go, mut cancel) = (entered && ready, false);
         ui.horizontal(|ui| {
-            let button = if known.is_empty() {
-                main_button(ui, "Continuer")
-            } else {
-                egui::Button::new("Continuer")
-            };
+            let button = crate::theme::primary("Continuer").only_if(known.is_empty());
             go |= ui.add_enabled(ready, button).clicked();
             cancel = ui.add(crate::theme::link(ui, "Annuler")).clicked();
         });
@@ -1065,7 +1049,7 @@ impl Page {
         ui.horizontal(|ui| {
             let ready = !form.host.trim().is_empty();
             if ui
-                .add_enabled(ready, main_button(ui, "Enregistrer"))
+                .add_enabled(ready, crate::theme::primary("Enregistrer"))
                 .on_disabled_hover_text("Un serveur, au minimum.")
                 .clicked()
             {
@@ -1196,8 +1180,14 @@ fn servers(ui: &mut egui::Ui, form: &mut AccountForm) {
 
                     ui.label("Connexion");
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.auth, "password".to_owned(), "mot de passe");
-                        ui.selectable_value(
+                        crate::theme::entry_for(
+                            ui,
+                            &mut form.auth,
+                            "password".to_owned(),
+                            "mot de passe",
+                        );
+                        crate::theme::entry_for(
+                            ui,
                             &mut form.auth,
                             "oauth2".to_owned(),
                             "par le navigateur (OAuth2)",
@@ -1218,10 +1208,10 @@ fn advanced(
     unusual: bool,
     draw: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::CollapsingHeader::new(title)
+    let header = egui::CollapsingHeader::new(title)
         .id_salt(salt)
-        .open(unusual.then_some(true))
-        .show(ui, draw);
+        .open(unusual.then_some(true));
+    crate::theme::fold(ui, header, draw);
 }
 
 /// Un compte se nomme comme dans la colonne de gauche, son adresse en dessous. Son serveur, lui, est
@@ -1302,7 +1292,7 @@ fn form_of(account: &AccountDetail) -> AccountForm {
 fn security_choice(ui: &mut egui::Ui, security: &mut String) {
     ui.horizontal(|ui| {
         for value in ["tls", "starttls"] {
-            ui.selectable_value(security, value.to_owned(), security_label(value));
+            crate::theme::entry_for(ui, security, value.to_owned(), security_label(value));
         }
     });
 }
@@ -2108,5 +2098,52 @@ mod tests {
         page.consenting = Some(consent_of(&an_account()));
         page.consenting.as_mut().unwrap().client_id = "1".to_owned();
         assert!(page.unsaved());
+    }
+
+    #[test]
+    fn every_gesture_of_the_accounts_answers_the_mouse() {
+        let paused = || AccountDetail {
+            secret: false,
+            enabled: false,
+            submission: None,
+            ..an_account()
+        };
+        let listed = || with(an_account());
+        type State<'a> = (&'a str, &'a [&'a str], &'a dyn Fn() -> Page);
+        let states: [State; 7] = [
+            ("comptes", &[], &listed),
+            ("comptes, menu", &["Plus"], &listed),
+            ("compte en pause", &[], &|| with(paused())),
+            ("oublier", &[], &|| Page {
+                forgetting: Some(1),
+                message: Some("un refus".to_owned()),
+                failed: true,
+                ..listed()
+            }),
+            ("nouveau compte", &[], &|| Page {
+                declaring: Some(AccountForm::new()),
+                ..Page::default()
+            }),
+            ("serveur d'envoi", &[], &|| Page {
+                submitting: Some(SubmissionForm {
+                    account: 1,
+                    security: "starttls".to_owned(),
+                    ..SubmissionForm::default()
+                }),
+                ..listed()
+            }),
+            ("autorisation", &[], &|| Page {
+                consenting: Some(ConsentForm::default()),
+                ..listed()
+            }),
+        ];
+        for (name, path, page) in states {
+            crate::feedback::check(name, path, || {
+                let mut page = page();
+                move |ui: &mut egui::Ui| {
+                    page.show(ui, &Names::default());
+                }
+            });
+        }
     }
 }

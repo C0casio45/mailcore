@@ -1205,7 +1205,11 @@ impl Parts {
                 if embedded > 1 { "s" } else { "" }
             );
             let toggled = ui
-                .add(egui::Button::new(egui::RichText::new(label).weak().size(12.0)).frame(false))
+                .add(theme::quiet(
+                    ui,
+                    egui::RichText::new(label).size(12.0),
+                    true,
+                ))
                 .clicked();
             if self.show_embedded {
                 egui::ScrollArea::vertical()
@@ -1271,12 +1275,13 @@ impl Parts {
             (false, None) => label.to_owned(),
         };
         // Ce qu'on déconseille ne se présente pas comme un bouton.
+        let ready = !self.outdated && !busy && !item.asking;
         let button = if item.danger().is_some() {
-            theme::link(ui, &label)
+            ui.add_enabled(ready, theme::link(ui, &label))
         } else {
-            egui::Button::new(label)
+            ui.add_enabled(ready, egui::Button::new(label))
         };
-        ui.add_enabled(!self.outdated && !busy && !item.asking, button)
+        button
             .on_hover_text("Dans le dossier Téléchargements, sans rien remplacer")
             .on_disabled_hover_text(if self.outdated { OUTDATED } else { "En cours" })
     }
@@ -1548,6 +1553,11 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item) -> egui::Response {
                 ui.visuals().weak_text_color(),
             );
         }
+    }
+    if response.is_pointer_button_down_on()
+        && let Some(tint) = theme::row_ground(ui.ctx(), true, true, true)
+    {
+        ui.painter().rect_filled(frame, 0, tint.gamma_multiply(0.5));
     }
     let border = if response.hovered() {
         egui::Stroke::new(1.0, theme::accent(ui.ctx()))
@@ -2694,6 +2704,26 @@ pub(crate) mod tests {
             parts.arrived(1, 1, read("notes.txt", b"bonjour"));
             draw(&mut parts, ui);
             assert!(parts.is_previewing());
+        });
+    }
+
+    #[test]
+    fn every_gesture_of_the_pieces_answers_the_mouse() {
+        let list = [
+            ("photo.png", "image/png", 100),
+            ("notes.txt", "text/plain", 100),
+            ("outil.exe", "application/octet-stream", 100),
+        ];
+        crate::feedback::check("pièces", &[], || {
+            let mut parts = opened(&list);
+            move |ui: &mut egui::Ui| parts.panel(ui)
+        });
+        crate::feedback::check("aperçu", &[], || {
+            let mut parts = opened(&list);
+            parts.open(1);
+            move |ui: &mut egui::Ui| {
+                draw(&mut parts, ui);
+            }
         });
     }
 }

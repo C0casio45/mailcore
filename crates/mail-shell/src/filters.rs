@@ -394,25 +394,24 @@ impl Page {
             .map_or_else(|| "—".to_owned(), named);
         ui.horizontal(|ui| {
             ui.label("Compte");
-            egui::ComboBox::from_id_salt("filtres-compte")
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    for it in accounts {
-                        let mut line = ui.selectable_label(self.account == Some(it.id), named(it));
-                        if let Some(address) = names.full(Some(it.id), &it.name) {
-                            line = line.on_hover_text(address);
-                        }
-                        if line.clicked() && self.account != Some(it.id) {
-                            self.account = Some(it.id);
-                            self.filters = None;
-                            self.editing = None;
-                            self.deleting = None;
-                            self.preview = None;
-                            self.message = None;
-                            *outcome = Outcome::Load(it.id);
-                        }
+            let list = egui::ComboBox::from_id_salt("filtres-compte").selected_text(shown);
+            crate::theme::drop_list(ui, list, |ui| {
+                for it in accounts {
+                    let mut line = crate::theme::entry(ui, self.account == Some(it.id), named(it));
+                    if let Some(address) = names.full(Some(it.id), &it.name) {
+                        line = line.on_hover_text(address);
                     }
-                });
+                    if line.clicked() && self.account != Some(it.id) {
+                        self.account = Some(it.id);
+                        self.filters = None;
+                        self.editing = None;
+                        self.deleting = None;
+                        self.preview = None;
+                        self.message = None;
+                        *outcome = Outcome::Load(it.id);
+                    }
+                }
+            });
         });
         ui.add_space(6.0);
     }
@@ -441,29 +440,25 @@ impl Page {
         }
         ui.separator();
         if ui
-            .add_enabled(
-                !self.busy,
-                crate::settings::main_button(ui, "＋ Nouveau filtre"),
-            )
+            .add_enabled(!self.busy, crate::theme::primary("＋ Nouveau filtre"))
             .clicked()
         {
             self.open(Form::new(account));
         }
         ui.add_space(8.0);
-        egui::CollapsingHeader::new("Comment ça marche ?")
-            .id_salt("filtres-aide")
-            .show(ui, |ui| {
-                ui.label(
-                    "Les messages sont déplacés chez votre fournisseur, donc sur tous vos \
+        let help = egui::CollapsingHeader::new("Comment ça marche ?").id_salt("filtres-aide");
+        crate::theme::fold(ui, help, |ui| {
+            ui.label(
+                "Les messages sont déplacés chez votre fournisseur, donc sur tous vos \
                      appareils. Si mailcore tourne sur un serveur, le courrier se range même \
                      ordinateur éteint.",
-                );
-                ui.label(
-                    "Le courrier déjà là ne bouge pas, sauf par « Plus », « Appliquer à la boîte \
+            );
+            ui.label(
+                "Le courrier déjà là ne bouge pas, sauf par « Plus », « Appliquer à la boîte \
                      de réception ».",
-                );
-                ui.label(THUNDERBIRD);
-            });
+            );
+            ui.label(THUNDERBIRD);
+        });
     }
 
     /// Un filtre : ce qu'il fait, ce qui ne va pas, et ses boutons.
@@ -489,8 +484,8 @@ impl Page {
                 let line = egui::Layout::right_to_left(egui::Align::TOP);
                 ui.with_layout(line, |ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    let more = crate::theme::link(ui, "Plus");
-                    egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                    let more = ui.add(crate::theme::link(ui, "Plus"));
+                    egui::Popup::menu(&more).show(|ui| {
                         ui.set_min_width(180.0);
                         self.rare(ui, filter, (rank, ids), account, outcome);
                     });
@@ -740,10 +735,7 @@ impl Page {
 
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(
-                    form.target.is_some() && !busy,
-                    crate::settings::main_button(ui, save),
-                )
+                .add_enabled(form.target.is_some() && !busy, crate::theme::primary(save))
                 .on_disabled_hover_text("Choisissez le dossier où ranger.")
                 .clicked()
             {
@@ -945,16 +937,15 @@ fn simple(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) -> bool {
 
 /// Le choix du dossier.
 fn target_choice(ui: &mut egui::Ui, target: &mut Option<i64>, targets: &[Target]) {
-    egui::ComboBox::from_id_salt("filtre-cible")
-        .selected_text(match target {
-            Some(_) => target_name(*target, targets),
-            None => "choisir un dossier".to_owned(),
-        })
-        .show_ui(ui, |ui| {
-            for (id, name) in targets {
-                ui.selectable_value(target, Some(*id), name);
-            }
-        });
+    let list = egui::ComboBox::from_id_salt("filtre-cible").selected_text(match target {
+        Some(_) => target_name(*target, targets),
+        None => "choisir un dossier".to_owned(),
+    });
+    crate::theme::drop_list(ui, list, |ui| {
+        for (id, name) in targets {
+            crate::theme::entry_for(ui, target, Some(*id), name);
+        }
+    });
 }
 
 /// Tous les réglages d'un filtre.
@@ -974,27 +965,29 @@ fn detailed(ui: &mut egui::Ui, form: &mut Form, targets: &[Target]) {
         // Avec une seule condition, « toutes » et « l'une » disent la même chose.
         if !single {
             crate::theme::boxed(ui);
-            ui.radio_value(&mut form.match_all, true, "toutes ces conditions");
-            ui.radio_value(&mut form.match_all, false, "l'une de ces conditions");
+            ui.radio_value(&mut form.match_all, true, "toutes ces conditions")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.radio_value(&mut form.match_all, false, "l'une de ces conditions")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
         }
     });
     let mut removed = None;
     for (rank, condition) in form.conditions.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt(("filtre-champ", rank))
-                .selected_text(field_label(condition.field))
-                .show_ui(ui, |ui| {
-                    for (field, label) in FIELDS {
-                        ui.selectable_value(&mut condition.field, field, label);
-                    }
-                });
-            egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
-                .selected_text(operator_label(condition.operator))
-                .show_ui(ui, |ui| {
-                    for (operator, label) in OPERATORS {
-                        ui.selectable_value(&mut condition.operator, operator, label);
-                    }
-                });
+            let list = egui::ComboBox::from_id_salt(("filtre-champ", rank))
+                .selected_text(field_label(condition.field));
+            crate::theme::drop_list(ui, list, |ui| {
+                for (field, label) in FIELDS {
+                    crate::theme::entry_for(ui, &mut condition.field, field, label);
+                }
+            });
+            let list = egui::ComboBox::from_id_salt(("filtre-comparaison", rank))
+                .selected_text(operator_label(condition.operator));
+            crate::theme::drop_list(ui, list, |ui| {
+                for (operator, label) in OPERATORS {
+                    crate::theme::entry_for(ui, &mut condition.operator, operator, label);
+                }
+            });
             crate::theme::field(
                 ui,
                 egui::TextEdit::singleline(&mut condition.value)
@@ -1654,6 +1647,35 @@ mod tests {
             let (asked, said) = after_with(&mut page, &[], &accounts);
             assert_eq!(asked, Outcome::Idle);
             assert!(!said.contains("Compte\n"), "{said}");
+        }
+    }
+
+    #[test]
+    fn every_gesture_of_the_filters_answers_the_mouse() {
+        for path in [
+            &["choisir un dossier"][..],
+            &["Plus de réglages"],
+            &["Plus de réglages", "Expéditeur"],
+        ] {
+            crate::feedback::check(&path.join(", "), path, || {
+                let mut page = states().swap_remove(4);
+                move |ui: &mut egui::Ui| {
+                    page.show(ui, &[account()], &folders(), &Names::default());
+                }
+            });
+        }
+        for at in 0..states().len() {
+            let page = || states().swap_remove(at);
+            let still = page().filters.is_none() && page().editing.is_none();
+            if still || page().busy {
+                continue;
+            }
+            crate::feedback::check(&format!("filtres {at}"), &[], || {
+                let mut page = page();
+                move |ui: &mut egui::Ui| {
+                    page.show(ui, &[account()], &folders(), &Names::default());
+                }
+            });
         }
     }
 }

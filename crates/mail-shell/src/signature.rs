@@ -279,8 +279,7 @@ impl Editor {
                 self.toggle_bullets();
             }
             // Les liens sont rares : leur ligne se déplie. Une adresse déjà tapée ne se cache pas.
-            if ui
-                .selectable_label(self.linking, "Lien…")
+            if crate::theme::entry(ui, self.linking, "Lien…")
                 .on_hover_text("Ajouter ou retirer un lien")
                 .clicked()
             {
@@ -321,10 +320,7 @@ impl Editor {
         ui.separator();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(
-                    !self.saving,
-                    crate::settings::main_button(ui, "Enregistrer"),
-                )
+                .add_enabled(!self.saving, crate::theme::primary("Enregistrer"))
                 .clicked()
             {
                 outcome = Outcome::Save;
@@ -925,5 +921,17 @@ mod tests {
         let mut it = editor("Cordialement", Some((0, 5)));
         it.toggle(Toggle::Bold);
         assert!(it.unsaved());
+    }
+
+    #[test]
+    fn every_gesture_of_the_signature_answers_the_mouse() {
+        for path in [&[][..], &["Lien…"][..]] {
+            crate::feedback::check("signature", path, || {
+                let mut it = Editor::new(1, Some(Document::plain("ici")));
+                move |ui: &mut egui::Ui| {
+                    it.show(ui);
+                }
+            });
+        }
     }
 }

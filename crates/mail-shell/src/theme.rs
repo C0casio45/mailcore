@@ -269,8 +269,10 @@ struct Greys {
     panel: egui::Color32,
     field: egui::Color32,
     button: egui::Color32,
-    /// Un bouton survolé. Une ligne survolée a le sien, plus discret : [`row_hover`].
+    /// Un bouton survolé. Une ligne survolée a le sien, plus discret : [`row_ground`].
     hover: egui::Color32,
+    /// Un bouton pressé : plus sombre que survolé dans les deux thèmes, il s'enfonce.
+    press: egui::Color32,
     /// Les traits entre les zones.
     rule: egui::Color32,
     /// Le bord d'un champ : il doit se voir, contrairement à un trait.
@@ -286,6 +288,7 @@ const GREYS_LIGHT: Greys = Greys {
     field: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     button: egui::Color32::from_rgb(0xE4, 0xE4, 0xE4),
     hover: egui::Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    press: egui::Color32::from_rgb(0xBC, 0xBC, 0xBC),
     rule: egui::Color32::from_rgb(0xCF, 0xCF, 0xCF),
     border: egui::Color32::from_rgb(0x8A, 0x8A, 0x8A),
     text: egui::Color32::from_rgb(0x28, 0x28, 0x28),
@@ -298,6 +301,7 @@ const GREYS_DARK: Greys = Greys {
     button: egui::Color32::from_rgb(0x33, 0x33, 0x33),
     // Et non #44, où le texte faible tombait à 4,1.
     hover: egui::Color32::from_rgb(0x3C, 0x3C, 0x3C),
+    press: egui::Color32::from_rgb(0x24, 0x24, 0x24),
     rule: egui::Color32::from_rgb(0x3A, 0x3A, 0x3A),
     border: egui::Color32::from_rgb(0x75, 0x75, 0x75),
     text: egui::Color32::from_rgb(0xC8, 0xC8, 0xC8),
@@ -306,18 +310,25 @@ const GREYS_DARK: Greys = Greys {
     selection: egui::Color32::from_rgb(0x27, 0x32, 0x3F),
 };
 
-/// La ligne de liste ou de colonne sous la souris.
-const ROW_HOVER_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xEC);
-const ROW_HOVER_DARK: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
+/// La ligne de liste ou de colonne sous la souris, puis pressée ; et les mêmes, choisie.
+const ROW_LIGHT: [egui::Color32; 4] = [
+    egui::Color32::from_rgb(0xEC, 0xEC, 0xEC),
+    egui::Color32::from_rgb(0xDA, 0xDA, 0xDA),
+    egui::Color32::from_rgb(0xCA, 0xD7, 0xE9),
+    egui::Color32::from_rgb(0xB9, 0xCA, 0xE2),
+];
+const ROW_DARK: [egui::Color32; 4] = [
+    egui::Color32::from_rgb(0x26, 0x26, 0x26),
+    egui::Color32::from_rgb(0x33, 0x33, 0x33),
+    egui::Color32::from_rgb(0x30, 0x3E, 0x4F),
+    egui::Color32::from_rgb(0x3A, 0x4B, 0x60),
+];
 
 /// Le texte de l'interface, en points.
 pub const BODY_SIZE: f32 = 14.0;
 
 /// Le plus petit : une date, un compte, une adresse.
 pub const SMALL_SIZE: f32 = 12.0;
-
-/// L'opacité de la touche écrite sur le bouton principal. À 0,7 elle restait sous AA.
-pub const KEY_OPACITY: f32 = 0.85;
 
 /// La couleur du texte posé sur l'accent : blanc sur le bleu du thème clair, sombre sur le bleu
 /// clair du thème sombre.
@@ -349,6 +360,9 @@ fn dense(ctx: &egui::Context) {
             style.visuals.extreme_bg_color = greys.field;
             style.visuals.widgets.inactive.weak_bg_fill = greys.button;
             style.visuals.widgets.hovered.weak_bg_fill = greys.hover;
+            style.visuals.widgets.active.weak_bg_fill = greys.press;
+            // La main dit « ça se clique » avant tout le reste.
+            style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
             style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, greys.rule);
             style.visuals.widgets.noninteractive.fg_stroke.color = greys.text;
             style.visuals.weak_text_color = Some(greys.weak);
@@ -405,10 +419,204 @@ pub fn accent(ctx: &egui::Context) -> egui::Color32 {
     pick(ctx, ACCENT_LIGHT, ACCENT_DARK)
 }
 
+/// Où en est la souris sur l'élément qui va se dessiner, d'après l'image d'avant. egui y mêle le
+/// clavier : pour lui, un bouton qui a le focus est pressé.
+pub fn pointer_state(ui: &egui::Ui) -> egui::widget_style::WidgetState {
+    use egui::widget_style::WidgetState;
+    match ui.ctx().read_response(ui.next_auto_id()) {
+        Some(it) if it.is_pointer_button_down_on() => WidgetState::Active,
+        Some(it) if it.hovered() => WidgetState::Hovered,
+        _ => WidgetState::Inactive,
+    }
+}
+
+/// [`pointer_state`], où le focus du clavier se montre comme un survol.
+fn next_state(ui: &egui::Ui) -> egui::widget_style::WidgetState {
+    let state = pointer_state(ui);
+    let focused = ui.memory(|it| it.has_focus(ui.next_auto_id()));
+    if focused && state == egui::widget_style::WidgetState::Inactive {
+        egui::widget_style::WidgetState::Hovered
+    } else {
+        state
+    }
+}
+
+/// Un bouton qui a le focus dès que sa question s'ouvre : bordé de l'accent, il répond encore à la
+/// souris. Laissé à egui, il aurait l'air pressé tout du long.
+pub fn by_default(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let edge = egui::Stroke::new(1.0, accent(ui.ctx()));
+        let state = pointer_state(ui);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.active.weak_bg_fill = widgets.state(state).weak_bg_fill;
+        widgets.active.bg_stroke = edge;
+        ui.button(text)
+    })
+    .inner
+}
+
+/// Un bouton qui peut être celui qu'on a choisi. Choisi, egui lui donne un fond fixe : il répond
+/// ici comme une ligne choisie.
+pub fn marked<'a>(ui: &egui::Ui, button: egui::Button<'a>, chosen: bool) -> egui::Button<'a> {
+    use egui::widget_style::WidgetState::{Active, Hovered};
+    let button = button.selected(chosen);
+    if !chosen {
+        return button;
+    }
+    let state = pointer_state(ui);
+    match row_ground(ui.ctx(), true, state == Hovered, state == Active) {
+        Some(ground) => button.fill(ground),
+        None => button,
+    }
+}
+
+/// Une entrée d'une liste, choisie ou non.
+pub fn entry<'a>(
+    ui: &mut egui::Ui,
+    chosen: bool,
+    label: impl egui::IntoAtoms<'a>,
+) -> egui::Response {
+    let button = marked(ui, egui::Button::selectable(chosen, label), chosen);
+    ui.add(button)
+}
+
+/// [`entry`], pour cette valeur : la choisir l'écrit.
+pub fn entry_for<'a, T: PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    value: T,
+    label: impl egui::IntoAtoms<'a>,
+) {
+    if entry(ui, *current == value, label).clicked() {
+        *current = value;
+    }
+}
+
+/// Une liste déroulante, et la main dessus.
+pub fn drop_list(ui: &mut egui::Ui, list: egui::ComboBox, body: impl FnOnce(&mut egui::Ui)) {
+    let shown = list.show_ui(ui, body);
+    // Ouverte, elle a un fond fixe chez egui, et un clic la referme encore.
+    if shown.inner.is_some() {
+        let button = &shown.response;
+        if button.is_pointer_button_down_on() {
+            veil(ui, button.rect, 0.14);
+        } else if button.hovered() {
+            veil(ui, button.rect, 0.07);
+        }
+    }
+    let _ = shown
+        .response
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// Un voile sur ce qui est déjà peint, là où egui ne laisse pas choisir le fond.
+fn veil(ui: &egui::Ui, rect: egui::Rect, strength: f32) {
+    let ink = ui.visuals().strong_text_color().gamma_multiply(strength);
+    ui.painter().rect_filled(rect, 0, ink);
+}
+
+/// Un titre qui se déplie. La main dessus, et un voile quand on le presse.
+pub fn fold(ui: &mut egui::Ui, header: egui::CollapsingHeader, body: impl FnOnce(&mut egui::Ui)) {
+    let title = header.show(ui, body).header_response;
+    if title.is_pointer_button_down_on() {
+        veil(ui, title.rect, 0.14);
+    }
+    let _ = title.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// Un geste sans fond : il se souligne sous la souris, et fonce quand on le presse. Sans fond à
+/// changer, un bouton d'egui de couleur fixe ne répondait rien.
+#[must_use]
+pub struct Bare {
+    text: egui::RichText,
+    ink: egui::Color32,
+}
+
+impl egui::Widget for Bare {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        use egui::widget_style::WidgetState::{Active, Hovered};
+        let state = next_state(ui);
+        let ink = if state == Active {
+            ui.visuals().strong_text_color()
+        } else {
+            self.ink
+        };
+        let mut text = self.text.color(ink);
+        if matches!(state, Active | Hovered) {
+            text = text.underline();
+        }
+        ui.add(egui::Button::new(text).frame(false))
+    }
+}
+
 /// Un geste sans fond : il se lit comme un lien.
-pub fn link(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let accent = accent(ui.ctx());
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(accent)).frame(false)
+pub fn link(ui: &egui::Ui, text: &str) -> Bare {
+    let ink = accent(ui.ctx());
+    Bare {
+        text: egui::RichText::new(text.to_owned()),
+        ink,
+    }
+}
+
+/// Un geste sans fond et discret, dans la couleur du texte.
+pub fn quiet(ui: &egui::Ui, text: impl Into<egui::RichText>, weak: bool) -> Bare {
+    let ink = if weak {
+        ui.visuals().weak_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    Bare {
+        text: text.into(),
+        ink,
+    }
+}
+
+/// Le bouton du geste principal d'un écran : plein, dans l'accent. Un seul par écran, sinon il ne
+/// désigne plus rien.
+#[must_use]
+pub struct Primary {
+    text: String,
+    full: bool,
+}
+
+impl Primary {
+    /// Plein seulement si `full` : sinon un bouton comme les autres.
+    pub fn only_if(self, full: bool) -> Self {
+        Self { full, ..self }
+    }
+}
+
+impl egui::Widget for Primary {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        if !self.full {
+            return ui.button(self.text);
+        }
+        let ink = on_accent(ui.visuals().dark_mode);
+        let fill = primary_fill(ui.ctx(), next_state(ui));
+        ui.add(egui::Button::new(egui::RichText::new(self.text).color(ink)).fill(fill))
+    }
+}
+
+/// Voir [`Primary`].
+pub fn primary(text: &str) -> Primary {
+    Primary {
+        text: text.to_owned(),
+        full: true,
+    }
+}
+
+/// L'accent, décalé sous la souris puis pressé.
+fn primary_fill(ctx: &egui::Context, state: egui::widget_style::WidgetState) -> egui::Color32 {
+    let rgb = egui::Color32::from_rgb;
+    match state {
+        egui::widget_style::WidgetState::Active => {
+            pick(ctx, rgb(0x0F, 0x3A, 0x75), rgb(0x4A, 0x88, 0xE0))
+        }
+        egui::widget_style::WidgetState::Hovered => {
+            pick(ctx, rgb(0x16, 0x4C, 0x96), rgb(0x8F, 0xBF, 0xFF))
+        }
+        _ => accent(ctx),
+    }
 }
 
 /// Un champ de saisie : bordé, sinon blanc sur presque blanc il ne se voit pas.
@@ -424,14 +632,23 @@ pub fn field(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
     field
 }
 
-/// Les cases qui suivent dans ce `Ui` se voient : le fond d'un champ, et son bord.
+/// Les cases qui suivent dans ce `Ui` se voient : le fond d'un champ, et son bord, qui passe à
+/// l'accent sous la souris.
 pub fn boxed(ui: &mut egui::Ui) {
-    let stroke = egui::Stroke::new(1.0, border(ui.ctx()));
+    let (rest, over) = (border(ui.ctx()), accent(ui.ctx()));
     let visuals = ui.visuals_mut();
-    let fill = visuals.extreme_bg_color;
-    for it in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered] {
+    let (fill, press) = (
+        visuals.extreme_bg_color,
+        visuals.widgets.active.weak_bg_fill,
+    );
+    let widgets = &mut visuals.widgets;
+    for (it, fill, edge) in [
+        (&mut widgets.inactive, fill, rest),
+        (&mut widgets.hovered, fill, over),
+        (&mut widgets.active, press, over),
+    ] {
         it.bg_fill = fill;
-        it.bg_stroke = stroke;
+        it.bg_stroke = egui::Stroke::new(1.0, edge);
     }
 }
 
@@ -442,11 +659,34 @@ pub fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
         ui.checkbox(on, label)
     })
     .inner
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// La ligne sous la souris.
-pub fn row_hover(ctx: &egui::Context) -> egui::Color32 {
-    pick(ctx, ROW_HOVER_LIGHT, ROW_HOVER_DARK)
+/// Le fond d'une ligne de liste ou de colonne : choisie, sous la souris, pressée. Une ligne
+/// choisie répond aussi : elle se clique encore.
+pub fn row_ground(
+    ctx: &egui::Context,
+    chosen: bool,
+    hovered: bool,
+    pressed: bool,
+) -> Option<egui::Color32> {
+    let rows = if ctx.theme() == egui::Theme::Dark {
+        ROW_DARK
+    } else {
+        ROW_LIGHT
+    };
+    let [over, down] = if chosen {
+        [rows[2], rows[3]]
+    } else {
+        [rows[0], rows[1]]
+    };
+    if pressed {
+        Some(down)
+    } else if hovered {
+        Some(over)
+    } else {
+        chosen.then(|| ctx.global_style().visuals.selection.bg_fill)
+    }
 }
 
 /// Le bord d'un champ de saisie.
@@ -499,6 +739,7 @@ impl Tone {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -575,7 +816,7 @@ mod tests {
                 ("panneau", visuals.panel_fill),
                 ("fenêtre", visuals.window_fill),
                 ("champ", visuals.extreme_bg_color),
-                ("survol", row_hover(&ctx)),
+                ("survol", row_ground(&ctx, false, true, false).unwrap()),
                 ("sélection", visuals.selection.bg_fill),
             ];
             let texts = [
@@ -598,6 +839,30 @@ mod tests {
                     );
                 }
             }
+            // Pressée ou choisie, une ligne ne porte que ses textes.
+            for (chosen, pressed) in [(false, true), (true, false), (true, true)] {
+                let ground = row_ground(&ctx, chosen, true, pressed).unwrap();
+                for text in [
+                    visuals.widgets.noninteractive.fg_stroke.color,
+                    visuals.strong_text_color(),
+                ] {
+                    let found = ratio(text, ground);
+                    assert!(found >= 4.5, "{theme:?} : ligne {ground:?} = {found:.2}");
+                }
+            }
+            // Le bouton principal, dans ses trois états.
+            for state in [
+                egui::widget_style::WidgetState::Inactive,
+                egui::widget_style::WidgetState::Hovered,
+                egui::widget_style::WidgetState::Active,
+            ] {
+                let label = on_accent(theme == egui::Theme::Dark);
+                let found = ratio(label, primary_fill(&ctx, state));
+                assert!(found >= 4.5, "{theme:?} : principal {state:?} = {found:.2}");
+            }
+            let down = visuals.widgets.active.weak_bg_fill;
+            let found = ratio(visuals.widgets.active.fg_stroke.color, down);
+            assert!(found >= 4.5, "{theme:?} : bouton pressé = {found:.2}");
             // Un bouton survolé ne porte que son libellé et sa touche.
             for text in [
                 visuals.widgets.hovered.fg_stroke.color,
@@ -607,13 +872,68 @@ mod tests {
                 let found = ratio(text, visuals.widgets.hovered.weak_bg_fill);
                 assert!(found >= 4.5, "{theme:?} : bouton survolé = {found:.2}");
             }
-            // Le bouton principal : son libellé, et la touche adoucie.
-            let label = on_accent(theme == egui::Theme::Dark);
-            for text in [label, label.gamma_multiply(KEY_OPACITY)] {
-                let found = ratio(text, accent(&ctx));
-                assert!(found >= 4.5, "{theme:?} : bouton principal = {found:.2}");
-            }
             assert!(style.text_styles[&egui::TextStyle::Small].size >= 12.0);
+        }
+    }
+
+    /// Un changement qu'on ne voit pas ne répond pas. La clarté perçue (L* de la CIE) doit bouger
+    /// d'au moins trois points d'un état à l'autre ; un œil en distingue un ou deux côte à côte.
+    #[test]
+    fn every_answer_to_the_mouse_can_be_seen() {
+        let light = |it: egui::Color32| {
+            let y = luminance(over(it, egui::Color32::BLACK));
+            if y > 0.008_856 {
+                116.0 * y.cbrt() - 16.0
+            } else {
+                903.3 * y
+            }
+        };
+        let ctx = egui::Context::default();
+        dense(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let visuals = ctx.style_of(theme).visuals.clone();
+            let widgets = &visuals.widgets;
+            let row = |chosen, over, down| {
+                row_ground(&ctx, chosen, over, down).unwrap_or(visuals.panel_fill)
+            };
+            let main = |state| primary_fill(&ctx, state);
+            for (name, [rest, over, down]) in [
+                (
+                    "bouton",
+                    [&widgets.inactive, &widgets.hovered, &widgets.active]
+                        .map(|it| it.weak_bg_fill),
+                ),
+                (
+                    "principal",
+                    [
+                        main(egui::widget_style::WidgetState::Inactive),
+                        main(egui::widget_style::WidgetState::Hovered),
+                        main(egui::widget_style::WidgetState::Active),
+                    ],
+                ),
+                (
+                    "ligne",
+                    [
+                        row(false, false, false),
+                        row(false, true, false),
+                        row(false, true, true),
+                    ],
+                ),
+                (
+                    "ligne choisie",
+                    [
+                        row(true, false, false),
+                        row(true, true, false),
+                        row(true, true, true),
+                    ],
+                ),
+            ] {
+                for (what, one, other) in [("survol", rest, over), ("appui", over, down)] {
+                    let gap = (light(one) - light(other)).abs();
+                    assert!(gap >= 3.0, "{theme:?} : {what} d'un {name} = {gap:.1}");
+                }
+            }
         }
     }
 
@@ -661,16 +981,13 @@ mod tests {
 
     #[test]
     fn the_former_colours_fail_the_same_measure() {
-        // Le contrôle négatif : le texte faible d'egui, qu'on avait avant, et la touche à 0,7.
+        // Le contrôle négatif : le texte faible d'egui, qu'on avait avant.
         for (visuals, expected) in [
             (egui::Visuals::light(), 2.89),
             (egui::Visuals::dark(), 2.70),
         ] {
             let found = ratio(visuals.weak_text_color(), visuals.panel_fill);
             assert!((found - expected).abs() < 0.15, "{found:.2} ≠ {expected}");
-        }
-        for (dark, accent) in [(false, ACCENT_LIGHT), (true, ACCENT_DARK)] {
-            assert!(ratio(on_accent(dark).gamma_multiply(0.7), accent) < 4.5);
         }
     }
 }

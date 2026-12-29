@@ -86,7 +86,7 @@ fn choice<T: Copy + PartialEq>(
             let here = *value == current;
             let ink = ui.visuals().strong_text_color();
             let text = egui::RichText::new(*label).color(ink);
-            let mut button = egui::Button::new(text).selected(here);
+            let mut button = crate::theme::marked(ui, egui::Button::new(text), here);
             if here {
                 let edge = crate::theme::accent(ui.ctx());
                 button = button.stroke(egui::Stroke::new(1.0, edge));
@@ -161,7 +161,7 @@ impl Shell {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(edge);
                     for it in Tab::ALL {
-                        if ui.selectable_label(it == tab, it.label()).clicked() {
+                        if crate::theme::entry(ui, it == tab, it.label()).clicked() {
                             wanted = Some(it);
                         }
                     }

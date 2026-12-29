@@ -28,7 +28,7 @@ pub fn button(ui: &mut egui::Ui, key: impl Hash + Debug, label: &str) -> bool {
 }
 
 /// [`button`], sous la forme qu'on veut.
-pub fn press(ui: &mut egui::Ui, key: impl Hash + Debug, button: egui::Button<'_>) -> bool {
+pub fn press(ui: &mut egui::Ui, key: impl Hash + Debug, button: impl egui::Widget) -> bool {
     let id = egui::Id::new(("a-lire", key));
     let ctx = ui.ctx().clone();
     let (now, frame) = (ctx.input(|input| input.time), ctx.cumulative_frame_nr());
