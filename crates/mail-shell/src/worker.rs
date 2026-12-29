@@ -2542,6 +2542,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Rien n'a encore essayé ce mot de passe : la phrase ne le dit pas bon.
+    #[test]
+    fn an_added_account_is_not_said_to_work() {
+        let said = super::added("marie@exemple.invalid");
+        assert!(
+            said.starts_with("marie@exemple.invalid est ajouté."),
+            "{said}"
+        );
+        assert!(said.contains("essaie maintenant"), "{said}");
+    }
+
     /// Le chiffrement de l'envoi se lit, il ne se devine pas ; le port vide suit le chiffrement.
     #[test]
     fn a_sending_server_is_written_as_told() {

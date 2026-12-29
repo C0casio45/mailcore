@@ -112,7 +112,9 @@ pub fn gravest(
     if let Some(first) = refused.first() {
         let name = accounts.iter().find(|it| it.id == first.account);
         let name = names.short(Some(first.account), name.map_or("", |it| &it.name));
-        let more = and_others(refused.len() - 1);
+        // Seulement ceux qui ont la même raison : la phrase n'en dit qu'une.
+        let alike = refused.iter().filter(|it| it.fate == first.fate).count();
+        let more = and_others(alike - 1);
         let why = match first.fate {
             Fate::Password => "mot de passe refusé",
             Fate::Missing => "mot de passe manquant",
@@ -243,6 +245,18 @@ mod tests {
             what.contains("accès pas autorisé") && fix == Fix::Accounts,
             "{what}"
         );
+        // Deux raisons ne se confondent pas ; la même se compte.
+        for (other, expected) in [
+            ("access", "Compte 1 : mot de passe refusé."),
+            (
+                "password",
+                "Compte 1 et un autre compte : mot de passe refusé.",
+            ),
+        ] {
+            let jobs = [told(5, "failed", &[(1, "password"), (2, other)])];
+            let (what, _) = said(&two, &jobs).unwrap_or_else(|| panic!("rien n'est dit"));
+            assert!(what.starts_with(expected), "{what}");
+        }
         // Une coupure n'accuse aucun mot de passe.
         let jobs = [told(5, "failed", &[(1, "network"), (2, "network")])];
         let (what, _) = said(&two, &jobs).unwrap_or_else(|| panic!("rien n'est dit"));

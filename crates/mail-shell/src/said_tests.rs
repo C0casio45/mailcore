@@ -300,3 +300,30 @@ fn the_send_button_says_when_the_message_leaves() {
     let said = it.shell.status.clone().unwrap().1;
     assert!(said.contains("même si vous fermez mailcore"), "{said}");
 }
+
+/// Une relève faite en fond n'annonce rien au client : sans question, un mot de passe refusé restait
+/// invisible tant qu'aucune page ne demandait les tâches.
+#[test]
+fn an_idle_window_still_asks_how_the_mail_goes_but_rarely() {
+    let mut it = Played::new();
+    let ctx = egui::Context::default();
+    let asked = |it: &Played| {
+        let asked = it.take();
+        asked
+            .iter()
+            .filter(|it| matches!(it, Request::Jobs))
+            .count()
+    };
+    it.shell.jobs.clear();
+    it.shell.background = None;
+    it.shell.poll_jobs(&ctx);
+    asked(&it);
+    it.shell.poll_jobs(&ctx);
+    assert_eq!(asked(&it), 0, "au repos, à chaque image");
+    it.shell.jobs_waited = false;
+    it.shell.jobs_polled = Instant::now().checked_sub(JOBS_IDLE);
+    it.shell.poll_jobs(&ctx);
+    assert_eq!(asked(&it), 1);
+    it.shell.poll_jobs(&ctx);
+    assert_eq!(asked(&it), 0, "la réponse est attendue");
+}
