@@ -300,8 +300,8 @@ fn main() -> Result<()> {
             .daemon
             .as_deref()
             .context("`--purge-cache` demande `--daemon`")?;
-        let path = cache::purge(host)?;
-        tracing::info!(fichier = %path, "cache de lecture effacé");
+        cache::purge(host)?;
+        tracing::info!("cache de lecture effacé");
         return Ok(());
     }
 

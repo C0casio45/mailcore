@@ -114,8 +114,8 @@ chaîne mal fermée — n'est pas touché. `background` reste hors de la liste b
 **Les blocs `<style>` partent entièrement**, contenu compris. `ammonia` n'assainit pas une
 feuille de style : autoriser la balise laisserait passer `@import url(…)` intact, et écrire
 un demi-analyseur CSS produirait exactement la barrière approximative contre laquelle ce
-document met en garde. Le coût sur les mails très mis en page est assumé ; le rendu
-mis en page (plus bas) n'y change rien.
+document met en garde. Le coût sur les mails très mis en page est assumé, et le
+moteur qui rend les messages mis en page (plus bas) ne reçoit pas non plus ces feuilles.
 
 **Le déblocage est un nouveau rendu, pas une retouche.** §2 demande « Afficher les images »
 pour ce message seulement, §5 demande qu'aucune URL distante ne sorte : les deux ne tiennent
@@ -497,10 +497,10 @@ Ce que ça ajoute comme obligations :
   chaque réponse en entier, donc le message lu ; à `trace`, l'analyseur HTML écrit ses caractères. Une
   barrière posée après le filtre plafonne donc toute bibliothèque tierce, quoi que la variable
   demande ; seuls nos propres crates descendent sous `info`. La règle est dans `mailcore::journal`, et
-  les trois programmes la posent : le démon, la coquille et, depuis le 2026-12-29, la commande `mail`. `crates/maild/tests/journal_contenu.rs`
-  fait tourner le vrai binaire à `trace`, par MCP et par l'API, et cherche dans le journal le corps, le
-  sujet, la recherche, les adresses et le jeton ; `crates/mail-cli/tests/journal.rs` fait de même pour
-  `mail`.
+  les trois programmes la posent : le démon, la coquille et, depuis le 2026-12-29, la commande `mail`.
+  `crates/maild/tests/journal_contenu.rs` fait tourner le vrai binaire à `trace`, par MCP et par l'API, et
+  cherche dans le journal le corps, le sujet, la recherche, les adresses et le jeton ;
+  `crates/mail-cli/tests/journal.rs` vérifie que `mail` ne laisse aucune bibliothèque tierce écrire sous `info`.
 - **À `debug` et en dessous, nos crates nomment des dossiers et recopient des lignes du serveur IMAP.**
   C'est un réglage à poser soi-même ; le fichier de la coquille ne descend jamais là.
 
@@ -533,10 +533,10 @@ tantivy écrit en `info` à chaque validation (`tantivy=warn`).
 
 Ce qui y reste, **écrit pour ne pas le croire absent** : les **noms des serveurs** de courrier, et ce
 qu'ils annoncent savoir faire. **La phrase d'un refus n'y est plus recopiée** — elle peut nommer un
-dossier ou un compte : le journal garde la commande et un code connu, pour le courrier comme, depuis
-le 2026-12-29, pour les autorisations. L'écran, lui, la montre en entier. **Le nom du démon distant**
-n'y est plus écrit depuis le même jour. Une erreur du système ou du réseau y garde sa phrase, dont nous
-ne choisissons pas les mots : la page de paramètres demande de relire le journal avant de le joindre,
+dossier ou un compte : le journal garde la commande et un code connu, à la relève comme, depuis le
+2026-12-29, pour les autorisations ; d'un envoi refusé, il ne garde que l'issue. L'écran, lui, la montre
+en entier. **Le nom du démon distant** n'y est plus écrit depuis le même jour. Une
+erreur du système ou du réseau y garde sa phrase, dont nous ne choisissons pas les mots : la page de paramètres demande de relire le journal avant de le joindre,
 et c'est toujours vrai. Et la barrière du répertoire personnel ne
 voit pas son nom court 8.3 (`C:\Users\PRENOM~1`), qu'aucun appelant connu n'écrit.
 
@@ -755,11 +755,11 @@ un compte avec son courrier.** Voici ce qui reste, et ce qui marche.
 1. oublier chaque compte (`mail account forget`), et `mail daemon logout` pour le jeton d'un démon : le
    trousseau survit au store. Sinon, y retirer les entrées « mailcore » — sous Windows, le Gestionnaire
    d'identification ;
-2. effacer le répertoire du store, et ses sauvegardes : par défaut `%APPDATA%\mailcore` sous Windows, ou
+2. effacer le répertoire du store, et ses sauvegardes : par défaut le dossier `mailcore` de `%APPDATA%` sous Windows, ou
    celui donné à `--store`, ou le volume du démon. Tout y est — messages, recherche, vecteurs, brouillons,
    file, filtres, signatures. **C'est sans retour** pour ce que le fournisseur n'a plus : courrier repris
    de Thunderbird, messages effacés chez lui, brouillons ;
-3. effacer `%LOCALAPPDATA%\mailcore` : cache, journal, fichiers du §8.
+3. effacer le dossier `mailcore` de `%LOCALAPPDATA%` : cache, journal, fichiers du §8.
 
 Les pièces enregistrées dans Téléchargements ne sont pas suivies : elles sont à l'utilisateur. Et sous
 Windows, `%APPDATA%` est le profil **itinérant** : sur un poste d'entreprise qui le synchronise, le store y

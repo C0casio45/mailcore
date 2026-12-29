@@ -169,7 +169,6 @@ pub fn load(host: &str) -> Option<Snapshot> {
         return None;
     }
     tracing::debug!(
-        fichier = %path,
         dossiers = snapshot.folders.len(),
         lignes = snapshot.rows.len(),
         "cache de lecture relu"
@@ -188,7 +187,7 @@ pub fn save(host: &str, snapshot: Snapshot) {
             if let Err(source) = write_unless_purged(&PURGED, &path, &snapshot) {
                 // Un cache non écrit coûte un démarrage plus lent, rien d'autre. Le dire en
                 // `debug` et continuer : ce n'est pas une panne de l'application.
-                tracing::debug!(%source, fichier = %path, "cache non écrit");
+                tracing::debug!(%source, "cache non écrit");
             }
         });
     if let Err(source) = spawned {
@@ -380,6 +379,16 @@ mod tests {
                 page.contains(&format!("`{prefix}-")),
                 "{prefix} non déclaré"
             );
+        }
+    }
+
+    /// Le nom du fichier porte celui du démon : aucune ligne de journal ne le donne.
+    #[test]
+    fn no_line_of_the_journal_names_the_cache_file() {
+        let here = include_str!("cache.rs").split("#[cfg(test)]").next();
+        for code in [here.unwrap(), include_str!("main.rs")] {
+            assert!(code.contains("tracing::"));
+            assert!(!code.contains("fichier = %"));
         }
     }
 
