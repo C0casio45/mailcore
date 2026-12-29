@@ -77,22 +77,18 @@ pub fn explain(error: &anyhow::Error) -> Explanation {
         };
     }
 
-    let schema = error
-        .chain()
-        .find_map(|cause| match cause.downcast_ref::<mailcore::Error>() {
-            Some(mailcore::Error::UnsupportedSchema { found, supported }) => {
-                Some((*found, *supported))
-            }
-            _ => None,
-        });
+    let too_old = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<mailcore::Error>(),
+            Some(mailcore::Error::UnsupportedSchema { .. })
+        )
+    });
 
-    match schema {
-        Some((found, supported)) => Explanation {
-            summary: format!(
-                "Ce courrier a été rangé par une version plus récente de mailcore \
-                 (schéma {found}), et cette version-ci ne sait lire que jusqu'au schéma \
-                 {supported}."
-            ),
+    if too_old {
+        Explanation {
+            summary: "Votre courrier a déjà été ouvert par une version plus récente de mailcore. \
+                      Celle-ci est trop ancienne pour le lire."
+                .to_owned(),
             // **Fermer d'abord**, parce que c'est ce processus qui tient l'exécutable : sous
             // Windows, un `.exe` qui tourne ne se remplace pas, et suivre le conseil fenêtre
             // ouverte donnait « Accès refusé » sans rien qui dise pourquoi. Dire quoi faire
@@ -103,23 +99,22 @@ pub fn explain(error: &anyhow::Error) -> Explanation {
             // faux au bord — `Store::open` crée les répertoires et passe le fichier en WAL
             // avant de lire la version.
             remedy: Some(
-                "Aucune migration n'a été appliquée : le store a été refusé avant que son \
-                 schéma ne soit touché. Fermez cette fenêtre, mettez l'application à jour — \
-                 depuis les sources, « cargo build --release -p mail-shell » — puis \
-                 relancez-la."
+                "Votre courrier n'a pas été modifié. Fermez cette fenêtre, installez la dernière \
+                 version, puis relancez mailcore."
                     .to_owned(),
             ),
             detail,
-        },
+        }
+    } else {
         // Pas de phrase qui répète le titre : ce qu'on sait est dans le détail, et c'est là
         // qu'il faut regarder.
-        None => Explanation {
+        Explanation {
             summary: "La cause est dans le détail ci-dessous, qui peut être copié tel quel dans \
                       un rapport."
                 .to_owned(),
             remedy: None,
             detail,
-        },
+        }
     }
 }
 
@@ -233,24 +228,30 @@ mod tests {
     }
 
     #[test]
-    fn a_store_from_a_newer_binary_names_both_versions_and_the_remedy() {
+    fn a_store_from_a_newer_binary_says_what_to_do_to_someone_who_does_not_build_it() {
         let explanation = explain(&schema_error(14, 13));
-        assert!(explanation.summary.contains("schéma 14"), "{explanation:?}");
-        assert!(
-            explanation.summary.contains("jusqu'au schéma 13"),
-            "{explanation:?}"
-        );
+        let summary = &explanation.summary;
+        assert!(summary.contains("version plus récente"), "{summary}");
         let remedy = explanation.remedy.expect("un geste connu");
-        // Fermer **avant** de recompiler : c'est ce processus qui tient l'exécutable, et Windows
-        // refuse de remplacer un `.exe` qui tourne.
+        for word in ["cargo", "schéma", "migration", "store", "sources"] {
+            let said = format!("{summary} {remedy}");
+            assert!(!said.contains(word), "{word} : {said}");
+        }
+        // Fermer **avant** d'installer : c'est ce processus qui tient l'exécutable, et Windows refuse
+        // de remplacer un `.exe` qui tourne.
         let close = remedy.find("Fermez cette fenêtre").expect("fermer d'abord");
-        let build = remedy
-            .find("cargo build --release -p mail-shell")
-            .expect("la commande");
-        assert!(close < build, "{remedy}");
-        // Et rien de plus large que ce qui est garanti : le refus précède les migrations, pas
-        // toute écriture.
-        assert!(!remedy.contains("avant toute écriture"), "{remedy}");
+        let install = remedy
+            .find("installez la dernière version")
+            .expect("le geste");
+        assert!(close < install, "{remedy}");
+        // Et rien de plus large que ce qui est garanti : des répertoires ont pu être créés.
+        assert!(
+            remedy.contains("Votre courrier n'a pas été modifié"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains("rien n'a été écrit"), "{remedy}");
+        // Les deux versions restent lisibles, pour un rapport.
+        assert!(explanation.detail.contains("14") && explanation.detail.contains("13"));
     }
 
     #[test]

@@ -907,6 +907,12 @@ pub(crate) enum Outcome {
     Down(String),
 }
 
+/// Ce que la page dit d'un compte enregistré. **Le mot de passe n'a pas été essayé** : le service va
+/// le faire, et rien ici ne sait s'il est bon.
+fn added(username: &str) -> String {
+    format!("{username} est ajouté. mailcore essaie maintenant de relever son courrier.")
+}
+
 /// Le refus d'un service, selon son code.
 fn refusal(code: Option<i64>, message: String) -> Outcome {
     if code == Some(i64::from(mailapi::jsonrpc::METHOD_NOT_FOUND)) {
@@ -1229,11 +1235,7 @@ impl Link {
                 // Refusé plutôt que tenté : un consentement demande un navigateur, un écouteur
                 // de bouclage et un identifiant client. Prétendre ici que ça a marché ferait
                 // échouer la première moisson sans dire pourquoi.
-                return Err(
-                    "aucune autorisation enregistrée sur cet ordinateur pour ce compte. mailcore \
-                     ne sait pas encore demander la toute première depuis cette page."
-                        .to_owned(),
-                );
+                return Err(crate::settings::NO_CONSENT.to_owned());
             }
         };
 
@@ -1263,12 +1265,8 @@ impl Link {
             .map_err(|source| format!("validation : {source}"))?;
         drop(guard);
 
-        Ok(format!(
-            "Compte #{} enregistré — {host}:{port} {} {} · {note}.",
-            account.0,
-            security.as_str(),
-            auth.as_str(),
-        ))
+        tracing::info!(compte = account.0, secret = note, "compte enregistré");
+        Ok(added(username))
     }
 
     /// Écrit le serveur de soumission d'un compte.

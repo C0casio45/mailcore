@@ -267,7 +267,7 @@ impl Shell {
 
     /// Les filtres passent par l'API, contrairement aux comptes : une règle ne porte aucun secret,
     /// et c'est le démon — distant ou non — qui l'applique.
-    fn filters_page(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn filters_page(&mut self, ui: &mut egui::Ui) {
         use crate::filters::Outcome;
         let Some(mut page) = self.filters.take() else {
             return;
@@ -279,6 +279,7 @@ impl Shell {
             self.leave_page();
             return;
         }
+        page.loading = !self.accounts_known;
         match page.show(ui, &self.accounts, &self.folders, &self.names) {
             Outcome::Idle => {}
             Outcome::Load(account) => self.worker.ask(Request::Filters { account }),

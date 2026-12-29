@@ -212,7 +212,13 @@ impl Shell {
         // Une recherche a sa réponse même si le dossier qu'elle recouvre se charge encore.
         let answered = self.results.is_some() || !self.loading_page;
         if total == 0 && self.searching.is_none() && answered {
-            if self.results.is_some() {
+            if self.results.is_some() && self.search_broken {
+                empty_state(
+                    ui,
+                    "La recherche ne marche pas pour l'instant.",
+                    "Pour la réparer : Paramètres → Entretien → « Reconstruire l'index ».",
+                );
+            } else if self.results.is_some() {
                 empty_state(
                     ui,
                     &format!("Rien ne contient « {} ».", self.searched),

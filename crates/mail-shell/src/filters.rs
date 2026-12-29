@@ -253,6 +253,8 @@ pub struct Page {
     pub pending: Option<Pending>,
     /// Une demande est partie, la réponse n'est pas arrivée : les boutons d'écriture attendent.
     pub busy: bool,
+    /// Le service n'a pas encore rendu les comptes : ne pas dire qu'il n'y en a pas.
+    pub loading: bool,
     /// Ce que la dernière réponse a dit.
     pub message: Option<String>,
     /// Vrai si c'était un refus.
@@ -351,7 +353,11 @@ impl Page {
         }
 
         let Some(account) = self.account else {
-            ui.weak("Aucun compte : il n'y a rien à filtrer.");
+            ui.weak(if self.loading {
+                "Chargement…"
+            } else {
+                "Aucun compte : il n'y a rien à filtrer."
+            });
             return outcome;
         };
         let targets: Vec<Target> = folders

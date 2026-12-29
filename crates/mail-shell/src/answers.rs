@@ -1580,10 +1580,10 @@ fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
 
 /// Le vrai service et le vrai store, servis une demande à la fois : c'est le test qui choisit
 /// quand le fil sériel avance, et quand l'envoi — qui a le sien — répond.
-struct Real {
-    it: Played,
+pub(super) struct Real {
+    pub it: Played,
     link: crate::worker::Link,
-    store: mailcore::Store,
+    pub store: mailcore::Store,
     waiting: VecDeque<Request>,
     /// Les suppressions que le service a reçues.
     deleted: Vec<i64>,
@@ -1592,7 +1592,7 @@ struct Real {
 }
 
 impl Real {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path())
             .unwrap()
@@ -1617,7 +1617,7 @@ impl Real {
     }
 
     /// L'envoi, sur son fil : il double tout ce qui attend.
-    fn serve_the_send(&mut self) {
+    pub fn serve_the_send(&mut self) {
         self.collect();
         let at = self
             .waiting
@@ -1631,7 +1631,7 @@ impl Real {
     }
 
     /// Le fil sériel : tout ce qui attend, dans l'ordre, chaque réponse lue aussitôt.
-    fn serve_the_rest(&mut self) {
+    pub fn serve_the_rest(&mut self) {
         self.collect();
         while let Some(request) = self.waiting.pop_front() {
             assert!(!matches!(request, Request::Send(_)));
@@ -1644,7 +1644,7 @@ impl Real {
         }
     }
 
-    fn bodies(&self) -> Vec<(i64, String)> {
+    pub fn bodies(&self) -> Vec<(i64, String)> {
         let drafts = self.store.drafts().unwrap();
         drafts
             .into_iter()
@@ -1653,7 +1653,7 @@ impl Real {
     }
 
     /// Un message rangé puis envoyé ; rend sa fenêtre telle qu'elle est pendant l'envoi.
-    fn send_a_stored_draft(&mut self, text: &str) -> Compose {
+    pub fn send_a_stored_draft(&mut self, text: &str) -> Compose {
         let window = self.it.shell.flight.open();
         let mut compose = written(text, None, window);
         compose.account = self.account;
@@ -1684,7 +1684,7 @@ impl Real {
         self.it.shell.worker.ask(Request::Cancel { id });
     }
 
-    fn said(&self) -> String {
+    pub fn said(&self) -> String {
         self.it.shell.status.clone().unwrap().1
     }
 }
