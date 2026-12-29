@@ -311,3 +311,39 @@ fn a_held_key_resends_nothing() {
     hold(&mut hands);
     assert_eq!(decided(&hands), 1);
 }
+
+fn answering() -> Hands {
+    let mut it = Played::new();
+    it.shell.start_reply(false);
+    let mut hands = Hands::on(it);
+    hands.it.shell.compose.as_mut().unwrap().text = "D'accord.".to_owned();
+    hands.rest();
+    hands.it.take();
+    hands
+}
+
+/// Échap ferme un menu, et rien dessous.
+#[test]
+fn escape_closes_the_menu_and_nothing_under_it() {
+    let mut wrong = Vec::new();
+    let mut hands = Hands::on(played());
+    hands.click("Plus");
+    assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
+    hands.press(egui::Key::Escape);
+    assert!(!egui::Popup::is_any_open(&hands.ctx), "le menu reste");
+    if hands.it.shell.selected.is_none() {
+        wrong.push("message");
+    }
+    hands.press(egui::Key::Escape);
+    assert!(hands.it.shell.selected.is_none(), "le témoin");
+
+    let mut hands = answering();
+    hands.click("Plus");
+    assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
+    hands.press(egui::Key::Escape);
+    if hands.it.shell.compose.is_none() {
+        wrong.push("rédaction");
+    }
+    assert!(wrong.is_empty(), "fermé aussi : {wrong:?}");
+}
+

@@ -344,6 +344,9 @@ pub struct Shell {
     /// Sous la largeur des trois volets : la liste et le lecteur se remplacent au lieu de se
     /// côtoyer. Recalculé à chaque image.
     narrow: bool,
+    /// Un menu était ouvert avant de dessiner. egui le retire dès qu'il voit Échap, sans prendre la
+    /// touche : demandé après, il n'y a plus de menu, et Échap ferme aussi ce qu'il couvrait.
+    menu_open: bool,
     /// Dans ce cas, c'est le lecteur qui est devant.
     reader_front: bool,
     /// Les largeurs voulues des volets : ce que l'utilisateur a tiré, pas ce que la fenêtre du
@@ -822,6 +825,7 @@ impl Shell {
             open_error: None,
             images_shown: false,
             narrow: false,
+            menu_open: false,
             reader_front: false,
             side_width: panes::SIDE_DEFAULT,
             list_width: None,
@@ -3767,8 +3771,7 @@ impl Shell {
         // Un menu ouvert prend les touches : Échap le ferme, lui et rien d'autre.
         if ctx.text_edit_focused()
             || egui::Popup::is_any_open(ctx)
-            || self.is_closing()
-            || self.following.is_some()
+            || self.is_covered()
         {
             return;
         }

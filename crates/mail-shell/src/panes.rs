@@ -153,8 +153,14 @@ impl Shell {
         self.is_reading() || self.is_picking() || self.compose.is_some() || self.editor.is_some()
     }
 
+    /// Une question ou un menu est par-dessus : les touches sont à lui.
+    pub(super) fn is_covered(&self) -> bool {
+        self.menu_open || self.is_closing() || self.following.is_some()
+    }
+
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
+        self.menu_open = egui::Popup::is_any_open(root.ctx());
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
         // laisserait voir le vide de la fenêtre.
         let fill = root.visuals().panel_fill;
