@@ -631,8 +631,11 @@ fn everything_under_the_text_stays_inside_the_pane() {
     for (width, height) in sizes {
         for read in [false, true] {
             for under in [false, true] {
-                for (name, set) in states {
+                // Les polices du système, et des lignes plus hautes que les leurs.
+                let tall = states.iter().flat_map(|it| [(it, 0.0), (it, 4.0)]);
+                for ((name, set), spacing) in tall {
                     let mut desk = Desk::new();
+                    desk.ctx = system_fonts(spacing);
                     desk.size = egui::vec2(width, height);
                     let shell = &mut desk.it.shell;
                     shell.reader_front = true;
@@ -653,7 +656,8 @@ fn everything_under_the_text_stays_inside_the_pane() {
                     set(shell, &mut draft);
                     shell.compose = Some(draft);
                     let texts = desk.play_still();
-                    let at = format!("{width} × {height}, lue {read}, sous {under}, {name}");
+                    let at =
+                        format!("{width} × {height}, lue {read}, sous {under}, {name}, +{spacing}");
                     if !says(&texts, "Jeter le brouillon") {
                         wrong.push(format!("{at} : « Jeter le brouillon » n'est pas peint"));
                     }
@@ -681,11 +685,11 @@ fn everything_under_the_text_stays_inside_the_pane() {
 }
 
 /// Un contexte avec les polices de l'application, et tant de points de plus entre deux lignes.
-fn system_fonts(spacing: f32) -> (f32, egui::Context) {
+fn system_fonts(spacing: f32) -> egui::Context {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     ctx.all_styles_mut(|it| it.spacing.extra_text_line_spacing = spacing);
-    (spacing, ctx)
+    ctx
 }
 
 /// Le corps se comptait en lignes d'une hauteur supposée : avec une police plus haute, une barre
@@ -707,7 +711,7 @@ fn the_text_scrolls_only_when_there_is_something_to_scroll() {
             for signature in &signatures {
                 for text in ["", "Bonjour", &long, &many] {
                     let mut desk = Desk::new();
-                    desk.ctx = system_fonts(spacing).1;
+                    desk.ctx = system_fonts(spacing);
                     desk.size = egui::vec2(width, height);
                     let shell = &mut desk.it.shell;
                     shell.reader_front = true;
