@@ -298,6 +298,7 @@ impl Shell {
         };
         let can_send = self.default_sender().is_some();
         let label = format!("Répondre à {who}…");
+        let why_not = self.cannot_write();
         let mut clicked = false;
         egui::Panel::bottom("pied")
             .frame(egui::Frame::NONE)
@@ -311,7 +312,7 @@ impl Shell {
                     let line = answer_line(ui, room, &label);
                     clicked = line
                         .on_hover_text(with_key("Répond à l'expéditeur", REPLY_KEY))
-                        .on_disabled_hover_text("Aucun compte n'a de serveur d'envoi configuré.")
+                        .on_disabled_hover_text(why_not)
                         .clicked();
                 });
             });
@@ -440,10 +441,7 @@ impl Shell {
     /// « Écrire » est le seul bouton plein : c'est l'action, le reste se consulte. Désactivé quand
     /// aucun compte ne peut envoyer, et il dit pourquoi — critère 8.
     fn write_button(&mut self, ui: &mut egui::Ui, width: f32) {
-        let refusal = format!(
-            "Aucun compte n'a de serveur d'envoi. {}",
-            self.where_to_set("Serveur d'envoi…")
-        );
+        let refusal = self.cannot_write();
         let button = theme::primary("Écrire");
         let clicked = ui
             .add_enabled_ui(self.default_sender().is_some(), |ui| {
@@ -720,8 +718,13 @@ impl Shell {
             (Some(_), since) => since,
         };
         let since = self.offline_since.map(list_date);
-        let found =
-            crate::problem::gravest(since.as_deref(), &self.details, &self.jobs, &self.names);
+        let found = crate::problem::gravest(
+            since.as_deref(),
+            &self.accounts,
+            &self.details,
+            &self.jobs,
+            &self.names,
+        );
         let Some(Problem { what, then, fix }) = found else {
             return;
         };

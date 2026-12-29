@@ -217,6 +217,18 @@ fn people(
         .on_hover_text(boxes.join("\n"))
 }
 
+/// Un message relu en partie, sans pièce à nommer : il n'y a rien « sans » quoi continuer.
+const CHECKED: &str = "J'ai vérifié";
+
+/// Le bouton qui laisse partir un message auquel il manquait quelque chose.
+fn checked(missing: &[String]) -> &'static str {
+    if missing.iter().all(|it| it == dto::PARTLY_READ) {
+        CHECKED
+    } else {
+        "Continuer sans"
+    }
+}
+
 impl Shell {
     /// Ouvre cette rédaction à la place de celle qui l'est. Celle-là se range.
     pub(super) fn open_compose(&mut self, next: Compose) {
@@ -916,7 +928,7 @@ impl Shell {
                 let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
                 ui.add(egui::Label::new(text).wrap());
             }
-            if ui.button("Continuer sans").clicked() {
+            if ui.button(checked(&draft.missing)).clicked() {
                 draft.missing.clear();
             }
         }
@@ -1009,11 +1021,12 @@ impl Shell {
                 Some((true, text))
             } else if picking {
                 Some((false, "Choix d'un fichier…".to_owned()))
-            } else if draft.missing.iter().any(|it| it == dto::PARTLY_READ) {
-                let text = "Message relu en partie : le vérifier, puis « Continuer sans ».";
-                Some((false, text.to_owned()))
             } else if !draft.missing.is_empty() {
-                let text = "Une pièce manque : la joindre de nouveau, ou continuer sans.";
+                let text = if checked(&draft.missing) == CHECKED {
+                    "Message relu en partie : vérifiez-le, puis cliquez « J'ai vérifié »."
+                } else {
+                    "Une pièce manque : joignez-la de nouveau, ou cliquez « Continuer sans »."
+                };
                 Some((false, text.to_owned()))
             } else if !draft.is_sendable() {
                 Some((false, "Au moins un destinataire.".to_owned()))
@@ -1036,8 +1049,8 @@ impl Shell {
             let send = ui
                 .add_enabled(ready, theme::primary("Envoyer"))
                 .on_hover_text(format!(
-                    "Le message partira {} — {SEND_KEY}",
-                    self.sent_while()
+                    "Le message part quelques secondes après, {} — {SEND_KEY}",
+                    self.sent_while().clause()
                 ));
             pending.send |= send.clicked() || (ready && shortcut);
             let join = ui

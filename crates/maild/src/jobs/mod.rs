@@ -52,6 +52,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use mailapi::dto::{AccountFate, Fate};
 use mailcore::{Mailbox, Progress, Store};
 use mailimport::import::{ImportOptions, import_profile};
 
@@ -236,6 +237,8 @@ pub struct Snapshot {
     pub finished_at: Option<i64>,
     /// Le bilan chiffré d'un [`Kind::FilterApply`] fini. Absent pour tout autre job.
     pub filter: Option<mailapi::dto::FilterApplied>,
+    /// Le sort de chaque compte d'un [`Kind::Sync`] fini. Vide pour tout autre job.
+    pub accounts: Vec<AccountFate>,
 }
 
 /// Les profils que l'opérateur autorise à importer.
@@ -307,6 +310,7 @@ impl Entry {
                 queued_at: now(),
                 finished_at: None,
                 filter: None,
+                accounts: Vec::new(),
             },
             progress: None,
             draft,
@@ -809,6 +813,8 @@ struct Synced {
     again: Vec<(Option<i64>, Missed)>,
     /// Ce qui a marché : les reprises repartent de zéro.
     sound: Vec<(Option<i64>, Missed)>,
+    /// Pourquoi chaque compte a marché ou non, pour l'écran.
+    accounts: Vec<AccountFate>,
 }
 
 /// Ce qui a manqué. Compté à part : un dossier que son serveur refuse pour toujours épuise ses
@@ -965,13 +971,14 @@ impl Worker {
 
         tracing::info!(id, kind = kind.as_str(), "job démarré");
         let mut filter = None;
+        let mut accounts = Vec::new();
         // **Une panique coûte ce job, pas le fil.** Elle l'emportait : le job restait « en cours »,
         // et plus aucune synchronisation, poussée ni indexation ne tournait jusqu'au redémarrage —
         // où la même entrée le tuait de nouveau. Le job est rendu `failed` et **n'est pas rejoué** :
         // ce qu'il avait commencé chez un serveur est écrit dans le store, et c'est la prochaine
         // synchronisation demandée qui le tranchera, en interrogeant (`mailsync::moves`, `sent`).
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.execute(kind, draft, &progress, &mut filter)
+            self.execute(kind, draft, &progress, &mut filter, &mut accounts)
         }))
         .unwrap_or_else(|_| {
             // Ni la charge de la panique ni le sujet du message : `maild::panics` dit l'endroit.
@@ -996,6 +1003,7 @@ impl Worker {
                 entry.snapshot.message = message;
                 entry.snapshot.finished_at = Some(now());
                 entry.snapshot.filter = filter;
+                entry.snapshot.accounts = accounts;
                 entry.progress = None;
             }
         }
@@ -1012,6 +1020,7 @@ impl Worker {
         draft: Option<Draft>,
         progress: &Progress,
         filter: &mut Option<mailapi::dto::FilterApplied>,
+        accounts: &mut Vec<AccountFate>,
     ) -> Result<String, String> {
         #[cfg(test)]
         assert!(
@@ -1164,6 +1173,8 @@ impl Worker {
 
             Kind::Sync { account } => {
                 let synced = self.harvest(&store, account, progress);
+                // Avant l'échec : c'est lui qu'ils expliquent.
+                accounts.clone_from(&synced.accounts);
                 let said = synced.said?;
                 // **Le carnet suit la moisson**, depuis le 2026-09-11. Avant, une personne à qui
                 // on venait d'écrire n'apparaissait en complétion qu'après un
@@ -1525,11 +1536,51 @@ fn pushed(left: mailcore::store::filters::Leftovers) -> String {
 /// Quand **tous** les dossiers de **tous** les comptes joints ont échoué, aucun n'étant déjà à jour,
 /// rien n'a été reçu non plus : [`Synced::barren`], et le job finit en échec.
 fn sync(store: &Store, only: Option<i64>, progress: &Progress) -> Synced {
-    let mut fates = Vec::new();
-    let said = sync_each(store, only, progress, &mut |account, how| {
-        fates.push((account, how));
+    let (mut hows, mut accounts) = (Vec::new(), Vec::new());
+    let said = sync_each(store, only, progress, &mut |account, how, fate| {
+        hows.push((account, how));
+        accounts.push(AccountFate { account, fate });
     });
-    weigh(said, &fates)
+    Synced {
+        accounts,
+        ..weigh(said, &hows)
+    }
+}
+
+/// Le sort d'un compte dont le secret n'a pas pu être lu ou renouvelé.
+pub(crate) fn secret_fate(error: &mailauth::Error, auth: mailcore::AuthKind) -> Fate {
+    match (error, auth) {
+        (mailauth::Error::Network(_), _) => Fate::Network,
+        (mailauth::Error::Consent { .. }, _)
+        | (mailauth::Error::NotFound { .. } | mailauth::Error::Empty, mailcore::AuthKind::OAuth2) => {
+            Fate::Access
+        }
+        (mailauth::Error::NotFound { .. } | mailauth::Error::Empty, _) => Fate::Missing,
+        _ => Fate::Other,
+    }
+}
+
+/// Le sort d'un compte que le serveur n'a pas laissé relever.
+pub(crate) fn sync_fate(error: &mailsync::Error, auth: mailcore::AuthKind) -> Fate {
+    match (error.unreached(), auth) {
+        (mailsync::Unreached::Refused, mailcore::AuthKind::OAuth2) => Fate::Access,
+        (mailsync::Unreached::Refused, mailcore::AuthKind::Password) => Fate::Password,
+        (mailsync::Unreached::Network, _) => Fate::Network,
+        (mailsync::Unreached::Other, _) => Fate::Other,
+    }
+}
+
+/// Aucun compte n'a pu être relevé : la raison, quand elle est la même pour tous.
+fn nobody(fates: &[Fate]) -> &'static str {
+    let all = |wanted: &[Fate]| fates.iter().all(|it| wanted.contains(it));
+    if all(&[Fate::Network]) {
+        "le courrier n'a pas pu être relevé : les serveurs ne répondent pas, vérifiez la connexion à \
+         Internet"
+    } else if all(&[Fate::Password, Fate::Access, Fate::Missing]) {
+        "le courrier n'a pas pu être relevé : le mot de passe ou l'autorisation est à redonner"
+    } else {
+        "le courrier n'a pas pu être relevé : le journal dit pourquoi"
+    }
 }
 
 /// Le bilan d'une synchronisation, d'après le sort de chaque compte.
@@ -1568,6 +1619,7 @@ fn weigh(said: Result<String, String>, fates: &[(i64, How)]) -> Synced {
         barren: fruitless && !fruitful,
         again,
         sound,
+        accounts: Vec::new(),
     }
 }
 
@@ -1579,6 +1631,7 @@ impl Synced {
             barren: false,
             again: vec![(account, Missed::Account)],
             sound: Vec::new(),
+            accounts: Vec::new(),
         }
     }
 }
@@ -1623,7 +1676,7 @@ fn sync_each(
     store: &Store,
     only: Option<i64>,
     progress: &Progress,
-    tell: &mut dyn FnMut(i64, How),
+    tell: &mut dyn FnMut(i64, How, Fate),
 ) -> Result<String, String> {
     // Même règle que pour un compte qui ne répond pas, un cran plus tôt : un compte incohérent
     // en base est écarté, les autres se synchronisent. Voir `Store::usable_accounts`.
@@ -1646,7 +1699,7 @@ fn sync_each(
     }
 
     let mut total = mailsync::AccountReport::default();
-    let mut failed = 0_usize;
+    let mut failed = Vec::new();
     let mut cancelled = false;
 
     for account in &wanted {
@@ -1660,8 +1713,8 @@ fn sync_each(
         // sans que ça serve à rien.
         let Some(server) = account.server.as_ref() else {
             tracing::warn!(compte = account.id.0, "compte imap sans serveur");
-            tell(account.id.0, How::Final);
-            failed += 1;
+            tell(account.id.0, How::Final, Fate::Other);
+            failed.push(Fate::Other);
             continue;
         };
         // Un mot de passe pour un compte `password`, un jeton d'accès rafraîchi pour un compte
@@ -1686,8 +1739,9 @@ fn sync_each(
                     reessayable = source.retryable(),
                     "secret indisponible"
                 );
-                tell(account.id.0, how(source.retryable()));
-                failed += 1;
+                let fate = secret_fate(&source, server.auth);
+                tell(account.id.0, how(source.retryable()), fate);
+                failed.push(fate);
                 continue;
             }
         };
@@ -1696,7 +1750,7 @@ fn sync_each(
         match mailsync::sync_account(store, account, credential, progress) {
             Ok(report) => {
                 if !report.cancelled {
-                    tell(account.id.0, How::reached(&report));
+                    tell(account.id.0, How::reached(&report), Fate::Read);
                 }
                 total.folders += report.folders;
                 total.skipped += report.skipped;
@@ -1738,23 +1792,22 @@ fn sync_each(
                     source = %source.for_log(),
                     "compte en échec"
                 );
-                tell(account.id.0, how(source.retryable()));
-                failed += 1;
+                let fate = sync_fate(&source, server.auth);
+                tell(account.id.0, how(source.retryable()), fate);
+                failed.push(fate);
             }
         }
     }
 
-    if failed == wanted.len() {
-        return Err(format!(
-            "aucun des {failed} compte(s) n'a pu être synchronisé : voir le journal du démon"
-        ));
+    if failed.len() == wanted.len() {
+        return Err(nobody(&failed).to_owned());
     }
 
     let dedup = total
         .dedup_ratio()
         .map_or_else(String::new, |it| format!(", dédup {it:.1} %"));
     let interrupted = if cancelled { ", interrompu" } else { "" };
-    let notes = match (failed, total.unread) {
+    let notes = match (failed.len(), total.unread) {
         (0, 0) => String::new(),
         (comptes, 0) => format!(", {comptes} compte(s) en échec"),
         (0, dossiers) => format!(", {dossiers} dossier(s) en échec"),
@@ -1861,6 +1914,7 @@ mod tests {
             barren: false,
             again: Vec::new(),
             sound: vec![(Some(4), Missed::Account), (Some(4), Missed::Folders)],
+            accounts: Vec::new(),
         }
     }
 
@@ -1907,6 +1961,77 @@ mod tests {
         jobs.enqueue(Kind::Sync { account: Some(4) }).unwrap();
         wait_count(&jobs, 1);
         assert!(matches!(how(false), How::Final) && matches!(how(true), How::Retryable));
+    }
+
+    /// L'écran distingue un mot de passe refusé d'une coupure : le sort de chaque compte lui parvient,
+    /// que la synchronisation ait réussi pour d'autres ou non.
+    #[test]
+    fn the_fate_of_every_account_reaches_the_client() {
+        let accounts = vec![
+            AccountFate {
+                account: 1,
+                fate: Fate::Read,
+            },
+            AccountFate {
+                account: 4,
+                fate: Fate::Password,
+            },
+        ];
+        for said in [Ok("1 dossier(s)".to_owned()), Err("rien".to_owned())] {
+            let told = accounts.clone();
+            let (failed, given) = (said.is_err(), said.clone());
+            let (_dir, jobs) = harvesting(move |_| Synced {
+                said: given.clone(),
+                accounts: told.clone(),
+                again: Vec::new(),
+                ..reached()
+            });
+            let id = jobs.enqueue(Kind::Sync { account: None }).unwrap();
+            let ended = wait_final(&jobs, id);
+            assert_eq!(ended.state == State::Failed, failed);
+            assert_eq!(ended.accounts, accounts);
+        }
+    }
+
+    #[test]
+    fn a_fate_is_only_what_the_error_says() {
+        use mailcore::AuthKind::{OAuth2, Password};
+        let refused = mailsync::Error::AuthRefused {
+            reason: "[AUTHENTICATIONFAILED] non".to_owned(),
+        };
+        assert_eq!(sync_fate(&refused, Password), Fate::Password);
+        assert_eq!(sync_fate(&refused, OAuth2), Fate::Access);
+        let busy = mailsync::Error::AuthRefused {
+            reason: "[UNAVAILABLE] plus tard".to_owned(),
+        };
+        assert_eq!(sync_fate(&busy, Password), Fate::Other);
+        let timeout = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let cut = mailsync::Error::Network(timeout());
+        assert_eq!(sync_fate(&cut, Password), Fate::Network);
+
+        let cut = mailauth::Error::Network(timeout());
+        assert_eq!(secret_fate(&cut, OAuth2), Fate::Network);
+        let withdrawn = mailauth::Error::Consent {
+            reason: "invalid_grant".to_owned(),
+        };
+        assert_eq!(secret_fate(&withdrawn, OAuth2), Fate::Access);
+        assert_eq!(secret_fate(&mailauth::Error::Empty, OAuth2), Fate::Access);
+        assert_eq!(
+            secret_fate(&mailauth::Error::Empty, Password),
+            Fate::Missing
+        );
+
+        // Et la phrase d'un échec complet n'accuse que ce que tous les comptes ont en commun.
+        assert!(nobody(&[Fate::Network, Fate::Network]).contains("connexion à Internet"));
+        assert!(nobody(&[Fate::Password, Fate::Access]).contains("mot de passe"));
+        for mixed in [
+            &[Fate::Network, Fate::Password][..],
+            &[Fate::Other],
+            &[Fate::Network, Fate::Other],
+        ] {
+            let said = nobody(mixed);
+            assert!(!said.contains("Internet") && !said.contains("mot de passe"));
+        }
     }
 
     #[test]
@@ -2265,6 +2390,7 @@ mod tests {
                     queued_at: 0,
                     finished_at: None,
                     filter: None,
+                    accounts: Vec::new(),
                 },
                 progress: None,
                 draft: None,
@@ -2575,6 +2701,7 @@ mod tests {
                     queued_at: 0,
                     finished_at: None,
                     filter: None,
+                    accounts: Vec::new(),
                 },
                 progress: None,
                 draft: None,

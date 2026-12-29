@@ -490,6 +490,26 @@ fn every_family_of_the_criterion_has_its_own_sentence() {
     }
 }
 
+/// Une phrase qui demande un geste le demande en entier : retirer une pièce ne fait rien partir.
+#[test]
+fn every_refusal_that_gave_up_says_how_the_message_leaves() {
+    for family in [
+        Refusal::Quota,
+        Refusal::Recipient,
+        Refusal::TooLarge,
+        Refusal::Authentication,
+        Refusal::AuthUnavailable,
+        Refusal::Sender,
+        Refusal::Other,
+    ] {
+        let advice = family.advice(false);
+        assert!(advice.to_lowercase().contains("renvoyez"), "{advice}");
+        for word in ["jeton", "consentement", "démon", "trousseau", "secret"] {
+            assert!(!advice.contains(word), "{word} : {advice}");
+        }
+    }
+}
+
 #[test]
 fn the_promise_of_an_automatic_retry_is_made_only_while_it_holds() {
     // La promesse est la même pour toutes les familles — c'est la file qui parle, pas le

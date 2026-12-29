@@ -83,6 +83,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::SaveFailed { message, .. }
         | Reply::DraftKept { message, .. }
         | Reply::Moves(Answer::Failed { message, .. })
+        | Reply::Refused(crate::refused::Answer::Failed { message, .. })
         | Reply::AccountWritten { said: message, .. } => soften(message),
         Reply::Jobs(jobs) => jobs.iter_mut().for_each(job),
         Reply::Outbox(outbox) => outbox
@@ -119,6 +120,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::KnownAccounts(_)
         | Reply::ConsentUrl(_)
         | Reply::Moves(_)
+        | Reply::Refused(_)
         | Reply::Drafts { .. }
         | Reply::Saved { .. }
         | Reply::DraftDeleted { .. }
@@ -176,6 +178,15 @@ mod tests {
         for said in ["Le serveur mail a refusé : boîte pleine.", "Voir `INBOX`."] {
             assert_eq!(words(said), said);
         }
+    }
+
+    /// Ce qui reste d'un refus, une fois la commande retirée, est une phrase entière.
+    #[test]
+    fn a_refused_password_still_says_what_to_do_without_a_terminal() {
+        let said = words(&mailsmtp::Refusal::Authentication.advice(false));
+        assert!(said.contains("Paramètres → Comptes"), "{said}");
+        assert!(said.ends_with("Puis renvoyez le message."), "{said}");
+        assert!(!said.contains("mail "), "{said}");
     }
 
     /// Un brouillon qui reste se dit sans commande, comme le reste.

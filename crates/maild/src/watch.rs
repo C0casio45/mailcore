@@ -64,6 +64,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
+use mailapi::dto::Fate;
 use mailcore::{Account, AccountKind, AuthKind, Store};
 
 use crate::jobs::{Jobs, Kind};
@@ -407,13 +408,45 @@ fn watchable(store: &Store) -> mailcore::Result<Vec<Account>> {
 }
 
 /// La boucle d'un veilleur : connecter, attendre, déclencher, recommencer.
+///
+/// **Un compte refusé se dit.** Sans connexion il n'y a pas de synchronisation, donc pas de tâche, donc
+/// rien à l'écran : le courrier n'arrivait plus en silence. Le premier refus en demande une, qui échoue
+/// pour la même raison et la montre — une seule par série, un mot de passe refusé en boucle faisant
+/// bloquer le compte.
 fn watch(account: &Account, jobs: &Jobs, stop: &AtomicBool) {
+    let mut told = false;
     keep_watching(
         account.id.0,
         stop,
-        || session(account, jobs, stop),
+        || {
+            let ended = session(account, jobs, stop);
+            if newly_refused(&ended, &mut told) {
+                trigger(account.id.0, jobs);
+            }
+            ended
+        },
         |wait| sleep_unless_stopped(wait, stop),
     );
+}
+
+/// Vrai au premier refus du mot de passe ou de l'autorisation depuis la dernière session qui a tenu.
+fn newly_refused(ended: &Ended, told: &mut bool) -> bool {
+    if !ended.held.is_zero() {
+        *told = false;
+    }
+    let refused = ended.outcome.as_ref().err().is_some_and(|source| {
+        // Le mécanisme ne change que le nom du sort, pas le fait d'être refusé.
+        let auth = AuthKind::Password;
+        let fate = source
+            .downcast_ref::<mailsync::Error>()
+            .map(|it| crate::jobs::sync_fate(it, auth))
+            .or_else(|| {
+                let source = source.downcast_ref::<mailauth::Error>()?;
+                Some(crate::jobs::secret_fate(source, auth))
+            });
+        matches!(fate, Some(Fate::Password | Fate::Access | Fate::Missing))
+    });
+    refused && !std::mem::replace(told, true)
 }
 
 /// Comment une session s'est finie, et combien de temps elle avait écouté.
@@ -744,8 +777,8 @@ fn now() -> i64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        BACKOFF, BACKOFF_CAP, Ended, HELD, covered, keep_watching, sleep_unless_stopped, under_way,
-        wait_after,
+        BACKOFF, BACKOFF_CAP, Ended, HELD, covered, keep_watching, newly_refused,
+        sleep_unless_stopped, under_way, wait_after,
     };
     use crate::jobs::{Kind, Snapshot, State};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -777,6 +810,7 @@ mod tests {
             queued_at: 0,
             finished_at: None,
             filter: None,
+            accounts: Vec::new(),
         }
     }
 
@@ -851,6 +885,38 @@ mod tests {
             job(Kind::Thread, State::Queued),
         ];
         assert!(!covered(&pending, 4));
+    }
+
+    #[test]
+    fn a_refused_account_is_told_once_until_it_works_again() {
+        let ended = |source: anyhow::Error, held| Ended {
+            outcome: Err(source),
+            held,
+        };
+        let refused = || {
+            let reason = "[AUTHENTICATIONFAILED] non".to_owned();
+            ended(
+                mailsync::Error::AuthRefused { reason }.into(),
+                Duration::ZERO,
+            )
+        };
+        let cut = |held| {
+            let source = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            ended(mailsync::Error::Network(source).into(), held)
+        };
+        let mut told = false;
+        // Une coupure n'est pas un refus : sa reconnexion synchronisera.
+        assert!(!newly_refused(&cut(Duration::ZERO), &mut told));
+        assert!(newly_refused(&refused(), &mut told));
+        assert!(!newly_refused(&refused(), &mut told), "à chaque essai");
+        assert!(!newly_refused(&cut(Duration::ZERO), &mut told));
+        assert!(!newly_refused(&refused(), &mut told), "il n'a pas remarché");
+        // Il a remarché, puis le mot de passe a changé.
+        assert!(!newly_refused(&cut(Duration::from_secs(60)), &mut told));
+        assert!(newly_refused(&refused(), &mut told));
+        // Un accès retiré compte aussi.
+        let missing = ended(mailauth::Error::Empty.into(), Duration::ZERO);
+        assert!(newly_refused(&missing, &mut false));
     }
 
     /// Les attentes d'un veilleur dont chaque session finit en erreur, après avoir tenu `held`.

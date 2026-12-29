@@ -385,6 +385,8 @@ impl Api {
             m::OUTBOX_DECIDE => self.outbox_decide(params).await,
             m::OUTBOX_RETRY => self.outbox_retry(params).await,
             m::OUTBOX_CANCEL => self.outbox_cancel(params).await,
+            m::OUTBOX_REOPEN => self.outbox_reopen(params).await,
+            m::OUTBOX_DISCARD => self.outbox_discard(params).await,
             m::MESSAGES_MARK_READ => self.mark_read(params).await,
             m::MESSAGES_MARK_UNREAD => self.mark_unread(params).await,
             m::MESSAGES_STAGE_PART => self.stage_part(params).await,
@@ -1524,6 +1526,71 @@ impl Api {
         encode(&answer)
     }
 
+    /// `outbox.reopen` : un envoi refusé redevient un brouillon. Voir `mailcore::store::refused`.
+    async fn outbox_reopen(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::RefusedParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let id = mailcore::OutboxId(params.id);
+        let refused = |source: mailcore::Error| {
+            tracing::warn!(%source, "correction non écrite");
+            Error::new(
+                jsonrpc::INTERNAL_ERROR,
+                "le message n'a pas pu être remis dans les brouillons : il est toujours dans la file",
+            )
+        };
+        self.apart(move |mailbox| {
+            let answer = |reopened: bool, draft: Option<mailapi::dto::Draft>, unreadable: bool| {
+                encode(&json!({"reopened": reopened, "draft": draft, "unreadable": unreadable}))
+            };
+            let started = held(mailbox)
+                .store()
+                .start_correction(id)
+                .map_err(refused)?;
+            let Some(started) = started else {
+                return answer(false, None, false);
+            };
+            // Sans la boîte, comme une annulation : relire de grosses pièces prend du temps.
+            let reread = started.reread();
+            let guard = held(mailbox);
+            let store = guard.store();
+            match store
+                .finish_correction(reread, unix_now())
+                .map_err(refused)?
+            {
+                mailcore::Corrected::NotFailed => answer(false, None, false),
+                mailcore::Corrected::Unreadable => answer(false, None, true),
+                mailcore::Corrected::Draft(id) => {
+                    // La correction est écrite : ne pas savoir relire le brouillon n'en fait pas un
+                    // échec, et la liste des brouillons le montre.
+                    let draft = store.draft(id).unwrap_or_else(|source| {
+                        tracing::warn!(%source, "brouillon rendu, illisible après écriture");
+                        None
+                    });
+                    answer(true, draft.as_ref().map(draft_dto), false)
+                }
+            }
+        })
+        .await
+    }
+
+    /// `outbox.discard` : jette un envoi refusé. `false` n'est pas une erreur : la ligne n'en est plus un.
+    async fn outbox_discard(&self, params: Value) -> Result<Value, Error> {
+        let params: mailapi::dispatch::RefusedParams =
+            serde_json::from_value(params).map_err(Error::invalid_params)?;
+        let discarded = self
+            .read(move |mailbox| {
+                mailbox
+                    .store()
+                    .discard_failed(mailcore::OutboxId(params.id))
+                    .map_err(|source| {
+                        tracing::warn!(%source, "retrait non écrit");
+                        Error::new(jsonrpc::INTERNAL_ERROR, "le message n'a pas pu être jeté")
+                    })
+            })
+            .await?;
+        encode(&json!({"discarded": discarded}))
+    }
+
     /// `messages.move` : écrit le geste dans la file des déplacements, puis met une
     /// synchronisation du compte en file — **sauf si un job en file la couvre**.
     ///
@@ -2109,6 +2176,7 @@ fn job(snapshot: &crate::jobs::Snapshot) -> mailapi::dto::Job {
         queued_at: snapshot.queued_at,
         finished_at: snapshot.finished_at,
         filter: snapshot.filter.clone(),
+        accounts: snapshot.accounts.clone(),
     }
 }
 
@@ -4158,6 +4226,43 @@ mod tests {
             "il partirait, et resterait à écrire"
         );
         assert_eq!(store.outbox().unwrap().len(), 1);
+    }
+
+    /// Un envoi refusé se corrige ou se jette, par l'API : et lui seul.
+    #[tokio::test]
+    async fn a_refused_send_comes_back_as_a_draft_or_is_thrown_away() {
+        let (_dir, api, root) = api_that_can_send();
+        let store = Store::open(&root).unwrap();
+        let send = json!({"account": 1, "to": ["jean@ailleurs.invalid"], "subject": "devis",
+            "text": "Bonjour.", "in_reply_to": "b@x.invalid"});
+        for method in ["outbox.reopen", "outbox.discard"] {
+            let queued = call(&api, "outbox.send", send.clone()).await;
+            let id = mailcore::OutboxId(queued["id"].as_i64().unwrap());
+            let told = |done: bool| match method {
+                "outbox.reopen" => json!({"reopened": done, "draft": null, "unreadable": false}),
+                _ => json!({"discarded": done}),
+            };
+            // Pas encore refusé : rien ne bouge.
+            let early = call(&api, method, json!({"id": id.0})).await;
+            assert_eq!(early, told(false));
+            assert_eq!(store.outbox().unwrap().len(), 1);
+
+            let failed = mailcore::SendState::Failed;
+            store.commit_outgoing(id, failed).unwrap();
+            let mut done = call(&api, method, json!({"id": id.0})).await;
+            if method == "outbox.reopen" {
+                let draft = done["draft"].take();
+                assert_eq!(draft["subject"], "devis");
+                assert_eq!(draft["to"], "jean@ailleurs.invalid");
+                assert_eq!(draft["in_reply_to"], "b@x.invalid");
+                assert_eq!(draft["id"], json!(store.drafts().unwrap()[0].id.unwrap().0));
+            }
+            assert_eq!(done, told(true));
+            assert!(store.outbox().unwrap().is_empty());
+            // Deux fois : la seconde ne trouve plus rien.
+            assert_eq!(call(&api, method, json!({"id": id.0})).await, told(false));
+        }
+        assert_eq!(store.drafts().unwrap().len(), 1);
     }
 
     /// Un contenu perdu n'empêche pas d'annuler : le message ne pourrait pas partir non plus.

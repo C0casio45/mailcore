@@ -99,6 +99,11 @@ pub mod end_to_end;
 #[path = "answers.rs"]
 mod answers;
 
+/// Ce que l'écran affirme, et ce qu'il demande de faire.
+#[cfg(test)]
+#[path = "said_tests.rs"]
+mod said_tests;
+
 /// Chaque écran, et tout ce qui s'y clique.
 #[cfg(test)]
 #[path = "feedback_scenes.rs"]
@@ -123,6 +128,9 @@ const SEMANTIC_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Intervalle de relève des tâches de fond, tant qu'il y en a une active.
 const JOBS_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Au repos, sans tâche connue : de quoi voir un compte refusé en fond, sans peser.
+const JOBS_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Au-delà, le banc de démarrage renonce à attendre une ligne : le store est vide.
 const STARTUP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -386,6 +394,9 @@ pub struct Shell {
     searching: Option<String>,
     /// Ce que les résultats affichés répondent : la saisie a pu changer depuis.
     searched: String,
+    /// Elle n'a pas pu être faite : l'index manque ou ne se lit pas. Une liste vide ne veut alors rien
+    /// dire.
+    search_broken: bool,
     focus_search: bool,
 
     sources: Vec<dto::Source>,
@@ -456,8 +467,12 @@ pub struct Shell {
     /// est alors désactivé, ce qui vaut mieux qu'ouvrir une fenêtre sans savoir sous quelle
     /// adresse elle enverrait.
     accounts: Vec<dto::Account>,
+    /// Le service a répondu : une liste vide veut alors dire « aucun compte », et plus « pas encore lus ».
+    accounts_known: bool,
     /// La file d'envoi, telle que le démon la voit.
     outbox: Vec<dto::Outgoing>,
+    /// Les gestes en cours sur un envoi refusé.
+    refused: crate::refused::Desk,
     /// Le brouillon en cours, quand la fenêtre de rédaction est ouverte.
     ///
     /// Fermer sa fenêtre, ou l'application, le range dans les brouillons du service. Il n'est
@@ -852,6 +867,7 @@ impl Shell {
             semantic_retry: None,
             searching: None,
             searched: String::new(),
+            search_broken: false,
             focus_search: false,
             sources: Vec::new(),
             jobs: Vec::new(),
@@ -870,7 +886,9 @@ impl Shell {
             capturing: capture.is_some(),
             capture,
             accounts: Vec::new(),
+            accounts_known: false,
             outbox: Vec::new(),
+            refused: crate::refused::Desk::default(),
             compose: None,
             writing: writing::Writing::default(),
             pages: pages::Pages::default(),
@@ -1284,12 +1302,16 @@ impl Shell {
                             self.back_online();
                         }
                     } else {
-                        self.fatal = Some(format!(
-                            "cette coquille parle le protocole {}, le service parle {}. \
-                             Mettre les deux à jour ensemble.",
-                            mailapi::PROTOCOL,
-                            hello.protocol
-                        ));
+                        tracing::error!(
+                            application = mailapi::PROTOCOL,
+                            service = hello.protocol,
+                            "versions du protocole incompatibles"
+                        );
+                        self.fatal = Some(
+                            "Cette application et le service mailcore n'ont pas la même version. \
+                             Mettez les deux à jour."
+                                .to_owned(),
+                        );
                     }
                 }
                 Reply::Folders(folders) => {
@@ -1500,13 +1522,10 @@ impl Shell {
                     if results.search_available {
                         self.show_results(results.rows);
                     } else {
+                        // Rien n'a été cherché : la liste le dit, avec le geste.
                         self.show_results(Vec::new());
-                        self.say(
-                            theme::Tone::Attention,
-                            "L'index plein texte est absent ou illisible : « Reconstruire \
-                             l'index », dans Entretien, le refait.",
-                        );
                     }
+                    self.search_broken = !results.search_available;
                 }
                 Reply::Sources(sources) => self.sources = sources,
                 Reply::Jobs(jobs) => {
@@ -1523,6 +1542,7 @@ impl Shell {
                 Reply::SemanticStatus(said) => self.background = said.map(|said| *said),
                 Reply::Accounts(accounts) => {
                     self.accounts = accounts;
+                    self.accounts_known = true;
                     self.lay_the_column();
                     // L'écran des filtres ouvert avant que les comptes soient connus attend
                     // celui-ci pour savoir quoi montrer : sa lecture fait partie du clic qui l'a
@@ -1549,6 +1569,7 @@ impl Shell {
                     });
                 }
                 Reply::Moves(answer) => self.absorb_moves(answer),
+                Reply::Refused(answer) => self.absorb_refused(answer),
                 Reply::FilterDeleted { account, deleted } => {
                     if let Some(page) = &mut self.filters {
                         page.busy = false;
@@ -1793,7 +1814,7 @@ impl Shell {
                                 }
                             }
                             (Some(sent), None) => {
-                                self.bring_back(sent, false);
+                                self.bring_back(sent, false, CALLED_OFF);
                             }
                             (None, _) => {}
                         }
@@ -2045,11 +2066,11 @@ impl Shell {
     }
 
     /// Jusqu'à quand la file se vide : le facteur est chez le démon, ou **dans cette application**.
-    fn sent_while(&self) -> &'static str {
+    fn sent_while(&self) -> departure::SentWhile {
         if self.worker.is_remote() {
-            "même si vous fermez mailcore"
+            departure::SentWhile::Always
         } else {
-            "tant que mailcore est ouvert"
+            departure::SentWhile::Open
         }
     }
 
@@ -2068,7 +2089,9 @@ impl Shell {
         if !cancelled {
             // Un « trop tard » est un cas normal de la fenêtre de rétractation : le facteur avait
             // déjà la ligne. Pas un échec de l'interface, d'où l'ambre.
-            self.say_even_closing("Trop tard : le message était déjà en cours de remise.");
+            self.say_even_closing(
+                "Trop tard pour annuler. « Boîte d'envoi » dit où en est le message.",
+            );
             return;
         }
         self.called_off.push(id);
@@ -2090,10 +2113,43 @@ impl Shell {
         };
         // Une réponse revient sous son message.
         back.under = under;
-        let window = self.bring_back(back, known);
+        let window = self.bring_back(back, known, CALLED_OFF);
         if early {
             self.undone.push((id, Some(window)));
         }
+    }
+
+    /// Un envoi refusé a été rouvert ou jeté. **Le message n'est jamais perdu en silence** : ce qui n'a
+    /// pas marché dit où il est.
+    fn absorb_refused(&mut self, answer: crate::refused::Answer) {
+        use crate::refused::Answer;
+        self.refused.asked = false;
+        self.worker.ask(Request::Outbox);
+        let (tone, said) = match answer {
+            Answer::Reopened { id, draft } => {
+                let kept = self.last_sent.take_if(|(sent, _)| *sent == id);
+                let Some(draft) = draft else {
+                    self.worker.ask(Request::Drafts { opening: None });
+                    self.say(theme::Tone::Done, "Le message est dans les brouillons.");
+                    return;
+                };
+                let mut back = self.reopened(*draft);
+                back.under = kept.and_then(|(_, it)| it.under);
+                self.bring_back(back, true, "Le message est");
+                return;
+            }
+            Answer::Discarded => (theme::Tone::Done, "Message jeté.".to_owned()),
+            Answer::Unchanged(why) => (theme::Tone::Attention, why.to_owned()),
+            Answer::Failed { message, transport } => {
+                if transport {
+                    self.offline = Some(message.clone());
+                }
+                // Peut-être fait quand même : les brouillons aussi se relisent.
+                self.worker.ask(Request::Drafts { opening: None });
+                (theme::Tone::Failed, message)
+            }
+        };
+        self.say(tone, said);
     }
 
     /// La ligne à annuler n'est plus dans la file. Pas « trop tard » : rien ne dit qu'elle est partie.
@@ -2118,9 +2174,10 @@ impl Shell {
         self.say(theme::Tone::Attention, said);
     }
 
-    /// Rouvre un message annulé, ou le laisse dans les brouillons si une rédaction est ouverte.
-    /// `known` : le service l'a déjà rangé, sous le numéro que `back` porte. Rend sa fenêtre.
-    fn bring_back(&mut self, mut back: Compose, known: bool) -> u64 {
+    /// Rouvre un message annulé ou refusé, ou le laisse dans les brouillons si une rédaction est
+    /// ouverte. `known` : le service l'a déjà rangé, sous le numéro que `back` porte. `is` commence la
+    /// phrase qui le dit. Rend sa fenêtre.
+    fn bring_back(&mut self, mut back: Compose, known: bool, is: &str) -> u64 {
         self.worker.ask(Request::Drafts { opening: None });
         // Une fenêtre neuve : l'ancienne compte comme envoyée, et ses enregistrements s'effacent.
         let window = self.flight.open();
@@ -2145,7 +2202,7 @@ impl Shell {
             }
             "dans les brouillons"
         };
-        let said = format!("Envoi annulé : le message est {place}");
+        let said = format!("{is} {place}");
         match without {
             Some(without) => self.say_even_closing(&format!("{said}, {without}.")),
             None => self.say(theme::Tone::Done, format!("{said}.")),
@@ -2344,6 +2401,16 @@ impl Shell {
             .iter()
             .any(|job| job.state == "running" || job.state == "queued");
         if !active && !self.catching_up() && !self.pages.shows(pages::Tab::Upkeep) {
+            // Au ralenti, jamais à l'arrêt : le service relève le courrier de lui-même, et un mot de
+            // passe refusé en fond n'était vu de personne tant qu'aucune page ne le demandait.
+            let last = *self.jobs_polled.get_or_insert_with(Instant::now);
+            let left = JOBS_IDLE.saturating_sub(last.elapsed());
+            if left.is_zero() && !self.jobs_waited && self.offline.is_none() {
+                self.jobs_waited = true;
+                self.jobs_polled = Some(Instant::now());
+                self.worker.ask(Request::Jobs);
+            }
+            ctx.request_repaint_after(if left.is_zero() { JOBS_IDLE } else { left });
             return;
         }
         let due = self
@@ -2715,16 +2782,40 @@ impl Shell {
         }
     }
 
+    /// Pourquoi on ne peut pas écrire, et quoi faire. Trois cas : dire « pas de serveur d'envoi » à qui
+    /// n'a pas de compte, ou les a mis en pause, l'envoyait chercher un bouton absent.
+    ///
+    /// À distance, la page n'a ni compte ni bouton, donc aucun n'est nommé.
+    fn cannot_write(&self) -> &'static str {
+        let far = self.worker.is_remote();
+        if !self.accounts_known && self.accounts.is_empty() {
+            return "Vos comptes ne sont pas encore chargés.";
+        }
+        if self.accounts.is_empty() {
+            if far {
+                "Il n'y a pas encore de compte. À régler sur l'ordinateur qui relève le courrier."
+            } else {
+                "Pour écrire, ajoutez d'abord un compte : Paramètres → Comptes."
+            }
+        } else if self.accounts.iter().any(|it| it.can_send && !it.enabled)
+            || self.accounts.iter().all(|it| !it.enabled)
+        {
+            if far {
+                "Tous les comptes qui envoient sont en pause. À régler sur l'ordinateur qui relève le courrier."
+            } else {
+                "Tous les comptes qui envoient sont en pause. Paramètres → Comptes → « Reconnecter… »."
+            }
+        } else if far {
+            "Aucun compte n'a de serveur d'envoi. À régler sur l'ordinateur qui relève le courrier."
+        } else {
+            "Aucun compte n'a de serveur d'envoi. Paramètres → Comptes → « Serveur d'envoi… »."
+        }
+    }
+
     /// Ouvre la fenêtre de rédaction, vide.
     fn start_compose(&mut self) {
         let Some(account) = self.default_sender() else {
-            self.say(
-                theme::Tone::Attention,
-                format!(
-                    "Aucun compte ne peut envoyer. {}",
-                    self.where_to_set("Serveur d'envoi…")
-                ),
-            );
+            self.say(theme::Tone::Attention, self.cannot_write());
             return;
         };
         let window = self.flight.open();
@@ -2804,7 +2895,7 @@ impl Shell {
             return;
         };
         let Some(account) = self.sender_for(message) else {
-            self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
+            self.say(theme::Tone::Attention, self.cannot_write());
             return;
         };
         // Refusé plutôt que coupé : une liste raccourcie en silence oublierait quelqu'un.
@@ -2888,7 +2979,7 @@ impl Shell {
             return;
         };
         let Some(account) = self.sender_for(message) else {
-            self.say(theme::Tone::Attention, "Aucun compte ne peut envoyer.");
+            self.say(theme::Tone::Attention, self.cannot_write());
             return;
         };
 
@@ -3028,16 +3119,7 @@ impl Shell {
     /// icône d'erreur qui laisserait croire qu'il n'est pas parti. C'est le critère 8 de
     /// `docs/PHASE-3.md` appliqué au cas le plus délicat.
     fn outbox_view(&mut self, ui: &mut egui::Ui) {
-        let open_count = self.outbox.iter().filter(|it| it.state != "sent").count();
-        view_header(
-            ui,
-            "Boîte d'envoi",
-            &match open_count {
-                0 => String::new(),
-                1 => "1 envoi en cours".to_owned(),
-                n => format!("{n} envois en cours"),
-            },
-        );
+        view_header(ui, "Boîte d'envoi", &outbox_summary(&self.outbox));
         ui.separator();
         if self.outbox.is_empty() {
             empty_state(
@@ -3145,24 +3227,11 @@ impl Shell {
                 });
             }
 
-            // Le geste que la phrase demande, à portée de clic. Sans bouton, « renvoyez le
-            // message » n'a qu'une seule réalisation possible dans la coquille : tout
-            // réécrire.
-            if line.resendable {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(12.0);
-                    if ui
-                        .button("Renvoyer tel quel")
-                        .on_hover_text(
-                            "Le serveur n'a pas pris le message : le renvoyer ne peut pas faire \
-                             de doublon. Il repart en file, le compteur de tentatives \
-                             remis à zéro.",
-                        )
-                        .clicked()
-                    {
-                        resend = Some(line.id);
-                    }
-                });
+            // Les gestes que la phrase demande, à portée de clic : voir `crate::refused`.
+            match self.refused.gestures(ui, line) {
+                Some(crate::refused::Choice::Ask(ask)) => self.worker.ask(Request::Refused(ask)),
+                Some(crate::refused::Choice::Resend(id)) => resend = Some(id),
+                None => {}
             }
 
             if line.doubtful {
@@ -5452,12 +5521,34 @@ fn capitalized(text: &str) -> String {
     })
 }
 
+/// Le début de la phrase d'un envoi annulé.
+const CALLED_OFF: &str = "Envoi annulé : le message est";
+
+/// Ce que la file contient, en tête de son panneau. Un envoi refusé n'est pas « en cours », et un envoi
+/// douteux est peut-être parti : il se compte à part.
+fn outbox_summary(outbox: &[dto::Outgoing]) -> String {
+    let open = outbox.iter().filter(|it| it.state != "sent");
+    let (doubtful, open): (Vec<_>, Vec<_>) = open.partition(|it| it.doubtful);
+    let open = match open.len() {
+        0 => None,
+        1 => Some("1 message pas encore parti".to_owned()),
+        n => Some(format!("{n} messages pas encore partis")),
+    };
+    let doubtful = (!doubtful.is_empty()).then(|| format!("{} à vérifier", doubtful.len()));
+    let all: Vec<String> = open.into_iter().chain(doubtful).collect();
+    all.join(", ")
+}
+
 /// L'écran d'arrêt : un désaccord de contrat n'est pas rattrapable côté client.
 fn fatal(ui: &mut egui::Ui, message: &str) {
     egui::CentralPanel::default().show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(80.0);
-            ui.label(egui::RichText::new("Incompatible").strong().size(18.0));
+            ui.label(
+                egui::RichText::new("Mise à jour nécessaire")
+                    .strong()
+                    .size(18.0),
+            );
             ui.add_space(8.0);
             ui.colored_label(ui.visuals().error_fg_color, message);
             ui.add_space(8.0);
@@ -7371,6 +7462,7 @@ mod accounts_tests {
             queued_at: 1,
             finished_at: Some(2),
             filter: None,
+            accounts: Vec::new(),
         };
         let button = "Vérifier les comptes…";
         let mut it = Played::new();

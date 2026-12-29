@@ -220,6 +220,13 @@ impl From<maild::config::Mailbox> for Known {
     }
 }
 
+/// Un compte par le navigateur ne s'ajoute d'ici que si l'accès a déjà été donné. **Avec l'issue** : le
+/// mot de passe, que le fournisseur peut refuser — rien ne promet donc que ça marchera.
+pub const NO_CONSENT: &str = "Cette connexion ne marche que si l'accès a déjà été donné sur cet \
+                              ordinateur. Sinon, dans « Réglages avancés », choisissez « mot de \
+                              passe » : beaucoup de fournisseurs en créent un spécial pour les \
+                              logiciels de courrier.";
+
 /// Où en est l'ajout d'un compte, à côté de ce qui est tapé.
 #[derive(Debug, Default)]
 pub struct Entry {
@@ -827,11 +834,7 @@ impl Page {
             ui.label(&form.username);
             // Dit **avant** le clic, et pas en refus après : la page ne sait pas encore si le
             // trousseau a le jeton, mais elle sait qu'elle ne saura pas en obtenir un.
-            ui.weak(
-                "Par le navigateur : ce formulaire reprend une autorisation déjà enregistrée sur \
-                 cet ordinateur. mailcore ne sait pas encore demander la toute première depuis \
-                 cette page.",
-            );
+            ui.weak(NO_CONSENT);
         } else {
             ui.label(match form.username.trim() {
                 "" => "Mot de passe".to_owned(),
@@ -1839,6 +1842,23 @@ mod tests {
         assert_ne!(said[1], "marie@exemple.fr", "l'adresse deux fois");
     }
 
+    /// « mailcore ne sait pas encore demander la toute première » était vrai, et sans issue.
+    #[test]
+    fn an_account_by_the_browser_says_the_way_out() {
+        let mut form = AccountForm::new();
+        form.auth = "oauth2".to_owned();
+        form.host = "imap.exemple.invalid".to_owned();
+        form.username = "paul@exemple.invalid".to_owned();
+        let mut page = Page {
+            declaring: Some(form),
+            ..Page::default()
+        };
+        let (_, said) = after(&mut page, &[]);
+        assert!(said.contains("« Réglages avancés »"), "{said}");
+        assert!(said.contains("choisissez « mot de passe »"), "{said}");
+        assert!(!said.contains("ne sait pas encore"), "{said}");
+    }
+
     /// Une adresse inconnue demande son serveur, sans rien en deviner.
     #[test]
     fn an_unknown_address_asks_for_its_server() {
@@ -1959,7 +1979,7 @@ mod tests {
             ("starttls", "oauth2")
         );
         // L'avertissement d'OAuth2, hors de la section.
-        assert!(said.contains("la toute première"), "{said}");
+        assert!(said.contains("l'accès a déjà été donné"), "{said}");
         assert!(!said.contains("mail account"), "{said}");
 
         // Le chiffrement de l'envoi, lui, n'est jamais replié.

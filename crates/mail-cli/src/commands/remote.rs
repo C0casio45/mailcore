@@ -393,6 +393,7 @@ mod tests {
             queued_at: 0,
             finished_at: None,
             filter: None,
+            accounts: Vec::new(),
         }
     }
 

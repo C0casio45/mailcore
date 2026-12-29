@@ -73,6 +73,7 @@ mod pieces;
 mod plain;
 mod problem;
 mod recent;
+mod refused;
 mod settings;
 mod settle;
 mod side;

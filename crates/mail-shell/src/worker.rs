@@ -172,6 +172,8 @@ pub enum Request {
     /// Distinct de `Decide` : un envoi échoué a été refusé, donc le serveur n'a rien pris,
     /// donc le renvoi ne peut pas faire de doublon. Voir `outbox.retry`.
     Retry { id: i64 },
+    /// Corriger ou jeter un envoi **refusé**.
+    Refused(crate::refused::Ask),
     /// Annuler un envoi **pas encore parti**.
     ///
     /// Distinct des deux autres : elle ne sort que de `queued`. Voir `outbox.cancel`.
@@ -572,6 +574,8 @@ pub enum Reply {
     },
     /// La réponse à [`Request::Moves`], échec compris.
     Moves(crate::filing::Answer),
+    /// La réponse à [`Request::Refused`], échec compris.
+    Refused(crate::refused::Answer),
     /// Les brouillons, du plus récemment touché au plus ancien.
     Drafts {
         /// Rendu tel que demandé : voir [`Request::Drafts`].
@@ -910,6 +914,12 @@ pub(crate) enum Outcome {
     Down(String),
 }
 
+/// Ce que la page dit d'un compte enregistré. **Le mot de passe n'a pas été essayé** : le service va
+/// le faire, et rien ici ne sait s'il est bon.
+fn added(username: &str) -> String {
+    format!("{username} est ajouté. mailcore essaie maintenant de relever son courrier.")
+}
+
 /// Le refus d'un service, selon son code.
 fn refusal(code: Option<i64>, message: String) -> Outcome {
     if code == Some(i64::from(mailapi::jsonrpc::METHOD_NOT_FOUND)) {
@@ -1232,11 +1242,7 @@ impl Link {
                 // Refusé plutôt que tenté : un consentement demande un navigateur, un écouteur
                 // de bouclage et un identifiant client. Prétendre ici que ça a marché ferait
                 // échouer la première moisson sans dire pourquoi.
-                return Err(
-                    "aucune autorisation enregistrée sur cet ordinateur pour ce compte. mailcore \
-                     ne sait pas encore demander la toute première depuis cette page."
-                        .to_owned(),
-                );
+                return Err(crate::settings::NO_CONSENT.to_owned());
             }
         };
 
@@ -1266,12 +1272,8 @@ impl Link {
             .map_err(|source| format!("validation : {source}"))?;
         drop(guard);
 
-        Ok(format!(
-            "Compte #{} enregistré — {host}:{port} {} {} · {note}.",
-            account.0,
-            security.as_str(),
-            auth.as_str(),
-        ))
+        tracing::info!(compte = account.0, secret = note, "compte enregistré");
+        Ok(added(username))
     }
 
     /// Écrit le serveur de soumission d'un compte.
@@ -1498,6 +1500,9 @@ fn is_broken(reply: &Reply) -> bool {
             transport: true,
             ..
         } | Reply::Moves(crate::filing::Answer::Failed {
+            transport: true,
+            ..
+        }) | Reply::Refused(crate::refused::Answer::Failed {
             transport: true,
             ..
         })
@@ -1949,6 +1954,10 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
         let (method, params) = ask.call();
         return Reply::Moves(ask.answer(link.call(method, params)));
     }
+    if let Request::Refused(ask) = request {
+        let (method, params) = ask.call();
+        return Reply::Refused(ask.answer(link.call(method, params)));
+    }
 
     let (what, method, params) = describe(&request);
     // Le service a répondu, donc il a pu faire : dire « échec » inviterait à envoyer deux fois.
@@ -2144,6 +2153,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
         | Request::Consent(_) => ("compte", m::SERVER_HELLO, Value::Null),
         // Servie par `serve`, qui garde ce que le geste demandait pour rendre son échec.
         Request::Moves(_) => ("rangement", m::SERVER_HELLO, Value::Null),
+        Request::Refused(_) => ("envoi refusé", m::SERVER_HELLO, Value::Null),
         Request::Hello => ("hello", m::SERVER_HELLO, Value::Null),
         Request::Folders => ("dossiers", m::FOLDERS_LIST, Value::Null),
         Request::Page {
@@ -2361,6 +2371,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
         | Request::SetSubmission(_)
         | Request::ForgetAccount { .. }
         | Request::Moves(_)
+        | Request::Refused(_)
         | Request::Consent(_) => {
             return Err("une demande de compte ne se décode pas ici".to_owned());
         }
@@ -2543,6 +2554,17 @@ pub(crate) mod tests {
             token: "pas-un-vrai-jeton".to_owned(),
             client: None,
         }
+    }
+
+    /// Rien n'a encore essayé ce mot de passe : la phrase ne le dit pas bon.
+    #[test]
+    fn an_added_account_is_not_said_to_work() {
+        let said = super::added("marie@exemple.invalid");
+        assert!(
+            said.starts_with("marie@exemple.invalid est ajouté."),
+            "{said}"
+        );
+        assert!(said.contains("essaie maintenant"), "{said}");
     }
 
     /// Le chiffrement de l'envoi se lit, il ne se devine pas ; le port vide suit le chiffrement.

@@ -17,14 +17,49 @@ use crate::theme::Tone;
 /// Où en est la ligne.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    /// En file. `again` : une tentative a déjà échoué, le service recommencera.
-    Waiting { again: bool },
+    /// En file. `again` : une tentative a déjà échoué, le service recommencera. `said` : la file dit
+    /// pourquoi.
+    Waiting { again: bool, said: bool },
+    /// En file, mis de côté sans avoir été essayé : son compte est à réparer.
+    Held,
     /// Un remettant l'a prise.
     Going,
     /// Le service a renoncé.
     Failed,
     /// Personne ne sait si elle est partie.
     Doubtful,
+}
+
+/// En file, et mis de côté avant toute tentative : il manque un secret ou un serveur d'envoi.
+fn is_held(line: &mailapi::dto::Outgoing) -> bool {
+    line.state == "queued" && line.attempts == 0 && line.last_error.is_some()
+}
+
+/// Qui remet les messages, donc jusqu'à quand la file se vide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SentWhile {
+    /// Cette application : fermée, le message attend le prochain lancement.
+    Open,
+    /// Un service ailleurs.
+    Always,
+}
+
+impl SentWhile {
+    /// Après une virgule.
+    pub(super) const fn clause(self) -> &'static str {
+        match self {
+            Self::Open => "si mailcore reste ouvert",
+            Self::Always => "même si vous fermez mailcore",
+        }
+    }
+
+    /// La fin d'une phrase qui vient de dire quand.
+    const fn end(self) -> &'static str {
+        match self {
+            Self::Open => ". Laissez mailcore ouvert jusque-là.",
+            Self::Always => ", même si vous fermez mailcore.",
+        }
+    }
 }
 
 /// Le message dont parle la phrase du bas.
@@ -48,7 +83,19 @@ pub(super) struct Leaving {
 impl Leaving {
     /// Le brouillon gardé attend-il que cette phrase ait servi ?
     fn is_under_way(&self) -> bool {
-        matches!(self.stage, Stage::Waiting { .. } | Stage::Going)
+        matches!(
+            self.stage,
+            Stage::Waiting { .. } | Stage::Held | Stage::Going
+        )
+    }
+
+    /// Vrai si la file en dit plus que la phrase : le bouton qui y mène a un sens.
+    fn is_explained(&self) -> bool {
+        match self.stage {
+            Stage::Waiting { said, .. } => said,
+            Stage::Going => false,
+            Stage::Held | Stage::Failed | Stage::Doubtful => true,
+        }
     }
 
     /// Les secondes qui restent, arrondies au-dessus : « 0 s » ne s'affiche pas.
@@ -57,20 +104,27 @@ impl Leaving {
         left.as_secs() + u64::from(left.subsec_nanos() > 0)
     }
 
-    fn phrase(&self, sent_while: &str) -> (Tone, String) {
+    fn phrase(&self, sent_while: SentWhile) -> (Tone, String) {
         match self.stage {
-            Stage::Waiting { again: true } => (
+            Stage::Held => (
                 Tone::Attention,
-                format!("Message pas encore parti. Nouvel essai automatique, {sent_while}."),
+                "Message pas encore parti : « Boîte d'envoi » dit pourquoi.".to_owned(),
             ),
-            Stage::Waiting { again: false } => {
+            Stage::Waiting { again: true, .. } => (
+                Tone::Attention,
+                format!(
+                    "Message pas encore parti. Nouvel essai automatique, {}.",
+                    sent_while.clause()
+                ),
+            ),
+            Stage::Waiting { again: false, .. } => {
                 let when = match self.seconds() {
                     0 => "dès que possible".to_owned(),
                     left => format!("dans {left} s"),
                 };
                 (
                     Tone::Done,
-                    format!("{} Il partira {when}, {sent_while}.", self.queued),
+                    format!("{} Il partira {when}{}", self.queued, sent_while.end()),
                 )
             }
             Stage::Going => (Tone::Done, "Message en cours d'envoi…".to_owned()),
@@ -95,7 +149,10 @@ impl Shell {
             id,
             until: Instant::now() + hold,
             queued,
-            stage: Stage::Waiting { again: false },
+            stage: Stage::Waiting {
+                again: false,
+                said: false,
+            },
             seen: false,
             written: String::new(),
             draft: None,
@@ -107,6 +164,26 @@ impl Shell {
             written: said,
             ..leaving
         });
+    }
+
+    /// Combien de messages attendent dans la file que **cette application** les remette. Fermée, ils
+    /// attendraient son prochain lancement. Zéro devant un service distant : il les remet sans nous.
+    ///
+    /// Une ligne prise par le facteur ne compte pas : l'arrêt attend la fin de sa remise. Ni une ligne
+    /// dont le compte est à réparer : rester ouvert ne la ferait pas partir.
+    pub(super) fn waiting_here(&self) -> usize {
+        if self.worker.is_remote() {
+            return 0;
+        }
+        let waits =
+            |it: &&mailapi::dto::Outgoing| it.state == "queued" && !it.in_flight && !is_held(it);
+        // À peine mis en file, il n'est pas encore dans la liste relue.
+        let fresh = self.leaving.as_ref().is_some_and(|it| {
+            it.is_under_way()
+                && it.stage != Stage::Going
+                && !self.outbox.iter().any(|line| line.id == it.id)
+        });
+        self.outbox.iter().filter(waits).count() + usize::from(fresh)
     }
 
     /// La file vient d'être relue.
@@ -134,8 +211,12 @@ impl Shell {
             "failed" => Stage::Failed,
             _ if line.in_flight => Stage::Going,
             _ if line.doubtful => Stage::Doubtful,
+            // Mis de côté avant toute tentative : rien ne partira tant que le compte n'est pas réparé,
+            // et « il partira » était faux.
+            "queued" if is_held(line) => Stage::Held,
             "queued" => Stage::Waiting {
                 again: line.attempts > 0,
+                said: line.last_error.is_some(),
             },
             "sending" => Stage::Going,
             // Un état d'un service plus récent : on garde ce qu'on savait.
@@ -185,7 +266,7 @@ impl Shell {
             let (tone, said) = leaving.phrase(sent_while);
             leaving.written.clone_from(&said);
             self.status = Some((tone, said));
-            self.offer = (!leaving.is_under_way()).then_some(Offer::Outbox);
+            self.offer = leaving.is_explained().then_some(Offer::Outbox);
         }
         self.leaving = Some(leaving);
     }
@@ -199,7 +280,9 @@ impl Shell {
         let Some(leaving) = &self.leaving else {
             return;
         };
-        if leaving.stage != (Stage::Waiting { again: false }) || self.flight.is_cancelling() {
+        if !matches!(leaving.stage, Stage::Waiting { again: false, .. })
+            || self.flight.is_cancelling()
+        {
             return;
         }
         let left = leaving.until.saturating_duration_since(Instant::now());
@@ -303,6 +386,29 @@ mod tests {
         again.attempts = 1;
         let (said, cancels) = now(&mut it, again);
         assert!(said.contains("pas encore parti") && cancels, "{said}");
+    }
+
+    /// Le compte est à réparer : aucune tentative ne se compte, et « il partira » était faux.
+    #[test]
+    fn a_message_held_by_its_account_is_not_said_to_be_leaving() {
+        let mut it = queued();
+        sooner(&mut it, 10);
+        let mut held = line("queued");
+        held.last_error = Some("Le mot de passe de ce compte manque.".to_owned());
+        let (said, cancels) = now(&mut it, held);
+        assert!(!said.contains("Il partira"), "{said}");
+        assert!(said.contains("pas encore parti") && cancels, "{said}");
+        assert!(said.contains("« Boîte d'envoi » dit pourquoi"), "{said}");
+        assert_eq!(it.shell.offer, Some(Offer::Outbox));
+        // Une panne qui se réessaie dit aussi où est sa raison.
+        let mut again = line("queued");
+        (again.attempts, again.last_error) = (1, Some("Pas de réseau.".to_owned()));
+        assert!(now(&mut it, again).0.contains("Nouvel essai automatique"));
+        assert_eq!(it.shell.offer, Some(Offer::Outbox));
+        // Réparé : il repart, et la phrase aussi.
+        let said = now(&mut it, line("queued")).0;
+        assert!(said.contains("Il partira"), "{said}");
+        assert_eq!(it.shell.offer, None);
     }
 
     #[test]

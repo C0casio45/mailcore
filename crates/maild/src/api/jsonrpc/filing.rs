@@ -188,6 +188,7 @@ mod tests {
             queued_at: 0,
             finished_at: None,
             filter: None,
+            accounts: Vec::new(),
         }];
         let remaking = Undone {
             remaking: vec![AccountId(4), AccountId(5)],
