@@ -113,6 +113,12 @@ qui n'est pas un PDF n'est pas vérifié. Il y faudrait un champ de plus, donc u
 à côté de `search/` et `search-2/`, à refaire une fois depuis les blobs et à tenir à jour en triple
 tant que les anciens existent. À joindre au prochain changement d'index, pas à faire pour ça seul.
 
+**Ce que ça coûte**, en opérations : une demande qui peut nommer quelqu'un lit tout le carnet une fois ;
+« une pièce », « envoyé », un dossier ou « sans la corbeille » lisent chacun la liste des numéros de
+message concernés, puis l'index la parcourt — une part de la boîte, pas quelques lignes. Une demande
+comprise fait jusqu'à sept passages dans l'index au lieu d'un à trois. **Le temps reste à mesurer, machine
+au repos**, sur une grande boîte.
+
 Aucune dépendance nouvelle dans `mailcore`. Le fuseau est lu avec `jiff`, déjà au graphe et déjà
 employé par la coquille : le décalage d'un jour dépend des règles d'été de son année.
 
@@ -185,7 +191,12 @@ c'est une décision à part, parce que l'ordre de ses réponses changerait.
 **Le journal** ne reçoit que des nombres : ni la demande, ni un nom, ni une date compris.
 
 `mail search` comprend la demande, dit ce qu'il a compris, et gagne `--as-words`, `--sort` et
-`--page`.
+`--page`. Un morceau douteux y porte « (peut-être) ». Un démon ancien se reconnaît à l'absence
+d'`interpretation`, et la commande le dit.
+
+Le code d'une liste oubliée est `-32010`. Un champ inconnu dans `filters` est refusé. Une limite :
+filtrer par destinataire compare l'adresse morceau par morceau, donc `paul@exemple.invalid` garde aussi
+`jean.paul@exemple.invalid` ; par expéditeur, la comparaison est exacte.
 
 ## 3. Le banc et la règle, gelés
 
@@ -239,3 +250,26 @@ rend le banc plus dur, pas plus doux. La réserve n'a pas été lue avant la fin
 moteur des mots avant d'écrire les requêtes ; la réserve aussi. Il établit des **mécanismes** et
 l'absence de recul. Il ne dit ni ce que les gens tapent, ni combien de recherches réelles y gagnent,
 et il ne juge aucun critère de la phase 4.
+
+## 4. Relevé du 2026-12-29
+
+| | Avant | Après | Exigé |
+|---|---|---|---|
+| Cible dans les dix premiers, sur 76 | 40 | **76** | 69 |
+| Cible première | 12 | **67** | 50 |
+| Comprises exactement | 0 | **76** | 69 |
+| Pièges qui prennent, sur 16 | — | **0** | 0 |
+| Messages perdus, requêtes exactes changées | — | **0** | 0 |
+| Banc tolérant à travers cette recherche, dans les dix | 54 | **54**, règle tenue | règle tenue |
+
+La recherche d'avant rend le même relevé tolérant, ligne à ligne, qu'avant ce travail.
+
+**Contrôles négatifs du banc**, tous refusés : dates échangées, 51 dans les dix et 33 premières ;
+personnes échangées, 30 et 27 ; aujourd'hui décalé d'un an, 68 et 53, 54 comprises.
+
+**Ce qui rate encore.** Six pièges sur seize sont mal lus, sans que la cible sorte des trois premiers où
+elle était : « rue Paul Bert » et « martin pêcheur » nomment quelqu'un, « place de mai », « été comme
+hiver » et « commande barres mars » une époque. La phrase « compris » y est donc fausse, d'où
+« peut-être » et le bouton qui rend à la lettre. « La facture de mars », reçue en avril, passe de la
+cinquième à la neuvième place : la règle ne protège que les trois premières. « Photos -nadia » rend la
+même liste ; son rang affiché change parce que les ex æquo se comptaient au milieu.

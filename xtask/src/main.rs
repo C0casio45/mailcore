@@ -156,6 +156,9 @@ enum Command {
         /// Tours de la mesure du coût ; le premier est jeté.
         #[arg(long, default_value_t = 3)]
         rounds: usize,
+        /// Passer par la recherche qui comprend la demande : la clause 6 de `measure-souvenir`.
+        #[arg(long, conflicts_with = "cost")]
+        understood: bool,
     },
 
     /// Retrouver un ancien message avec ce dont on se souvient : une personne, une époque, une pièce,
@@ -1230,9 +1233,14 @@ fn run() -> Result<()> {
             reserve,
             control,
         } => souvenir::measure(&work, reserve, control),
-        Command::MeasureTolerance { work, cost, rounds } => match cost {
+        Command::MeasureTolerance {
+            work,
+            cost,
+            rounds,
+            understood,
+        } => match cost {
             Some(messages) => tolerance::cost(&work, messages, rounds),
-            None => tolerance::measure(&work),
+            None => tolerance::measure(&work, understood),
         },
         Command::MeasureGestures { messages } => gestures::measure(messages),
         Command::MeasureMerge {

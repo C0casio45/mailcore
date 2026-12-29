@@ -53,10 +53,13 @@ struct Mail {
 
 /// Point d'entrée de la sous-commande.
 ///
+/// `understood` : le bras « après » passe par la recherche qui comprend la demande, dont ce banc est la
+/// clause 6 (`docs/design-recherche-souvenir.md`).
+///
 /// # Errors
 ///
 /// Si le store jetable ne peut pas être créé ou lu, ou si la règle n'est pas tenue.
-pub fn measure(work: &Utf8Path) -> Result<()> {
+pub fn measure(work: &Utf8Path, understood: bool) -> Result<()> {
     std::fs::create_dir_all(work).with_context(|| format!("création de {work}"))?;
     let dir = tempfile::tempdir_in(work).context("répertoire jetable")?;
     let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
@@ -76,7 +79,7 @@ pub fn measure(work: &Utf8Path) -> Result<()> {
 
     let before = Arm::build(&root.join("avant"), &mails, true)?;
     let after = Arm::build(&root.join("apres"), &mails, false)?;
-    let (first, second) = (before.read(&mails)?, after.read(&mails)?);
+    let (first, second) = (before.read(&mails, false)?, after.read(&mails, understood)?);
     report(&first, &second);
     verdict(&first, &second, &mails)
 }
@@ -226,15 +229,22 @@ impl Arm {
     }
 
     /// Joue les 120 requêtes.
-    fn read(&self, mails: &[Mail]) -> Result<Reading> {
+    fn read(&self, mails: &[Mail], understood: bool) -> Result<Reading> {
         let place: HashMap<MessageId, usize> = self
             .ids
             .iter()
             .enumerate()
             .map(|(index, id)| (*id, index))
             .collect();
+        if understood {
+            mailcore::contacts::update(&self.store, &Progress::new()).context("carnet")?;
+        }
         let mut answers = Vec::with_capacity(QUERIES.len());
         for query in &QUERIES {
+            if understood {
+                answers.push(self.understood(query.text, &place, mails.len())?);
+                continue;
+            }
             // Sans plafond : un rang censuré ne se compare pas.
             let hits = self
                 .searcher
@@ -252,6 +262,33 @@ impl Arm {
             bytes: self.bytes,
             messages: self.store.message_count()?,
         })
+    }
+
+    /// La même demande, par la recherche qui comprend. Le score est la place, à rebours.
+    #[allow(clippy::cast_precision_loss)]
+    fn understood(
+        &self,
+        query: &str,
+        place: &HashMap<MessageId, usize>,
+        limit: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        use mailcore::index::recollect::{Ask, Filters, period::Clock};
+        let ask = Ask {
+            query,
+            as_words: &[],
+            filters: &Filters::default(),
+            order: mailcore::index::Order::Relevance,
+            limit,
+        };
+        // Le 29 décembre 2026.
+        let clock = Clock::utc(mailcal::time::days_from_civil(2026, 12, 29));
+        let found = self.searcher.recollect(&self.store, &clock, &ask)?.found;
+        let count = found.len();
+        Ok(found
+            .iter()
+            .enumerate()
+            .filter_map(|(at, it)| Some((*place.get(&it.id)?, (count - at) as f32)))
+            .collect())
     }
 }
 

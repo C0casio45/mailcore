@@ -18,7 +18,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
-use mailcore::index::Searcher;
+use mailcore::index::recollect::period::Clock;
+use mailcore::index::recollect::{Ask, Filters, Role, Understood, What};
+use mailcore::index::{Order, Searcher};
 use mailcore::model::{AuthKind, Security, Server};
 use mailcore::store::write::NewMessage;
 use mailcore::{FolderKind, MessageFlags, MessageId, Progress, Store};
@@ -183,7 +185,6 @@ struct Corpus {
 }
 
 struct Bench {
-    #[allow(dead_code)]
     store: Store,
     searcher: Searcher,
     places: HashMap<MessageId, usize>,
@@ -223,11 +224,70 @@ impl Bench {
         })
     }
 
-    /// Le moteur nouveau. **Au gel, il n'existe pas** : les mots seuls répondent, et la règle doit
-    /// être refusée.
-    fn recalled(&self, query: &Query, _shift: i64) -> Result<Answer> {
-        self.words(query)
+    /// Le moteur nouveau. Au gel, les mots seuls répondaient ici, et la règle était refusée.
+    fn recalled(&self, query: &Query, shift: i64) -> Result<Answer> {
+        let filters = Filters::default();
+        let ask = Ask {
+            query: query.text,
+            as_words: &[],
+            filters: &filters,
+            order: Order::Relevance,
+            limit: self.count,
+        };
+        let found = self
+            .searcher
+            .recollect(&self.store, &Clock::utc(today() + shift), &ask)
+            .with_context(|| format!("requête refusée : {}", query.text))?;
+        let count = found.found.len();
+        Ok(Answer {
+            order: found.found.iter().map(|it| self.places[&it.id]).collect(),
+            // Pas d'ex æquo : le rang est la place.
+            #[allow(clippy::cast_precision_loss)]
+            scores: (0..count).map(|at| (count - at) as f32).collect(),
+            means: Some(meaning(&found.understood)),
+        })
     }
+}
+
+/// Ce qui a été compris, dit comme le jeu le dit.
+fn meaning(understood: &[Understood]) -> Meaning {
+    let kept = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let day = |day: Option<i64>| {
+        day.map_or("", |day| {
+            let (year, month, date) = ymd(day);
+            kept(format!("{year:04}-{month:02}-{date:02}"))
+        })
+    };
+    let mut out = NOTHING;
+    for it in understood {
+        match &it.what {
+            What::Person { role, name, .. } => {
+                let side = match role {
+                    Role::From => Side::From,
+                    Role::To => Side::To,
+                    Role::With => Side::With,
+                };
+                // Le jeu ne nomme jamais deux personnes : une de trop n'est pas comprise.
+                out.who = Some(match out.who {
+                    None => (side, kept(name.clone())),
+                    Some((side, first)) => (side, kept(format!("{first} + {name}"))),
+                });
+            }
+            What::Period(period) => out.when = Some((day(period.since), day(period.until))),
+            What::Attachment(piece) => {
+                out.piece = Some(match piece {
+                    mailcore::index::recollect::Piece::Any => None,
+                    mailcore::index::recollect::Piece::Pdf => Some(Piece::Pdf),
+                    mailcore::index::recollect::Piece::Image => Some(Piece::Image),
+                    mailcore::index::recollect::Piece::Sheet
+                    | mailcore::index::recollect::Piece::Document => Some(Piece::Sheet),
+                });
+            }
+            What::Direction(sent) => out.sent = Some(*sent),
+            What::Folder(_) => {}
+        }
+    }
+    out
 }
 
 /// Ce que le jeu exige, requête par requête, a été compris — ni plus, ni moins.
