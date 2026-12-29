@@ -1248,6 +1248,63 @@ fn an_answer_sent_elsewhere_than_to_the_sender_is_said() {
     assert!(said && notice.unwrap().contains("a@exemple.fr"));
 }
 
+/// À qui part une réponse à ce message, et ce que la fenêtre en dit.
+fn answered(from: &str, to: Vec<String>) -> (Vec<String>, String) {
+    let mut it = Played::new();
+    let message = it.shell.message.as_mut().unwrap();
+    message.row.from = from.to_owned();
+    message.reply_to = to;
+    it.shell.start_reply(false);
+    let compose = it.shell.compose.take().unwrap();
+    let to = Compose::recipients(&compose.to);
+    (to, compose.notice.unwrap_or_default())
+}
+
+fn endless() -> String {
+    format!("{}@pirate.invalid", "x".repeat(1_000_000))
+}
+
+#[test]
+fn an_endless_reply_to_never_fills_the_field() {
+    let many = |count: usize| -> Vec<String> {
+        (0..count)
+            .map(|it| format!("\"Un nom\" <b{it}@z.invalid>"))
+            .collect()
+    };
+    let (to, notice) = answered("a@exemple.fr", many(100_000));
+    assert_eq!(to.len(), ANSWERS_READ);
+    assert_eq!(to[99], "b99@z.invalid");
+    assert!(notice.contains("elles ne sont pas reprises"), "{notice}");
+    // Le contrôle : cent tout juste, rien n'est laissé, et rien ne le prétend.
+    let (to, notice) = answered("a@exemple.fr", many(ANSWERS_READ));
+    assert_eq!(to.len(), ANSWERS_READ);
+    assert!(!notice.contains("reprises"), "{notice}");
+}
+
+/// Coupée, une adresse serait celle de quelqu'un d'autre : elle reste dehors, et c'est dit.
+#[test]
+fn an_endless_answer_address_is_left_out_and_said() {
+    let to = vec![endless(), "b@z.invalid".to_owned()];
+    let (to, notice) = answered("a@exemple.fr", to);
+    assert_eq!(to, ["b@z.invalid"]);
+    assert!(notice.contains("elles ne sont pas reprises"), "{notice}");
+    let (to, notice) = answered("a@exemple.fr", vec![endless()]);
+    assert!(to.is_empty() && notice.contains("à vous de choisir"));
+}
+
+#[test]
+fn an_endless_sender_address_is_left_out_and_said() {
+    let (to, notice) = answered(&endless(), Vec::new());
+    assert!(to.is_empty() && notice.contains("n'est pas reprise"));
+}
+
+#[test]
+fn an_endless_sender_address_does_not_fill_the_notice() {
+    let (to, notice) = answered(&endless(), vec!["b@z.invalid".to_owned()]);
+    assert_eq!(to, ["b@z.invalid"]);
+    assert!(notice.len() < 400 && notice.contains("@pirate.invalid"));
+}
+
 /// Le défaut : « le message ne partira pas », et son texte n'était plus nulle part.
 #[test]
 fn a_cancelled_send_comes_back_to_the_screen() {

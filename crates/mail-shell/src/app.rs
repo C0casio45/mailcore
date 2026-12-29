@@ -2802,15 +2802,7 @@ impl Shell {
 
         // Les destinataires d'origine, moins soi et moins l'expéditeur — qui est déjà dans
         // « À ». Sans le second filtre, l'expéditeur reçoit la réponse deux fois.
-        let elsewhere = answers_elsewhere(message);
-        let to = if elsewhere {
-            // Sans le nom que le message y met : l'écran doit montrer où part la réponse.
-            Compose::recipients(&message.reply_to.join(", "))
-        } else {
-            let name = message.row.from_name.as_deref();
-            let name = name.map(|it| rows::start(it, rows::LONGEST));
-            vec![addresses::write(name.as_deref(), &message.row.from)]
-        };
+        let (to, notice) = writing::answer_to(message);
         let cc = if everyone {
             let others: Vec<String> = self
                 .everyone_else(message, &to)
@@ -2826,13 +2818,7 @@ impl Shell {
             account,
             to: to.join(", "),
             cc,
-            notice: elsewhere.then(|| {
-                format!(
-                    "Ce message demande que la réponse aille à cette adresse, qui n'est pas celle \
-                     de son expéditeur ({}).",
-                    message.row.from
-                )
-            }),
+            notice,
             subject,
             text: quoted(message),
             in_reply_to: threading.in_reply_to,

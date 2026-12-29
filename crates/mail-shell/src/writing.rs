@@ -24,11 +24,58 @@ use super::column::drop_button;
 use super::moving::Offer;
 use super::panes::{CONTROL, bare};
 use super::{
-    BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View, elide, insertable,
-    is_a_crowd, last_fragment, own_address, replace_last, rows_for, signature_preview,
+    ADDRESS_MAX, ANSWERS_READ, BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View,
+    answers_elsewhere, elide, elide_address, insertable, is_a_crowd, last_fragment, own_address,
+    replace_last, rows, rows_for, signature_preview,
 };
 use crate::theme::{self, Tone};
 use crate::worker::{Compose, Request};
+
+/// La plus longue adresse reprise dans une réponse : au-delà, l'envoi la refuse (`mailsmtp::compose`).
+const LONGEST_ADDRESS: usize = 320;
+
+/// À qui part une réponse, et ce qu'il faut en dire au-dessus d'elle.
+///
+/// **Une adresse ne se coupe jamais** : coupée, c'est celle de quelqu'un d'autre. Celles qu'on ne
+/// reprend pas, démesurées ou après les [`ANSWERS_READ`] premières que l'en-tête du message lit aussi,
+/// restent dehors, et c'est dit.
+pub(super) fn answer_to(message: &dto::Message) -> (Vec<String>, Option<String>) {
+    let from = &message.row.from;
+    let fits = |it: &str| it.len() <= LONGEST_ADDRESS;
+    if !answers_elsewhere(message) {
+        if !fits(from) {
+            let said = "L'adresse de l'expéditeur est trop longue pour lui répondre : elle n'est pas \
+                        reprise.";
+            return (Vec::new(), Some(said.to_owned()));
+        }
+        let name = message.row.from_name.as_deref();
+        let name = name.map(|it| rows::start(it, rows::LONGEST));
+        return (vec![addresses::write(name.as_deref(), from)], None);
+    }
+    let asked = &message.reply_to[..message.reply_to.len().min(ANSWERS_READ)];
+    // Sans le nom que le message y met : l'écran doit montrer où part la réponse.
+    let mut to = Compose::recipients(&asked.join(", "));
+    let read = to.len();
+    to.retain(|it| fits(it));
+    let from = elide_address(from, ADDRESS_MAX);
+    let left_out = to.len() < read || asked.len() < message.reply_to.len();
+    let notice = match (to.is_empty(), left_out) {
+        (true, _) => format!(
+            "Ce message demande que la réponse n'aille pas à son expéditeur ({from}), mais ce qu'il \
+             donne est trop long pour être une adresse : à vous de choisir."
+        ),
+        (false, true) => format!(
+            "Ce message demande que la réponse aille à ces adresses, et non à son expéditeur \
+             ({from}). Il en demande d'autres, trop nombreuses ou trop longues : elles ne sont pas \
+             reprises."
+        ),
+        (false, false) => format!(
+            "Ce message demande que la réponse aille à cette adresse, qui n'est pas celle de son \
+             expéditeur ({from})."
+        ),
+    };
+    (to, Some(notice))
+}
 
 /// La colonne des étiquettes, et ce qu'il lui faut quand « Copie cachée » y est.
 const LABEL: f32 = 52.0;
