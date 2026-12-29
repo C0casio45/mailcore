@@ -204,7 +204,7 @@ pub fn post_form_tls(
             Err(error) => last = Some(error),
         }
     }
-    let stream = stream.ok_or_else(|| {
+    let mut stream = stream.ok_or_else(|| {
         Error::Network(last.unwrap_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::AddrNotAvailable,
@@ -227,10 +227,15 @@ pub fn post_form_tls(
             })?
             .with_no_client_auth()
     };
-    let connection =
+    let mut connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|source| Error::Tls {
             reason: source.to_string(),
         })?;
+    // **Menée à son terme ici**, comme dans `mailsmtp::tls` : à la première écriture, un certificat
+    // refusé se dirait « réseau coupé ».
+    while connection.is_handshaking() {
+        connection.complete_io(&mut stream).map_err(broken)?;
+    }
 
     post_form(
         rustls::StreamOwned::new(connection, stream),
@@ -238,6 +243,19 @@ pub fn post_form_tls(
         path,
         fields,
     )
+}
+
+/// Pourquoi la poignée de main n'a pas abouti : un refus de TLS, que `rustls` range **dans** l'erreur
+/// d'entrée-sortie, ou une coupure.
+fn broken(source: std::io::Error) -> Error {
+    let verdict = source
+        .get_ref()
+        .and_then(|it| it.downcast_ref::<rustls::Error>())
+        .map(ToString::to_string);
+    match verdict {
+        Some(reason) => Error::Tls { reason },
+        None => Error::Network(source),
+    }
 }
 
 /// Délai d'établissement de la connexion.

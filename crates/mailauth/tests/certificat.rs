@@ -18,7 +18,22 @@ fn an_unknown_certificate_never_receives_the_refresh_token() {
     assert!(!seen.accepted, "le certificat a été accepté : {seen:?}");
     assert!(seen.tunnel.is_empty(), "{seen:?}");
     // Refusé pour **ça**, et non pour une panne du serveur d'essai.
-    let why = format!("{:?}", refused.err().unwrap());
-    assert!(why.contains("InvalidCertificate"), "{why}");
+    let refused = refused.err().unwrap();
+    let why = format!("{refused:?}");
+    assert!(
+        matches!(&refused, mailauth::Error::Tls { reason } if reason.contains("certificate")),
+        "{why}"
+    );
     assert!(!why.contains("jeton-a-ne-pas-envoyer"), "{why}");
+}
+
+/// Le contrôle inverse : un point de jeton qui raccroche n'est pas un certificat refusé.
+#[test]
+fn a_cut_during_the_handshake_is_an_outage() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || drop(listener.accept()));
+    let cut = post_form_tls(HOST, port, "/token", &[]).err().unwrap();
+    server.join().unwrap();
+    assert!(matches!(cut, mailauth::Error::Network(_)), "{cut:?}");
 }
