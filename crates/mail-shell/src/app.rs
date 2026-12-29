@@ -5080,7 +5080,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
         };
         ui.label(label);
         if let Some(summary) = &invitation.summary {
-            ui.label(egui::RichText::new(summary).strong());
+            ui.label(egui::RichText::new(rows::brief(summary, 3)).strong());
         }
     });
 
@@ -5098,7 +5098,8 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                     ui.label(appointment_span(start, end, instants));
                     let offset = wall_offset(start, invitation.start_unix);
                     if let Some(zone) = &invitation.zone {
-                        let zone = zone_said(zone, invitation.all_day, offset);
+                        let zone = rows::brief(zone, 1);
+                        let zone = zone_said(&zone, invitation.all_day, offset);
                         // Le fuseau est **toujours** affiché, même quand c'est le nôtre : une
                         // heure sans fuseau est ce qui fait rater un rendez-vous, et
                         // l'utilisateur n'a aucun moyen de savoir lequel a été appliqué.
@@ -5109,7 +5110,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             }
             if let Some(location) = &invitation.location {
                 ui.weak("Où");
-                ui.label(location);
+                ui.label(rows::brief(location, 8));
                 ui.end_row();
             }
             if let Some(organizer) = &invitation.organizer {
@@ -5149,7 +5150,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                 // n'est pas joli, et c'est le prix de ne pas déduire une occurrence de travers
                 // — ce qui déplacerait un rendez-vous. Traduire la règle en français est un
                 // travail à part, qui commence par savoir laquelle des vingt formes on gère.
-                ui.label(egui::RichText::new(rule).monospace().small())
+                ui.label(egui::RichText::new(rows::brief(rule, 3)).monospace().small())
                     .on_hover_text("La règle du fichier, affichée telle quelle : aucune occurrence n'est calculée.");
                 ui.end_row();
             }
@@ -5166,7 +5167,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                     .underline()
                     .color(ui.visuals().hyperlink_color),
             )
-            .on_hover_text(url.as_str());
+            .on_hover_text(rows::brief(url, 1));
         }
     }
 
@@ -5176,6 +5177,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             // En couleur d'avertissement, et jamais en erreur : le fichier n'est pas invalide,
             // il est incomplet. La nuance est ce qui permet à quelqu'un de demander la bonne
             // chose à l'organisateur.
+            let caveat = rows::brief(caveat, 3);
             ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {caveat}"));
         }
     }
@@ -6627,6 +6629,44 @@ mod tests {
             ..person("")
         };
         assert!(who(&long).chars().count() < rows::LONGEST + 100);
+    }
+
+    /// Tout ce que l'organisateur écrit est borné, en signes et en lignes.
+    #[test]
+    fn an_endless_invitation_is_cut_where_it_is_drawn() {
+        let text = |c: &str| c.repeat(500_000);
+        let endless = |text: String| dto::Invitation {
+            kind: "invitation".to_owned(),
+            summary: Some(text.clone()),
+            start_wall: Some("2026-12-30 14:00".to_owned()),
+            start_unix: None,
+            end_wall: None,
+            end_unix: None,
+            zone: Some(text.clone()),
+            all_day: false,
+            location: Some(text.clone()),
+            organizer: None,
+            attendees: Vec::new(),
+            status: None,
+            recurrence: Some(text.clone()),
+            urls: Vec::new(),
+            caveats: vec![text],
+            refused: false,
+            extra_events: 0,
+        };
+        for (it, longest) in [("é", rows::LONGEST + 60), ("a\n", 60)] {
+            let invitation = endless(text(it));
+            let mut screen = crate::settle::tests::Screen::new();
+            // La grille ne se dessine qu'à la seconde image.
+            screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+            let texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
+            let cut: Vec<_> = texts.iter().filter(|it| it.0.contains('…')).collect();
+            assert_eq!(cut.len(), 5, "titre, fuseau, lieu, répétition, réserve");
+            for (said, _) in cut {
+                assert!(said.chars().count() < longest, "{}", said.chars().count());
+                assert!(said.lines().count() <= 8);
+            }
+        }
     }
 
     /// Une source, telle que `messages.source` la rend.
