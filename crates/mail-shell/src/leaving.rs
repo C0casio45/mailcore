@@ -28,7 +28,7 @@ impl Leaving {
             "Ce que vous avez saisi n'est pas enregistré. L'abandonner ?",
         );
         ui.horizontal(|ui| {
-            leave = ui.button("Abandonner").clicked();
+            leave = crate::settle::button(ui, "abandonner", "Abandonner");
             if ui.button("Continuer la saisie").clicked() {
                 self.asked = false;
             }

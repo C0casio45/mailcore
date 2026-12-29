@@ -272,3 +272,42 @@ fn an_open_draft_thrown_and_kept_is_still_the_same_draft() {
     assert_eq!(row(&hands), Some(1));
     assert_eq!(deleted(&hands), Vec::<i64>::new());
 }
+
+/// Ce qui ne se défait pas ne répond pas à une touche tenue depuis avant la question.
+#[test]
+fn a_held_key_resends_nothing() {
+    let mut it = Played::new();
+    it.shell.view = View::Outbox;
+    let line = |id: i64| {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "account": 1, "sender": "a@exemple.invalid",
+            "recipients": ["b@exemple.invalid"], "state": "committing", "doubtful": true,
+            "attempts": 1, "queued_at": 1, "last_error": null, "resendable": false,
+        }))
+        .unwrap()
+    };
+    it.shell.outbox = vec![line(1), line(2)];
+    let mut hands = Hands::on(it);
+    let decided = |hands: &Hands| {
+        let asked = hands.it.take().into_iter();
+        asked.filter(|it| matches!(it, Request::Decide { .. })).count()
+    };
+    for _ in 0..6 {
+        hands.rest();
+    }
+    let resend = "Il n'est pas arrivé — renvoyer";
+    hands.tab_to(resend);
+    // Tenue depuis plus tôt : egui marque les suivantes comme répétées.
+    let hold = |hands: &mut Hands| hands.frame(vec![key(egui::Key::Enter, true)]);
+    hands.ctx.memory_mut(|it| it.stop_text_input());
+    hold(&mut hands);
+    hands.tab_to(resend);
+    for _ in 0..5 {
+        hold(&mut hands);
+    }
+    assert_eq!(decided(&hands), 0, "une touche tenue a renvoyé");
+    hands.frame(vec![key(egui::Key::Enter, false)]);
+    // Le témoin : la même touche, frappée.
+    hold(&mut hands);
+    assert_eq!(decided(&hands), 1);
+}

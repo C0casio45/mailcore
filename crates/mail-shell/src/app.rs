@@ -3110,8 +3110,11 @@ impl Shell {
             if line.state == "queued" && !line.doubtful {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
+                    // À son nom, pas à son rang : une touche tenue n'annule pas le suivant.
+                    let undo = |ui: &mut egui::Ui| ui.small_button("Annuler l'envoi");
                     if ui
-                        .small_button("Annuler l'envoi")
+                        .push_id(line.id, undo)
+                        .inner
                         .on_hover_text(
                             "Retire le message de la file. Sans effet si le facteur l'a pris \
                              entre-temps.",
@@ -3155,18 +3158,14 @@ impl Shell {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
-                    if ui
-                        .button("Il n'est pas arrivé — renvoyer")
-                        .on_hover_text(
-                            "Le remet en file. À ne faire qu'après avoir vérifié : sinon le \
-                             destinataire le reçoit deux fois.",
-                        )
-                        .clicked()
-                    {
+                    let again = "Il n'est pas arrivé — renvoyer";
+                    if crate::settle::button(ui, ("renvoyer", line.id), again) {
                         decision = Some((line.id, "resend"));
                     }
+                    let done = |ui: &mut egui::Ui| ui.button("Il est arrivé — clore");
                     if ui
-                        .button("Il est arrivé — clore")
+                        .push_id(line.id, done)
+                        .inner
                         .on_hover_text("Le marque envoyé, sans rien envoyer. Aucun octet ne part.")
                         .clicked()
                     {
@@ -5597,7 +5596,10 @@ fn doubt_explained(line: &dto::Outgoing) -> String {
                  peut-être le message."
             .to_owned(),
     };
-    format!("{what} Vérifier dans les messages envoyés du fournisseur, puis :")
+    format!(
+        "{what} Vérifier dans les messages envoyés du fournisseur : renvoyé à tort, il arrive deux \
+         fois. Puis :"
+    )
 }
 
 #[cfg(test)]

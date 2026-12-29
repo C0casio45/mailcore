@@ -765,17 +765,11 @@ impl Page {
             ui.colored_label(
                 warn,
                 "Oublier le mot de passe ou l'autorisation de ce compte, et ne plus relever son \
-                 courrier ? Le courrier déjà téléchargé reste.",
+                 courrier ? Le courrier déjà téléchargé reste. Revenir en arrière demandera le mot \
+                 de passe, ou une nouvelle autorisation.",
             );
             ui.horizontal(|ui| {
-                if ui
-                    .button("Oui, oublier")
-                    .on_hover_text(
-                        "Revenir en arrière demandera le mot de passe, ou une nouvelle \
-                         autorisation.",
-                    )
-                    .clicked()
-                {
+                if crate::settle::button(ui, ("oublier", account.id), "Oui, oublier") {
                     *outcome = Outcome::Forget(account.id);
                     self.forgetting = None;
                 }

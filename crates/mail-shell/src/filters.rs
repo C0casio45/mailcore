@@ -535,10 +535,11 @@ impl Page {
                  courrier rangé reste où il est.",
             );
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Retirer"))
-                    .clicked()
-                {
+                let free = !self.busy;
+                let sure = |ui: &mut egui::Ui| {
+                    crate::settle::button(ui, ("retirer", filter.id), "Retirer")
+                };
+                if ui.add_enabled_ui(free, sure).inner {
                     self.busy = true;
                     self.deleting = None;
                     *outcome = Outcome::Delete(filter.id);
