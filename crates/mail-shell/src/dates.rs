@@ -99,6 +99,74 @@ fn result_date_at(unix: i64, now: i64, offset: impl Fn(i64) -> i64) -> String {
     }
 }
 
+/// L'année en cours, en heure locale.
+pub(super) fn this_year() -> i16 {
+    let now = crate::clock::now();
+    let year = civil(now + crate::clock::offset(now)).0;
+    i16::try_from(year).unwrap_or(1970)
+}
+
+/// Une période, telle qu'on la dirait : « 2023 », « mars 2023 », « Depuis mars 2023 ». `until` est le
+/// lendemain du dernier jour, comme dans la réponse du service.
+pub(super) fn period(since: Option<&str>, until: Option<&str>) -> String {
+    let read = |it: Option<&str>| it.and_then(|it| it.parse::<jiff::civil::Date>().ok());
+    let since = read(since);
+    let last = read(until).and_then(|it| it.yesterday().ok());
+    let month = |it: jiff::civil::Date| {
+        let name = MOIS[usize::from(it.month().unsigned_abs())
+            .saturating_sub(1)
+            .min(11)];
+        format!("{name} {}", it.year())
+    };
+    let day = |it: jiff::civil::Date| match it.day() {
+        1 => format!("1er {}", month(it)),
+        n => format!("{n} {}", month(it)),
+    };
+    // Du plus grand au plus petit : une année entière se dit par son chiffre.
+    let from = |it: jiff::civil::Date| match (it.month(), it.day()) {
+        (1, 1) => it.year().to_string(),
+        (_, 1) => month(it),
+        _ => day(it),
+    };
+    let to = |it: jiff::civil::Date| match (it.month(), it.day()) {
+        (12, 31) => it.year().to_string(),
+        _ if it == it.last_of_month() => month(it),
+        _ => day(it),
+    };
+    match (since, last) {
+        (None, None) => "Une période".to_owned(),
+        (Some(since), None) => format!("Depuis {}", since_said(from(since))),
+        (None, Some(last)) => {
+            let text = to(last);
+            if text.contains(' ') && text.starts_with(|it: char| it.is_ascii_digit()) {
+                format!("Jusqu'au {text}")
+            } else {
+                format!("Jusqu'à {text}")
+            }
+        }
+        (Some(since), Some(last)) if since == last => format!("Le {}", day(since)),
+        (Some(since), Some(last)) => {
+            let whole_years = (since.month(), since.day(), last.month(), last.day());
+            match whole_years {
+                (1, 1, 12, 31) if since.year() == last.year() => since.year().to_string(),
+                (1, 1, 12, 31) => format!("{} à {}", since.year(), last.year()),
+                _ if since.day() != 1 || last != last.last_of_month() => {
+                    format!("Du {} au {}", day(since), day(last))
+                }
+                _ if since.first_of_month() == last.first_of_month() => month(since),
+                _ => format!("{} à {}", month(since), month(last)),
+            }
+        }
+    }
+}
+
+/// « Depuis le 3 mars », mais « Depuis mars ».
+fn since_said(text: String) -> String {
+    // Quatre chiffres sont une année.
+    let day = text.contains(' ') && text.starts_with(|it: char| it.is_ascii_digit());
+    if day { format!("le {text}") } else { text }
+}
+
 fn short_month(month: u32) -> &'static str {
     MOIS_COURTS
         .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
@@ -326,6 +394,37 @@ pub(super) fn civil(unix: i64) -> (i64, u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La fin est exclue : une année finit le 1er janvier de la suivante.
+    #[test]
+    fn a_period_reads_as_one_would_say_it() {
+        for (since, until, said) in [
+            (Some("2023-01-01"), Some("2024-01-01"), "2023"),
+            (Some("2021-01-01"), Some("2024-01-01"), "2021 à 2023"),
+            (Some("2023-03-01"), Some("2023-04-01"), "mars 2023"),
+            (Some("2023-12-01"), Some("2024-01-01"), "décembre 2023"),
+            (
+                Some("2023-12-01"),
+                Some("2024-03-01"),
+                "décembre 2023 à février 2024",
+            ),
+            (Some("2024-02-29"), Some("2024-03-01"), "Le 29 février 2024"),
+            (
+                Some("2023-03-03"),
+                Some("2023-04-06"),
+                "Du 3 mars 2023 au 5 avril 2023",
+            ),
+            (Some("2023-03-01"), None, "Depuis mars 2023"),
+            (Some("2023-03-03"), None, "Depuis le 3 mars 2023"),
+            (Some("2023-01-01"), None, "Depuis 2023"),
+            (None, Some("2021-01-01"), "Jusqu'à 2020"),
+            (None, Some("2023-04-01"), "Jusqu'à mars 2023"),
+            (None, Some("2023-04-06"), "Jusqu'au 5 avril 2023"),
+            (Some("illisible"), None, "Une période"),
+        ] {
+            assert_eq!(period(since, until), said, "{since:?} {until:?}");
+        }
+    }
 
     #[test]
     fn a_date_without_a_value_is_a_dash_and_not_the_epoch() {

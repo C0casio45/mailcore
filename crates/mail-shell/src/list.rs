@@ -1,11 +1,15 @@
 //! La liste des messages : virtualisée, parcourue au clavier, et la même que l'on cherche ou non.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use mailapi::dispatch::Sort;
 use mailapi::dto;
+use mailapi::souvenir::Params;
 
 use super::rows::{Around, MARK, RowAction, WIDEST, row_widget};
+use super::seeking::Said;
 use super::{Phase, Shell, dates, empty_state, semantic_banner};
 use crate::spans::{self, Spans};
 use crate::theme;
@@ -13,6 +17,34 @@ use crate::worker::HOME;
 
 /// Le blanc au-dessus de la première ligne et sous la dernière.
 const PAD: f32 = 6.0;
+
+/// Combien de lignes avant la fin des résultats la suite se demande.
+const AHEAD: usize = 30;
+
+const NOT_ALL_INDEXED: &str = "Des messages ne sont pas encore indexés : ce que vous cherchez y est \
+                               peut-être. Échap revient au dossier.";
+
+/// Un problème de la liste, et « Réessayer ». Vrai quand on le demande.
+pub(super) fn trouble(ui: &mut egui::Ui, text: String) -> bool {
+    let frame = egui::Frame::NONE.inner_margin(egui::Margin {
+        left: 28,
+        right: 12,
+        top: 6,
+        bottom: 8,
+    });
+    // La forme de la ligne de problème : même hauteur de bouton, à côté de la phrase.
+    let again = frame.show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = super::panes::CONTROL;
+        ui.spacing_mut().button_padding.x = 14.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(theme::warn(ui.ctx()), text);
+            ui.add_space(8.0);
+            ui.button("Réessayer").clicked()
+        })
+        .inner
+    });
+    again.inner
+}
 
 /// Ce qui se déduit d'une réponse de recherche, une fois et pas à chaque image.
 #[derive(Debug, Default)]
@@ -31,6 +63,10 @@ pub(super) struct Found {
     pub(super) cut: bool,
     /// Du plus récent au plus ancien, et le service l'a vraiment fait.
     pub(super) newest: bool,
+    /// Ce que la réponse a dit, gardé quand une ligne part ou revient.
+    pub(super) said: Said,
+    /// Un résultat de chaque dossier : leurs noms font la largeur de la colonne.
+    one_of_each: Vec<i64>,
 }
 
 impl Found {
@@ -56,7 +92,12 @@ fn words_of(query: &str) -> Vec<String> {
 impl Shell {
     /// Les résultats d'une recherche prennent la place de la liste.
     pub(super) fn show_results(&mut self, mut rows: Vec<dto::Row>) {
-        spans::words_first(&mut rows);
+        let understood = self.found.said.understood.is_some();
+        if understood {
+            self.found.said.arrange(&mut rows);
+        } else {
+            spans::words_first(&mut rows);
+        }
         let (cut, newest) = (self.found.cut, self.found.newest);
         // Une ligne remise par « Annuler » revient à sa date, et pas au rang qu'elle avait dans
         // l'autre ordre. Trouvée par le sens seul, elle n'est pas de cette liste.
@@ -64,15 +105,33 @@ impl Shell {
             rows.retain(|it| it.found_by != Some(dto::FoundBy::Meaning));
             rows.sort_by_key(|it| std::cmp::Reverse(it.date));
         }
-        let groups = spans::groups(&rows, &self.searched, cut, newest);
+        let groups = if understood {
+            self.found.said.titles(&rows, newest)
+        } else {
+            spans::groups(&rows, &self.searched, cut, newest)
+        };
+        let words = words_of(&match self.found.said.shown_words() {
+            Some(it) => it,
+            None => self.searched.clone(),
+        });
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
         let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
+        let said = std::mem::take(&mut self.found.said);
+        let mut seen = HashSet::new();
+        let first = |it: &dto::Row| said.places.get(&it.id).and_then(|it| it.first());
+        let one_of_each = rows
+            .iter()
+            .filter(|it| first(it).is_some_and(|it| seen.insert(it.folder)))
+            .map(|it| it.id)
+            .collect();
         self.found = Found {
             cut,
             newest,
+            said,
+            one_of_each,
             spans: Spans::titled(&before),
             groups,
-            words: words_of(&self.searched),
+            words,
             unread: self
                 .rows
                 .iter()
@@ -112,7 +171,16 @@ impl Shell {
     fn turn_the_order(&mut self) {
         self.newest = !self.found.newest;
         self.fresh_search = true;
-        self.ask_search(self.searched.clone());
+        let sort = if self.newest {
+            Sort::Date
+        } else {
+            Sort::Relevance
+        };
+        let asked = Params {
+            sort,
+            ..self.found.said.asked.clone()
+        };
+        self.ask_search(asked);
     }
 
     /// Le geste du tri, quand il y a de quoi trier et un service qui sait le faire.
@@ -142,9 +210,15 @@ impl Shell {
         }
     }
 
-    /// Le compte d'une ligne, quand la liste en réunit plusieurs. `Some("")` : on ne sait pas.
-    fn account_of(&self, row: &dto::Row) -> Option<&str> {
-        let mixed = self.results.is_some() || self.current == Some(HOME);
+    /// Le compte d'une ligne, quand la liste en réunit plusieurs, et le dossier d'un résultat quand le
+    /// service le dit. `Some("")` : on ne sait pas.
+    fn account_of(&self, row: &dto::Row) -> Option<Cow<'_, str>> {
+        let found = self.results.is_some();
+        if found && !self.found.said.places.is_empty() {
+            let place = self.place_of(row.id, self.has_a_pane());
+            return Some(place.unwrap_or_default().into());
+        }
+        let mixed = found || self.current == Some(HOME);
         if !mixed || !self.names.several() {
             return None;
         }
@@ -152,7 +226,8 @@ impl Shell {
             .folder
             .or_else(|| self.found.folder_of(row.id))
             .and_then(|id| self.folders.iter().find(|it| it.id == id));
-        Some(folder.map_or("", |it| self.names.short(it.account_id, &it.account)))
+        let account = folder.map_or("", |it| self.names.short(it.account_id, &it.account));
+        Some(account.into())
     }
 
     /// La largeur de la colonne des comptes : le plus long des noms, dans des bornes.
@@ -165,6 +240,12 @@ impl Shell {
                 .layout_no_wrap(name.to_owned(), font.clone(), color);
             shown.size().x
         };
+        if self.results.is_some() && !self.found.one_of_each.is_empty() {
+            let tight = self.has_a_pane();
+            let ids = self.found.one_of_each.iter();
+            let named = ids.filter_map(|id| self.place_of(*id, tight));
+            return super::rows::place_room(named.map(|it| wide(&it)).fold(0.0, f32::max));
+        }
         let widest = self.names.shown().map(wide).fold(0.0, f32::max);
         super::rows::account_room(widest)
     }
@@ -216,6 +297,34 @@ impl Shell {
         }
     }
 
+    /// Rien ne répond. Ce que l'écran en sait, et pas plus : un message pas encore indexé, ou une demande
+    /// mal comprise, ne se devine pas d'ici.
+    fn nothing_found(&self, ui: &mut egui::Ui) {
+        let said = &self.found.said;
+        let labelled = (said.understood.as_ref()).is_some_and(|it| !it.applied.is_empty());
+        if !labelled {
+            empty_state(
+                ui,
+                &format!("Rien ne contient « {} ».", self.searched),
+                if said.is_partial() {
+                    NOT_ALL_INDEXED
+                } else {
+                    "Essayez moins de mots, ou from: pour un expéditeur. Échap revient au dossier."
+                },
+            );
+            return;
+        }
+        empty_state(
+            ui,
+            "Aucun message trouvé avec ces étiquettes.",
+            if said.is_partial() {
+                NOT_ALL_INDEXED
+            } else {
+                "Retirez-en une, ou essayez moins de mots. Échap revient au dossier."
+            },
+        );
+    }
+
     /// La page que le service a refusée, et de quoi la redemander : elle ne se redemande pas seule.
     fn refused_page(&mut self, ui: &mut egui::Ui) {
         let Some(why) = self
@@ -225,25 +334,7 @@ impl Shell {
         else {
             return;
         };
-        let text = format!("⚠ La liste n'a pas pu être lue : {why}");
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 28,
-            right: 12,
-            top: 6,
-            bottom: 8,
-        });
-        // La forme de la ligne de problème : même hauteur de bouton, à côté de la phrase.
-        let again = frame.show(ui, |ui| {
-            ui.spacing_mut().interact_size.y = super::panes::CONTROL;
-            ui.spacing_mut().button_padding.x = 14.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::warn(ui.ctx()), text);
-                ui.add_space(8.0);
-                ui.button("Réessayer").clicked()
-            })
-            .inner
-        });
-        if again.inner {
+        if trouble(ui, format!("⚠ La liste n'a pas pu être lue : {why}")) {
             self.page_refused = None;
             self.request_page();
         }
@@ -254,6 +345,10 @@ impl Shell {
         let total = self.total();
         self.about_meaning(ui, total > 0);
         self.refused_page(ui);
+        self.labels_line(ui);
+        self.lost_line(ui);
+        // Une étiquette retirée a pu vider la recherche.
+        let total = self.total().min(total);
         // Rien n'est chargé : « Aucun message ici » serait faux.
         if self.results.is_none() && self.page_refused.is_some() && self.rows.is_empty() {
             return;
@@ -284,11 +379,7 @@ impl Shell {
                     "Pour la réparer : Paramètres → Entretien → « Reconstruire l'index ».",
                 );
             } else if self.results.is_some() {
-                empty_state(
-                    ui,
-                    &format!("Rien ne contient « {} ».", self.searched),
-                    "Essayez moins de mots, ou from: pour un expéditeur. Échap revient au dossier.",
-                );
+                self.nothing_found(ui);
             } else if self.current.is_some() {
                 empty_state(ui, "Aucun message ici.", "");
             }
@@ -302,7 +393,10 @@ impl Shell {
         let mut to_open = None;
         let mut to_toggle = None;
         let mut to_turn = false;
-        let sortable = self.results.is_some() && total > 1 && !self.sort_unknown;
+        let sortable = self.results.is_some()
+            && total > 1
+            && !self.sort_unknown
+            && self.found.said.can_be_sorted();
         let mut need_more = false;
         let mut focused = false;
         let place = self.place_in_list();
@@ -362,7 +456,8 @@ impl Shell {
                 ui.scroll_to_rect(rect_of(rank).expand2(egui::vec2(0.0, PAD)), None);
             }
             let range = places.visible(viewport.min.y - PAD, viewport.max.y - PAD, total);
-            if range.end > self.visible().len() {
+            let ahead = self.results.is_some() && range.end + AHEAD >= total;
+            if range.end > self.visible().len() || (ahead && self.found.said.continues()) {
                 need_more = true;
             }
             // **Une seule ligne se prend avec Tab** : celle où l'on en est, ou la première. Les
@@ -400,13 +495,16 @@ impl Shell {
                 let Some(row) = self.visible().get(rank) else {
                     break;
                 };
+                let kept_in = self.account_of(row);
                 let around = Around {
                     selected: !picking && self.selected == Some(row.id),
                     picked: picking && self.picking.has(row.id),
                     can_mark,
                     whole_date: self.results.is_some(),
-                    read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
-                    account: self.account_of(row),
+                    read_unknown: self.results.is_some()
+                        && self.found.said.understood.is_none()
+                        && !self.found.unread.contains(&row.id),
+                    account: kept_in.as_deref(),
                     account_room,
                     reachable: rank == reachable,
                     words,
@@ -512,8 +610,8 @@ mod tests {
         // Un résultat que l'accueil montrait garde son compte ; un autre n'en invente pas.
         shell.searched = "sujet".to_owned();
         shell.show_results(vec![row(2, None), row(9, None)]);
-        assert_eq!(shell.account_of(&row(2, None)), Some("Compte2"));
-        assert_eq!(shell.account_of(&row(9, None)), Some(""));
+        assert_eq!(shell.account_of(&row(2, None)).as_deref(), Some("Compte2"));
+        assert_eq!(shell.account_of(&row(9, None)).as_deref(), Some(""));
         // Dans un dossier, il est écrit à gauche.
         shell.clear_search();
         shell.current = Some(4);

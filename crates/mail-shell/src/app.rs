@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use mailapi::dto;
 use mailapi::sender::honest_name;
+use mailapi::souvenir::Params;
 use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
@@ -47,6 +48,18 @@ mod rows;
 /// La liste.
 #[path = "list.rs"]
 mod list;
+
+/// Ce qu'on demande à la recherche, et ce que sa réponse dit. Voir [`seeking`].
+#[path = "seeking.rs"]
+mod seeking;
+
+/// Ce que la recherche a compris, et « Préciser ». Voir [`refining`].
+#[path = "refining.rs"]
+mod refining;
+
+/// Les dernières recherches, sous le champ vide. Voir [`recalling`].
+#[path = "recalling.rs"]
+mod recalling;
 
 /// Archiver, mettre à la corbeille, déplacer, annuler. Voir [`moving`].
 #[path = "moving.rs"]
@@ -114,6 +127,11 @@ mod feedback_scenes;
 #[path = "search_tests.rs"]
 mod search_tests;
 
+/// La recherche que le service comprend, et celle d'un service ancien.
+#[cfg(test)]
+#[path = "refine_tests.rs"]
+mod refine_tests;
+
 /// Le clavier dans la fenêtre entière, tel que le système l'envoie.
 #[cfg(test)]
 #[path = "keyboard_tests.rs"]
@@ -121,9 +139,6 @@ mod keyboard_tests;
 
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
-
-/// Résultats de recherche demandés.
-const RESULTS: u32 = 200;
 
 /// Après une page que le réseau n'a pas rendue, quand la redemander.
 const PAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -227,7 +242,7 @@ const NO_HOME: &str = "Le service mailcore doit être mis à jour pour réunir v
                        réception. En attendant, ouvrez-les une par une.";
 
 /// Les touches, telles que le menu les montre.
-const SHORTCUTS: [(&str, &str); 20] = [
+const SHORTCUTS: [(&str, &str); 21] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
     ("Page préc., suiv.", "Faire défiler le message"),
     ("Entrée", "Ouvrir le message choisi"),
@@ -241,6 +256,7 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("R", "Répondre"),
     ("A", "Répondre à tous"),
     ("F", "Transférer"),
+    ("H", "Voir tous les messages de cet expéditeur"),
     ("U", "Lu, non lu"),
     ("M", "Mise en page, texte"),
     ("V", "Aperçu de la première pièce jointe"),
@@ -399,9 +415,9 @@ pub struct Shell {
     /// La recherche à refaire quand le sens démarrait : quand, laquelle, combien d'essais encore.
     /// Sans elle, le sens n'apparaissait qu'à la frappe suivante — l'utilisateur aurait cru que
     /// la première liste était tout ce qu'il y avait.
-    semantic_retry: Option<(Instant, String, u8)>,
+    semantic_retry: Option<(Instant, Params, u8)>,
     /// La recherche dont on attend la réponse. Toute autre réponse est en retard.
-    searching: Option<String>,
+    searching: Option<Params>,
     /// Ce que les résultats affichés répondent : la saisie a pu changer depuis.
     searched: String,
     /// Elle n'a pas pu être faite : l'index manque ou ne se lit pas. Une liste vide ne veut alors rien
@@ -569,6 +585,10 @@ pub struct Shell {
     look: crate::look::Look,
     /// Où se trouve chaque ligne du dossier ouvert.
     spans: crate::spans::Spans,
+    /// Les dernières recherches de cette session.
+    recalled: recalling::Recalled,
+    /// Ce que l'utilisateur a choisi pour préciser sa recherche.
+    refining: refining::Refining,
     /// Ce qui se déduit des résultats affichés.
     found: list::Found,
     /// Une ligne à ramener dans la partie visible de la liste.
@@ -800,6 +820,8 @@ impl Shell {
             names,
             look,
             spans: crate::spans::Spans::default(),
+            recalled: recalling::Recalled::default(),
+            refining: refining::Refining::default(),
             found: list::Found::default(),
             reveal: None,
             to_top: false,
@@ -1022,6 +1044,7 @@ impl Shell {
         self.reader_front = false;
         self.results = None;
         self.searching = None;
+        self.refining.forget();
         self.semantic_retry = None;
         self.refreshing_head = false;
         self.head_stale = false;
@@ -1150,14 +1173,14 @@ impl Shell {
 
     /// Demande la page suivante, si elle a un sens.
     fn request_page(&mut self) {
+        if self.results.is_some() {
+            self.ask_for_more();
+            return;
+        }
         let Some(folder) = self.current else {
             return;
         };
-        if self.loading_page
-            || self.exhausted
-            || self.results.is_some()
-            || self.page_refused.is_some()
-        {
+        if self.loading_page || self.exhausted || self.page_refused.is_some() {
             return;
         }
         // Une page que le réseau a refusée le serait encore à l'image suivante.
@@ -1231,33 +1254,6 @@ impl Shell {
         if !self.capturing && self.results.is_none() {
             self.mark_read(id);
         }
-    }
-
-    /// Lance la recherche saisie.
-    fn run_search(&mut self) {
-        let query = self.query.trim().to_owned();
-        if query.is_empty() {
-            self.results = None;
-            self.searching = None;
-            return;
-        }
-        // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
-        self.view = View::Messages;
-        self.reader_front = false;
-        self.fresh_search = true;
-        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
-        self.newest = false;
-        self.ask_search(query);
-    }
-
-    /// Demande une recherche, sans rien changer à ce qu'on regarde.
-    fn ask_search(&mut self, query: String) {
-        self.searching = Some(query.clone());
-        self.worker.ask(Request::Search {
-            query,
-            limit: RESULTS,
-            newest: self.newest,
-        });
     }
 
     /// Traite les réponses arrivées depuis la dernière image.
@@ -1497,47 +1493,12 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search {
-                    query,
-                    newest,
-                    results,
-                } => {
-                    // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
-                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none()
-                    {
-                        continue;
-                    }
-                    if self.bench_state.phase == Phase::Probing {
-                        self.probe.search = Some("servi");
-                    }
-                    let mut results = *results;
-                    results.rows.retain(|it| !self.moving.hides(None, it.id));
-                    // Le sens démarrait : la même recherche est refaite dans une seconde, tant que
-                    // la saisie n'a pas changé — trente fois au plus, le temps d'un chargement lent.
-                    let starting = results
-                        .semantic
-                        .as_ref()
-                        .is_some_and(|it| it.state == dto::SemanticState::Starting);
-                    self.semantic_retry = match self.semantic_retry.take() {
-                        _ if !starting => None,
-                        Some((_, again, left)) if again == query => {
-                            (left > 0).then(|| (Instant::now() + SEMANTIC_RETRY, again, left))
-                        }
-                        _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
-                    };
-                    self.to_top |= std::mem::take(&mut self.fresh_search);
-                    self.searched = query;
-                    self.semantic = results.semantic;
-                    self.found.cut = results.truncated;
-                    self.learn_the_order(newest, &results.rows);
-                    if results.search_available {
-                        self.show_results(results.rows);
-                    } else {
-                        // Rien n'a été cherché : la liste le dit, avec le geste.
-                        self.show_results(Vec::new());
-                    }
-                    self.search_broken = !results.search_available;
-                }
+                Reply::Search { asked, results } => self.searched_for(*asked, *results),
+                Reply::MoreLost {
+                    asked,
+                    message,
+                    transport,
+                } => self.more_lost(&asked, message, transport),
                 Reply::Sources(sources) => self.sources = sources,
                 Reply::Jobs(jobs) => {
                     self.jobs_waited = false;
@@ -2381,14 +2342,12 @@ impl Shell {
 
     /// Refait la recherche dont le sens démarrait, si la saisie n'a pas changé entre-temps.
     fn retry_semantic(&mut self, ctx: &egui::Context) {
-        let Some((at, query, left)) = &mut self.semantic_retry else {
+        let Some((at, asked, left)) = &mut self.semantic_retry else {
             return;
         };
         // Plus de recherche à l'écran, une autre saisie, ou une autre vue : la reprise n'a plus
         // d'objet — et elle ramènerait à la liste quelqu'un qui est allé voir sa file.
-        if self.results.is_none()
-            || self.query.trim() != query.as_str()
-            || self.view != View::Messages
+        if self.results.is_none() || self.query.trim() != asked.query || self.view != View::Messages
         {
             self.semantic_retry = None;
             return;
@@ -2401,8 +2360,8 @@ impl Shell {
         // Compté à l'envoi : une réponse qui ne vient pas compte aussi. Et rien d'autre ne bouge —
         // quelqu'un lit peut-être un des résultats.
         *left = left.saturating_sub(1);
-        let query = query.clone();
-        self.ask_search(query);
+        let asked = asked.clone();
+        self.ask_search(asked);
     }
 
     /// Relève les tâches de fond quand il y en a d'actives.
@@ -2588,6 +2547,8 @@ impl Shell {
         self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
+        // Une étiquette qu'on ne voit plus ne doit rien filtrer.
+        self.refining.forget();
         // Pour des résultats que personne n'a vus : le dossier, lui, garde sa place.
         self.to_top = false;
         self.fresh_search = false;
@@ -3522,9 +3483,23 @@ impl Shell {
         if let Some(row) = self.rows.iter_mut().find(|it| it.id == id) {
             row.unread = unread;
         }
+        // Un résultat ne dit s'il est lu que d'un service qui le sait.
+        if self.found.said.understood.is_some()
+            && let Some(row) = self.results.iter_mut().flatten().find(|it| it.id == id)
+        {
+            row.unread = unread;
+        }
     }
 
     fn read_in(&self, id: i64) -> Vec<i64> {
+        // Le service dit où est ce résultat, et s'il est lu : il l'est alors partout où il est rangé.
+        if self.results.is_some() && self.found.said.understood.is_some() {
+            if !self.visible().iter().any(|it| it.id == id && it.unread) {
+                return Vec::new();
+            }
+            let places = self.found.said.places.get(&id);
+            return places.into_iter().flatten().map(|it| it.folder).collect();
+        }
         if self.current != Some(HOME) {
             return self.current.into_iter().collect();
         }
@@ -3927,7 +3902,7 @@ impl Shell {
         }
         // Les gestes d'écriture, sans modificateur : une seule touche, comme `j` et `k`. Un
         // modificateur enfoncé les désactive — Ctrl+C copie, il n'écrit pas un message.
-        let (write, reply, everyone, forward, toggle_read) = ctx.input(|input| {
+        let (write, reply, everyone, forward, toggle_read, sender) = ctx.input(|input| {
             let plain = !input.modifiers.any();
             (
                 plain && input.key_pressed(WRITE_KEY),
@@ -3935,6 +3910,7 @@ impl Shell {
                 plain && input.key_pressed(EVERYONE_KEY),
                 plain && input.key_pressed(FORWARD_KEY),
                 plain && input.key_pressed(UNREAD_KEY),
+                plain && input.key_pressed(SENDER_KEY),
             )
         });
 
@@ -4002,6 +3978,15 @@ impl Shell {
             } else if forward {
                 self.start_forward();
             }
+        }
+        if sender
+            && self.view == View::Messages
+            && self.reader_visible()
+            && self.acts_on_shown()
+            && self.message.is_some()
+        {
+            self.all_from_sender();
+            return;
         }
         if self.view != View::Messages {
             // Les flèches et `j`/`k` parcourent la liste des messages ; dans une autre vue, elles
@@ -4433,8 +4418,7 @@ impl Shell {
                     } else {
                         self.probe.open = Some("aucune ligne");
                     }
-                    self.searching = Some("facture".to_owned());
-                    self.ask_search("facture".to_owned());
+                    self.ask_search(self.wanted("facture".to_owned()));
                 }
             }
             Phase::Probing => {
@@ -6993,7 +6977,14 @@ mod tests {
     fn every_key_written_on_a_button_has_a_readable_name() {
         // `symbol_or_name` rend un symbole pour certaines touches — une flèche, `⏎`. Une lettre
         // doit rester une lettre : c'est ce que l'utilisateur tapera.
-        for key in [WRITE_KEY, REPLY_KEY, EVERYONE_KEY, FORWARD_KEY, UNREAD_KEY] {
+        for key in [
+            WRITE_KEY,
+            REPLY_KEY,
+            EVERYONE_KEY,
+            FORWARD_KEY,
+            UNREAD_KEY,
+            SENDER_KEY,
+        ] {
             let name = key.symbol_or_name();
             assert_eq!(
                 name.chars().count(),
@@ -7058,6 +7049,7 @@ const EVERYONE_KEY: egui::Key = egui::Key::A;
 const FORWARD_KEY: egui::Key = egui::Key::F;
 /// Retourne le drapeau lu du message choisi.
 const UNREAD_KEY: egui::Key = egui::Key::U;
+const SENDER_KEY: egui::Key = egui::Key::H;
 /// Écrit en français : `Context::format_shortcut` rendrait « Ctrl+Enter ».
 const SEND_KEY: &str = "Ctrl+Entrée";
 

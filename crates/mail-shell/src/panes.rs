@@ -14,8 +14,8 @@ use super::dates::list_date;
 use super::moving::{Goal, MOVE_KEY, Offer, TRASH_KEY};
 use super::pages::Tab;
 use super::{
-    Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
-    elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
+    Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, SENDER_KEY, Shell, UNREAD_KEY, View, WRITE_KEY,
+    elide, elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
 };
 use crate::problem::{Fix, Problem};
 use crate::spoken::Spoken as _;
@@ -156,13 +156,18 @@ impl Shell {
 
     /// Une question ou un menu est par-dessus : les touches sont à lui.
     pub(super) fn is_covered(&self) -> bool {
+        self.is_under_a_question() || self.recalled.is_open()
+    }
+
+    /// La même chose, sans les recherches récentes : leur champ garde le curseur, il n'y a rien à rendre.
+    fn is_under_a_question(&self) -> bool {
         self.menu_open || self.is_closing() || self.following.is_some()
     }
 
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
         self.menu_open = egui::Popup::is_any_open(root.ctx());
-        let covered = self.is_covered();
+        let covered = self.is_under_a_question();
         self.under.follow(root.ctx(), covered, self.menu_open);
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
         // laisserait voir le vide de la fenêtre.
@@ -476,6 +481,7 @@ impl Shell {
         };
         let clearing = self.results.is_some() || !self.query.is_empty();
         let right = if clearing { 66 } else { 10 };
+        self.recall_keys(ui);
         let edit = egui::TextEdit::singleline(&mut self.query)
             .margin(egui::Margin {
                 left: 11,
@@ -486,6 +492,7 @@ impl Shell {
             .vertical_align(egui::Align::Center)
             .hint_text(hint);
         let field = ui.add_sized([width, CONTROL], edit).named("Rechercher");
+        self.recall_list(&field);
         if !field.has_focus() {
             let stroke = egui::Stroke::new(1.0, theme::border(ui.ctx()));
             ui.painter().rect_stroke(
@@ -525,7 +532,7 @@ impl Shell {
         };
         if field.lost_focus() && ui.input_mut(escape) {
             let shown = self.results.is_some().then_some(&self.searched);
-            let asked = self.searching.as_ref().or(shown);
+            let asked = self.searching.as_ref().map(|it| &it.query).or(shown);
             self.query = asked.cloned().unwrap_or_default();
         }
         if !clearing {
@@ -592,6 +599,7 @@ impl Shell {
         let mut goal = None;
         let mut moving = false;
         let mut picking = false;
+        let mut senders = false;
         let mut wanted = None;
         ui.add_enabled_ui(!frozen, |ui| {
             let more = drop_button(ui, "Plus", "Plus de gestes");
@@ -620,6 +628,15 @@ impl Shell {
                         "Marquer non lu"
                     };
                     entry(ui, true, label, UNREAD_KEY, Answer::ToggleRead);
+                }
+                let label = "Voir tous les messages de cet expéditeur";
+                let no_sender = self.no_sender();
+                let button = ui
+                    .add_enabled(no_sender.is_none(), keyed(label, SENDER_KEY))
+                    .on_disabled_hover_text(no_sender.unwrap_or_default());
+                if button.clicked() {
+                    senders = true;
+                    ui.close();
                 }
                 if !shown {
                     let why = self.refuses(None, id);
@@ -668,6 +685,10 @@ impl Shell {
         });
         if picking {
             self.ask_to_pick();
+        }
+        if senders {
+            self.all_from_sender();
+            return;
         }
         if moving {
             self.move_aimed(ui.ctx());

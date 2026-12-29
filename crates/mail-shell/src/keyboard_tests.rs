@@ -391,7 +391,32 @@ fn nothing_leaves_under_a_question() {
     if sends(&hands) {
         wrong.push("menu");
     }
+    let mut hands = answering();
+    super::refine_tests::searched_once(&mut hands.it.shell);
+    hands.rest();
+    assert!(hands.it.shell.recalled.is_open(), "le témoin : la liste");
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    if sends(&hands) {
+        wrong.push("recherches récentes");
+    }
     assert!(wrong.is_empty(), "parti sous : {wrong:?}");
+}
+
+/// Un résultat se dit « Non lu » quand le service le sait, et jamais par défaut.
+#[test]
+fn a_result_is_unread_only_when_the_service_knows() {
+    let mut hands = Hands::on(Played::new());
+    let unread = |hands: &Hands| {
+        let named = hands.nodes.iter().map(|it| hands.name(&it.node));
+        named.filter(|it| it.starts_with("Non lu, ")).count()
+    };
+    super::refine_tests::labels_on(&mut hands.it.shell, false);
+    hands.it.shell.results.as_mut().unwrap()[0].unread = true;
+    hands.rest();
+    assert_eq!(unread(&hands), 1);
+    hands.it.shell.found.said.understood = None;
+    hands.rest();
+    assert_eq!(unread(&hands), 0, "un service ancien rend tout « non lu »");
 }
 
 /// AltGr+E écrit « € », et « ^ » puis « e » écrit « ê » : la touche E n'a pas été demandée.

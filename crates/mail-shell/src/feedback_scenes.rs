@@ -462,3 +462,28 @@ fn a_link_crossed_by_a_selection_is_not_veiled() {
         assert_eq!(veils(&[moved(110.0), press(110.0), moved(112.0)]), 1);
     }
 }
+
+/// Les étiquettes de la recherche, leurs menus, et « Préciser » page par page.
+#[test]
+fn the_labels_of_a_search_answer() {
+    let shown = |shell: &mut Shell| super::refine_tests::labels_on(shell, false);
+    window("étiquettes", &[], shown);
+    window("étiquette, menu", &["De : Claire Fontaine"], shown);
+    window("préciser", &["Préciser"], shown);
+    for kind in [
+        "Une personne",
+        "Une période",
+        "Une pièce jointe",
+        "Un dossier",
+    ] {
+        window(&format!("préciser, {kind}"), &["Préciser", kind], shown);
+    }
+    window("suite refusée", &[], |shell| {
+        super::refine_tests::labels_on(shell, true);
+    });
+    window("recherches récentes", &[], |shell| {
+        super::refine_tests::labels_on(shell, false);
+        shell.clear_search();
+        shell.focus_search = true;
+    });
+}

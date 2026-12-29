@@ -14,6 +14,8 @@ const SENDER: f32 = 164.0;
 /// Le compte : « Association » y tient. Un nom plus long élargit la colonne, jusqu'à la borne.
 const ACCOUNT: f32 = 78.0;
 const ACCOUNT_MOST: f32 = 116.0;
+/// Dans une recherche, le dossier suit : « Association, Indésirables ».
+const PLACE_MOST: f32 = 172.0;
 const DATE: f32 = 52.0;
 /// « 30 sept. 2023 », dans une recherche.
 const WHOLE_DATE: f32 = 90.0;
@@ -35,6 +37,11 @@ const CLIP: f32 = 14.0;
 /// La place du compte quand le plus long de leurs noms mesure tant.
 pub(super) fn account_room(widest: f32) -> f32 {
     (widest.ceil() + GAP + 4.0).clamp(ACCOUNT, ACCOUNT_MOST)
+}
+
+/// La même, quand elle dit aussi le dossier.
+pub(super) fn place_room(widest: f32) -> f32 {
+    (widest.ceil() + GAP + 4.0).clamp(ACCOUNT, PLACE_MOST)
 }
 
 /// Ce que la liste sait d'une ligne, et que la ligne ne sait pas.
