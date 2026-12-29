@@ -788,7 +788,7 @@ fn an_address_is_chosen_with_the_arrows() {
         let found = ["Claire", "Clément"].map(|name| {
             serde_json::from_value(serde_json::json!({
                 "name": name, "address": format!("{}@exemple.invalid", name.len()),
-                "label": name, "seen_to": 1, "seen_from": 1,
+                "label": name, "seen_to": 1, "seen_from": 1, "score": 1,
             }))
             .unwrap()
         });
