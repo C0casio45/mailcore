@@ -65,6 +65,8 @@ pub(super) struct Writing {
     left: Option<(u64, Option<i64>)>,
     /// Un brouillon repris reprend sa place, sous ce message.
     place: Option<(i64, i64)>,
+    /// La proposition d'adresse choisie aux flèches, et la réponse du carnet qu'elle suit.
+    proposed: Option<(u64, usize)>,
     /// « Retour » dans l'éditeur de signature.
     back: bool,
     /// Le sélecteur de fichiers ouvert, et la rédaction qui l'a demandé.
@@ -116,6 +118,27 @@ fn line<T>(
         field(ui)
     })
     .inner
+}
+
+/// L'identifiant d'une rédaction, et de ses champs d'adresses : les touches se prennent avant eux.
+fn compose_id(window: u64) -> egui::Id {
+    egui::Id::new(("rédaction", window))
+}
+
+fn address_id(compose: egui::Id, field: Field) -> egui::Id {
+    compose.with(match field {
+        Field::To => "à",
+        Field::Cc => "copie",
+        Field::Bcc => "copie cachée",
+    })
+}
+
+/// Pose le curseur de ce champ avant ce caractère.
+fn put_cursor(ui: &egui::Ui, field: egui::Id, at: usize) {
+    let mut state = egui::widgets::text_edit::TextEditState::default();
+    let at = egui::text::CCursorRange::one(egui::text::CCursor::new(at));
+    state.cursor.set_char_range(Some(at));
+    state.store(ui.ctx(), field);
 }
 
 /// Un champ d'une ligne sans cadre : celui de la rédaction entoure tout.
@@ -533,19 +556,57 @@ impl Shell {
         }
     }
 
+    /// Les touches de la liste d'adresses, prises avant le champ, qui garderait les flèches : ↓ et ↑
+    /// choisissent, Entrée écrit l'adresse, Échap ferme la liste. Rend le champ qu'Entrée a rempli.
+    fn choose_address(
+        &mut self,
+        ui: &mut egui::Ui,
+        window: u64,
+        pending: &mut Pending,
+    ) -> Option<egui::Id> {
+        let field = self.suggesting?;
+        if self.suggestions.is_empty() || self.is_covered() {
+            return None;
+        }
+        let id = address_id(compose_id(window), field);
+        let pressed = |key| ui.input_mut(|it| it.consume_key(egui::Modifiers::NONE, key));
+        if pressed(egui::Key::Escape) {
+            self.suggestions.clear();
+            // egui retire le curseur sur Échap, avant qu'on ait la main.
+            ui.memory_mut(|it| it.request_focus(id));
+            return None;
+        }
+        if !ui.memory(|it| it.has_focus(id)) {
+            return None;
+        }
+        let token = self.suggest_token;
+        let now = self.writing.proposed.filter(|it| it.0 == token);
+        let mut at = now.map(|it| it.1);
+        let last = self.suggestions.len() - 1;
+        if pressed(egui::Key::ArrowDown) {
+            at = Some(at.map_or(0, |it| (it + 1).min(last)));
+        }
+        if pressed(egui::Key::ArrowUp) {
+            at = at.and_then(|it| it.checked_sub(1));
+        }
+        self.writing.proposed = at.map(|it| (token, it));
+        let chosen = self.suggestions.get(at?)?;
+        if !pressed(egui::Key::Enter) {
+            return None;
+        }
+        pending.insert = Some((field, insertable(chosen)));
+        self.writing.proposed = None;
+        Some(id)
+    }
+
     /// La rédaction, dans la place qu'on lui donne.
     pub(super) fn compose_zone(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.compose.clone() else {
             return;
         };
         self.know_signature(draft.account);
-        // Échap ferme d'abord la liste d'adresses.
-        let escape =
-            |it: &mut egui::InputState| it.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-        if !self.suggestions.is_empty() && ui.input_mut(escape) {
-            self.suggestions.clear();
-        }
         let mut pending = Pending::default();
+        let inserted = self.choose_address(ui, draft.window, &mut pending);
         let (dropped, hovering) = ui.input(|it| {
             let files = it.raw.dropped_files.iter();
             let files: Vec<_> = files.map(|it| it.path().to_path_buf()).collect();
@@ -592,6 +653,15 @@ impl Shell {
             self.worker.ask(Request::Send(Box::new(draft.clone())));
         }
         self.settle_completion(&mut draft, &pending);
+        if let (Some(id), Some((field, _))) = (inserted, &pending.insert) {
+            // Le curseur était dans le fragment remplacé : l'adresse suivante se tape à la fin.
+            let text = match field {
+                Field::To => &draft.to,
+                Field::Cc => &draft.cc,
+                Field::Bcc => &draft.bcc,
+            };
+            put_cursor(ui, id, text.chars().count());
+        }
         // Toujours réécrit : une frappe n'est pas perdue à l'image suivante.
         let window = draft.window;
         self.compose = Some(draft);
@@ -803,7 +873,7 @@ impl Shell {
         // ramènerait le texte d'un autre message. Et l'identifiant ne dépend pas du panneau : quand
         // le message auquel on répond quitte la liste, le curseur reste où il était.
         let builder = egui::UiBuilder::new()
-            .id(egui::Id::new(("rédaction", draft.window)))
+            .id(compose_id(draft.window))
             .max_rect(ui.available_rect_before_wrap());
         ui.scope_builder(builder, |ui| {
             self.compose_fields(ui, draft, pending);
@@ -840,10 +910,7 @@ impl Shell {
         if place {
             ui.data_mut(|it| it.insert_temp(placed, true));
             if draft.is_sendable() {
-                let mut state = egui::widgets::text_edit::TextEditState::default();
-                let start = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
-                state.cursor.set_char_range(Some(start));
-                state.store(ui.ctx(), body_id);
+                put_cursor(ui, body_id, 0);
                 ui.memory_mut(|it| it.request_focus(body_id));
             }
         }
@@ -863,11 +930,8 @@ impl Shell {
         if !alone {
             line(ui, label, "De", |ui| self.sender_line(ui, draft));
         }
-        let (to_id, cc_id, bcc_id) = (
-            ui.id().with("à"),
-            ui.id().with("copie"),
-            ui.id().with("copie cachée"),
-        );
+        let [to_id, cc_id, bcc_id] =
+            [Field::To, Field::Cc, Field::Bcc].map(|it| address_id(ui.id(), it));
         let to = line(ui, label, "À", |ui| {
             // Les liens au bout de la ligne, et le champ dans la place qui reste.
             let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -1115,14 +1179,19 @@ impl Shell {
             // dehors ne doit pas les fermer « pour de bon ».
             .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
             .show(|ui| {
-                for suggestion in &self.suggestions {
+                let at = self.writing.proposed;
+                for (rank, suggestion) in self.suggestions.iter().enumerate() {
+                    let chosen = at == Some((self.suggest_token, rank));
                     // Le nom **et** l'adresse : une liste de noms ne sépare pas deux homonymes.
-                    let button =
-                        ui.selectable_label(false, &suggestion.label)
-                            .on_hover_text(format!(
-                                "{} envoyé(s), {} reçu(s)",
-                                suggestion.seen_to, suggestion.seen_from
-                            ));
+                    let mut button = ui.selectable_label(chosen, &suggestion.label);
+                    if chosen {
+                        // Le curseur reste dans le champ : le choix se dit.
+                        button = button.announced(&suggestion.label, false);
+                    }
+                    let button = button.on_hover_text(format!(
+                        "{} envoyé(s), {} reçu(s)",
+                        suggestion.seen_to, suggestion.seen_from
+                    ));
                     if button.clicked() {
                         pending.insert = Some((field, insertable(suggestion)));
                     }

@@ -748,3 +748,56 @@ fn the_focused_line_of_a_thread_can_be_seen() {
     }
     panic!("aucune ligne d'échange");
 }
+
+/// Le carnet, sans souris : ↓ choisit, Entrée écrit, et la frappe continue à la suite.
+#[test]
+fn an_address_is_chosen_with_the_arrows() {
+    let open = || {
+        let mut hands = scene(&("écrire", &[], |it| {
+            it.close_message();
+            it.start_compose();
+        }));
+        hands.it.take();
+        hands.frame(vec![egui::Event::Text("cl".to_owned())]);
+        hands.rest();
+        let asked = hands.it.take().into_iter();
+        let mut tokens = asked.filter_map(|it| match it {
+            Request::Complete { token, .. } => Some(token),
+            _ => None,
+        });
+        let token = tokens.next_back().unwrap();
+        let found = ["Claire", "Clément"].map(|name| {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "address": format!("{}@exemple.invalid", name.len()),
+                "label": name, "seen_to": 1, "seen_from": 1,
+            }))
+            .unwrap()
+        });
+        let found = found.into();
+        hands.it.say(Reply::Complete { token, found });
+        hands.rest();
+        assert!(hands.shows("Clément"));
+        hands
+    };
+    let to = |hands: &Hands| hands.it.shell.compose.as_ref().unwrap().to.clone();
+    let mut hands = open();
+    hands.press(egui::Key::ArrowDown);
+    hands.press(egui::Key::ArrowDown);
+    assert!(hands.aloud().iter().any(|it| it.0 == "Clément"));
+    hands.press(egui::Key::Enter);
+    assert_eq!(to(&hands), "Clément <8@exemple.invalid>, ");
+    assert!(!hands.shows("Claire"), "la liste reste");
+    hands.frame(vec![egui::Event::Text("marc".to_owned())]);
+    assert_eq!(to(&hands), "Clément <8@exemple.invalid>, marc");
+
+    // Échap ferme la liste et laisse le curseur ; un second quitte la rédaction, comme avant.
+    let mut hands = open();
+    hands.press(egui::Key::Escape);
+    assert!(!hands.shows("Claire") && hands.it.shell.compose.is_some());
+    hands.frame(vec![egui::Event::Text("a".to_owned())]);
+    assert_eq!(to(&hands), "cla");
+    // Sans rien choisir, Entrée n'écrit personne.
+    let mut hands = open();
+    hands.press(egui::Key::Enter);
+    assert_eq!(to(&hands), "cl");
+}
