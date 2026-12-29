@@ -701,7 +701,7 @@ impl Shell {
                 drop_button(ui, job(ui, &current), &said)
             })
             .inner;
-        egui::Popup::menu(&button).show(|ui| {
+        theme::menu(&button).show(|ui| {
             ui.set_min_width(230.0);
             for account in &self.accounts {
                 let label = job(ui, &named(account));
@@ -1005,7 +1005,8 @@ impl Shell {
                     "Déposez le fichier dans la fenêtre pour le joindre."
                 });
             pending.pick |= join.clicked();
-            ui.menu_button("Plus", |ui| {
+            let more = ui.button("Plus");
+            theme::menu(&more).show(|ui| {
                 ui.set_min_width(180.0);
                 let label = match known {
                     Some(None) => "Ajouter une signature…",

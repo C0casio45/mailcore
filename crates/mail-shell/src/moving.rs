@@ -1672,13 +1672,10 @@ impl Choosing {
                         let hint = egui::RichText::new("Entrée").small().weak();
                         button = button.shortcut_text(hint);
                     }
-                    button = button
-                        .selected(rank == self.at)
-                        .frame_when_inactive(rank == self.at)
-                        .truncate();
+                    button = button.frame_when_inactive(rank == self.at).truncate();
                     let line = ui
                         .with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                            ui.add(button)
+                            theme::marked(ui, button, rank == self.at)
                         })
                         .inner;
                     if line.clicked() {

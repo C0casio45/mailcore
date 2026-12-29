@@ -749,7 +749,8 @@ impl Page {
                 }
             }
 
-            ui.menu_button("Plus", |ui| {
+            let more = ui.button("Plus");
+            crate::theme::menu(&more).show(|ui| {
                 ui.set_min_width(180.0);
                 if writable {
                     self.rare(ui, account);

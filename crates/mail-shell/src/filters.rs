@@ -485,7 +485,7 @@ impl Page {
                 ui.with_layout(line, |ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     let more = ui.add(crate::theme::link(ui, "Plus"));
-                    egui::Popup::menu(&more).show(|ui| {
+                    crate::theme::menu(&more).show(|ui| {
                         ui.set_min_width(180.0);
                         self.rare(ui, filter, (rank, ids), account, outcome);
                     });

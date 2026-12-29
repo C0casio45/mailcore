@@ -581,7 +581,7 @@ impl Shell {
             if !shown {
                 self.chooser(&more);
             }
-            egui::Popup::menu(&more).show(|ui| {
+            theme::menu(&more).show(|ui| {
                 ui.set_min_width(230.0);
                 ui.spacing_mut().interact_size.y = CONTROL;
                 let mut entry = |ui: &mut egui::Ui, able: bool, label: &str, key, answer| {

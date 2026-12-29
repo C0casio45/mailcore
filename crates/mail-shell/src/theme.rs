@@ -459,23 +459,35 @@ pub fn by_default(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// Un bouton qui peut être celui qu'on a choisi. Choisi, egui lui donne un fond fixe : il répond
 /// ici comme une ligne choisie.
-pub fn marked<'a>(ui: &egui::Ui, button: egui::Button<'a>, chosen: bool) -> egui::Button<'a> {
+pub fn marked(ui: &mut egui::Ui, button: egui::Button<'_>, chosen: bool) -> egui::Response {
     use egui::widget_style::WidgetState::{Active, Hovered};
     let button = button.selected(chosen);
-    if !chosen {
-        return button;
-    }
     let state = pointer_state(ui);
+    if !chosen || !matches!(state, Active | Hovered) {
+        return ui.add(button);
+    }
     let rows = if ui.visuals().dark_mode {
         ROW_DARK
     } else {
         ROW_LIGHT
     };
-    match state {
-        Hovered => button.fill(rows[2]),
-        Active => button.fill(rows[3]),
-        _ => button,
-    }
+    let fill = rows[if state == Active { 3 } else { 2 }];
+    // egui écrit le libellé dans l'accent, qui ne se lit plus assez sur ces fonds.
+    let ink = ui.visuals().strong_text_color();
+    let accent = std::mem::replace(&mut ui.visuals_mut().selection.stroke.color, ink);
+    let response = ui.add(button.fill(fill));
+    ui.visuals_mut().selection.stroke.color = accent;
+    response
+}
+
+/// Le menu qu'ouvre ce bouton. egui y retire tout bord : l'entrée qui a le focus du clavier ne
+/// se voyait plus.
+pub fn menu(button: &egui::Response) -> egui::Popup<'_> {
+    egui::Popup::menu(button).style(|style: &mut egui::Style| {
+        egui::containers::menu::menu_style(style);
+        let accent = style.visuals.hyperlink_color;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+    })
 }
 
 /// Une entrée d'une liste, choisie ou non.
@@ -484,8 +496,7 @@ pub fn entry<'a>(
     chosen: bool,
     label: impl egui::IntoAtoms<'a>,
 ) -> egui::Response {
-    let button = marked(ui, egui::Button::selectable(chosen, label), chosen);
-    ui.add(button)
+    marked(ui, egui::Button::selectable(chosen, label), chosen)
 }
 
 /// [`entry`], pour cette valeur : la choisir l'écrit.
@@ -553,7 +564,12 @@ impl egui::Widget for Bare {
         if matches!(state, Active | Hovered) {
             text = text.underline();
         }
-        ui.add(egui::Button::new(text).frame(false))
+        let response = ui.add(egui::Button::new(text).frame(false));
+        // Foncer un texte déjà sombre ne se voit pas.
+        if state == Active {
+            veil(ui, response.rect, 0.14);
+        }
+        response
     }
 }
 

@@ -86,12 +86,12 @@ fn choice<T: Copy + PartialEq>(
             let here = *value == current;
             let ink = ui.visuals().strong_text_color();
             let text = egui::RichText::new(*label).color(ink);
-            let mut button = crate::theme::marked(ui, egui::Button::new(text), here);
+            let mut button = egui::Button::new(text);
             if here {
                 let edge = crate::theme::accent(ui.ctx());
                 button = button.stroke(egui::Stroke::new(1.0, edge));
             }
-            if ui.add(button).clicked() {
+            if crate::theme::marked(ui, button, here).clicked() {
                 chosen = Some(*value);
             }
         }
