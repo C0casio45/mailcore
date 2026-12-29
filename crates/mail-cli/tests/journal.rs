@@ -1,7 +1,9 @@
-//! `RUST_LOG=trace mail …` n'écrit aucun corps — `docs/PRIVACY.md` §8, `mailcore::journal`.
+//! `RUST_LOG=trace mail …` ne laisse écrire que nos crates sous `info` — `docs/PRIVACY.md` §8,
+//! `mailcore::journal`.
 //!
-//! L'indexation lit le corps de chaque message, donc le passe à l'analyseur HTML, qui écrit ses
-//! caractères à `trace`.
+//! L'indexation lit chaque corps et fait travailler une bibliothèque tierce bavarde. L'analyseur HTML,
+//! qui écrirait les caractères du message, n'est sur le chemin d'aucune commande aujourd'hui : c'est la
+//! règle qui est vérifiée, pas ce seul cas.
 
 #![allow(clippy::unwrap_used)]
 
@@ -40,7 +42,7 @@ fn no_level_puts_a_body_on_the_terminal() {
         let done = std::process::Command::new(env!("CARGO_BIN_EXE_mail"))
             .args(["--store", root.as_str()])
             .args(arguments)
-            .env("RUST_LOG", "trace,html5ever::tokenizer=trace")
+            .env("RUST_LOG", "trace")
             .output()
             .unwrap();
         assert!(done.status.success(), "{done:?}");
@@ -52,7 +54,10 @@ fn no_level_puts_a_body_on_the_terminal() {
     let (_, said) = mail(&["index"]);
     let leaks: Vec<&str> = said
         .lines()
-        .filter(|line| line.contains(BODY) || line.contains("html5ever"))
+        .filter(|line| {
+            let low = line.contains(" DEBUG ") || line.contains(" TRACE ");
+            line.contains(BODY) || (low && !line.contains(" mail"))
+        })
         .take(3)
         .collect();
     assert!(leaks.is_empty(), "{leaks:#?}");

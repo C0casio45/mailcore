@@ -473,7 +473,7 @@ Ce que ça ajoute comme obligations :
   reste chez le démon, orpheline : `mail doctor` la compte.
 - **Le cache de lecture du client est une donnée sensible.** Il n'existe que pour une fenêtre branchée
   sur un démon distant. Il contient les noms des comptes et des dossiers, et les sujets, expéditeurs et
-  dates des lignes du haut d'un dossier. Il vit dans le
+  dates des lignes du haut d'un dossier. C'est `cache-<démon>.json`. Il vit dans le
   répertoire de données de l'utilisateur, jamais dans un emplacement partagé ou
   synchronisé. **Rien ne le supprime avec l'application**, qui n'a pas de désinstalleur : il s'efface
   par le bouton de purge ou par `--purge-cache`. La purge emporte aussi ce qu'une écriture coupée a
