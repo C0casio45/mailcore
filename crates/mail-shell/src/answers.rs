@@ -1562,6 +1562,7 @@ fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
     let mut it = Played::new();
     let answer = |query: &str| Reply::Search {
         query: query.to_owned(),
+        newest: false,
         results: found(&[]),
     };
     it.shell.query = "facture".to_owned();

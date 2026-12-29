@@ -110,17 +110,36 @@ impl Window {
     }
 
     fn answer(&mut self, words: &str, ids: std::ops::RangeInclusive<i64>, cut: bool) -> Seen {
+        let scored = |id| dto::Row {
+            score: Some(1.0),
+            ..row(id)
+        };
+        self.answer_in(words, false, ids.map(scored).collect(), cut)
+    }
+
+    /// `newest` : l'ordre demandé, et non celui des lignes.
+    fn answer_in(&mut self, words: &str, newest: bool, rows: Vec<dto::Row>, cut: bool) -> Seen {
         self.it.say(Reply::Search {
             query: words.to_owned(),
+            newest,
             results: Box::new(dto::Results {
-                count: ids.clone().count(),
+                count: rows.len(),
                 truncated: cut,
-                rows: ids.map(row).collect(),
+                rows,
                 search_available: true,
                 semantic: None,
             }),
         });
         self.rest()
+    }
+
+    /// Les recherches demandées depuis la dernière fois, et leur ordre.
+    fn asked(&self) -> Vec<(String, bool)> {
+        let search = |it| match it {
+            Request::Search { query, newest, .. } => Some((query, newest)),
+            _ => None,
+        };
+        self.it.take().into_iter().filter_map(search).collect()
     }
 }
 
@@ -269,4 +288,120 @@ fn a_result_says_its_whole_year() {
     window.search("facture");
     let texts = window.answer("facture", 201..=202, false);
     assert!(says(&texts, "janv. 1970"), "{texts:?}");
+}
+
+/// Des lignes rangées par date, telles que le service les rend : sans score.
+fn dated(ids: &[i64]) -> Vec<dto::Row> {
+    ids.iter().copied().map(row).collect()
+}
+
+#[test]
+fn sorting_by_date_asks_the_service_and_says_the_order() {
+    let mut window = Window::new(WIDE);
+    window.search("facture");
+    assert_eq!(window.asked(), [("facture".to_owned(), false)]);
+    window.answer("facture", 201..=280, false);
+    // La saisie a changé sans être lancée : c'est la recherche affichée qui se range.
+    window.it.shell.query = "autre chose".to_owned();
+    let texts = window.click("Trier par date");
+    assert_eq!(window.asked(), [("facture".to_owned(), true)]);
+    assert!(says(&texts, "80 messages contiennent « facture »"));
+    assert!(!says(&texts, "du plus récent"), "annoncé avant la réponse");
+    let texts = window.answer_in("facture", true, dated(&[210, 220, 230]), false);
+    assert!(says(
+        &texts,
+        "3 messages contiennent « facture », du plus récent au plus ancien"
+    ));
+    assert_eq!(lines(&texts)[0].0, "Sujet 210");
+    // Et retour.
+    window.click("Trier par pertinence");
+    assert_eq!(window.asked(), [("facture".to_owned(), false)]);
+    let texts = window.answer("facture", 201..=280, false);
+    assert!(says(&texts, "Trier par date") && !says(&texts, "du plus récent"));
+    // Une recherche neuve repart du plus pertinent, même lancée d'une liste rangée par date.
+    window.click("Trier par date");
+    window.answer_in("facture", true, dated(&[210, 220]), false);
+    window.asked();
+    window.search("devis");
+    assert_eq!(window.asked(), [("devis".to_owned(), false)]);
+}
+
+/// Un service ancien ignore la demande : la liste ne prétend pas être rangée.
+#[test]
+fn a_service_that_ignores_the_order_is_not_believed() {
+    let mut window = Window::new(WIDE);
+    window.search("facture");
+    window.answer("facture", 201..=280, false);
+    window.click("Trier par date");
+    let scored = |id| dto::Row {
+        score: Some(1.0),
+        ..row(id)
+    };
+    let rows = [203, 201, 202].map(scored).to_vec();
+    let texts = window.answer_in("facture", true, rows, false);
+    assert!(says(&texts, "3 messages contiennent « facture »"));
+    assert!(!says(&texts, "du plus récent"), "{texts:?}");
+    assert_eq!(lines(&texts)[0].0, "Sujet 203", "l'ordre du service");
+    assert!(says(&texts, "doit être mis à jour pour trier par date"));
+    assert!(!says(&texts, "Trier par"), "proposé encore");
+    // Revenu, il sait peut-être.
+    window.it.shell.ask_what_it_did_not_know();
+    assert!(says(&window.rest(), "Trier par date"));
+}
+
+/// Deux ordres demandés coup sur coup : la réponse au premier ne passe pas pour le second.
+#[test]
+fn the_answer_in_the_other_order_is_not_taken() {
+    let mut window = Window::new(WIDE);
+    window.search("facture");
+    window.answer("facture", 201..=280, false);
+    window.click("Trier par date");
+    window.search("facture");
+    let texts = window.answer_in("facture", true, dated(&[210, 220]), false);
+    assert!(says(&texts, "80 messages contiennent"), "{texts:?}");
+    assert!(window.it.shell.searching.is_some());
+    // Et un tri refusé laisse la liste telle qu'elle est, avec son geste.
+    window.answer("facture", 201..=280, false);
+    window.click("Trier par date");
+    window.it.say(Reply::Failed {
+        what: "recherche",
+        message: "refusé".to_owned(),
+        transport: false,
+    });
+    assert!(says(&window.rest(), "Trier par date"));
+    assert!(!window.it.shell.newest);
+}
+
+/// Par date il faut tous les mots : une liste vide garde le chemin du retour.
+#[test]
+fn nothing_by_date_still_offers_the_other_order() {
+    let mut window = Window::new(WIDE);
+    window.search("facture mars");
+    window.answer("facture mars", 201..=203, false);
+    window.click("Trier par date");
+    let texts = window.answer_in("facture mars", true, Vec::new(), false);
+    assert!(says(&texts, "Rien ne contient"), "le témoin");
+    window.asked();
+    window.click("Trier par pertinence");
+    assert_eq!(window.asked(), [("facture mars".to_owned(), false)]);
+    // Le contrôle : rien trouvé dans l'ordre ordinaire, il n'y a rien à ranger.
+    let texts = window.answer_in("facture mars", false, Vec::new(), false);
+    assert!(!says(&texts, "Trier par"), "{texts:?}");
+}
+
+/// « Annuler » remet un message à sa date, même si l'ordre a changé depuis.
+#[test]
+fn a_message_put_back_keeps_a_dated_list_in_order() {
+    let mut window = Window::new(WIDE);
+    window.it.shell.searched = "facture".to_owned();
+    window.it.shell.found.newest = true;
+    let by_meaning = dto::Row {
+        found_by: Some(dto::FoundBy::Meaning),
+        ..row(204)
+    };
+    let mut rows = dated(&[205, 201, 203]);
+    rows.push(by_meaning);
+    window.it.shell.show_results(rows);
+    let shown: Vec<i64> = window.it.shell.visible().iter().map(|it| it.id).collect();
+    assert_eq!(shown, [201, 203, 205]);
 }

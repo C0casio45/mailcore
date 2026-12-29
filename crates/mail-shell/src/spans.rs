@@ -121,27 +121,35 @@ pub fn words_first(rows: &mut [dto::Row]) {
 ///
 /// `cut` : le service a rempli la limite, et il y en a sans doute d'autres. Aucun titre ne donne alors
 /// ce nombre pour celui des messages trouvés, dans un groupe comme dans l'autre.
-pub fn groups(rows: &[dto::Row], query: &str, cut: bool) -> Vec<(usize, String)> {
+///
+/// `newest` : le service les a rangés par date, et ne rend alors que ceux qui portent les mots.
+pub fn groups(rows: &[dto::Row], query: &str, cut: bool, newest: bool) -> Vec<(usize, String)> {
     let near = |it: &&dto::Row| it.found_by == Some(dto::FoundBy::Meaning);
     let nearby = rows.iter().filter(near).count();
     let exact = rows.len() - nearby;
     let mut out = Vec::new();
     if cut && !rows.is_empty() {
         let all = rows.len();
-        let what = if all == 1 {
-            "Le message le plus proche".to_owned()
-        } else {
-            format!("Les {all} messages les plus proches")
+        let what = match (all, newest) {
+            (1, false) => "Le message le plus proche de".to_owned(),
+            (1, true) => "Le message le plus récent avec".to_owned(),
+            (_, false) => format!("Les {all} messages les plus proches de"),
+            (_, true) => format!("Les {all} messages les plus récents avec"),
         };
         let more = "Ajoutez un mot pour en voir moins.";
-        out.push((0, format!("{what} de « {query} ». {more}")));
+        out.push((0, format!("{what} « {query} ». {more}")));
     } else if exact > 0 {
         let verb = if exact == 1 {
             "message contient"
         } else {
             "messages contiennent"
         };
-        out.push((0, format!("{exact} {verb} « {query} »")));
+        let order = if newest && exact > 1 {
+            ", du plus récent au plus ancien"
+        } else {
+            ""
+        };
+        out.push((0, format!("{exact} {verb} « {query} »{order}")));
     }
     if nearby > 0 {
         let noun = if nearby == 1 { "message" } else { "messages" };
@@ -248,22 +256,22 @@ mod tests {
         let ids: Vec<i64> = rows.iter().map(|it| it.id).collect();
         assert_eq!(ids, [2, 3, 1, 4]);
         assert_eq!(
-            groups(&rows, "facture", false),
+            groups(&rows, "facture", false, false),
             [
                 (0, "2 messages contiennent « facture »".to_owned()),
                 (2, "2 messages sur le même sujet, sans ce mot".to_owned()),
             ]
         );
         assert_eq!(
-            groups(&rows[..1], "x", false),
+            groups(&rows[..1], "x", false, false),
             [(0, "1 message contient « x »".to_owned())]
         );
         // Que du sens : pas de titre qui annonce zéro message.
-        assert_eq!(groups(&rows[2..], "x", false).len(), 1);
-        assert!(groups(&[], "x", false).is_empty() && groups(&[], "x", true).is_empty());
+        assert_eq!(groups(&rows[2..], "x", false, false).len(), 1);
+        assert!(groups(&[], "x", false, false).is_empty() && groups(&[], "x", true, true).is_empty());
         // Coupée : un seul titre par ligne, et le nombre n'est plus un compte.
         assert_eq!(
-            groups(&rows, "x", true),
+            groups(&rows, "x", true, false),
             [
                 (
                     0,
@@ -273,7 +281,22 @@ mod tests {
                 (2, "Sur le même sujet, sans ce mot".to_owned()),
             ]
         );
-        assert_eq!(groups(&rows[2..], "x", true).len(), 1);
+        assert_eq!(groups(&rows[2..], "x", true, false).len(), 1);
+        // Par date, le titre dit l'ordre ; seul, un message n'en a pas.
+        let title = |rows: &[dto::Row], cut| groups(rows, "x", cut, true).swap_remove(0).1;
+        let plain = |id| dto::Row {
+            found_by: None,
+            ..row(id, 0)
+        };
+        assert_eq!(
+            title(&[plain(1), plain(2)], false),
+            "2 messages contiennent « x », du plus récent au plus ancien"
+        );
+        assert_eq!(title(&[plain(1)], false), "1 message contient « x »");
+        assert_eq!(
+            title(&[plain(1), plain(2)], true),
+            "Les 2 messages les plus récents avec « x ». Ajoutez un mot pour en voir moins."
+        );
         let spans = Spans::titled(&[0, 2]);
         assert_eq!((spans.top(0), spans.top(2)), (32.0, 120.0));
         assert_eq!(spans.height(4), 176.0);

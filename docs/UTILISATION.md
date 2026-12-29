@@ -122,6 +122,9 @@ la fenêtre.
 | `from:plombier`, `subject:devis` | dans un champ : `subject`, `body`, `from`, `to`, `folder` |
 | `facture -relance`, `devis OR facture` | sans un mot ; l'un ou l'autre |
 
+Dans l'application, « Trier par date », au-dessus des résultats, met les plus récents d'abord ; il ne
+garde alors que les messages qui ont tous les mots.
+
 Un guillemet, un champ ou un opérateur rend toute la recherche exacte
 ([`design-recherche-mots.md`](design-recherche-mots.md)). Un message déplacé garde son ancien dossier
 pour `folder:` jusqu'à une réindexation.

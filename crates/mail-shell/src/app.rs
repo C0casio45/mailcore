@@ -553,6 +553,11 @@ pub struct Shell {
     /// La recherche qu'on attend est neuve : sa réponse repartira du haut. D'ici là, c'est encore la
     /// liste d'avant qu'on regarde, et elle ne bouge pas.
     fresh_search: bool,
+    /// L'ordre demandé avec la recherche en cours : par date, ou le plus pertinent d'abord. Celui de la
+    /// liste affichée est dans `found`.
+    newest: bool,
+    /// Le service a ignoré la demande de tri : elle ne se propose plus, jusqu'à son retour.
+    sort_unknown: bool,
     /// Le dernier message refermé : le clavier repart de là.
     left_at: Option<i64>,
     /// Le focus est sur une ligne : les flèches parcourent la liste, pas les boutons.
@@ -774,6 +779,8 @@ impl Shell {
             reveal: None,
             to_top: false,
             fresh_search: false,
+            newest: false,
+            sort_unknown: false,
             left_at: None,
             row_focused: false,
             follow_focus: false,
@@ -1208,6 +1215,8 @@ impl Shell {
         self.view = View::Messages;
         self.reader_front = false;
         self.fresh_search = true;
+        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
+        self.newest = false;
         self.ask_search(query);
     }
 
@@ -1217,6 +1226,7 @@ impl Shell {
         self.worker.ask(Request::Search {
             query,
             limit: RESULTS,
+            newest: self.newest,
         });
     }
 
@@ -1454,9 +1464,13 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search { query, results } => {
-                    // On est passé à autre chose : un dossier, ou une autre recherche.
-                    if self.searching.take_if(|it| *it == query).is_none() {
+                Reply::Search {
+                    query,
+                    newest,
+                    results,
+                } => {
+                    // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
+                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none() {
                         continue;
                     }
                     if self.bench_state.phase == Phase::Probing {
@@ -1481,6 +1495,7 @@ impl Shell {
                     self.searched = query;
                     self.semantic = results.semantic;
                     self.found.cut = results.truncated;
+                    self.learn_the_order(newest, &results.rows);
                     if results.search_available {
                         self.show_results(results.rows);
                     } else {
@@ -1873,6 +1888,7 @@ impl Shell {
                     if what == "recherche" {
                         self.searching = None;
                         self.fresh_search = false;
+                        self.newest = self.found.newest;
                         // Refusée, elle le serait encore.
                         self.semantic_retry = None;
                     }
@@ -2247,6 +2263,7 @@ impl Shell {
     /// chaque chose où elle était.
     fn ask_what_it_did_not_know(&mut self) {
         self.parts.server_is_back();
+        self.sort_unknown = false;
         if std::mem::take(&mut self.background_unsupported) {
             self.worker.ask(Request::SemanticStatus);
         }
