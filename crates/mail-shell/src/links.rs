@@ -319,7 +319,9 @@ const FILES: &[&str] = &[
 /// où figure aussi ce que la mise en page cache, et un premier nom caché ferait taire le second.
 ///
 /// Un mot avec `http://`, `https://` ou `www.` compte partout ; un nom nu, seulement s'il est tout
-/// le texte — « Bonjour M.Dupont » n'est pas une adresse.
+/// le texte — « Bonjour M.Dupont » n'est pas une adresse —, ou s'il porte un chemin, collé ou coupé par
+/// une espace : « banque.invalid /compte ». « Chez banque.invalid » n'est donc pas signalé ; la
+/// confirmation montre le vrai site.
 fn claimed_domains(text: &str) -> Vec<String> {
     let edges: &[char] = &[
         '<', '>', '(', ')', '[', ']', '"', '\'', ',', ';', '«', '»', '.',
@@ -330,10 +332,14 @@ fn claimed_domains(text: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .collect();
     let alone = words.len() == 1;
-    let claimed = words.iter().filter_map(|word| {
+    let claimed = words.iter().enumerate().filter_map(|(at, word)| {
         let lower = word.to_lowercase();
         let schemed = lower.starts_with("http://") || lower.starts_with("https://");
-        if !schemed && !lower.starts_with("www.") && !alone {
+        let written = || {
+            let before = at.checked_sub(1).and_then(|it| words.get(it));
+            reads_as_an_address(word, before, words.get(at + 1))
+        };
+        if !schemed && !lower.starts_with("www.") && !alone && !written() {
             return None;
         }
         let url = if schemed {
@@ -350,6 +356,32 @@ fn claimed_domains(text: &str) -> Vec<String> {
         (named && (schemed || !FILES.contains(&last))).then(|| host.to_owned())
     });
     claimed.collect()
+}
+
+/// Vrai si un nom nu, au milieu d'autres mots, se lit comme le début ou la fin d'une adresse : un
+/// chemin ou un port le suit, ou `https://` le précède.
+///
+/// « 19.99€ /mois » n'a pas de lettres au bout, et « M.Dupont/M.Martin » a une initiale.
+fn reads_as_an_address(word: &str, before: Option<&&str>, after: Option<&&str>) -> bool {
+    let (name, rest) = word.split_at(word.find(['/', ':']).unwrap_or(word.len()));
+    let labels: Vec<&str> = name.split('.').collect();
+    let small = !name.chars().any(char::is_uppercase);
+    let named = labels.len() > 1
+        && labels.iter().all(|it| small || it.chars().count() > 1)
+        && labels
+            .last()
+            .is_some_and(|it| it.chars().all(char::is_alphabetic));
+    let goes_on = |it: &str| {
+        let mut chars = it.chars();
+        match chars.next() {
+            Some('/') => chars.next().is_some(),
+            Some(':') => chars.next().is_some_and(|it| it.is_ascii_digit()),
+            _ => false,
+        }
+    };
+    let cut = rest.is_empty()
+        && (after.is_some_and(|it| goes_on(it)) || before.is_some_and(|it| it.ends_with("//")));
+    named && (cut || goes_on(rest))
 }
 
 /// La cible, au survol : l'hôte d'abord, l'adresse ensuite.
@@ -690,6 +722,12 @@ pub mod tests {
             ("https://banque.example.autre.test/", "banque.example"),
             ("https://banque-example.fr/", "banque.example"),
             ("mailto:x@autre.example", "contact@banque.example"),
+            // Le défaut : un seul mot de plus faisait taire l'avertissement.
+            ("https://autre.example/", "banque.example /compte"),
+            ("https://autre.example/", "Banque.example /compte"),
+            ("https://autre.example/", "Voir banque.example/compte ici"),
+            ("https://autre.example/", "banque.example :443/compte"),
+            ("https://autre.example/", "https:// banque.example"),
         ] {
             let target = judged(url, text);
             assert_eq!(target.warnings.len(), 1, "{url} / {text}");
@@ -707,6 +745,13 @@ pub mod tests {
             ("https://autre.example/", "facture.pdf"),
             ("https://autre.example/", "Bonjour M.Dupont, cliquez ici"),
             ("https://autre.example/", "3.14"),
+            ("https://autre.example/", "À partir de 19.99€ /mois"),
+            ("https://autre.example/", "M.Dupont/M.Martin vous écrivent"),
+            ("https://autre.example/", "Bonjour M.Dupont / Mme Martin"),
+            ("https://autre.example/", "Lire facture.pdf /2 pages"),
+            ("https://autre.example/", "Suivez Node.js :) #promo"),
+            ("https://autre.example/", "etc./suite, etc. /suite"),
+            ("https://banque.example/a", "banque.example /compte"),
             ("https://autre.example/", ""),
             ("mailto:x@banque.example", "x@banque.example"),
         ] {

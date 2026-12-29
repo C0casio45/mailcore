@@ -277,6 +277,18 @@ pub(super) fn start(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Le début d'un texte qui peut porter des fins de ligne, comme le lieu d'un rendez-vous, sur `lines`
+/// lignes au plus : deux mille lignes d'un signe tiennent dans [`LONGEST`], et repousseraient le corps du
+/// message hors de l'écran. « … » dit la coupe.
+pub(super) fn brief(text: &str, lines: usize) -> std::borrow::Cow<'_, str> {
+    let kept = start(text.trim(), LONGEST);
+    let cut = kept.match_indices('\n').nth(lines.saturating_sub(1));
+    match cut.map(|it| it.0) {
+        None => kept,
+        Some(at) => format!("{}…", kept[..at].trim_end()).into(),
+    }
+}
+
 /// La même ligne, ses textes ramenés à ce qui peut se voir. Le sujet entier se lit dans la source du
 /// message.
 pub(super) fn short(row: &dto::Row) -> std::borrow::Cow<'_, dto::Row> {
@@ -596,6 +608,21 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(widest > DATE && widest + 4.0 < WHOLE_DATE, "{widest}");
+    }
+
+    #[test]
+    fn a_text_on_many_lines_is_cut_and_says_so() {
+        assert_eq!(brief("Salle 1\n2e étage", 2), "Salle 1\n2e étage");
+        assert_eq!(
+            brief("Salle 1\n2e étage\nà gauche", 2),
+            "Salle 1\n2e étage…"
+        );
+        assert_eq!(brief("titre\nsuite", 1), "titre…");
+        // Du blanc à la fin n'est pas du texte perdu.
+        assert_eq!(brief("Salle 1\n\n\n\n", 2), "Salle 1");
+        let endless = brief(&"é".repeat(1_000_000), 2).into_owned();
+        assert_eq!(endless.chars().count(), LONGEST + 1);
+        assert_eq!(brief(&"a\n".repeat(1_000_000), 8).lines().count(), 8);
     }
 
     #[test]
