@@ -18,6 +18,34 @@ use crate::worker::HOME;
 /// Le blanc au-dessus de la première ligne et sous la dernière.
 const PAD: f32 = 6.0;
 
+/// Combien de lignes avant la fin des résultats la suite se demande.
+const AHEAD: usize = 30;
+
+const NOT_ALL_INDEXED: &str = "Des messages ne sont pas encore indexés : ce que vous cherchez y est \
+                               peut-être. Échap revient au dossier.";
+
+/// Un problème de la liste, et « Réessayer ». Vrai quand on le demande.
+pub(super) fn trouble(ui: &mut egui::Ui, text: String) -> bool {
+    let frame = egui::Frame::NONE.inner_margin(egui::Margin {
+        left: 28,
+        right: 12,
+        top: 6,
+        bottom: 8,
+    });
+    // La forme de la ligne de problème : même hauteur de bouton, à côté de la phrase.
+    let again = frame.show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = super::panes::CONTROL;
+        ui.spacing_mut().button_padding.x = 14.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(theme::warn(ui.ctx()), text);
+            ui.add_space(8.0);
+            ui.button("Réessayer").clicked()
+        })
+        .inner
+    });
+    again.inner
+}
+
 /// Ce qui se déduit d'une réponse de recherche, une fois et pas à chaque image.
 #[derive(Debug, Default)]
 pub(super) struct Found {
@@ -64,7 +92,12 @@ fn words_of(query: &str) -> Vec<String> {
 impl Shell {
     /// Les résultats d'une recherche prennent la place de la liste.
     pub(super) fn show_results(&mut self, mut rows: Vec<dto::Row>) {
-        spans::words_first(&mut rows);
+        let understood = self.found.said.understood.is_some();
+        if understood {
+            self.found.said.arrange(&mut rows);
+        } else {
+            spans::words_first(&mut rows);
+        }
         let (cut, newest) = (self.found.cut, self.found.newest);
         // Une ligne remise par « Annuler » revient à sa date, et pas au rang qu'elle avait dans
         // l'autre ordre. Trouvée par le sens seul, elle n'est pas de cette liste.
@@ -72,7 +105,15 @@ impl Shell {
             rows.retain(|it| it.found_by != Some(dto::FoundBy::Meaning));
             rows.sort_by_key(|it| std::cmp::Reverse(it.date));
         }
-        let groups = spans::groups(&rows, &self.searched, cut, newest);
+        let groups = if understood {
+            self.found.said.titles(&rows, newest)
+        } else {
+            spans::groups(&rows, &self.searched, cut, newest)
+        };
+        let words = words_of(&match self.found.said.shown_words() {
+            Some(it) => it,
+            None => self.searched.clone(),
+        });
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
         let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
         let said = std::mem::take(&mut self.found.said);
@@ -90,7 +131,7 @@ impl Shell {
             one_of_each,
             spans: Spans::titled(&before),
             groups,
-            words: words_of(&self.searched),
+            words,
             unread: self
                 .rows
                 .iter()
@@ -256,6 +297,34 @@ impl Shell {
         }
     }
 
+    /// Rien ne répond. Ce que l'écran en sait, et pas plus : un message pas encore indexé, ou une demande
+    /// mal comprise, ne se devine pas d'ici.
+    fn nothing_found(&self, ui: &mut egui::Ui) {
+        let said = &self.found.said;
+        let labelled = (said.understood.as_ref()).is_some_and(|it| !it.applied.is_empty());
+        if !labelled {
+            empty_state(
+                ui,
+                &format!("Rien ne contient « {} ».", self.searched),
+                if said.is_partial() {
+                    NOT_ALL_INDEXED
+                } else {
+                    "Essayez moins de mots, ou from: pour un expéditeur. Échap revient au dossier."
+                },
+            );
+            return;
+        }
+        empty_state(
+            ui,
+            "Aucun message trouvé avec ces étiquettes.",
+            if said.is_partial() {
+                NOT_ALL_INDEXED
+            } else {
+                "Retirez-en une, ou essayez moins de mots. Échap revient au dossier."
+            },
+        );
+    }
+
     /// La page que le service a refusée, et de quoi la redemander : elle ne se redemande pas seule.
     fn refused_page(&mut self, ui: &mut egui::Ui) {
         let Some(why) = self
@@ -265,25 +334,7 @@ impl Shell {
         else {
             return;
         };
-        let text = format!("⚠ La liste n'a pas pu être lue : {why}");
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 28,
-            right: 12,
-            top: 6,
-            bottom: 8,
-        });
-        // La forme de la ligne de problème : même hauteur de bouton, à côté de la phrase.
-        let again = frame.show(ui, |ui| {
-            ui.spacing_mut().interact_size.y = super::panes::CONTROL;
-            ui.spacing_mut().button_padding.x = 14.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::warn(ui.ctx()), text);
-                ui.add_space(8.0);
-                ui.button("Réessayer").clicked()
-            })
-            .inner
-        });
-        if again.inner {
+        if trouble(ui, format!("⚠ La liste n'a pas pu être lue : {why}")) {
             self.page_refused = None;
             self.request_page();
         }
@@ -294,6 +345,10 @@ impl Shell {
         let total = self.total();
         self.about_meaning(ui, total > 0);
         self.refused_page(ui);
+        self.labels_line(ui);
+        self.lost_line(ui);
+        // Une étiquette retirée a pu vider la recherche.
+        let total = self.total().min(total);
         // Rien n'est chargé : « Aucun message ici » serait faux.
         if self.results.is_none() && self.page_refused.is_some() && self.rows.is_empty() {
             return;
@@ -324,11 +379,7 @@ impl Shell {
                     "Pour la réparer : Paramètres → Entretien → « Reconstruire l'index ».",
                 );
             } else if self.results.is_some() {
-                empty_state(
-                    ui,
-                    &format!("Rien ne contient « {} ».", self.searched),
-                    "Essayez moins de mots, ou from: pour un expéditeur. Échap revient au dossier.",
-                );
+                self.nothing_found(ui);
             } else if self.current.is_some() {
                 empty_state(ui, "Aucun message ici.", "");
             }
@@ -342,7 +393,10 @@ impl Shell {
         let mut to_open = None;
         let mut to_toggle = None;
         let mut to_turn = false;
-        let sortable = self.results.is_some() && total > 1 && !self.sort_unknown;
+        let sortable = self.results.is_some()
+            && total > 1
+            && !self.sort_unknown
+            && self.found.said.can_be_sorted();
         let mut need_more = false;
         let mut focused = false;
         let place = self.place_in_list();
@@ -402,7 +456,8 @@ impl Shell {
                 ui.scroll_to_rect(rect_of(rank).expand2(egui::vec2(0.0, PAD)), None);
             }
             let range = places.visible(viewport.min.y - PAD, viewport.max.y - PAD, total);
-            if range.end > self.visible().len() {
+            let ahead = self.results.is_some() && range.end + AHEAD >= total;
+            if range.end > self.visible().len() || (ahead && self.found.said.continues()) {
                 need_more = true;
             }
             // **Une seule ligne se prend avec Tab** : celle où l'on en est, ou la première. Les
@@ -446,7 +501,9 @@ impl Shell {
                     picked: picking && self.picking.has(row.id),
                     can_mark,
                     whole_date: self.results.is_some(),
-                    read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
+                    read_unknown: self.results.is_some()
+                        && self.found.said.understood.is_none()
+                        && !self.found.unread.contains(&row.id),
                     account: kept_in.as_deref(),
                     account_room,
                     reachable: rank == reachable,

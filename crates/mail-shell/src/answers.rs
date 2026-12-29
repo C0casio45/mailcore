@@ -1651,11 +1651,17 @@ pub(super) struct Real {
 
 impl Real {
     pub fn new() -> Self {
+        Self::filled(|_| {})
+    }
+
+    /// Un store qui a déjà du courrier quand le service s'ouvre.
+    pub fn filled(fill: impl FnOnce(&mailcore::Store)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path())
             .unwrap()
             .join("store");
         let account = sending_account(&root);
+        fill(&mailcore::Store::open(&root).unwrap());
         let service =
             maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
         service.postman.stop();

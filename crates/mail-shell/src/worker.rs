@@ -507,6 +507,13 @@ pub enum Reply {
         asked: Box<Params>,
         results: Box<Recollected>,
     },
+    /// La suite d'une recherche n'est pas venue. `transport` faux : le service l'a refusée, et ne garde
+    /// sans doute plus cette liste.
+    MoreLost {
+        asked: Box<Params>,
+        message: String,
+        transport: bool,
+    },
     Sources(Vec<dto::Source>),
     Jobs(Vec<dto::Job>),
     /// `None` : le service ne propose pas la recherche par le sens.
@@ -1506,6 +1513,9 @@ fn is_broken(reply: &Reply) -> bool {
         } | Reply::DraftKept {
             transport: true,
             ..
+        } | Reply::MoreLost {
+            transport: true,
+            ..
         } | Reply::OpenFailed {
             transport: true,
             ..
@@ -1982,6 +1992,10 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
             Request::Open { ask, .. } => (None, None, Some(*ask)),
             _ => (None, None, None),
         };
+        let more = match &request {
+            Request::Search(asked) if asked.after.is_some() => Some(asked.clone()),
+            _ => None,
+        };
         let deleting = match &request {
             Request::DeleteDraft { id } => Some(*id),
             _ => None,
@@ -1999,6 +2013,11 @@ pub(crate) fn serve(link: &mut Link, request: Request) -> Reply {
             },
             (None, Some(draft), _) => Reply::SaveFailed {
                 draft,
+                message,
+                transport,
+            },
+            (None, None, None) if more.is_some() => Reply::MoreLost {
+                asked: more.unwrap_or_default(),
                 message,
                 transport,
             },

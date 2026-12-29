@@ -82,6 +82,7 @@ pub fn reply(mut it: Reply) -> Reply {
         | Reply::AttachFailed { message, .. }
         | Reply::SaveFailed { message, .. }
         | Reply::DraftKept { message, .. }
+        | Reply::MoreLost { message, .. }
         | Reply::Moves(Answer::Failed { message, .. })
         | Reply::Refused(crate::refused::Answer::Failed { message, .. })
         | Reply::AccountWritten { said: message, .. } => soften(message),

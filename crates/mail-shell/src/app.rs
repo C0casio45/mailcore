@@ -54,6 +54,10 @@ mod list;
 #[path = "seeking.rs"]
 mod seeking;
 
+/// Ce que la recherche a compris, et « Préciser ». Voir [`refining`].
+#[path = "refining.rs"]
+mod refining;
+
 /// Archiver, mettre à la corbeille, déplacer, annuler. Voir [`moving`].
 #[path = "moving.rs"]
 mod moving;
@@ -577,6 +581,8 @@ pub struct Shell {
     look: crate::look::Look,
     /// Où se trouve chaque ligne du dossier ouvert.
     spans: crate::spans::Spans,
+    /// Ce que l'utilisateur a choisi pour préciser sa recherche.
+    refining: refining::Refining,
     /// Ce qui se déduit des résultats affichés.
     found: list::Found,
     /// Une ligne à ramener dans la partie visible de la liste.
@@ -808,6 +814,7 @@ impl Shell {
             names,
             look,
             spans: crate::spans::Spans::default(),
+            refining: refining::Refining::default(),
             found: list::Found::default(),
             reveal: None,
             to_top: false,
@@ -1030,6 +1037,7 @@ impl Shell {
         self.reader_front = false;
         self.results = None;
         self.searching = None;
+        self.refining.forget();
         self.semantic_retry = None;
         self.refreshing_head = false;
         self.head_stale = false;
@@ -1158,14 +1166,14 @@ impl Shell {
 
     /// Demande la page suivante, si elle a un sens.
     fn request_page(&mut self) {
+        if self.results.is_some() {
+            self.ask_for_more();
+            return;
+        }
         let Some(folder) = self.current else {
             return;
         };
-        if self.loading_page
-            || self.exhausted
-            || self.results.is_some()
-            || self.page_refused.is_some()
-        {
+        if self.loading_page || self.exhausted || self.page_refused.is_some() {
             return;
         }
         // Une page que le réseau a refusée le serait encore à l'image suivante.
@@ -1480,6 +1488,11 @@ impl Shell {
                     }
                 }
                 Reply::Search { asked, results } => self.searched_for(*asked, *results),
+                Reply::MoreLost {
+                    asked,
+                    message,
+                    transport,
+                } => self.more_lost(&asked, message, transport),
                 Reply::Sources(sources) => self.sources = sources,
                 Reply::Jobs(jobs) => {
                     self.jobs_waited = false;
@@ -2525,6 +2538,8 @@ impl Shell {
         self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
+        // Une étiquette qu'on ne voit plus ne doit rien filtrer.
+        self.refining.forget();
         // Pour des résultats que personne n'a vus : le dossier, lui, garde sa place.
         self.to_top = false;
         self.fresh_search = false;
@@ -3456,9 +3471,23 @@ impl Shell {
         if let Some(row) = self.rows.iter_mut().find(|it| it.id == id) {
             row.unread = unread;
         }
+        // Un résultat ne dit s'il est lu que d'un service qui le sait.
+        if self.found.said.understood.is_some()
+            && let Some(row) = self.results.iter_mut().flatten().find(|it| it.id == id)
+        {
+            row.unread = unread;
+        }
     }
 
     fn read_in(&self, id: i64) -> Vec<i64> {
+        // Le service dit où est ce résultat, et s'il est lu : il l'est alors partout où il est rangé.
+        if self.results.is_some() && self.found.said.understood.is_some() {
+            if !self.visible().iter().any(|it| it.id == id && it.unread) {
+                return Vec::new();
+            }
+            let places = self.found.said.places.get(&id);
+            return places.into_iter().flatten().map(|it| it.folder).collect();
+        }
         if self.current != Some(HOME) {
             return self.current.into_iter().collect();
         }
