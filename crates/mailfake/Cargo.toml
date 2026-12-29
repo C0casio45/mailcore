@@ -13,7 +13,7 @@ publish.workspace      = true
 name = "mailfake"
 path = "src/lib.rs"
 
-# Aucune dépendance, et c'est le point.
+# Aucune dépendance IMAP, et c'est le point.
 #
 # Un serveur IMAP de test dont la raison d'être est de **mal répondre** ne peut pas s'appuyer
 # sur une bibliothèque IMAP : elle refuserait d'émettre ce qu'on veut émettre. Tout est écrit
@@ -21,6 +21,9 @@ path = "src/lib.rs"
 # tests.
 [dependencies]
 tracing.workspace = true
+# Le certificat que personne ne garantit, fabriqué au démarrage : `stranger`.
+ring = "0.17"
+rustls.workspace = true
 
 [lints]
 workspace = true

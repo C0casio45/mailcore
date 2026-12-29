@@ -1477,6 +1477,19 @@ mod tests {
     }
 
     #[test]
+    fn a_durable_write_runs_in_full() {
+        // La frontière du doute n'a de sens que si elle est sur le disque avant le corps. `NORMAL` ne
+        // synchronise pas chaque validation : une coupure de courant rendrait `sending` à un message
+        // parti, donc le remettrait.
+        let (_dir, store, _account) = store();
+        let level: i64 = store
+            .durably(|conn| Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?))
+            .unwrap();
+        // 1 = NORMAL, 2 = FULL.
+        assert_eq!(level, 2, "une écriture durable n'attend pas le disque");
+    }
+
+    #[test]
     fn the_connection_goes_back_to_normal_after_a_durable_write() {
         // `FULL` laissé en place ne serait pas faux, seulement lent : un import sur la même
         // connexion paierait un `fsync` par transaction. Ce test le voit, la mesure non.

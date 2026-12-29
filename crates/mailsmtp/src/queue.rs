@@ -1344,6 +1344,13 @@ mod tests {
         assert!(size > 70_000, "la pièce jointe est dans le compte");
     }
 
+    /// Les autres essais comparent à la constante elle-même : à une seconde, ils passeraient encore, et
+    /// personne n'aurait le temps d'annuler.
+    #[test]
+    fn a_message_sent_from_the_interface_can_be_cancelled_for_ten_seconds() {
+        assert_eq!(HOLD, 10);
+    }
+
     #[test]
     fn staging_with_a_hold_keeps_the_postman_away_for_exactly_that_long() {
         // Le câblage : `hold` en secondes chez l'appelant devient un instant dans le store, et

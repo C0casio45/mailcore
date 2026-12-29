@@ -4979,6 +4979,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
  "keyring",
+ "mailfake",
  "ring",
  "rustls",
  "rustls-platform-verifier",
@@ -5070,6 +5071,8 @@ dependencies = [
 name = "mailfake"
 version = "0.1.0"
 dependencies = [
+ "ring",
+ "rustls",
  "tracing",
 ]
 
@@ -5143,6 +5146,7 @@ dependencies = [
  "getrandom 0.4.3",
  "mail-parser",
  "mailcore",
+ "mailfake",
  "mailhtml",
  "rustls",
  "rustls-platform-verifier",

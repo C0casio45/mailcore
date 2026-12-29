@@ -789,3 +789,142 @@ fn a_pass_interrupted_between_the_text_and_the_end_of_a_message_is_finished_by_t
     let mailbox = mailcore::Mailbox::open(&root).unwrap();
     assert_eq!(mailbox.search("pamplemousse", 10).unwrap().len(), 1);
 }
+
+/// Un mot du PDF que la recherche doit trouver, et un autre qu'aucune réponse ne doit dire.
+const SOUGHT: &str = "tamaris";
+const KEPT: &str = "zirconium";
+
+/// Un store fermé, dont le seul message porte un PDF lu et cherchable.
+fn searchable() -> (tempfile::TempDir, Utf8PathBuf, MessageId) {
+    let (dir, root, store) = store();
+    let id = insert(
+        &store,
+        &message(
+            "devis",
+            &[pdf(
+                &format!("facture du mois pour le {SOUGHT} et le {KEPT}"),
+                None,
+            )],
+        ),
+    );
+    catch_up(&root, program()).unwrap();
+    // Le témoin : les deux mots sont bien dans le store.
+    let read = texts(&store, id).join(" ");
+    assert!(read.contains(SOUGHT) && read.contains(KEPT), "{read}");
+    mailcore::index::update(&store, &mailcore::Progress::new()).unwrap();
+    (dir, root, id)
+}
+
+/// `docs/PRIVACY.md` §8 bis : le texte d'une pièce sert à trouver le message, et ne sort par aucune
+/// méthode. Toutes sont appelées : une méthode ajoutée demain l'est aussi.
+#[test]
+fn the_text_of_a_pdf_finds_its_message_and_leaves_by_no_method() {
+    let (_dir, root, id) = searchable();
+    let service =
+        maild::Service::open(&root, Vec::new(), maild::vectors::Launch::disabled()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ask = |method: &str, params: serde_json::Value| {
+        let request =
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let answer = runtime.block_on(service.api.handle_message(&request.to_string()));
+        let answer = answer.unwrap();
+        assert!(
+            !answer.contains(KEPT),
+            "{method} rend le texte du PDF : {answer}"
+        );
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+    };
+
+    let found = ask("search.query", serde_json::json!({"query": SOUGHT}));
+    assert!(
+        found["result"]
+            .to_string()
+            .contains(&format!("\"id\":{}", id.0)),
+        "{found}"
+    );
+    let opened = ask("messages.get", serde_json::json!({"id": id.0}));
+    assert!(
+        opened["result"].to_string().contains("piece-0.pdf"),
+        "{opened}"
+    );
+    let source = ask("messages.source", serde_json::json!({"id": id.0}));
+    assert!(source.get("error").is_none(), "{source}");
+    let folder = ask("folders.list", serde_json::Value::Null)["result"][0]["id"].clone();
+    assert!(folder.is_i64(), "{folder}");
+    let page = ask("messages.page", serde_json::json!({"folder": folder}));
+    assert_eq!(page["result"]["rows"][0]["id"], id.0, "{page}");
+    for method in mailapi::method::ALL {
+        ask(
+            method,
+            match *method {
+                "store.wait" => serde_json::json!({"revision": "0:0", "timeout_ms": 1}),
+                "contacts.complete" => serde_json::json!({"prefix": "a"}),
+                _ => serde_json::json!({"id": id.0}),
+            },
+        );
+    }
+}
+
+/// La même promesse pour les outils d'un agent, par le programme livré.
+#[test]
+fn the_text_of_a_pdf_leaves_by_no_mcp_tool() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let (_dir, root, id) = searchable();
+    let mut maild = Command::new(program())
+        .args(["--store", root.as_str(), "stdio"])
+        .env(maild::vectors::DELAY_ENV, "86400000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = maild.stdin.take().unwrap();
+    let mut lines = BufReader::new(maild.stdout.take().unwrap()).lines();
+    let mut ask = |rank: i32, method: &str, params: serde_json::Value| {
+        let request =
+            serde_json::json!({"jsonrpc": "2.0", "id": rank, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        lines
+            .by_ref()
+            .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+            .find(|answer| answer["id"] == rank)
+            .expect("maild a fermé sa sortie")
+    };
+    ask(
+        0,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "essai", "version": "0"},
+        }),
+    );
+    // La liste close des outils est tenue par `mcp_lecture.rs`.
+    let calls = [
+        ("search_mail", serde_json::json!({"query": SOUGHT})),
+        ("get_message", serde_json::json!({"message_id": id.0})),
+        ("get_thread", serde_json::json!({"message_id": id.0})),
+        (
+            "get_contact_history",
+            serde_json::json!({"address": "a@exemple.invalid"}),
+        ),
+        ("list_folders", serde_json::json!({})),
+    ];
+    let mut answers = Vec::new();
+    for (rank, (tool, arguments)) in (1..).zip(calls) {
+        let params = serde_json::json!({"name": tool, "arguments": arguments});
+        answers.push((tool, ask(rank, "tools/call", params)));
+    }
+    let _ = maild.kill();
+    let _ = maild.wait();
+    for (tool, answer) in &answers {
+        assert!(answer["result"]["isError"] != true, "{tool} : {answer}");
+        assert!(!answer.to_string().contains(KEPT), "{tool} : {answer}");
+        // Le message est bien celui qui est rendu.
+        assert!(
+            *tool == "list_folders" || answer.to_string().contains("pièces"),
+            "{tool} : {answer}"
+        );
+    }
+}

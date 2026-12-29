@@ -270,15 +270,16 @@ fn only_the_declared_shipped_files_open_an_outbound_connection() {
     );
 }
 
-/// Les seuls fichiers livrés qui lancent un programme, ou confient une adresse au système.
-///
-/// Une adresse confiée au système sort de la machine sans qu'aucun socket ne soit écrit ici : la liste
-/// de [`MAY_CONNECT`] ne la verrait pas.
-///
-/// - `mail-shell/src/reading.rs` — un lien, après la demande qui montre où il va ;
-/// - `mailauth/src/consent.rs` — la page de consentement du fournisseur, adresse écrite dans le code ;
-/// - `maild/src/semantic.rs`, `maild/src/vectors.rs`, `mailview/src/parent.rs` — nos enfants, le même
-///   exécutable relancé.
+/// Les types qui ouvrent une connexion, quel que soit le nom sous lequel on les appelle ensuite.
+const SOCKETS: &[&str] = &["TcpStream", "TcpSocket", "UdpSocket", "UnixStream"];
+
+/// Les fichiers livrés qui nomment un de ces types sans se connecter : l'écouteur du consentement, et
+/// le délai de lecture du client IMAP.
+const MAY_NAME: &[&str] = &["mailauth/src/consent.rs", "mailsync/src/client.rs"];
+
+/// Les fichiers livrés qui lancent un programme, ou confient une adresse au système : elle sort de la
+/// machine sans que rien ici ne le voie. Un lien, après la demande qui montre où il va ; la page de
+/// consentement du fournisseur ; et nos propres enfants.
 const MAY_LAUNCH: &[&str] = &[
     "mail-shell/src/reading.rs",
     "mailauth/src/consent.rs",
@@ -286,36 +287,6 @@ const MAY_LAUNCH: &[&str] = &[
     "maild/src/vectors.rs",
     "mailview/src/parent.rs",
 ];
-
-/// Des modules que leur crate ne déclare que pour ses essais : rien n'y est marqué dans le fichier.
-const ONLY_TESTS: &[&str] = &[
-    "mail-shell/src/end_to_end.rs",
-    "mailcore/src/index/tests.rs",
-];
-
-#[test]
-fn only_the_declared_shipped_files_launch_a_program_or_hand_out_an_address() {
-    let root = root();
-    let mut found: Vec<String> = Vec::new();
-    for crate_name in SHIPPED {
-        for file in sources(&root.join("crates").join(crate_name).join("src")) {
-            let text = std::fs::read_to_string(&file).expect("source lisible");
-            let launches = shipped_code(&text)
-                .lines()
-                .map(code_only)
-                .any(|line| line.contains("Command::new(") || line.contains("open_url("));
-            let name = relative(&file, &root.join("crates"));
-            if launches && !ONLY_TESTS.contains(&name.as_str()) {
-                found.push(name);
-            }
-        }
-    }
-    found.sort();
-    assert_eq!(
-        found, MAY_LAUNCH,
-        "ce que l'application livrée lance a changé"
-    );
-}
 
 /// Les hôtes que notre code joint sans qu'un compte les nomme : `docs/PRIVACY.md` §7 les cite tous.
 #[test]
@@ -337,6 +308,106 @@ fn every_host_written_in_the_code_is_declared_to_the_user() {
     );
     for host in hosts {
         assert!(page.contains(host), "{host} n'est pas dans docs/PRIVACY.md");
+    }
+}
+
+/// Des fichiers qui ne se compilent que pour les essais : leur nom, qui les déclare, et la déclaration
+/// marquée. L'essai vérifie qu'elle est toujours là.
+const TESTS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "mail-shell/src/end_to_end.rs",
+        "mail-shell/src/app.rs",
+        "#[cfg(test)]\n#[path = \"end_to_end.rs\"]\n",
+    ),
+    (
+        "mailcore/src/index/tests.rs",
+        "mailcore/src/index/mod.rs",
+        "#[cfg(test)]\nmod tests;\n",
+    ),
+];
+
+/// Vrai si le code livré nomme un type de connexion. `connects` cherche `TcpStream::connect`, qu'un
+/// `use … as` ou un `<T>::connect` contourne ; le nom du type, lui, est toujours écrit une fois.
+fn names_a_socket(text: &str) -> bool {
+    let code = shipped_code(text);
+    code.lines()
+        .map(code_only)
+        .any(|line| SOCKETS.iter().any(|it| line.contains(it)))
+}
+
+/// Vrai si le code livré lance un programme, sous ce nom ou renommé, ou fait ouvrir une adresse.
+fn launches(text: &str) -> bool {
+    let code = shipped_code(text);
+    let code: Vec<&str> = code.lines().map(code_only).collect();
+    code.iter()
+        .any(|line| line.contains("Command::new") || line.contains("open_url("))
+        || code
+            .join(" ")
+            .split(';')
+            .any(|it| it.contains("process::") && it.contains("Command"))
+}
+
+/// Les fichiers livrés pour lesquels `found` est vrai.
+fn shipped_files(found: fn(&str) -> bool) -> Vec<String> {
+    let root = root();
+    let mut out = Vec::new();
+    for crate_name in SHIPPED {
+        for file in sources(&root.join("crates").join(crate_name).join("src")) {
+            if found(&std::fs::read_to_string(&file).expect("source lisible")) {
+                out.push(relative(&file, &root).replacen("crates/", "", 1));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn no_other_shipped_file_even_names_a_socket() {
+    let mut expected: Vec<&str> = MAY_CONNECT.iter().chain(MAY_NAME).copied().collect();
+    expected.sort_unstable();
+    assert_eq!(shipped_files(names_a_socket), expected);
+}
+
+#[test]
+fn only_the_declared_shipped_files_launch_a_program() {
+    let mut found = shipped_files(launches);
+    for (file, declared_in, marked) in TESTS_ONLY {
+        let text = std::fs::read_to_string(root().join("crates").join(declared_in)).unwrap();
+        assert!(
+            text.replace('\r', "").contains(marked),
+            "{file} n'est plus réservé aux essais"
+        );
+        found.retain(|it| it != file);
+    }
+    assert_eq!(found, MAY_LAUNCH);
+}
+
+#[test]
+fn another_name_does_not_hide_a_socket_nor_a_program() {
+    for text in [
+        "use std::net::TcpStream as Canal;\nfn f() {\n    Canal::connect(x)\n}\n",
+        "use std::{\n    net::TcpStream as Canal,\n};\n",
+        "fn f() {\n    <std::net::TcpStream>::connect(x)\n}\n",
+    ] {
+        // Ce que l'autre recherche ne voit pas.
+        assert!(!connects(text) && names_a_socket(text), "{text}");
+    }
+    for text in [
+        "use std::process::Command as Outil;\n",
+        "use std::process::{\n    Child,\n    Command as Outil,\n};\n",
+        "fn f() {\n    std::process::Command::new(\"curl\")\n}\n",
+        "fn f() {\n    ctx.open_url(x)\n}\n",
+    ] {
+        assert!(launches(text), "{text}");
+    }
+    // Le contrôle inverse : ni un commentaire, ni un essai, ni une sortie de programme.
+    for text in [
+        "// TcpStream, Command::new\nfn f() {}\n",
+        "#[cfg(test)]\nmod tests {\n    use std::process::Command;\n    use std::net::TcpStream;\n}\n",
+        "use std::process::ExitCode;\nenum Command {\n    Serve,\n}\n",
+    ] {
+        assert!(!names_a_socket(text) && !launches(text), "{text}");
     }
 }
 

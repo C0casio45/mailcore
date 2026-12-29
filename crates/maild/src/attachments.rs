@@ -1823,6 +1823,19 @@ mod tests {
     use mailcore::BlobHash;
     use mailcore::attachtext::PdfState;
 
+    /// Les essais de bout en bout posent leurs propres bornes ; celles-ci sont celles du produit.
+    #[test]
+    fn the_delivered_bounds_really_bound() {
+        const MIB: usize = 1024 * 1024;
+        let limits = super::Extractor::new("programme").limits;
+        assert!(
+            (256 * MIB..=1024 * MIB).contains(&limits.memory),
+            "{limits:?}"
+        );
+        assert!((5..=30).contains(&limits.cpu.as_secs()), "{limits:?}");
+        assert!((60..=600).contains(&limits.silence.as_secs()), "{limits:?}");
+    }
+
     fn items() -> Vec<Item> {
         vec![
             Item {
