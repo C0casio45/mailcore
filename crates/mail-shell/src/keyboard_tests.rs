@@ -500,6 +500,40 @@ const SCENES: &[Scene] = &[
         it.unsaved = vec![written("perdu", None, 9)];
         it.drafts = vec![listed(1, "x"), listed(2, "x")];
     }),
+    ("boîte d'envoi", &[], |it| {
+        it.close_message();
+        it.view = View::Outbox;
+        it.outbox = [(1, "queued"), (2, "committing"), (3, "failed"), (4, "sent")]
+            .map(|(id, state)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "account": 1, "sender": "a@exemple.invalid",
+                    "recipients": ["b@exemple.invalid"], "state": state,
+                    "doubtful": state == "committing", "attempts": 1, "queued_at": 1,
+                    "last_error": "Refusé.", "resendable": state == "failed",
+                }))
+                .unwrap()
+            })
+            .into();
+    }),
+    ("source", &[], |it| {
+        read(it);
+        it.open_source(crate::worker::SourceOf::Message(2), "Le sujet".to_owned());
+        it.source.as_mut().unwrap().found = Some(dto::MessageSource {
+            headers: "Subject: Le sujet".to_owned(),
+            body: "Bonjour.".to_owned(),
+            total: 42,
+            headers_truncated: false,
+            body_truncated: false,
+            invalid_sequences: 0,
+            escaped_controls: 0,
+        });
+    }),
+    ("aperçu d'un texte", &[], |it| {
+        read(it);
+        it.parts.open(0);
+        it.parts
+            .arrived(2, 0, crate::parts::tests::a_text("notes.txt"));
+    }),
     ("recherche", &[], |it| {
         it.close_message();
         it.query = "devis".to_owned();
@@ -615,10 +649,12 @@ impl Hands {
 fn everything_that_answers_has_a_name() {
     let mut wrong = Vec::new();
     let mut fields = 0;
+    let mut seen = std::collections::BTreeSet::new();
     for it in SCENES {
         let hands = scene(it);
         let is_field = |it: &&Node| it.node.role() == accesskit::Role::TextInput;
         fields += hands.nodes.iter().filter(is_field).count();
+        seen.extend(hands.nodes.iter().map(|it| hands.name(&it.node)));
         wrong.extend(
             hands
                 .unnamed()
@@ -629,6 +665,19 @@ fn everything_that_answers_has_a_name() {
     assert!(wrong.is_empty(), "sans nom :\n{}", wrong.join("\n"));
     // Un contrôle qui ne voit aucun champ ne prouve rien.
     assert!(fields > 30, "{fields} champs vus");
+    // Chaque écran a montré ce qu'il annonce.
+    for name in [
+        "Texte de la pièce jointe",
+        "Source du message",
+        "Mot de passe",
+        "Signature",
+        "Annuler l'envoi",
+        "Chercher un dossier",
+        "Valeur de la condition 2",
+        "Copie cachée",
+    ] {
+        assert!(seen.contains(name), "« {name} » n'est sur aucun écran");
+    }
 }
 
 /// Le contrôle du contrôle : un champ comme egui le laisse, et une image qui se clique.

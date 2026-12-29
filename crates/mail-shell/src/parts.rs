@@ -1918,6 +1918,11 @@ pub(crate) mod tests {
         read(name, EXE)
     }
 
+    /// Une pièce lue, qui est un texte.
+    pub(crate) fn a_text(name: &str) -> Outcome {
+        read(name, b"Bonjour.\n")
+    }
+
     impl Parts {
         /// Un message d'une seule pièce.
         pub(crate) fn pretend_opened(&mut self, id: i64, name: &str) {
