@@ -425,20 +425,9 @@ fn keyboard_links(
     block: &Block,
     galley: &egui::Galley,
 ) -> Option<String> {
-    let mut links: Vec<(&str, String)> = Vec::new();
-    for run in &block.runs {
-        let Some(url) = run.style.link.as_deref() else {
-            continue;
-        };
-        // Un lien moitié gras est écrit en deux morceaux.
-        match links.iter_mut().find(|it| it.0 == url) {
-            Some((_, text)) => text.push_str(&run.text),
-            None => links.push((url, run.text.clone())),
-        }
-    }
     let mut chosen = None;
-    for (rank, (url, text)) in links.into_iter().enumerate() {
-        let lines = link_lines(galley, block, url);
+    for (rank, link) in written_links(galley, block).into_iter().enumerate() {
+        let WrittenLink { url, text, lines } = link;
         let lines = lines
             .into_iter()
             .map(|it| it.translate(response.rect.min.to_vec2()));
@@ -451,6 +440,69 @@ fn keyboard_links(
         }
     }
     chosen
+}
+
+/// Un lien d'un bloc : où il va, ce qu'il dit, et où il est écrit depuis le coin du texte.
+struct WrittenLink<'a> {
+    url: &'a str,
+    text: String,
+    lines: Vec<egui::Rect>,
+}
+
+/// Tous les liens d'un bloc, en **un seul** passage sur ses caractères : c'est refait à chaque image,
+/// et un expéditeur peut écrire des milliers de liens dans un seul paragraphe.
+fn written_links<'a>(galley: &egui::Galley, block: &'a Block) -> Vec<WrittenLink<'a>> {
+    let mut links: Vec<WrittenLink<'a>> = Vec::new();
+    // Un lien moitié gras est écrit en deux morceaux qui se suivent.
+    let mut of_run = Vec::with_capacity(block.runs.len());
+    for run in &block.runs {
+        let url = run.style.link.as_deref();
+        let follows = of_run.last().copied().flatten();
+        of_run.push(url.map(|url| match follows {
+            Some(last) if links.get(last).is_some_and(|it: &WrittenLink<'_>| it.url == url) => {
+                links[last].text.push_str(&run.text);
+                last
+            }
+            _ => {
+                links.push(WrittenLink {
+                    url,
+                    text: run.text.clone(),
+                    lines: Vec::new(),
+                });
+                links.len() - 1
+            }
+        }));
+    }
+    let mut owners = block
+        .runs
+        .iter()
+        .zip(of_run)
+        .flat_map(|(run, link)| run.text.chars().map(move |_| link));
+    for row in &galley.rows {
+        let mut current: Option<(usize, egui::Rect)> = None;
+        for glyph in &row.row.glyphs {
+            let at = row.pos + egui::vec2(glyph.pos.x, 0.0);
+            let size = egui::vec2(glyph.advance_width, row.row.size.y);
+            let own = egui::Rect::from_min_size(at, size);
+            let owner = owners.next().flatten();
+            current = match (current, owner) {
+                (Some((link, line)), Some(owner)) if link == owner => Some((link, line.union(own))),
+                (before, owner) => {
+                    if let Some((link, line)) = before {
+                        links[link].lines.push(line);
+                    }
+                    owner.map(|it| (it, own))
+                }
+            };
+        }
+        if let Some((link, line)) = current {
+            links[link].lines.push(line);
+        }
+        if row.ends_with_newline {
+            owners.next();
+        }
+    }
+    links
 }
 
 /// Où ce lien est écrit, ligne par ligne, depuis le coin du texte.
