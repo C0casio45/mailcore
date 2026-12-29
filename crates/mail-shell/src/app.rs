@@ -236,7 +236,7 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("Suppr", "Mettre à la corbeille"),
     ("D", "Déplacer"),
     ("X, Ctrl+clic, Maj+clic", "Choisir plusieurs messages"),
-    ("Ctrl Z", "Annuler le dernier rangement"),
+    ("Ctrl+Z", "Annuler le dernier rangement"),
     ("C", "Écrire"),
     ("R", "Répondre"),
     ("A", "Répondre à tous"),
@@ -1446,7 +1446,7 @@ impl Shell {
                             self.body.clear();
                             self.thread.clear();
                             self.open_error =
-                                Some("ce message n'existe plus dans le store".to_owned());
+                                Some("ce message n'est plus dans votre courrier".to_owned());
                         }
                     }
                 }
@@ -1493,8 +1493,7 @@ impl Shell {
                     {
                         view.found = *found;
                         if view.found.is_none() {
-                            view.error =
-                                Some("introuvable, ou son contenu manque du magasin".to_owned());
+                            view.error = Some("le contenu de ce message manque".to_owned());
                         }
                     }
                 }
@@ -3690,11 +3689,7 @@ impl Shell {
                                 if shown < body.len() {
                                     ui.add_space(6.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.weak(format!(
-                                            "{} blocs affichés sur {} —",
-                                            shown,
-                                            body.len()
-                                        ));
+                                        ui.weak("Le début du message est affiché —");
                                         if ui.button("afficher la suite").clicked() {
                                             more = true;
                                         }
@@ -3703,7 +3698,7 @@ impl Shell {
                             }
                             if message.body_truncated {
                                 ui.add_space(6.0);
-                                ui.weak("[corps tronqué par le service]");
+                                ui.weak("La fin de ce message, trop long, n'est pas affichée.");
                             }
                         });
                     }
@@ -4870,10 +4865,8 @@ fn image_banner(ui: &mut egui::Ui, message: &dto::Message, images_shown: bool) -
 /// Une seule fonction plutôt que trois littéraux : trois emplacements finiraient par porter
 /// trois formulations, et l'utilisateur ne reconnaîtrait pas que c'est la même chose.
 fn source_button(ui: &mut egui::Ui) -> egui::Response {
-    // `{ }` et plus `⛭` : ce dernier se lisait comme l'engrenage des paramètres, à côté de
-    // l'engrenage des paramètres.
-    ui.small_button("{ } Source")
-        .on_hover_text("Les octets du message, tels qu'ils sont : rien n'est décodé")
+    ui.small_button("Voir la source")
+        .on_hover_text("Le message brut, tel qu'il circule")
 }
 
 /// Le contenu de la fenêtre de source : les réserves, puis les en-têtes, puis le corps.
@@ -4886,19 +4879,13 @@ fn source_body(ui: &mut egui::Ui, source: &dto::MessageSource) {
         if source.invalid_sequences > 0 {
             ui.colored_label(
                 theme::warn(ui.ctx()),
-                format!(
-                    "{} séquence(s) non UTF-8, rendues par « \u{fffd} »",
-                    source.invalid_sequences
-                ),
+                "Des caractères illisibles sont remplacés par « \u{fffd} ».",
             );
         }
         if source.escaped_controls > 0 {
             ui.colored_label(
                 theme::warn(ui.ctx()),
-                format!(
-                    "{} caractère(s) de contrôle rendus visibles",
-                    source.escaped_controls
-                ),
+                "Des caractères invisibles sont montrés.",
             );
         }
         if source.headers_truncated {
@@ -4963,7 +4950,7 @@ fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
                 // par construction : cette coquille n'a aucun code capable d'aller chercher
                 // une ressource distante.
                 let label = match (alt.trim().is_empty(), source) {
-                    (true, Some(Source::Embedded)) => "[image embarquée]".to_owned(),
+                    (true, Some(Source::Embedded)) => "[image jointe au message]".to_owned(),
                     (true, Some(Source::Remote)) => "[image distante, non chargée]".to_owned(),
                     (true, None) => "[image bloquée]".to_owned(),
                     (false, Some(Source::Embedded)) => format!("[image : {alt}]"),
@@ -5241,10 +5228,8 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                         });
                     }
                     if invitation.attendees.len() > shown {
-                        ui.weak(format!(
-                            "… et {} autres",
-                            invitation.attendees.len() - shown
-                        ));
+                        let more = invitation.attendees.len() - shown;
+                        ui.weak(format!("… et {}", plural(more, "autre", "autres")));
                     }
                 });
                 ui.end_row();
@@ -5256,7 +5241,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
                 // — ce qui déplacerait un rendez-vous. Traduire la règle en français est un
                 // travail à part, qui commence par savoir laquelle des vingt formes on gère.
                 ui.label(egui::RichText::new(rows::brief(rule, 3)).monospace().small())
-                    .on_hover_text("La règle du fichier, affichée telle quelle : aucune occurrence n'est calculée.");
+                    .on_hover_text("La répétition telle que l'organisateur l'a écrite. mailcore ne calcule pas les dates suivantes.");
                 ui.end_row();
             }
         });

@@ -344,7 +344,9 @@ impl Batch {
             text.push_str(&format!(" Échec : {}.", self.lost.join(" ; ")));
         }
         if cfg!(windows) && self.unmarked {
-            text.push_str(" Ce disque ne garde pas la marque « vient d'Internet ».");
+            text.push_str(
+                " Sur ce disque, Windows ne préviendra pas que ces fichiers viennent d'Internet.",
+            );
         }
         let tone = match (self.lost.is_empty(), self.asked) {
             (false, _) => Tone::Failed,
@@ -404,7 +406,7 @@ pub struct Parts {
 }
 
 const OUTDATED: &str =
-    "Le serveur est trop ancien pour rendre les pièces jointes : le mettre à jour.";
+    "Le service mailcore est trop ancien pour les pièces jointes : mettez-le à jour.";
 
 impl Parts {
     /// Un autre message, ou plus aucun. `embedded` : les rangs des pièces montrées dans le corps.
@@ -729,7 +731,9 @@ impl Parts {
         {
             let mut text = format!("Enregistrée : {}", saved.path.display());
             if cfg!(windows) && !saved.marked {
-                text.push_str(" — ce disque ne garde pas la marque « vient d'Internet »");
+                text.push_str(
+                    " — sur ce disque, Windows ne préviendra pas que le fichier vient d'Internet",
+                );
             }
             self.asks.push(Ask::Say(Tone::Done, text));
         }
@@ -829,7 +833,7 @@ impl Parts {
                     self.asks.push(Ask::Say(
                         Tone::Attention,
                         format!(
-                            "« {name} » n'a pas été enregistrée. {}. Rouvrir le message pour confirmer.",
+                            "« {name} » n'a pas été enregistrée. {}. Rouvrez le message pour confirmer.",
                             danger.reason()
                         ),
                     ));
@@ -1369,7 +1373,7 @@ impl Parts {
         }
         ui.horizontal(|ui| {
             ui.set_height(ROW);
-            let back = egui::Button::new("← Message");
+            let back = egui::Button::new("← Retour au message");
             if ui.add(back).clicked() {
                 *close = true;
             }
@@ -1636,7 +1640,7 @@ fn web_page(
         many => format!("{many} images distantes ne sont pas chargées. "),
     };
     if web.unstyled {
-        missing.push_str("Les feuilles de style ne sont pas appliquées.");
+        missing.push_str("La présentation d'origine n'est pas reproduite.");
     }
     if !missing.is_empty() {
         ui.weak(missing.trim_end());
