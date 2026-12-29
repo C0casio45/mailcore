@@ -61,8 +61,8 @@ pub(super) fn answer_to(message: &dto::Message) -> (Vec<String>, Option<String>)
     let left_out = to.len() < read || asked.len() < message.reply_to.len();
     let notice = match (to.is_empty(), left_out) {
         (true, _) => format!(
-            "Ce message demande que la réponse n'aille pas à son expéditeur ({from}), mais ce qu'il \
-             donne est trop long pour être une adresse : à vous de choisir."
+            "Ce message demande que la réponse n'aille pas à son expéditeur ({from}), mais il ne \
+             donne pas d'adresse utilisable : à vous de choisir."
         ),
         (false, true) => format!(
             "Ce message demande que la réponse aille à ces adresses, et non à son expéditeur \

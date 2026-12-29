@@ -750,6 +750,7 @@ pub mod tests {
             ("https://autre.example/", "Bonjour M.Dupont / Mme Martin"),
             ("https://autre.example/", "Lire facture.pdf /2 pages"),
             ("https://autre.example/", "Suivez Node.js :) #promo"),
+            ("https://autre.example/", "etc./suite, etc. /suite"),
             ("https://banque.example/a", "banque.example /compte"),
             ("https://autre.example/", ""),
             ("mailto:x@banque.example", "x@banque.example"),
