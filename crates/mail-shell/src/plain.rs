@@ -20,6 +20,70 @@ const REFUSED: &str = "le démon refuse le jeton";
 const NO_ACCESS: &str = "Le service mailcore refuse cet ordinateur. La personne qui l'a installé peut \
                          redonner l'accès.";
 
+/// Un refus de rangement, tel que le terminal le lit, et ce que l'écran en dit. Le service explique
+/// par le protocole ; ici, il reste ce qui est arrivé et ce qu'on peut faire.
+const REFUSALS: [(&[&str], &str); 8] = [
+    (
+        &["ni MOVE ni UIDPLUS", "n'annonce pas MOVE"],
+        "Ce fournisseur ne permet pas à mailcore de ranger ce message.",
+    ),
+    (
+        &[
+            "--create",
+            "le dossier n'existe pas sur le serveur",
+            "n'est plus annoncé par le serveur",
+        ],
+        "Ce dossier n'existe pas chez le fournisseur : choisissez-en un autre.",
+    ),
+    (
+        &["ne sort de « Tous les messages »"],
+        "Chez Gmail, un message ne quitte « Tous les messages » que pour la corbeille.",
+    ),
+    (
+        &["sont des vues, pas des dossiers"],
+        "Chez Gmail, rien ne se range dans « Tous les messages », « Suivis » ou « Importants ».",
+    ),
+    (
+        &["[READ-ONLY]"],
+        "Le dossier de ce message est en lecture seule chez le fournisseur.",
+    ),
+    (
+        &["marqué supprimé par un autre client"],
+        "Un autre logiciel a marqué ce message comme supprimé : retirez-y cette marque, puis \
+         recommencez.",
+    ),
+    (
+        &[
+            "n'a pas pu être vérifiée",
+            "n'a pas dit où il a copié",
+            "COPYUID",
+            "a répondu OK",
+        ],
+        "On ne sait pas encore si le rangement a abouti : mailcore vérifiera à la prochaine \
+         synchronisation.",
+    ),
+    (
+        &["UIDVALIDITY"],
+        "Ce dossier n'a pas encore été relevé : synchronisez le compte, puis recommencez.",
+    ),
+];
+
+/// La phrase d'un refus de rangement, sans ce qui s'adresse à un terminal.
+#[must_use]
+pub fn refusal(reason: &str) -> &str {
+    let known = REFUSALS
+        .iter()
+        .find(|(marks, _)| marks.iter().any(|it| reason.contains(it)));
+    match known {
+        Some((_, said)) => said,
+        // Une option de `mail move` ne se tape nulle part ici.
+        None if reason.contains("--") || reason.contains("mail move") => {
+            "Le fournisseur n'a pas fait ce rangement."
+        }
+        None => reason,
+    }
+}
+
 /// La phrase, sans la proposition qui cite une commande.
 #[must_use]
 pub fn words(said: &str) -> String {
@@ -178,6 +242,60 @@ mod tests {
         for said in ["Le serveur mail a refusé : boîte pleine.", "Voir `INBOX`."] {
             assert_eq!(words(said), said);
         }
+    }
+
+    /// Une option de terminal ne se tape nulle part ici.
+    #[test]
+    fn a_refusal_never_quotes_a_command() {
+        for raw in [
+            "le dossier n'existe pas sur le serveur ; relancez avec --create. Rien n'a été touché.",
+            "Retirez la marque dans ce client, puis --retry.",
+            "mail move --cancel rend le message à la source",
+        ] {
+            let said = refusal(raw);
+            assert!(
+                !said.contains("--") && !said.contains("mail move"),
+                "{said}"
+            );
+        }
+        assert_eq!(refusal("Le quota est plein."), "Le quota est plein.");
+    }
+
+    /// Les phrases de `mailsync::moves`, telles que le service les écrit : aucune n'arrive à l'écran
+    /// avec son vocabulaire. Lues dans sa source, pour qu'une phrase récrite là-bas tombe ici.
+    #[test]
+    fn a_refusal_never_speaks_the_protocol() {
+        let source = include_str!("../../mailsync/src/moves.rs").replace("\r\n", "\n");
+        let mut seen = 0;
+        for chunk in source.split("const ").skip(1) {
+            let Some((head, rest)) = chunk.split_once(": &str =") else {
+                continue;
+            };
+            let Some((_, body)) = rest.split_once('"') else {
+                continue;
+            };
+            let Some((body, _)) = body.split_once("\";") else {
+                continue;
+            };
+            let lines: Vec<&str> = body.split("\\\n").map(str::trim_start).collect();
+            let raw = lines.concat();
+            let said = refusal(&raw);
+            for word in [
+                "MOVE",
+                "UIDPLUS",
+                "READ-ONLY",
+                "COPYUID",
+                "UID",
+                "store",
+                "docs/",
+                "purge",
+                "OK ",
+            ] {
+                assert!(!said.contains(word), "{head} : {said}");
+            }
+            seen += 1;
+        }
+        assert!(seen >= 14, "{seen} phrases lues");
     }
 
     /// Ce qui reste d'un refus, une fois la commande retirée, est une phrase entière.

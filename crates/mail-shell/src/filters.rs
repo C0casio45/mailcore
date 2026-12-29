@@ -338,13 +338,10 @@ impl Page {
                     "Rangement"
                 };
                 if pending.state == "queued" {
-                    ui.label(format!(
-                        "{what} en attente : une autre tâche tourne, le plus souvent une \
-                         synchronisation. Il partira derrière."
-                    ));
+                    ui.label(format!("{what} en attente : une autre tâche tourne avant."));
                 } else if pending.total > 0 {
                     ui.label(format!(
-                        "{what} en cours : {} message(s) examiné(s) sur {}.",
+                        "{what} en cours : {} sur {}.",
                         pending.done.min(pending.total),
                         pending.total
                     ));
@@ -521,13 +518,10 @@ impl Page {
                 .server_last_refusal
                 .as_deref()
                 .or(filter.last_refusal.as_deref())
-                .unwrap_or("sans phrase");
+                .map_or("sans raison connue", crate::plain::refusal);
             ui.colored_label(
                 crate::theme::warn(ui.ctx()),
-                format!(
-                    "{refused} déplacement(s) refusé(s) — les messages sont restés dans la boîte \
-                     de réception. Dernier refus : {reason}"
-                ),
+                format!("{} Dernier refus : {reason}", stayed(refused)),
             );
         }
 
@@ -661,15 +655,13 @@ impl Page {
             let said = if preview.matched == 0 {
                 "Aucun message de la boîte de réception ne correspond.".to_owned()
             } else {
-                format!(
-                    "{} message(s) correspondent, mais aucun ne peut être déplacé{}.",
-                    preview.matched,
-                    preview
-                        .last_refusal
-                        .as_deref()
-                        .map(|it| format!(" — {it}"))
-                        .unwrap_or_default()
-                )
+                let why = preview.last_refusal.as_deref().map(crate::plain::refusal);
+                let why = why.map(|it| it.trim_end_matches('.'));
+                let why = why.map(|it| format!(" — {it}")).unwrap_or_default();
+                match preview.matched {
+                    1 => format!("1 message correspond, mais il ne peut pas être rangé{why}."),
+                    n => format!("{n} messages correspondent, mais aucun ne peut être rangé{why}."),
+                }
             };
             ui.horizontal(|ui| {
                 ui.label(said);
@@ -679,15 +671,16 @@ impl Page {
             });
             return;
         }
-        let mut said = format!(
-            "{} message(s) de la boîte de réception partiraient vers « {target} ».",
-            preview.staged
-        );
-        if preview.refused > 0 {
-            said.push_str(&format!(
-                " {} autre(s) correspondent mais ne peuvent pas l'être.",
-                preview.refused
-            ));
+        let mut said = match preview.staged {
+            1 => format!("1 message de la boîte de réception irait dans « {target} »."),
+            n => format!("{n} messages de la boîte de réception iraient dans « {target} »."),
+        };
+        match preview.refused {
+            0 => {}
+            1 => said.push_str(" 1 autre correspond, mais ne peut pas être rangé."),
+            n => said.push_str(&format!(
+                " {n} autres correspondent, mais ne peuvent pas être rangés."
+            )),
         }
         ui.label(said);
         ui.horizontal(|ui| {
@@ -825,9 +818,8 @@ impl Page {
         let Some(job) = jobs.iter().find(|it| it.id == pending.job) else {
             self.pending = None;
             self.refused(
-                "Le démon a perdu la trace de cette application — il a peut-être redémarré. \
-                 Rien n'indique ce qui a été fait : relisez la boîte de réception, puis \
-                 recommencez si besoin."
+                "mailcore a peut-être redémarré entre-temps : on ne sait pas si le filtre a fini. \
+                 Regardez la boîte de réception, puis recommencez si besoin."
                     .to_owned(),
             );
             return false;
@@ -853,7 +845,7 @@ impl Page {
             }
             ("cancelled", _) => {
                 self.pending = None;
-                self.refused("Application annulée : rien n'a été mis en file.".to_owned());
+                self.refused("Annulé : aucun message n'a bougé.".to_owned());
                 false
             }
             _ => {
@@ -892,11 +884,12 @@ impl Page {
         // La phrase du job dit si la poussée a eu lieu : elle est composée après la décision,
         // par celui qui l'a prise.
         self.message = Some(match (applied.staged, said) {
-            (0, _) => "Rien n'a été mis en file : la boîte de réception a changé depuis le \
+            (0, _) => "Aucun message n'a bougé : la boîte de réception a changé depuis le \
                        comptage."
                 .to_owned(),
             (_, Some(said)) => format!("{said}."),
-            (n, None) => format!("{n} message(s) mis en file."),
+            (1, None) => "1 message rangé.".to_owned(),
+            (n, None) => format!("{n} messages rangés."),
         });
     }
 
@@ -907,6 +900,18 @@ impl Page {
         self.message = Some(message);
         // Un essai à blanc refusé ne laisse pas un « Les déplacer » qui ne repose sur rien.
         self.preview = None;
+    }
+}
+
+/// Ce que des déplacements refusés ont laissé en place.
+fn stayed(refused: u64) -> String {
+    match refused {
+        1 => {
+            "1 message n'a pas pu être rangé : il est resté dans la boîte de réception.".to_owned()
+        }
+        n => format!(
+            "{n} messages n'ont pas pu être rangés : ils sont restés dans la boîte de réception."
+        ),
     }
 }
 
@@ -1361,9 +1366,14 @@ mod tests {
     fn a_real_run_says_what_its_job_said_and_asks_for_the_list_again() {
         let mut page = states().remove(3);
         page.started(7, false, &job(41, "queued", None, ""));
-        let said = "3 message(s) mis en file par le filtre, puis poussés chez le serveur";
+        let said = "3 messages rangés, chez le fournisseur aussi";
         assert!(page.follow(&[job(41, "done", Some(numbers()), said)]));
-        assert!(page.message.as_deref().unwrap().contains("poussés"));
+        assert!(
+            page.message
+                .as_deref()
+                .unwrap()
+                .contains("3 messages rangés")
+        );
         assert!(!page.failed && !page.busy);
     }
 
@@ -1371,22 +1381,22 @@ mod tests {
     fn a_real_run_cancelled_after_staging_says_what_was_staged_and_not_nothing() {
         let mut page = states().remove(3);
         page.started(7, false, &job(43, "queued", None, ""));
-        let said = "3 message(s) mis en file par le filtre — poussée annulée, elle partira à la \
+        let said = "3 messages rangés ici — annulé avant de le dire au fournisseur, qui le saura à la \
                     prochaine synchronisation";
         assert!(
             page.follow(&[job(43, "cancelled", Some(numbers()), said)]),
             "la liste n'est pas relue alors que des messages sont partis"
         );
         let message = page.message.as_deref().unwrap();
-        assert!(message.contains("3 message(s) mis en file"), "{message}");
+        assert!(message.contains("3 messages rangés"), "{message}");
         assert!(!message.contains("rien"), "{message}");
     }
 
     #[test]
     fn a_lost_cancelled_or_failed_job_gives_the_hand_back_with_a_sentence() {
         for (jobs, phrase) in [
-            (Vec::new(), "perdu la trace"),
-            (vec![job(42, "cancelled", None, "")], "annulée"),
+            (Vec::new(), "on ne sait pas si le filtre a fini"),
+            (vec![job(42, "cancelled", None, "")], "Annulé"),
             (
                 vec![job(42, "failed", None, "ce filtre n'existe plus")],
                 "n'existe plus",
