@@ -332,10 +332,11 @@ impl Shell {
             self.probe.search = Some("servi");
         }
         self.wait_for_the_meaning(&asked, answer.semantic.as_ref());
-        let again = self.results.is_some() && self.found.said.asked == asked;
+        // Demandée d'un geste, la même recherche se montre comme une autre : il y a peut-être du neuf.
+        let by_hand = std::mem::take(&mut self.fresh_search);
+        let again = !by_hand && self.results.is_some() && self.found.said.asked == asked;
         if again && self.found.said.pages > 1 && !self.found.said.renewing {
             // La reprise du sens : la suite déjà lue reste, seul ce qu'il a trouvé s'y ajoute.
-            self.fresh_search = false;
             self.semantic = answer.semantic;
             let hidden = |it: &FoundRow| self.moving.hides(None, it.row.id);
             let near = answer.by_meaning.into_iter().filter(|it| !hidden(it));
@@ -349,7 +350,7 @@ impl Shell {
             self.show_results(rows);
             return;
         }
-        self.to_top |= std::mem::take(&mut self.fresh_search);
+        self.to_top |= by_hand;
         self.searched.clone_from(&asked.query);
         self.semantic = answer.semantic;
         self.found.cut = answer.truncated;

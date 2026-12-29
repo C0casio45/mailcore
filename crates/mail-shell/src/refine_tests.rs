@@ -876,3 +876,42 @@ fn a_service_that_announces_nothing_is_asked_as_before() {
     assert!(from.len() >= 200, "{}", from.len());
     assert!(from.iter().all(|it| *it == "paul@exemple.invalid"));
 }
+
+/// Relancée par l'utilisateur, une recherche montre ce qui est neuf, même après deux pages lues ; la
+/// reprise du sens, elle, garde la suite déjà lue.
+#[test]
+fn the_same_search_run_again_shows_what_is_new() {
+    for (pages, by_hand) in [(1, true), (2, true), (2, false)] {
+        let mut window = modern(WIDE);
+        window.search("facture");
+        window.it.take();
+        long(&mut window);
+        if pages == 2 {
+            window.scroll(200.0 * 28.0);
+            let asked = sent(&window).remove(0);
+            let rows = matching(401..=450, "all");
+            let second = understood(rows, json!([]), json!(["facture"]), 300, 300);
+            page(&mut window, asked, second);
+            assert_eq!(window.it.shell.visible().len(), 250);
+        }
+        if by_hand {
+            window.search("facture");
+        } else {
+            let again = window.it.shell.found.said.asked.clone();
+            window.it.shell.ask_search(again);
+        }
+        assert_eq!(sent(&window).len(), 1);
+        let rows = matching(std::iter::once(999).chain(201..=399), "all");
+        let mut fresh = understood(rows, json!([]), json!(["facture"]), 301, 301);
+        fresh["next"] = json!("8-200");
+        let texts = answer(&mut window, fresh);
+        let new = window.it.shell.visible().iter().any(|it| it.id == 999);
+        assert_eq!(new, by_hand, "{pages} pages, à la main : {by_hand}");
+        if by_hand {
+            assert!(says(&texts, "301 messages"), "{texts:?}");
+            assert!(says(&texts, "Sujet 999"), "la liste remonte : {texts:?}");
+        } else {
+            assert_eq!(window.it.shell.visible().len(), 250);
+        }
+    }
+}
