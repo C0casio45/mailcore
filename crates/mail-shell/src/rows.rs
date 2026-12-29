@@ -3,7 +3,7 @@
 use mailapi::dto;
 
 use super::UNREAD_KEY;
-use super::dates::list_date;
+use super::dates::{list_date, result_date};
 use crate::theme;
 
 /// Les colonnes, en points, de gauche à droite : la marque du non-lu, l'expéditeur, le sujet qui
@@ -15,6 +15,8 @@ const SENDER: f32 = 164.0;
 const ACCOUNT: f32 = 78.0;
 const ACCOUNT_MOST: f32 = 116.0;
 const DATE: f32 = 52.0;
+/// « 30 sept. 2023 », dans une recherche.
+const WHOLE_DATE: f32 = 90.0;
 /// Le blanc entre deux colonnes, et au bout de la ligne.
 const GAP: f32 = 12.0;
 /// Au-delà, le sujet s'éloigne trop de sa date pour qu'on suive la ligne des yeux.
@@ -43,6 +45,8 @@ pub(super) struct Around<'a> {
     pub picked: bool,
     /// Le dossier est connu : le drapeau lu peut se retourner d'ici.
     pub can_mark: bool,
+    /// La date dit son année entière : une recherche mêle les années.
+    pub whole_date: bool,
     /// On ne sait pas si elle est lue : une recherche ne le dit pas, et rend tout « non lu ».
     pub read_unknown: bool,
     /// Le compte. `Some("")` garde la colonne quand il n'est pas connu ; `None` la retire.
@@ -124,7 +128,11 @@ pub(super) fn row_widget(
         egui::Sense::CLICK
     };
     let response = ui.interact(rect, id, sense);
-    let date = list_date(row.date);
+    let (date, date_room) = if around.whole_date {
+        (result_date(row.date), WHOLE_DATE)
+    } else {
+        (list_date(row.date), DATE)
+    };
     let unread = row.unread && !around.read_unknown;
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -178,7 +186,7 @@ pub(super) fn row_widget(
         let date = ui.painter().layout_no_wrap(date, small.clone(), aside);
         put(ui, rect, right - date.size().x, date, aside);
     }
-    right -= DATE;
+    right -= date_room;
     if let Some(account) = around.account {
         let room = around.account_room.max(ACCOUNT);
         right -= room - GAP;
@@ -566,6 +574,28 @@ mod tests {
         assert!(matches!(short(&row()), std::borrow::Cow::Borrowed(_)));
         assert_eq!(start("été", 2), "ét…");
         assert_eq!(start("été", 3), "été");
+    }
+
+    /// La plus longue des dates tient dans sa colonne, sans toucher le compte.
+    #[test]
+    fn a_whole_date_fits_its_column() {
+        let mut widest = 0.0_f32;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::proportional(theme::SMALL_SIZE);
+            for month in 0..12 {
+                // Le 28 de chaque mois de 2000.
+                let date = result_date(946_728_000 + (27 + month * 30) * 86_400);
+                assert!(date.ends_with(" 2000"), "{date}");
+                let shown = ui
+                    .painter()
+                    .layout_no_wrap(date, font.clone(), egui::Color32::RED);
+                widest = widest.max(shown.size().x);
+            }
+        });
+        output.drop_without_applying_deltas();
+        assert!(widest > DATE && widest + 4.0 < WHOLE_DATE, "{widest}");
     }
 
     #[test]

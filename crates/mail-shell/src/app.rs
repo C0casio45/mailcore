@@ -104,6 +104,11 @@ mod answers;
 #[path = "feedback_scenes.rs"]
 mod feedback_scenes;
 
+/// La recherche : la place qu'elle rend, et ce qu'elle annonce.
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -545,6 +550,14 @@ pub struct Shell {
     reveal: Option<i64>,
     /// La liste vient de changer d'objet : elle repart du haut.
     to_top: bool,
+    /// La recherche qu'on attend est neuve : sa réponse repartira du haut. D'ici là, c'est encore la
+    /// liste d'avant qu'on regarde, et elle ne bouge pas.
+    fresh_search: bool,
+    /// L'ordre demandé avec la recherche en cours : par date, ou le plus pertinent d'abord. Celui de la
+    /// liste affichée est dans `found`.
+    newest: bool,
+    /// Le service a ignoré la demande de tri : elle ne se propose plus, jusqu'à son retour.
+    sort_unknown: bool,
     /// Le dernier message refermé : le clavier repart de là.
     left_at: Option<i64>,
     /// Le focus est sur une ligne : les flèches parcourent la liste, pas les boutons.
@@ -765,6 +778,9 @@ impl Shell {
             found: list::Found::default(),
             reveal: None,
             to_top: false,
+            fresh_search: false,
+            newest: false,
+            sort_unknown: false,
             left_at: None,
             row_focused: false,
             follow_focus: false,
@@ -1198,7 +1214,9 @@ impl Shell {
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
         self.reader_front = false;
-        self.to_top = true;
+        self.fresh_search = true;
+        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
+        self.newest = false;
         self.ask_search(query);
     }
 
@@ -1208,6 +1226,7 @@ impl Shell {
         self.worker.ask(Request::Search {
             query,
             limit: RESULTS,
+            newest: self.newest,
         });
     }
 
@@ -1445,9 +1464,14 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search { query, results } => {
-                    // On est passé à autre chose : un dossier, ou une autre recherche.
-                    if self.searching.take_if(|it| *it == query).is_none() {
+                Reply::Search {
+                    query,
+                    newest,
+                    results,
+                } => {
+                    // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
+                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none()
+                    {
                         continue;
                     }
                     if self.bench_state.phase == Phase::Probing {
@@ -1468,8 +1492,11 @@ impl Shell {
                         }
                         _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
                     };
+                    self.to_top |= std::mem::take(&mut self.fresh_search);
                     self.searched = query;
                     self.semantic = results.semantic;
+                    self.found.cut = results.truncated;
+                    self.learn_the_order(newest, &results.rows);
                     if results.search_available {
                         self.show_results(results.rows);
                     } else {
@@ -1861,6 +1888,8 @@ impl Shell {
                     }
                     if what == "recherche" {
                         self.searching = None;
+                        self.fresh_search = false;
+                        self.newest = self.found.newest;
                         // Refusée, elle le serait encore.
                         self.semantic_retry = None;
                     }
@@ -2235,6 +2264,7 @@ impl Shell {
     /// chaque chose où elle était.
     fn ask_what_it_did_not_know(&mut self) {
         self.parts.server_is_back();
+        self.sort_unknown = false;
         if std::mem::take(&mut self.background_unsupported) {
             self.worker.ask(Request::SemanticStatus);
         }
@@ -2476,6 +2506,9 @@ impl Shell {
         self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
+        // Pour des résultats que personne n'a vus : le dossier, lui, garde sa place.
+        self.to_top = false;
+        self.fresh_search = false;
         self.query.clear();
     }
 

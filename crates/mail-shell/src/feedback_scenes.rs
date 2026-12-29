@@ -89,6 +89,7 @@ fn the_choice_of_several_messages_answers() {
 fn writing_answers() {
     let compose = |shell: &mut Shell| {
         shell.close_message();
+        shell.accounts[0].address = Some("moi@exemple.invalid".to_owned());
         shell.accounts.push(dto::Account {
             id: 2,
             name: "compte-b".to_owned(),
@@ -100,7 +101,7 @@ fn writing_answers() {
     };
     window("écrire", &[], compose);
     window("écrire, menu Plus", &["Plus"], compose);
-    window("écrire, compte", &["compte-1 moi@exemple.fr"], compose);
+    window("écrire, compte", &["compte-1 moi@exemple.invalid"], compose);
     window("répondre", &[], |shell| {
         open(shell);
         shell.start_reply(false);
@@ -208,6 +209,24 @@ fn a_folder_search_and_its_lines_answer() {
         shell.close_message();
         shell.query = "sujet".to_owned();
     });
+}
+
+/// Des résultats, dans un ordre puis dans l'autre, et rien du tout par date.
+#[test]
+fn results_and_their_order_answer() {
+    for (name, newest, ids) in [
+        ("résultats", false, 3),
+        ("résultats par date", true, 3),
+        ("rien par date", true, 0),
+    ] {
+        window(name, &[], move |shell| {
+            shell.close_message();
+            shell.query = "sujet".to_owned();
+            shell.searched = "sujet".to_owned();
+            shell.found.newest = newest;
+            shell.show_results((1..=ids).map(row).collect());
+        });
+    }
 }
 
 /// Une petite fenêtre a ses propres boutons : le retour, et la colonne qui flotte.
