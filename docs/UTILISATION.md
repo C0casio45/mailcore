@@ -123,7 +123,8 @@ la fenêtre.
 | `facture -relance`, `devis OR facture` | sans un mot ; l'un ou l'autre |
 
 Un guillemet, un champ ou un opérateur rend toute la recherche exacte
-([`design-recherche-mots.md`](design-recherche-mots.md)).
+([`design-recherche-mots.md`](design-recherche-mots.md)). Un message déplacé garde son ancien dossier
+pour `folder:` jusqu'à une réindexation.
 
 **Par le sens**, il faut un modèle sur la machine qui tient le store. mailcore ne télécharge rien :
 
@@ -252,7 +253,7 @@ pas d'usage ordinaire.
 ## Quand quelque chose ne va pas
 
 - **Le journal** : l'application écrit dans le répertoire `journal` à côté de ses autres fichiers, et
-  donne son chemin dans « Paramètres », « Entretien ». Il ne contient ni sujet ni corps, mais des noms de serveurs et
+  donne son chemin dans « Paramètres », « Comptes », « En cas de problème ». Il ne contient ni sujet ni corps, mais des noms de serveurs et
   leurs réponses. Le relire avant de le joindre à un rapport.
 - **`mail doctor`** cherche ce qui manque entre les messages, la base et l'index.
 - **L'index et les vecteurs se refont** depuis les messages : `mail index`, puis
