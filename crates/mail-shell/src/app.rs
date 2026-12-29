@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use mailapi::dto;
 use mailapi::sender::honest_name;
+use mailapi::souvenir::Params;
 use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
@@ -48,6 +49,10 @@ mod rows;
 /// La liste.
 #[path = "list.rs"]
 mod list;
+
+/// Ce qu'on demande à la recherche, et ce que sa réponse dit. Voir [`seeking`].
+#[path = "seeking.rs"]
+mod seeking;
 
 /// Archiver, mettre à la corbeille, déplacer, annuler. Voir [`moving`].
 #[path = "moving.rs"]
@@ -115,6 +120,11 @@ mod feedback_scenes;
 #[path = "search_tests.rs"]
 mod search_tests;
 
+/// La recherche que le service comprend, et celle d'un service ancien.
+#[cfg(test)]
+#[path = "refine_tests.rs"]
+mod refine_tests;
+
 /// Le clavier dans la fenêtre entière, tel que le système l'envoie.
 #[cfg(test)]
 #[path = "keyboard_tests.rs"]
@@ -122,9 +132,6 @@ mod keyboard_tests;
 
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
-
-/// Résultats de recherche demandés.
-const RESULTS: u32 = 200;
 
 /// Après une page que le réseau n'a pas rendue, quand la redemander.
 const PAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -400,9 +407,9 @@ pub struct Shell {
     /// La recherche à refaire quand le sens démarrait : quand, laquelle, combien d'essais encore.
     /// Sans elle, le sens n'apparaissait qu'à la frappe suivante — l'utilisateur aurait cru que
     /// la première liste était tout ce qu'il y avait.
-    semantic_retry: Option<(Instant, String, u8)>,
+    semantic_retry: Option<(Instant, Params, u8)>,
     /// La recherche dont on attend la réponse. Toute autre réponse est en retard.
-    searching: Option<String>,
+    searching: Option<Params>,
     /// Ce que les résultats affichés répondent : la saisie a pu changer depuis.
     searched: String,
     /// Elle n'a pas pu être faite : l'index manque ou ne se lit pas. Une liste vide ne veut alors rien
@@ -1234,33 +1241,6 @@ impl Shell {
         }
     }
 
-    /// Lance la recherche saisie.
-    fn run_search(&mut self) {
-        let query = self.query.trim().to_owned();
-        if query.is_empty() {
-            self.results = None;
-            self.searching = None;
-            return;
-        }
-        // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
-        self.view = View::Messages;
-        self.reader_front = false;
-        self.fresh_search = true;
-        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
-        self.newest = false;
-        self.ask_search(query);
-    }
-
-    /// Demande une recherche, sans rien changer à ce qu'on regarde.
-    fn ask_search(&mut self, query: String) {
-        self.searching = Some(query.clone());
-        self.worker.ask(Request::Search {
-            query,
-            limit: RESULTS,
-            newest: self.newest,
-        });
-    }
-
     /// Traite les réponses arrivées depuis la dernière image.
     fn absorb(&mut self) {
         // Relu **une fois**, quel que soit le nombre de changements annoncés : fenêtre réduite, ils
@@ -1499,47 +1479,7 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Search {
-                    query,
-                    newest,
-                    results,
-                } => {
-                    // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
-                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none()
-                    {
-                        continue;
-                    }
-                    if self.bench_state.phase == Phase::Probing {
-                        self.probe.search = Some("servi");
-                    }
-                    let mut results = *results;
-                    results.rows.retain(|it| !self.moving.hides(None, it.id));
-                    // Le sens démarrait : la même recherche est refaite dans une seconde, tant que
-                    // la saisie n'a pas changé — trente fois au plus, le temps d'un chargement lent.
-                    let starting = results
-                        .semantic
-                        .as_ref()
-                        .is_some_and(|it| it.state == dto::SemanticState::Starting);
-                    self.semantic_retry = match self.semantic_retry.take() {
-                        _ if !starting => None,
-                        Some((_, again, left)) if again == query => {
-                            (left > 0).then(|| (Instant::now() + SEMANTIC_RETRY, again, left))
-                        }
-                        _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
-                    };
-                    self.to_top |= std::mem::take(&mut self.fresh_search);
-                    self.searched = query;
-                    self.semantic = results.semantic;
-                    self.found.cut = results.truncated;
-                    self.learn_the_order(newest, &results.rows);
-                    if results.search_available {
-                        self.show_results(results.rows);
-                    } else {
-                        // Rien n'a été cherché : la liste le dit, avec le geste.
-                        self.show_results(Vec::new());
-                    }
-                    self.search_broken = !results.search_available;
-                }
+                Reply::Search { asked, results } => self.searched_for(*asked, *results),
                 Reply::Sources(sources) => self.sources = sources,
                 Reply::Jobs(jobs) => {
                     self.jobs_waited = false;
@@ -2380,14 +2320,12 @@ impl Shell {
 
     /// Refait la recherche dont le sens démarrait, si la saisie n'a pas changé entre-temps.
     fn retry_semantic(&mut self, ctx: &egui::Context) {
-        let Some((at, query, left)) = &mut self.semantic_retry else {
+        let Some((at, asked, left)) = &mut self.semantic_retry else {
             return;
         };
         // Plus de recherche à l'écran, une autre saisie, ou une autre vue : la reprise n'a plus
         // d'objet — et elle ramènerait à la liste quelqu'un qui est allé voir sa file.
-        if self.results.is_none()
-            || self.query.trim() != query.as_str()
-            || self.view != View::Messages
+        if self.results.is_none() || self.query.trim() != asked.query || self.view != View::Messages
         {
             self.semantic_retry = None;
             return;
@@ -2400,8 +2338,8 @@ impl Shell {
         // Compté à l'envoi : une réponse qui ne vient pas compte aussi. Et rien d'autre ne bouge —
         // quelqu'un lit peut-être un des résultats.
         *left = left.saturating_sub(1);
-        let query = query.clone();
-        self.ask_search(query);
+        let asked = asked.clone();
+        self.ask_search(asked);
     }
 
     /// Relève les tâches de fond quand il y en a d'actives.
@@ -4433,8 +4371,7 @@ impl Shell {
                     } else {
                         self.probe.open = Some("aucune ligne");
                     }
-                    self.searching = Some("facture".to_owned());
-                    self.ask_search("facture".to_owned());
+                    self.ask_search(self.wanted("facture".to_owned()));
                 }
             }
             Phase::Probing => {

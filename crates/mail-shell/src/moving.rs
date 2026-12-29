@@ -98,10 +98,10 @@ impl Goal {
 }
 
 /// La liste telle qu'elle était au moment du geste : on n'y remet une ligne que si c'est la même.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Shown {
     folder: Option<i64>,
-    searched: Option<String>,
+    searched: Option<(String, mailapi::souvenir::Params)>,
 }
 
 /// Ce qu'une phrase garde d'un objet.
@@ -611,7 +611,10 @@ impl Shell {
     pub(super) fn shown_now(&self) -> Shown {
         Shown {
             folder: self.current,
-            searched: self.results.is_some().then(|| self.searched.clone()),
+            searched: self.results.is_some().then(|| {
+                let asked = self.found.said.asked.clone();
+                (self.searched.clone(), asked)
+            }),
         }
     }
 

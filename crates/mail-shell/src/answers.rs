@@ -517,7 +517,7 @@ fn enter_in_the_search_field_searches_and_opens_nothing() {
     }
     let asked = it.take();
     assert!(
-        asked.iter().any(|it| matches!(it, Request::Search { .. })),
+        asked.iter().any(|it| matches!(it, Request::Search(_))),
         "le contrôle : rien n'est cherché"
     );
     assert!(
@@ -787,7 +787,11 @@ fn a_search_by_meaning_that_fails_is_not_repeated_without_end() {
     let mut it = Played::new();
     it.shell.query = "facture".to_owned();
     it.shell.results = Some(Vec::new());
-    it.shell.semantic_retry = Some((Instant::now(), "facture".to_owned(), 30));
+    it.shell.semantic_retry = Some((
+        Instant::now(),
+        super::seeking::tests::plain("facture", false),
+        30,
+    ));
     let ctx = egui::Context::default();
     // En fenêtre étroite, quelqu'un lit un résultat : la reprise ne l'en chasse pas.
     it.shell.reader_front = true;
@@ -1525,14 +1529,14 @@ fn thread_of(ids: &[i64]) -> Box<dto::Thread> {
     })
 }
 
-fn found(ids: &[i64]) -> Box<dto::Results> {
-    Box::new(dto::Results {
+fn found(ids: &[i64]) -> dto::Results {
+    dto::Results {
         count: ids.len(),
         truncated: false,
         rows: ids.iter().copied().map(row).collect(),
         search_available: true,
         semantic: None,
-    })
+    }
 }
 
 #[test]
@@ -1617,11 +1621,7 @@ fn a_stranger_is_never_called_you_in_the_exchange() {
 #[test]
 fn a_search_that_was_left_never_takes_the_place_of_the_folder() {
     let mut it = Played::new();
-    let answer = |query: &str| Reply::Search {
-        query: query.to_owned(),
-        newest: false,
-        results: found(&[]),
-    };
+    let answer = |query: &str| super::seeking::tests::old_answer(query, false, &found(&[]));
     it.shell.query = "facture".to_owned();
     it.shell.run_search();
     it.shell.open_folder(4);

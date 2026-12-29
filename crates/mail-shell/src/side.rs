@@ -108,8 +108,12 @@ pub fn label(folder: &dto::Folder, folders: &[dto::Folder]) -> String {
     if !known.is_empty() && alone() {
         return known.to_owned();
     }
-    let leaf = folder.path.rsplit('/').next().unwrap_or(&folder.path);
-    leaf.to_owned()
+    leaf(&folder.path).to_owned()
+}
+
+/// Le dernier mot d'un chemin.
+pub fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// « Clients / Fontaine » : deux dossiers du même nom se distinguent.

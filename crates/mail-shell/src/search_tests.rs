@@ -4,25 +4,27 @@
 
 use super::answers::{Played, written};
 use super::moving::tests::{played, row};
+use super::seeking::tests::old_answer;
 use super::*;
 use crate::settle::tests::{click, key, place, texts_of};
+use mailapi::dispatch::Sort;
 
-const WIDE: egui::Vec2 = egui::vec2(1_280.0, 720.0);
-const SMALL: egui::Vec2 = egui::vec2(620.0, 640.0);
+pub(super) const WIDE: egui::Vec2 = egui::vec2(1_280.0, 720.0);
+pub(super) const SMALL: egui::Vec2 = egui::vec2(620.0, 640.0);
 
-type Seen = Vec<(String, egui::Pos2)>;
+pub(super) type Seen = Vec<(String, egui::Pos2)>;
 
 /// La fenêtre, comme `Shell::ui` la dessine : les panneaux, puis le clavier.
-struct Window {
-    it: Played,
-    ctx: egui::Context,
+pub(super) struct Window {
+    pub(super) it: Played,
+    pub(super) ctx: egui::Context,
     size: egui::Vec2,
     time: f64,
 }
 
 impl Window {
     /// Cent messages dans le dossier ouvert, aucun d'ouvert.
-    fn new(size: egui::Vec2) -> Self {
+    pub(super) fn new(size: egui::Vec2) -> Self {
         let mut it = played();
         it.shell.close_message();
         it.shell.left_at = None;
@@ -42,7 +44,7 @@ impl Window {
         window
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) -> Seen {
+    pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> Seen {
         self.time += 0.1;
         let input = egui::RawInput {
             time: Some(self.time),
@@ -61,19 +63,19 @@ impl Window {
         texts
     }
 
-    fn rest(&mut self) -> Seen {
+    pub(super) fn rest(&mut self) -> Seen {
         for _ in 0..3 {
             self.frame(Vec::new());
         }
         self.frame(Vec::new())
     }
 
-    fn press(&mut self, it: egui::Key) -> Seen {
+    pub(super) fn press(&mut self, it: egui::Key) -> Seen {
         self.frame(vec![key(it, true), key(it, false)]);
         self.rest()
     }
 
-    fn click(&mut self, label: &str) -> Seen {
+    pub(super) fn click(&mut self, label: &str) -> Seen {
         let at = place(&self.rest(), label);
         self.frame(click(at));
         self.frame(vec![egui::Event::PointerGone]);
@@ -81,8 +83,10 @@ impl Window {
     }
 
     /// Fait défiler la liste vers le bas.
-    fn scroll(&mut self, by: f32) -> Seen {
-        let over = lines(&self.rest())[0].1;
+    pub(super) fn scroll(&mut self, by: f32) -> Seen {
+        // Au milieu : la première est peut-être à moitié sous ce qui est au-dessus de la liste.
+        let shown = lines(&self.rest());
+        let over = shown[shown.len() / 2].1;
         self.frame(vec![
             egui::Event::PointerMoved(over),
             egui::Event::MouseWheel {
@@ -100,7 +104,7 @@ impl Window {
     }
 
     /// Tape cette recherche dans le champ, et la lance.
-    fn search(&mut self, words: &str) {
+    pub(super) fn search(&mut self, words: &str) {
         self.press(egui::Key::Slash);
         self.it.shell.query.clear();
         self.frame(vec![egui::Event::Text(words.to_owned())]);
@@ -122,24 +126,21 @@ impl Window {
 
     /// `newest` : l'ordre demandé, et non celui des lignes.
     fn answer_in(&mut self, words: &str, newest: bool, rows: Vec<dto::Row>, cut: bool) -> Seen {
-        self.it.say(Reply::Search {
-            query: words.to_owned(),
-            newest,
-            results: Box::new(dto::Results {
-                count: rows.len(),
-                truncated: cut,
-                rows,
-                search_available: true,
-                semantic: None,
-            }),
-        });
+        let results = dto::Results {
+            count: rows.len(),
+            truncated: cut,
+            rows,
+            search_available: true,
+            semantic: None,
+        };
+        self.it.say(old_answer(words, newest, &results));
         self.rest()
     }
 
     /// Les recherches demandées depuis la dernière fois, et leur ordre.
     fn asked(&self) -> Vec<(String, bool)> {
         let search = |it| match it {
-            Request::Search { query, newest, .. } => Some((query, newest)),
+            Request::Search(it) => Some((it.query, it.sort == Sort::Date)),
             _ => None,
         };
         self.it.take().into_iter().filter_map(search).collect()
@@ -153,7 +154,7 @@ fn lines(texts: &Seen) -> Seen {
     lines
 }
 
-fn says(texts: &Seen, label: &str) -> bool {
+pub(super) fn says(texts: &Seen, label: &str) -> bool {
     texts.iter().any(|it| it.0.contains(label))
 }
 
@@ -219,7 +220,10 @@ fn closing_a_result_comes_back_to_the_same_lines() {
         assert!(window.it.shell.results.is_some());
         // Le sens arrivé pendant la lecture ne déplace rien non plus.
         window.click(&wanted);
-        window.it.shell.ask_search("facture".to_owned());
+        window
+            .it
+            .shell
+            .ask_search(super::seeking::tests::plain("facture", false));
         window.answer("facture", 201..=290, false);
         window.press(egui::Key::Escape);
         assert_eq!(lines(&window.rest()), before, "après le sens, {size:?}");

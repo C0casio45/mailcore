@@ -1,11 +1,15 @@
 //! La liste des messages : virtualisée, parcourue au clavier, et la même que l'on cherche ou non.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use mailapi::dispatch::Sort;
 use mailapi::dto;
+use mailapi::souvenir::Params;
 
 use super::rows::{Around, MARK, RowAction, WIDEST, row_widget};
+use super::seeking::Said;
 use super::{Phase, Shell, dates, empty_state, semantic_banner};
 use crate::spans::{self, Spans};
 use crate::theme;
@@ -31,6 +35,10 @@ pub(super) struct Found {
     pub(super) cut: bool,
     /// Du plus récent au plus ancien, et le service l'a vraiment fait.
     pub(super) newest: bool,
+    /// Ce que la réponse a dit, gardé quand une ligne part ou revient.
+    pub(super) said: Said,
+    /// Un résultat de chaque dossier : leurs noms font la largeur de la colonne.
+    one_of_each: Vec<i64>,
 }
 
 impl Found {
@@ -67,9 +75,19 @@ impl Shell {
         let groups = spans::groups(&rows, &self.searched, cut, newest);
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
         let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
+        let said = std::mem::take(&mut self.found.said);
+        let mut seen = HashSet::new();
+        let first = |it: &dto::Row| said.places.get(&it.id).and_then(|it| it.first());
+        let one_of_each = rows
+            .iter()
+            .filter(|it| first(it).is_some_and(|it| seen.insert(it.folder)))
+            .map(|it| it.id)
+            .collect();
         self.found = Found {
             cut,
             newest,
+            said,
+            one_of_each,
             spans: Spans::titled(&before),
             groups,
             words: words_of(&self.searched),
@@ -112,7 +130,16 @@ impl Shell {
     fn turn_the_order(&mut self) {
         self.newest = !self.found.newest;
         self.fresh_search = true;
-        self.ask_search(self.searched.clone());
+        let sort = if self.newest {
+            Sort::Date
+        } else {
+            Sort::Relevance
+        };
+        let asked = Params {
+            sort,
+            ..self.found.said.asked.clone()
+        };
+        self.ask_search(asked);
     }
 
     /// Le geste du tri, quand il y a de quoi trier et un service qui sait le faire.
@@ -142,9 +169,15 @@ impl Shell {
         }
     }
 
-    /// Le compte d'une ligne, quand la liste en réunit plusieurs. `Some("")` : on ne sait pas.
-    fn account_of(&self, row: &dto::Row) -> Option<&str> {
-        let mixed = self.results.is_some() || self.current == Some(HOME);
+    /// Le compte d'une ligne, quand la liste en réunit plusieurs, et le dossier d'un résultat quand le
+    /// service le dit. `Some("")` : on ne sait pas.
+    fn account_of(&self, row: &dto::Row) -> Option<Cow<'_, str>> {
+        let found = self.results.is_some();
+        if found && !self.found.said.places.is_empty() {
+            let place = self.place_of(row.id, self.has_a_pane());
+            return Some(place.unwrap_or_default().into());
+        }
+        let mixed = found || self.current == Some(HOME);
         if !mixed || !self.names.several() {
             return None;
         }
@@ -152,7 +185,8 @@ impl Shell {
             .folder
             .or_else(|| self.found.folder_of(row.id))
             .and_then(|id| self.folders.iter().find(|it| it.id == id));
-        Some(folder.map_or("", |it| self.names.short(it.account_id, &it.account)))
+        let account = folder.map_or("", |it| self.names.short(it.account_id, &it.account));
+        Some(account.into())
     }
 
     /// La largeur de la colonne des comptes : le plus long des noms, dans des bornes.
@@ -165,6 +199,12 @@ impl Shell {
                 .layout_no_wrap(name.to_owned(), font.clone(), color);
             shown.size().x
         };
+        if self.results.is_some() && !self.found.one_of_each.is_empty() {
+            let tight = self.has_a_pane();
+            let ids = self.found.one_of_each.iter();
+            let named = ids.filter_map(|id| self.place_of(*id, tight));
+            return super::rows::place_room(named.map(|it| wide(&it)).fold(0.0, f32::max));
+        }
         let widest = self.names.shown().map(wide).fold(0.0, f32::max);
         super::rows::account_room(widest)
     }
@@ -400,13 +440,14 @@ impl Shell {
                 let Some(row) = self.visible().get(rank) else {
                     break;
                 };
+                let kept_in = self.account_of(row);
                 let around = Around {
                     selected: !picking && self.selected == Some(row.id),
                     picked: picking && self.picking.has(row.id),
                     can_mark,
                     whole_date: self.results.is_some(),
                     read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
-                    account: self.account_of(row),
+                    account: kept_in.as_deref(),
                     account_room,
                     reachable: rank == reachable,
                     words,
@@ -512,8 +553,8 @@ mod tests {
         // Un résultat que l'accueil montrait garde son compte ; un autre n'en invente pas.
         shell.searched = "sujet".to_owned();
         shell.show_results(vec![row(2, None), row(9, None)]);
-        assert_eq!(shell.account_of(&row(2, None)), Some("Compte2"));
-        assert_eq!(shell.account_of(&row(9, None)), Some(""));
+        assert_eq!(shell.account_of(&row(2, None)).as_deref(), Some("Compte2"));
+        assert_eq!(shell.account_of(&row(9, None)).as_deref(), Some(""));
         // Dans un dossier, il est écrit à gauche.
         shell.clear_search();
         shell.current = Some(4);

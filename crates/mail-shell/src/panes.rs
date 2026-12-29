@@ -525,7 +525,7 @@ impl Shell {
         };
         if field.lost_focus() && ui.input_mut(escape) {
             let shown = self.results.is_some().then_some(&self.searched);
-            let asked = self.searching.as_ref().or(shown);
+            let asked = self.searching.as_ref().map(|it| &it.query).or(shown);
             self.query = asked.cloned().unwrap_or_default();
         }
         if !clearing {

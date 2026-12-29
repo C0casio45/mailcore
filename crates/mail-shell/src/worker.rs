@@ -68,7 +68,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 
+use mailapi::dispatch::Sort;
 use mailapi::dto;
+use mailapi::souvenir::{Params, Recollected};
 use mailcore::store::blobs::BlobStore as _;
 use serde_json::{Value, json};
 
@@ -141,13 +143,8 @@ pub enum Request {
     },
     /// Le fil de discussion d'un message.
     Thread { id: i64 },
-    /// Une recherche plein texte.
-    Search {
-        query: String,
-        limit: u32,
-        /// Du plus récent au plus ancien. Un service ancien ignore la demande : la réponse se vérifie.
-        newest: bool,
-    },
+    /// Une recherche. Un service ancien ignore ce qu'il ne connaît pas : la réponse se vérifie.
+    Search(Box<Params>),
     /// Les profils que l'opérateur autorise à importer.
     Sources,
     /// Mettre un import en file. Un rang dans `Sources`, jamais un chemin.
@@ -505,12 +502,10 @@ pub enum Reply {
         thread: Box<dto::Thread>,
     },
     ///
-    /// `query` : ce qui a été cherché, et non ce que le champ contient maintenant.
+    /// `asked` : ce qui a été demandé, et non ce que le champ contient maintenant.
     Search {
-        query: String,
-        /// L'ordre **demandé**.
-        newest: bool,
-        results: Box<dto::Results>,
+        asked: Box<Params>,
+        results: Box<Recollected>,
     },
     Sources(Vec<dto::Source>),
     Jobs(Vec<dto::Job>),
@@ -918,6 +913,21 @@ pub(crate) enum Outcome {
 /// le faire, et rien ici ne sait s'il est bon.
 fn added(username: &str) -> String {
     format!("{username} est ajouté. mailcore essaie maintenant de relever son courrier.")
+}
+
+/// Les paramètres d'une recherche. Rien de neuf demandé : la forme d'avant, au mot près, celle qu'un
+/// service ancien a toujours reçue.
+fn search(asked: &Params) -> Value {
+    if (asked.is_asked() || asked.places)
+        && let Ok(params) = serde_json::to_value(asked)
+    {
+        return params;
+    }
+    let mut params = json!({"query": asked.query, "limit": asked.limit});
+    if asked.sort == Sort::Date {
+        params["sort"] = json!("date");
+    }
+    params
 }
 
 /// Le refus d'un service, selon son code.
@@ -2129,7 +2139,7 @@ fn bootstrap(link: &mut Link, limit: u32) -> Reply {
 }
 
 /// Le nom, la méthode et les paramètres d'une demande.
-fn describe(request: &Request) -> (&'static str, &'static str, Value) {
+pub(crate) fn describe(request: &Request) -> (&'static str, &'static str, Value) {
     use mailapi::method as m;
     match request {
         // Servie par `bootstrap`, qui enchaîne deux méthodes : jamais décrite comme un appel
@@ -2187,17 +2197,7 @@ fn describe(request: &Request) -> (&'static str, &'static str, Value) {
             SourceOf::Message(id) => ("source", m::MESSAGES_SOURCE, json!({"id": id})),
             SourceOf::Outgoing(id) => ("source", m::OUTBOX_SOURCE, json!({"id": id})),
         },
-        Request::Search {
-            query,
-            limit,
-            newest,
-        } => {
-            let mut params = json!({"query": query, "limit": limit});
-            if *newest {
-                params["sort"] = json!("date");
-            }
-            ("recherche", m::SEARCH_QUERY, params)
-        }
+        Request::Search(asked) => ("recherche", m::SEARCH_QUERY, search(asked)),
         Request::Sources => ("sources", m::JOBS_SOURCES, Value::Null),
         Request::StartImport { source } => (
             "import",
@@ -2412,9 +2412,8 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
             of,
             found: Box::new(from(result)?),
         },
-        Request::Search { query, newest, .. } => Reply::Search {
-            query,
-            newest,
+        Request::Search(asked) => Reply::Search {
+            asked,
             results: Box::new(from(result)?),
         },
         Request::Sources => Reply::Sources(from(result)?),
@@ -2541,7 +2540,7 @@ fn decode(request: Request, result: Value) -> Result<Reply, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
-    use super::{Compose, Link, Reply, Request, Worker, serve};
+    use super::{Compose, Link, Params, Reply, Request, Sort, Worker, serve};
     use crate::fetching::{Fetched, Fetcher, Order, Origin, Outcome, Reason};
     use crate::settings::{AccountForm, SubmissionForm};
     use mailcore::store::blobs::slow::Stall;
@@ -2640,15 +2639,18 @@ pub(crate) mod tests {
     /// Le tri part sous le nom que le service attend, et seulement quand on le demande.
     #[test]
     fn a_search_names_its_order_as_the_service_reads_it() {
-        use mailapi::dispatch::{SearchParams, Sort};
+        use mailapi::dispatch::SearchParams;
         for (newest, wanted) in [(false, Sort::Relevance), (true, Sort::Date)] {
-            let request = Request::Search {
+            let request = Request::Search(Box::new(Params {
                 query: "facture".to_owned(),
-                limit: 200,
-                newest,
-            };
+                limit: Some(200),
+                sort: wanted,
+                ..Params::default()
+            }));
             let (_, _, params) = super::describe(&request);
             assert_eq!(params.get("sort").is_some(), newest);
+            // Un service ancien reçoit ce qu'il a toujours reçu, et rien d'autre.
+            assert_eq!(params.as_object().unwrap().len(), 2 + usize::from(newest));
             let read: SearchParams = serde_json::from_value(params).unwrap();
             assert_eq!((read.sort, read.limit), (wanted, Some(200)));
         }

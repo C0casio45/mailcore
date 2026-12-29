@@ -4,6 +4,7 @@
 
 use super::answers::{Played, Real, written};
 use super::panes::tests::hello;
+use super::seeking::tests::{old_answer, plain};
 use super::tests::reading;
 use super::*;
 use crate::settle::tests::{Screen, click_through, settled};
@@ -127,12 +128,8 @@ fn a_search_that_did_not_run_does_not_say_that_nothing_matches() {
         };
         let mut it = Played::new();
         it.shell.current = Some(4);
-        it.shell.searching = Some("facture".to_owned());
-        it.say(Reply::Search {
-            query: "facture".to_owned(),
-            newest: false,
-            results: Box::new(results),
-        });
+        it.shell.searching = Some(plain("facture", false));
+        it.say(old_answer("facture", false, &results));
         shown(|ui| it.shell.list_pane(ui))
     };
     let broken = answer(false);
