@@ -147,6 +147,10 @@ pub struct Hello {
     /// La recherche par le sens, quand le démon la connaît. Absent d'un démon plus ancien.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<Semantic>,
+    /// Ce que `search.query` sait faire de plus : voir [`crate::souvenir::FEATURES`]. Vide d'un démon
+    /// plus ancien, qui ignorerait ces paramètres **sans le dire**.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_features: Vec<String>,
 }
 
 /// Un dossier et ses compteurs.

@@ -33,6 +33,7 @@ use mailsmtp::queue::HOLD;
 use serde_json::{Value, json};
 
 mod filing;
+mod souvenir;
 
 /// Délai d'attente par défaut de `store.wait`, en millisecondes.
 ///
@@ -136,6 +137,8 @@ pub struct Api {
     preparing: crate::preparing::Preparing,
     /// La recherche par le sens. `None` : `search.query` reste le plein texte du répartiteur.
     semantic: Option<Arc<crate::semantic::Engine>>,
+    /// Les listes dont un client lit la suite, et leur connexion.
+    shelf: Arc<souvenir::Shelf>,
 }
 
 impl std::fmt::Debug for Api {
@@ -163,6 +166,13 @@ const READS: &[&str] = &[
     mailapi::method::FILTERS_LIST,
 ];
 
+/// Vrai si ce `search.query` demande à être compris, filtré ou poursuivi. Un client d'avant n'envoie
+/// aucun de ces champs, et reçoit la réponse d'avant.
+fn wants_more(params: &Value) -> bool {
+    let given = |name: &str| params.get(name).is_some_and(|it| !it.is_null());
+    params.get("interpret") == Some(&Value::Bool(true)) || given("filters") || given("after")
+}
+
 impl Api {
     /// Construit le service autour d'une boîte partagée avec le serveur MCP.
     #[must_use]
@@ -179,6 +189,7 @@ impl Api {
             shepherd: None,
             improver: None,
             semantic: None,
+            shelf: Arc::default(),
         }
     }
 
@@ -302,6 +313,8 @@ impl Api {
         let outcome = if mailapi::method::SERVED_BY_TRANSPORT.contains(&request.method.as_str()) {
             self.transport_method(&request.method, request.params.clone())
                 .await
+        } else if request.method == mailapi::method::SEARCH_QUERY && wants_more(&request.params) {
+            self.recollect(request.params.clone()).await
         } else if request.method == mailapi::method::SEARCH_QUERY
             // Par date, le sens n'a rien à dire : il n'a que des voisins, jamais un oui ou un non.
             && request.params.get("sort").and_then(Value::as_str) != Some("date")
@@ -324,11 +337,16 @@ impl Api {
             // sait, et un client ne doit pas avoir à le deviner.
             match outcome {
                 Ok(mut value) if request.method == mailapi::method::SERVER_HELLO => {
-                    if let Some(semantic) = self.describe_semantic(None, false)
-                        && let Ok(encoded) = encode(&semantic)
-                        && let Some(object) = value.as_object_mut()
-                    {
-                        object.insert("semantic".to_owned(), encoded);
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "search_features".to_owned(),
+                            json!(mailapi::souvenir::FEATURES),
+                        );
+                        if let Some(semantic) = self.describe_semantic(None, false)
+                            && let Ok(encoded) = encode(&semantic)
+                        {
+                            object.insert("semantic".to_owned(), encoded);
+                        }
                     }
                     Ok(value)
                 }

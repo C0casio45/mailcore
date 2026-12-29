@@ -1252,6 +1252,7 @@ pub(super) mod tests {
             revision: String::new(),
             messages: 0,
             semantic: None,
+            search_features: Vec::new(),
         }
     }
 

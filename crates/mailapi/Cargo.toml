@@ -13,6 +13,8 @@ mailcore.workspace   = true
 mailhtml.workspace   = true
 # Les types de l'invitation lue, projetés vers le contrat de fil par `invitation()`.
 mailcal.workspace    = true
+# Le jour qu'il est chez le client, pour « l'an dernier » ; déjà au graphe par la coquille.
+jiff.workspace       = true
 serde.workspace      = true
 serde_json.workspace = true
 thiserror.workspace  = true
