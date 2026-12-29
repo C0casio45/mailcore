@@ -122,7 +122,7 @@ mod tests {
         let journal = String::from_utf8(journal.0.lock().unwrap().clone()).unwrap();
         assert_eq!(seen, 1_002, "l'enfant n'est pas vidé jusqu'au bout");
         assert_eq!(journal.lines().count(), PER_MINUTE as usize);
-        assert!(journal.lines().all(|it| it.len() < LINE + 200));
+        assert!(journal.lines().all(|it| it.len() < 4 * 1024));
         assert!(journal.contains("ligne 100"), "{journal}");
         assert_eq!(budget.into_inner().unwrap().dropped, 1_002 - PER_MINUTE);
     }

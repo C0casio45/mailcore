@@ -752,14 +752,14 @@ un compte avec son courrier.** Voici ce qui reste, et ce qui marche.
 
 **Pour tout enlever**, application et démon fermés :
 
-1. effacer le répertoire du store, et ses sauvegardes : par défaut `%APPDATA%\mailcore` sous Windows, ou
+1. oublier chaque compte (`mail account forget`), et `mail daemon logout` pour le jeton d'un démon : le
+   trousseau survit au store. Sinon, y retirer les entrées « mailcore » — sous Windows, le Gestionnaire
+   d'identification ;
+2. effacer le répertoire du store, et ses sauvegardes : par défaut `%APPDATA%\mailcore` sous Windows, ou
    celui donné à `--store`, ou le volume du démon. Tout y est — messages, recherche, vecteurs, brouillons,
    file, filtres, signatures. **C'est sans retour** pour ce que le fournisseur n'a plus : courrier repris
    de Thunderbird, messages effacés chez lui, brouillons ;
-2. effacer `%LOCALAPPDATA%\mailcore` : cache, journal, fichiers du §8 ;
-3. oublier chaque compte **avant** l'étape 1, ou retirer du trousseau les entrées « mailcore » (sous
-   Windows, le Gestionnaire d'identification) : elles survivent au store. `mail daemon logout` retire le
-   jeton d'un démon.
+3. effacer `%LOCALAPPDATA%\mailcore` : cache, journal, fichiers du §8.
 
 Les pièces enregistrées dans Téléchargements ne sont pas suivies : elles sont à l'utilisateur. Et sous
 Windows, `%APPDATA%` est le profil **itinérant** : sur un poste d'entreprise qui le synchronise, le store y

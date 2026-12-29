@@ -3226,17 +3226,17 @@ mod tests {
         )
         .await;
         let shapes = [
-            json!({"cc": ["paul@ailleurs.fr"], "bcc": ["discret@ailleurs.fr"]}),
-            json!({"in_reply_to": "<un@exemple.fr>", "references": ["<un@exemple.fr>"]}),
+            json!({"cc": ["paul@ailleurs.invalid"], "bcc": ["discret@ailleurs.invalid"]}),
+            json!({"in_reply_to": "<un@exemple.invalid>", "references": ["<un@exemple.invalid>"]}),
             json!({"html": "<p>bonjour</p>"}),
             json!({"signature": true}),
             json!({"attachments": [{"filename": "relevé.csv", "blob": piece, "size": 9}]}),
-            json!({"html": "<p>bonjour</p>", "signature": true, "bcc": ["discret@ailleurs.fr"],
+            json!({"html": "<p>bonjour</p>", "signature": true, "bcc": ["discret@ailleurs.invalid"],
                 "attachments": [{"filename": "a.csv", "blob": piece, "size": 9}]}),
         ];
         let mut parts = 0;
         for shape in shapes {
-            let mut params = json!({"account": 1, "to": ["jean@ailleurs.fr"], "text": "bonjour"});
+            let mut params = json!({"account": 1, "to": ["jean@ailleurs.invalid"], "text": "bonjour"});
             params
                 .as_object_mut()
                 .unwrap()

@@ -32,7 +32,7 @@ impl Drop for Maild {
 /// Un store avec un message en HTML : du texte brut n'atteindrait jamais l'analyseur HTML.
 fn store() -> (tempfile::TempDir, Utf8PathBuf, i64) {
     let raw = format!(
-        "Message-ID: <un@exemple.fr>\r\nFrom: {FROM}\r\n\
+        "Message-ID: <un@exemple.invalid>\r\nFrom: {FROM}\r\n\
          To: destinataire@exemple.fr\r\nSubject: {SUBJECT}\r\n\
          Content-Type: text/html; charset=utf-8\r\n\r\n\
          <table><p>{BODY}</p></table>\r\n"
@@ -49,7 +49,7 @@ fn store() -> (tempfile::TempDir, Utf8PathBuf, i64) {
     let (id, _) = writer
         .insert_message(&NewMessage {
             blob,
-            rfc822_id: Some("<un@exemple.fr>"),
+            rfc822_id: Some("<un@exemple.invalid>"),
             date: 1_700_000_000,
             from_addr: FROM,
             from_name: None,
