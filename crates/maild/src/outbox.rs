@@ -848,6 +848,68 @@ mod tests {
         assert!(deliverable.is_empty(), "elle repartirait d'elle-même");
     }
 
+    /// Un autre remettant tient le verrou, la remise d'ici échoue, et l'autre finit par envoyer. Rend
+    /// ce qu'a rendu `failing`, qui doit avoir attendu, et la ligne telle qu'elle reste.
+    fn while_another_delivers<T: Send + 'static>(
+        failing: impl FnOnce(&mailcore::Store, &mailcore::Outgoing) -> T + Send + 'static,
+    ) -> (T, mailcore::Outgoing) {
+        let (_dir, root, store, account, blob) = without_submission();
+        let to = ["jean@ailleurs.fr".to_owned()];
+        let id = store
+            .enqueue(account, blob, "marie@exemple.fr", &to, 42, 1_000, None)
+            .unwrap();
+        let lock = store.lock_delivery().unwrap();
+        assert!(
+            store
+                .claim_outgoing(id, mailcore::SendState::Queued)
+                .unwrap()
+        );
+        let job = store.outgoing(id).unwrap().unwrap();
+        let (told, heard) = std::sync::mpsc::channel();
+        let here = std::thread::spawn(move || {
+            let store = mailcore::Store::open(&root).unwrap();
+            told.send(failing(&store, &job)).unwrap();
+        });
+        assert!(
+            heard.recv_timeout(Duration::from_millis(500)).is_err(),
+            "la ligne d'un autre remettant a été décidée sans attendre le verrou"
+        );
+        assert_eq!(
+            store.outgoing(id).unwrap().unwrap().state,
+            mailcore::SendState::Sending
+        );
+        assert!(store.cross_frontier(id).unwrap());
+        store
+            .commit_outgoing(id, mailcore::SendState::Sent)
+            .unwrap();
+        drop(lock);
+        let said = heard.recv_timeout(Duration::from_secs(300)).unwrap();
+        here.join().unwrap();
+        (said, store.outgoing(id).unwrap().unwrap())
+    }
+
+    #[test]
+    fn a_panic_never_overwrites_what_another_deliverer_is_sending() {
+        // Sans le verrou, la ligne passait `failed`, renvoi proposé, sur un message en train de partir.
+        let (sent, line) = while_another_delivers(|store, job| {
+            super::guarded(store, job.id, 1_000, || {
+                panic!("panique voulue par le test")
+            })
+        });
+        assert!(sent, "le message est parti, et l'annonce ne le dit pas");
+        assert_eq!(line.state, mailcore::SendState::Sent);
+        assert!(!line.resendable && line.last_error.is_none(), "{line:?}");
+    }
+
+    #[test]
+    fn holding_back_never_requeues_what_another_deliverer_is_sending() {
+        let ((), line) = while_another_delivers(|store, job| {
+            super::hold(store, job, 1_000, "en attente");
+        });
+        assert_eq!(line.state, mailcore::SendState::Sent);
+        assert!(line.last_error.is_none(), "{line:?}");
+    }
+
     /// Un facteur dont le transport accepte tout.
     fn accepting(root: &camino::Utf8Path) -> Postman {
         Postman::start_with(
