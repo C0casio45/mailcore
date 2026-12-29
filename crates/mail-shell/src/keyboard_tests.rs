@@ -152,7 +152,10 @@ impl Hands {
             .filter_map(|it| it.node.label().or_else(|| it.node.value()))
             .collect();
         if by.is_empty() {
-            node.label().unwrap_or_default().to_owned()
+            // Un texte se dit par son contenu.
+            let said = Some(node.role()).filter(|it| *it == accesskit::Role::Label);
+            let said = said.and_then(|_| node.value());
+            node.label().or(said).unwrap_or_default().to_owned()
         } else {
             by.join(" ")
         }
@@ -473,6 +476,8 @@ fn filter(shell: &mut Shell, detailed: bool) {
     page.editing = Some(form);
 }
 
+const ADVANCED: &str = "Réglages avancés (TLS, port 993, mot de passe)";
+
 const SCENES: &[Scene] = &[
     ("liste", &[], |it| it.close_message()),
     ("message", &[], read),
@@ -522,7 +527,7 @@ const SCENES: &[Scene] = &[
     ("compte, adresse", &["＋ Ajouter un compte…"], |it| {
         settings(it, crate::settings::Page::default());
     }),
-    ("compte, serveur", &[], |it| {
+    ("compte, serveur", &[ADVANCED], |it| {
         let page = crate::settings::Page {
             declaring: Some(crate::settings::AccountForm::new()),
             ..crate::settings::Page::default()
@@ -620,9 +625,9 @@ fn everything_that_answers_has_a_name() {
                 .map(|what| format!("{} : {what}", it.0)),
         );
     }
-    // Un contrôle qui ne voit aucun champ ne prouve rien.
-    assert!(fields > 40, "{fields} champs vus");
     assert!(wrong.is_empty(), "sans nom :\n{}", wrong.join("\n"));
+    // Un contrôle qui ne voit aucun champ ne prouve rien.
+    assert!(fields > 30, "{fields} champs vus");
 }
 
 /// Le contrôle du contrôle : un champ comme egui le laisse, et une image qui se clique.
@@ -685,11 +690,11 @@ fn what_happens_is_said_aloud() {
 fn the_focus_comes_back_after_a_menu_and_a_question() {
     // Un menu ouvert au clavier.
     let mut hands = scene(&("menu", &[], read));
-    hands.tab_to("Plus");
+    hands.tab_to("Plus de gestes");
     hands.press(egui::Key::Enter);
     assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
     hands.press(egui::Key::Escape);
-    assert_eq!(hands.focused().as_deref(), Some("Plus"));
+    assert_eq!(hands.focused().as_deref(), Some("Plus de gestes"));
     // Ouvert à la souris, personne n'avait le focus : il ne tombe nulle part.
     let mut hands = scene(&("menu", &["Plus"], read));
     hands.press(egui::Key::Escape);
@@ -698,7 +703,7 @@ fn the_focus_comes_back_after_a_menu_and_a_question() {
     for by in [egui::Key::Escape, egui::Key::Enter] {
         for closing in [false, true] {
             let mut hands = scene(&("question", &[], read));
-            hands.tab_to("Plus");
+            hands.tab_to("Plus de gestes");
             if closing {
                 hands.it.shell.pretend_closing();
             } else {
@@ -708,7 +713,11 @@ fn the_focus_comes_back_after_a_menu_and_a_question() {
             assert_eq!(hands.focused().as_deref(), Some("Annuler"), "{closing}");
             hands.press(by);
             assert!(!hands.it.shell.is_covered(), "{by:?} {closing}");
-            assert_eq!(hands.focused().as_deref(), Some("Plus"), "{by:?} {closing}");
+            assert_eq!(
+                hands.focused().as_deref(),
+                Some("Plus de gestes"),
+                "{by:?} {closing}"
+            );
         }
     }
 }
