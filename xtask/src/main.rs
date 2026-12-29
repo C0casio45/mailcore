@@ -43,6 +43,8 @@ mod scan;
 mod schema;
 mod secrets;
 mod semantic;
+mod souvenir;
+mod souvenir_queries;
 mod tolerance;
 mod tolerance_queries;
 mod ui;
@@ -154,6 +156,25 @@ enum Command {
         /// Tours de la mesure du coût ; le premier est jeté.
         #[arg(long, default_value_t = 3)]
         rounds: usize,
+        /// Passer par la recherche qui comprend la demande : la clause 6 de `measure-souvenir`.
+        #[arg(long, conflicts_with = "cost")]
+        understood: bool,
+    },
+
+    /// Retrouver un ancien message avec ce dont on se souvient : une personne, une époque, une pièce,
+    /// quelques mots — 98 requêtes gelées sur dix ans de courrier inventé, et la règle qui juge.
+    ///
+    /// **Aucun `--store`** : le banc écrit, donc il crée son propre répertoire jetable sous `work`.
+    MeasureSouvenir {
+        /// Où créer le répertoire jetable.
+        #[arg(long, default_value = "target/measure-souvenir")]
+        work: Utf8PathBuf,
+        /// Lire le jeu de réserve : une seule fois, quand le moteur est fini.
+        #[arg(long)]
+        reserve: bool,
+        /// Dérégler le corpus exprès : la règle doit alors être refusée.
+        #[arg(long)]
+        control: Option<souvenir::Control>,
     },
 
     /// Ce que coûtent ranger et annuler par lots, sous le verrou de la boîte. **Aucun `--store`** :
@@ -1207,9 +1228,19 @@ fn run() -> Result<()> {
         Command::MeasureReplies { store, limit } => replies::measure(&store, limit),
         Command::MeasureFollowup { messages } => followup::measure(messages),
         Command::MeasureFilters { messages } => filters::measure(messages),
-        Command::MeasureTolerance { work, cost, rounds } => match cost {
+        Command::MeasureSouvenir {
+            work,
+            reserve,
+            control,
+        } => souvenir::measure(&work, reserve, control),
+        Command::MeasureTolerance {
+            work,
+            cost,
+            rounds,
+            understood,
+        } => match cost {
             Some(messages) => tolerance::cost(&work, messages, rounds),
-            None => tolerance::measure(&work),
+            None => tolerance::measure(&work, understood),
         },
         Command::MeasureGestures { messages } => gestures::measure(messages),
         Command::MeasureMerge {

@@ -22,6 +22,7 @@ use std::io::Write;
 use anyhow::{Context, Result, bail};
 use mailapi::client::Client;
 use mailapi::dto;
+use mailapi::souvenir::Recollected;
 use serde_json::json;
 
 use mailapi::human;
@@ -171,22 +172,30 @@ pub fn source(daemon: &str, target: super::source::Target, headers_only: bool) -
 /// # Errors
 ///
 /// Si le démon est injoignable ou la requête invalide.
-pub fn search(daemon: &str, query: &str, limit: usize) -> Result<()> {
+pub fn search(daemon: &str, args: &super::search::SearchArgs) -> Result<()> {
     let mut client = connect(daemon)?;
     let started = std::time::Instant::now();
-    let results: dto::Results =
-        client.typed("search.query", json!({"query": query, "limit": limit}))?;
+    let mut params = args.params();
+    let mut page: Recollected = client.typed("search.query", json!(params))?;
+    for _ in 1..args.page {
+        let Some(next) = page.next.take() else {
+            anyhow::bail!("il n'y a pas de page {}", args.page);
+        };
+        params.after = Some(next);
+        page = client.typed("search.query", json!(params))?;
+    }
     let elapsed = started.elapsed();
 
-    if !results.search_available {
+    if !page.search_available {
         println!("L'index plein texte est absent côté démon : aucun résultat possible.");
         println!("Lancer `mail index --daemon {daemon}`.");
         return Ok(());
     }
-
-    println!("{} résultat(s) en {elapsed:.1?}", results.count);
+    if page.interpretation.is_none() {
+        println!("Ce démon est plus ancien : la demande a été cherchée mot à mot.");
+    }
     // L'état du sens, quand il n'a pas répondu : la phrase et la commande viennent du démon.
-    if let Some(semantic) = results
+    if let Some(semantic) = page
         .semantic
         .as_ref()
         .filter(|it| it.state != dto::SemanticState::Ready)
@@ -196,25 +205,7 @@ pub fn search(daemon: &str, query: &str, limit: usize) -> Result<()> {
             println!("Sur la machine du démon : {gesture}");
         }
     }
-    println!();
-    for row in &results.rows {
-        let who = row.sender();
-        // « ≈ » : trouvé par le sens, pas par les mots cherchés.
-        let meaning = if row.found_by == Some(dto::FoundBy::Meaning) {
-            "≈ "
-        } else {
-            ""
-        };
-        println!(
-            "{}  {}  {meaning}{}",
-            human::date(row.date),
-            truncate(&human::line(who), 28),
-            human::line(&row.subject)
-        );
-    }
-    if results.truncated {
-        println!("\n(limite atteinte — il y a probablement d'autres résultats)");
-    }
+    super::search::show(&page, args, elapsed);
     Ok(())
 }
 
@@ -367,15 +358,6 @@ fn unit(job: &dto::Job) -> String {
     }
 }
 
-/// Coupe une chaîne à `width` caractères, sans couper au milieu d'un caractère.
-fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return format!("{text:<width$}");
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -462,19 +444,5 @@ mod tests {
         // serait faux.
         assert!(progress_line(&job_of("import", 1_500_000, 3_000_000)).contains("Mio"));
         assert!(progress_line(&job_of("index", 5_000, 10_000)).contains("messages"));
-    }
-
-    #[test]
-    fn truncation_never_splits_a_character() {
-        // Des noms d'expéditeurs accentués, il y en a partout dans le corpus.
-        let long = "Ééééééééééééééééééééééééééééééééé";
-        let cut = truncate(long, 10);
-        assert_eq!(cut.chars().count(), 10);
-        assert!(cut.ends_with('…'));
-    }
-
-    #[test]
-    fn a_short_name_is_padded_so_columns_line_up() {
-        assert_eq!(truncate("ab", 5).chars().count(), 5);
     }
 }

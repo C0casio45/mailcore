@@ -4960,6 +4960,7 @@ name = "mailapi"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "jiff",
  "keyring",
  "mailcal",
  "mailcore",

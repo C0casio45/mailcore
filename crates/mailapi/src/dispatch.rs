@@ -422,7 +422,7 @@ pub struct SearchParams {
 }
 
 /// L'ordre des résultats de `search.query`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sort {
     /// Du plus pertinent au moins pertinent.
@@ -856,6 +856,8 @@ pub fn call(mailbox: &Mailbox, method: &str, params: Value) -> Result<Value, Err
                 revision: mailbox.revision().map_err(opaque)?,
                 messages: stats.messages,
                 semantic: None,
+                // Le démon les annonce : le répartiteur seul ne sait pas chercher sans la boîte.
+                search_features: Vec::new(),
             })
         }
 
