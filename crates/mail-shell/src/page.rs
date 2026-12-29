@@ -552,6 +552,20 @@ mod tests {
         page
     }
 
+    /// Un lien d'une page mise en forme : la main, et un voile quand on le presse.
+    #[test]
+    fn a_link_of_the_page_answers_the_mouse() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut page = a_page_with_links();
+            let draw = move |ui: &mut egui::Ui| {
+                page.show(ui, |links| links.iter().map(|it| it.url.clone()).collect());
+            };
+            let mut probe = crate::feedback::Probe::new(theme, egui::vec2(300.0, 300.0), draw);
+            assert_eq!(probe.link_answers(egui::pos2(20.0, 15.0)), (true, true));
+            assert_eq!(probe.link_answers(egui::pos2(20.0, 80.0)), (false, false));
+        }
+    }
+
     #[test]
     fn a_link_is_reached_and_chosen_without_the_mouse() {
         use crate::settle::tests::{Screen, key};

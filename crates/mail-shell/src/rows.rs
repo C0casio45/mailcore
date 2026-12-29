@@ -145,10 +145,7 @@ pub(super) fn row_widget(
     let accent = theme::accent(ui.ctx());
     let lit = around.selected || around.picked;
     let down = response.is_pointer_button_down_on();
-    if let Some(ground) = theme::row_ground(ui.ctx(), lit, hovered, down) {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, ground);
-    }
+    theme::paint_row(ui, rect, lit, hovered, down);
     if lit {
         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, rect.height()));
         ui.painter()

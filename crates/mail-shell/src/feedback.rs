@@ -7,6 +7,8 @@
 //!
 //! Il ne dit pas si le changement se **voit** : c'est l'affaire du test des couleurs, dans `theme`.
 
+use std::collections::HashSet;
+
 use crate::settle::tests::{click, place, texts_of};
 
 /// Un élément muet, et ce qui lui manque.
@@ -107,6 +109,34 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
         (painted.join("\n"), cursor)
     }
 
+    /// Presse ici, puis relâche ailleurs : rien n'est cliqué, l'écran reste le même.
+    fn press(&mut self, rect: egui::Rect, spot: egui::Pos2) -> String {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (down, _) = self.look(rect, vec![button(spot, true)]);
+        self.settle(vec![
+            egui::Event::PointerMoved(NOWHERE),
+            button(NOWHERE, false),
+            egui::Event::PointerGone,
+        ])
+        .drop_without_applying_deltas();
+        down
+    }
+
+    /// Un lien au milieu d'un texte ou d'une image : la main, et un changement à l'appui. Au survol,
+    /// c'est la main et l'adresse qui répondent.
+    pub fn link_answers(&mut self, spot: egui::Pos2) -> (bool, bool) {
+        self.settle(Vec::new()).drop_without_applying_deltas();
+        let around = egui::Rect::from_center_size(spot, egui::vec2(8.0, 8.0));
+        let (over, cursor) = self.look(around, vec![egui::Event::PointerMoved(spot)]);
+        let down = self.press(around, spot);
+        (cursor == egui::CursorIcon::PointingHand, over != down)
+    }
+
     /// Survole et presse tout ce qui se clique, sans jamais cliquer.
     pub fn silent(&mut self) -> Vec<Silent> {
         self.settle(vec![egui::Event::PointerGone])
@@ -115,8 +145,13 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
         let texts = texts_of(&output);
         output.drop_without_applying_deltas();
         let mut silent = Vec::new();
-        for it in self.targets() {
-            let (rest, _) = self.look(it.rect, vec![egui::Event::PointerGone]);
+        // Au repos d'abord, et ce qui n'apparaît qu'une fois la souris sur un autre ensuite.
+        let mut left: Vec<(Target, Option<egui::Pos2>)> =
+            self.targets().into_iter().map(|it| (it, None)).collect();
+        let mut known: HashSet<egui::Id> = left.iter().map(|it| it.0.id).collect();
+        while let Some((it, via)) = left.pop() {
+            let away = via.map_or(egui::Event::PointerGone, egui::Event::PointerMoved);
+            let (rest, _) = self.look(it.rect, vec![away]);
             // Un élément peut en porter un autre en son milieu : on cherche où il est nu.
             let spots = [0.5, 0.1, 0.9, 0.3, 0.7]
                 .map(|x| egui::pos2(egui::lerp(it.rect.x_range(), x), it.rect.center().y));
@@ -126,6 +161,11 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
                 let mine = self
                     .ctx
                     .viewport(|state| state.interact_widgets.hovered.contains(&it.id));
+                for new in self.targets() {
+                    if known.insert(new.id) {
+                        left.push((new, Some(spot)));
+                    }
+                }
                 if mine {
                     found = Some((spot, over, cursor));
                     break;
@@ -140,20 +180,7 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
                 continue;
             }
             self.seen += 1;
-            let button = |pos, pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            let (down, _) = self.look(it.rect, vec![button(spot, true)]);
-            // Relâché ailleurs : rien n'est cliqué, l'écran reste le même.
-            self.settle(vec![
-                egui::Event::PointerMoved(NOWHERE),
-                button(NOWHERE, false),
-                egui::Event::PointerGone,
-            ])
-            .drop_without_applying_deltas();
+            let down = self.press(it.rect, spot);
             let name: Vec<String> = texts
                 .iter()
                 .filter(|(_, at)| it.rect.contains(*at))
@@ -254,4 +281,20 @@ fn the_probe_sees_what_is_silent() {
     };
     assert!(silent(true)[0].ends_with("curseur, survol, appui"));
     assert!(silent(false).is_empty());
+}
+
+/// Ce qui n'apparaît que sous la souris est vu aussi : le point lu ou non lu d'une ligne.
+#[test]
+fn the_probe_sees_what_only_the_mouse_reveals() {
+    let draw = |ui: &mut egui::Ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click());
+        if ui.rect_contains_pointer(rect) {
+            let end = egui::Rect::from_min_max(rect.center_top(), rect.max);
+            let _ = ui.interact(end, response.id.with("caché"), egui::Sense::click());
+        }
+    };
+    let mut probe = Probe::new(egui::Theme::Light, egui::vec2(300.0, 200.0), draw);
+    let silent = probe.silent();
+    assert_eq!((probe.seen, silent.len()), (2, 2), "{silent:?}");
 }

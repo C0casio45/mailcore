@@ -402,8 +402,33 @@ pub(super) fn text_link(
     let character = character_at(&galley, pointer - response.rect.min)?;
     let url = link_of(block, character)?;
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if response.is_pointer_button_down_on() {
+        let veil = theme::accent(ui.ctx()).gamma_multiply(0.2);
+        for line in link_lines(&galley, block, url) {
+            let line = line.translate(response.rect.min.to_vec2());
+            ui.painter().rect_filled(line, 0, veil);
+        }
+    }
     crate::links::hover(response.clone(), url);
     response.clicked().then(|| url.to_owned())
+}
+
+/// Où ce lien est écrit, ligne par ligne, depuis le coin du texte.
+fn link_lines(galley: &egui::Galley, block: &Block, url: &str) -> Vec<egui::Rect> {
+    let mut before = 0;
+    let mut lines = Vec::new();
+    for row in &galley.rows {
+        let glyphs = row.row.glyphs.iter().enumerate();
+        let own = glyphs.filter(|(rank, _)| link_of(block, before + rank) == Some(url));
+        let line = own.fold(egui::Rect::NOTHING, |line, (_, it)| {
+            let at = row.pos + egui::vec2(it.pos.x, 0.0);
+            let size = egui::vec2(it.advance_width, row.row.size.y);
+            line.union(egui::Rect::from_min_size(at, size))
+        });
+        lines.extend(line.is_positive().then_some(line));
+        before += row.row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    lines
 }
 
 /// Le rang du caractère dessiné à ce point ; `None` à côté du texte.

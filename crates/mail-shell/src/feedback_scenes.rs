@@ -216,3 +216,47 @@ fn a_small_window_answers() {
     });
     window_in(small, "petite, message", &[], open);
 }
+
+#[test]
+fn many_recipients_and_trackers_answer() {
+    let crowded = |shell: &mut Shell| {
+        open(shell);
+        let message = shell.message.as_mut().unwrap();
+        message.to = (0..8).map(|it| format!("n{it}@exemple.fr")).collect();
+        message.html = Some(
+            serde_json::from_value(serde_json::json!({
+                "html": "<p>Bonjour</p>", "truncated": false, "csp": "", "sandbox": "",
+                "blocked_images": 2, "remote_resources": 2,
+                "trackers": [{ "kind": "pixel", "host": "suivi.exemple.fr" }],
+            }))
+            .unwrap(),
+        );
+    };
+    window("destinataires, traceurs", &[], crowded);
+}
+
+#[test]
+fn the_closing_question_answers() {
+    window("fermer", &[], |shell| {
+        open(shell);
+        shell.parts.pretend_saving(7, &["devis.pdf"]);
+        shell.pretend_closing();
+    });
+}
+
+/// Un lien écrit dans un message en texte : la main, et un voile quand on le presse.
+#[test]
+fn a_link_in_a_text_answers() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let mut blocks = mailhtml::blocks::blocks(
+            "<p>Voir <a href=\"https://a.example/\">le long texte de ce lien</a> ici</p>",
+        );
+        let block = blocks.swap_remove(0);
+        let mut probe = crate::feedback::Probe::new(theme, egui::vec2(600.0, 200.0), move |ui| {
+            paragraph(ui, &block, None, false, 0.0);
+        });
+        assert_eq!(probe.link_answers(egui::pos2(110.0, 10.0)), (true, true));
+        // À côté du lien, le texte se sélectionne et ne prétend pas se cliquer.
+        assert!(!probe.link_answers(egui::pos2(15.0, 10.0)).0);
+    }
+}

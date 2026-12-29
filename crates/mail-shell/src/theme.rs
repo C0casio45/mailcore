@@ -310,7 +310,9 @@ const GREYS_DARK: Greys = Greys {
     selection: egui::Color32::from_rgb(0x27, 0x32, 0x3F),
 };
 
-/// La ligne de liste ou de colonne sous la souris, puis pressée ; et les mêmes, choisie.
+/// La ligne de liste ou de colonne sous la souris, puis pressée ; et une entrée de menu choisie, qui
+/// ne porte que son libellé. Une ligne choisie porte aussi l'accent et l'ambre, trop près du seuil
+/// de lecture pour foncer davantage : voir [`paint_row`].
 const ROW_LIGHT: [egui::Color32; 4] = [
     egui::Color32::from_rgb(0xEC, 0xEC, 0xEC),
     egui::Color32::from_rgb(0xDA, 0xDA, 0xDA),
@@ -464,9 +466,15 @@ pub fn marked<'a>(ui: &egui::Ui, button: egui::Button<'a>, chosen: bool) -> egui
         return button;
     }
     let state = pointer_state(ui);
-    match row_ground(ui.ctx(), true, state == Hovered, state == Active) {
-        Some(ground) => button.fill(ground),
-        None => button,
+    let rows = if ui.visuals().dark_mode {
+        ROW_DARK
+    } else {
+        ROW_LIGHT
+    };
+    match state {
+        Hovered => button.fill(rows[2]),
+        Active => button.fill(rows[3]),
+        _ => button,
     }
 }
 
@@ -675,17 +683,24 @@ pub fn row_ground(
     } else {
         ROW_LIGHT
     };
-    let [over, down] = if chosen {
-        [rows[2], rows[3]]
-    } else {
-        [rows[0], rows[1]]
-    };
-    if pressed {
-        Some(down)
-    } else if hovered {
-        Some(over)
-    } else {
-        chosen.then(|| ctx.global_style().visuals.selection.bg_fill)
+    match (chosen, pressed, hovered) {
+        (true, true, _) => Some(rows[2]),
+        (true, ..) => Some(ctx.global_style().visuals.selection.bg_fill),
+        (false, true, _) => Some(rows[1]),
+        (false, false, true) => Some(rows[0]),
+        (false, false, false) => None,
+    }
+}
+
+/// Le fond d'une ligne, et le bord qui dit la souris sur celle qu'on a déjà choisie.
+pub fn paint_row(ui: &egui::Ui, rect: egui::Rect, chosen: bool, hovered: bool, pressed: bool) {
+    if let Some(ground) = row_ground(ui.ctx(), chosen, hovered, pressed) {
+        ui.painter().rect_filled(rect, 0, ground);
+    }
+    if chosen && hovered {
+        let edge = egui::Stroke::new(1.0, border(ui.ctx()));
+        ui.painter()
+            .rect_stroke(rect, 0, edge, egui::StrokeKind::Inside);
     }
 }
 
@@ -839,16 +854,30 @@ mod tests {
                     );
                 }
             }
-            // Pressée ou choisie, une ligne ne porte que ses textes.
-            for (chosen, pressed) in [(false, true), (true, false), (true, true)] {
-                let ground = row_ground(&ctx, chosen, true, pressed).unwrap();
-                for text in [
-                    visuals.widgets.noninteractive.fg_stroke.color,
-                    visuals.strong_text_color(),
-                ] {
-                    let found = ratio(text, ground);
-                    assert!(found >= 4.5, "{theme:?} : ligne {ground:?} = {found:.2}");
+            // Pressé, le temps d'un clic : lisible, sans aller jusqu'à AA pour les couleurs.
+            let rows = if theme == egui::Theme::Dark {
+                ROW_DARK
+            } else {
+                ROW_LIGHT
+            };
+            let button = visuals.widgets.active.weak_bg_fill;
+            for (ground_name, ground, texts) in [
+                ("ligne pressée", rows[1], &texts[..]),
+                ("ligne choisie pressée", rows[2], &texts[..]),
+                ("bouton pressé", button, &texts[..3]),
+            ] {
+                for (text_name, text) in texts {
+                    let found = ratio(*text, ground);
+                    assert!(
+                        found >= 3.5,
+                        "{theme:?} : {text_name} sur {ground_name} = {found:.2}"
+                    );
                 }
+            }
+            // Une entrée choisie ne porte que son libellé et une adresse en faible.
+            for (_, text) in &texts[..3] {
+                let found = ratio(*text, rows[2]);
+                assert!(found >= 4.5, "{theme:?} : entrée survolée = {found:.2}");
             }
             // Le bouton principal, dans ses trois états.
             for state in [
@@ -897,6 +926,17 @@ mod tests {
             let row = |chosen, over, down| {
                 row_ground(&ctx, chosen, over, down).unwrap_or(visuals.panel_fill)
             };
+            let entries = if theme == egui::Theme::Dark {
+                ROW_DARK
+            } else {
+                ROW_LIGHT
+            };
+            // La ligne choisie répond par un bord au survol, et par son fond à l'appui.
+            let gap = (light(row(true, true, false)) - light(row(true, true, true))).abs();
+            assert!(
+                gap >= 3.0,
+                "{theme:?} : appui d'une ligne choisie = {gap:.1}"
+            );
             let main = |state| primary_fill(&ctx, state);
             for (name, [rest, over, down]) in [
                 (
@@ -921,12 +961,8 @@ mod tests {
                     ],
                 ),
                 (
-                    "ligne choisie",
-                    [
-                        row(true, false, false),
-                        row(true, true, false),
-                        row(true, true, true),
-                    ],
+                    "entrée choisie",
+                    [visuals.selection.bg_fill, entries[2], entries[3]],
                 ),
             ] {
                 for (what, one, other) in [("survol", rest, over), ("appui", over, down)] {

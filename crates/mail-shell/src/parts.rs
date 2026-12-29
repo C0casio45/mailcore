@@ -1751,6 +1751,7 @@ fn show_image(
             .show(ui, |ui| {
                 let (rect, response) = ui.allocate_exact_size(natural, egui::Sense::click());
                 paint(ui, rect);
+                pictured(ui, rect, &response);
                 response
                     .on_hover_cursor(egui::CursorIcon::ZoomOut)
                     .clicked()
@@ -1762,9 +1763,23 @@ fn show_image(
         // En haut, comme un message : une petite image au milieu d'un grand vide se cherche.
         at = at.translate(egui::vec2(0.0, frame.top() - at.top()));
         paint(ui, at);
-        ui.interact(at, ui.id().with("image"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::ZoomIn)
-            .clicked()
+        let response = ui.interact(at, ui.id().with("image"), egui::Sense::click());
+        pictured(ui, at, &response);
+        response.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked()
+    }
+}
+
+/// Une image qui se clique : un bord sous la souris, un voile quand on la presse.
+fn pictured(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
+    let accent = theme::accent(ui.ctx());
+    if response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, 0, accent.gamma_multiply(0.2));
+    }
+    if response.hovered() {
+        let edge = egui::Stroke::new(1.0, accent);
+        ui.painter()
+            .rect_stroke(rect, 0, edge, egui::StrokeKind::Inside);
     }
 }
 
@@ -2717,6 +2732,24 @@ pub(crate) mod tests {
         crate::feedback::check("pièces", &[], || {
             let mut parts = opened(&list);
             move |ui: &mut egui::Ui| parts.panel(ui)
+        });
+        crate::feedback::check("aperçu d'une image", &[], || {
+            let mut parts = opened(&list);
+            parts.open(0);
+            parts.arrived(1, 0, read("photo.png", PNG));
+            let mut decoded = false;
+            move |ui: &mut egui::Ui| {
+                draw(&mut parts, ui);
+                if !decoded {
+                    decoded = true;
+                    let key = Picture {
+                        id: 1,
+                        part: 0,
+                        usage: Use::Fit,
+                    };
+                    parts.decoded(ui.ctx(), key, Ok(a_picture()));
+                }
+            }
         });
         crate::feedback::check("aperçu", &[], || {
             let mut parts = opened(&list);

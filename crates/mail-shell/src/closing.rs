@@ -205,6 +205,12 @@ impl Shell {
         self.closing.waiting
     }
 
+    /// La question posée, pour les écrans d'essai.
+    #[cfg(test)]
+    pub(super) fn pretend_closing(&mut self) {
+        self.closing.waiting = true;
+    }
+
     /// La question, au-dessus de tout.
     pub(super) fn closing_window(&mut self, ctx: &egui::Context) {
         if !self.closing.waiting || self.closing.decided {

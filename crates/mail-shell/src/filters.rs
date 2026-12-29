@@ -1652,6 +1652,12 @@ mod tests {
 
     #[test]
     fn every_gesture_of_the_filters_answers_the_mouse() {
+        crate::feedback::check("filtres, Plus", &["Plus"], || {
+            let mut page = states().swap_remove(3);
+            move |ui: &mut egui::Ui| {
+                page.show(ui, &[account()], &folders(), &Names::default());
+            }
+        });
         for path in [
             &["choisir un dossier"][..],
             &["Plus de réglages"],

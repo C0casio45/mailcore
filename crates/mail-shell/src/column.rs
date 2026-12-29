@@ -107,10 +107,7 @@ pub(super) fn line(ui: &mut egui::Ui, it: &Entry<'_>) -> Done {
     let painter = ui.painter();
     // Presser la flèche plie : la ligne, elle, n'est pas pressée.
     let down = response.is_pointer_button_down_on();
-    let ground = theme::row_ground(ui.ctx(), it.here, ui.rect_contains_pointer(rect), down);
-    if let Some(ground) = ground {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, ground);
-    }
+    theme::paint_row(ui, rect, it.here, ui.rect_contains_pointer(rect), down);
     if it.here {
         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR, height));
         painter.rect_filled(bar, egui::CornerRadius::ZERO, accent);
