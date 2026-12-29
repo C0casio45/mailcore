@@ -743,16 +743,78 @@ fn the_real_service_is_understood() {
     assert_eq!(real.it.shell.visible().len(), 231);
 }
 
+/// Les dernières recherches se retrouvent sous le champ vide, avec ce qui les précisait, et la flèche
+/// puis Entrée en relancent une.
+#[test]
+fn the_last_searches_come_back_under_the_empty_field() {
+    let mut window = modern(WIDE);
+    for words in ["un", "deux", "trois", "quatre", "cinq", "six"] {
+        window.search(words);
+        let found = understood(matching(201..=202, "all"), json!([]), json!([words]), 2, 2);
+        answer(&mut window, found);
+    }
+    window
+        .it
+        .shell
+        .choose(&super::refining::Choice::Folder(8), false);
+    let label =
+        json!({"kind": "folder", "source": "filter", "clear": true, "folders": ["Factures"]});
+    let found = understood(
+        matching(201..=202, "all"),
+        json!([label]),
+        json!(["six"]),
+        2,
+        2,
+    );
+    answer(&mut window, found);
+    window.it.shell.clear_search();
+    assert!(!says(&window.rest(), "Recherches récentes"));
+    let texts = window.press(egui::Key::Slash);
+    assert!(
+        says(&texts, "Oubliées quand mailcore se ferme."),
+        "{texts:?}"
+    );
+    assert!(says(&texts, "six, Dossier : Factures") && !says(&texts, "deux"));
+    window.it.take();
+    window.press(egui::Key::ArrowDown);
+    window.press(egui::Key::Enter);
+    let asked = sent(&window).remove(0);
+    assert_eq!(asked.query, "six");
+    assert_eq!(asked.filters.unwrap().folder, Some(8));
+    // À la souris aussi, et Échap referme sans rien lancer.
+    window.it.shell.clear_search();
+    window.press(egui::Key::Slash);
+    window.press(egui::Key::Escape);
+    assert!(!says(&window.rest(), "Recherches récentes"));
+    assert!(sent(&window).is_empty());
+    window.press(egui::Key::Slash);
+    window.click("quatre");
+    assert_eq!(sent(&window).remove(0).query, "quatre");
+}
+
+/// Une recherche faite puis effacée, et le champ repris : la liste des dernières est ouverte.
+pub(super) fn searched_once(shell: &mut Shell) {
+    labels_on(shell, false);
+    shell.clear_search();
+    shell.focus_search = true;
+}
+
 /// Échap ferme ce qui s'est ouvert par-dessus, et ni le message ni la recherche dessous.
 #[test]
 fn escape_closes_only_what_is_on_top() {
-    for over in ["De : Claire Fontaine", "Préciser"] {
+    for over in ["De : Claire Fontaine", "Préciser", "récentes"] {
         let (mut window, _) = labelled(WIDE);
         let mut message = super::tests::opened("claire@exemple.invalid", None, &[], "corps");
         message.row.id = 201;
         window.it.shell.selected = Some(201);
         window.it.shell.message = Some(Box::new(message));
-        window.click(over);
+        if over == "récentes" {
+            window.press(egui::Key::Slash);
+            window.it.shell.query.clear();
+            window.click("Rechercher");
+        } else {
+            window.click(over);
+        }
         assert!(
             window.it.shell.is_covered(),
             "{over} : rien ne s'est ouvert"

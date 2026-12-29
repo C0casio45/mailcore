@@ -391,6 +391,14 @@ fn nothing_leaves_under_a_question() {
     if sends(&hands) {
         wrong.push("menu");
     }
+    let mut hands = answering();
+    super::refine_tests::searched_once(&mut hands.it.shell);
+    hands.rest();
+    assert!(hands.it.shell.recalled.is_open(), "le témoin : la liste");
+    hands.press_with(egui::Key::Enter, egui::Modifiers::COMMAND);
+    if sends(&hands) {
+        wrong.push("recherches récentes");
+    }
     assert!(wrong.is_empty(), "parti sous : {wrong:?}");
 }
 

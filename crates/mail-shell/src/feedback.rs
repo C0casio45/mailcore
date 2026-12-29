@@ -37,6 +37,7 @@ const SCREENS: &[(&str, usize, &str)] = &[
     ("préciser, Une pièce jointe", 21, "le menu"),
     ("préciser, Un dossier", 25, "le menu"),
     ("suite refusée", 18, ""),
+    ("recherches récentes", 18, ""),
     ("destinataires, traceurs", 30, ""),
     ("destinataires dépliés", 30, ""),
     ("petite, liste", 12, ""),

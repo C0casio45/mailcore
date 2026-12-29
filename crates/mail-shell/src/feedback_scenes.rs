@@ -481,4 +481,9 @@ fn the_labels_of_a_search_answer() {
     window("suite refusée", &[], |shell| {
         super::refine_tests::labels_on(shell, true);
     });
+    window("recherches récentes", &[], |shell| {
+        super::refine_tests::labels_on(shell, false);
+        shell.clear_search();
+        shell.focus_search = true;
+    });
 }

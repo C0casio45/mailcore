@@ -156,13 +156,18 @@ impl Shell {
 
     /// Une question ou un menu est par-dessus : les touches sont à lui.
     pub(super) fn is_covered(&self) -> bool {
+        self.is_under_a_question() || self.recalled.is_open()
+    }
+
+    /// La même chose, sans les recherches récentes : leur champ garde le curseur, il n'y a rien à rendre.
+    fn is_under_a_question(&self) -> bool {
         self.menu_open || self.is_closing() || self.following.is_some()
     }
 
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
         self.menu_open = egui::Popup::is_any_open(root.ctx());
-        let covered = self.is_covered();
+        let covered = self.is_under_a_question();
         self.under.follow(root.ctx(), covered, self.menu_open);
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
         // laisserait voir le vide de la fenêtre.
@@ -476,6 +481,7 @@ impl Shell {
         };
         let clearing = self.results.is_some() || !self.query.is_empty();
         let right = if clearing { 66 } else { 10 };
+        self.recall_keys(ui);
         let edit = egui::TextEdit::singleline(&mut self.query)
             .margin(egui::Margin {
                 left: 11,
@@ -486,6 +492,7 @@ impl Shell {
             .vertical_align(egui::Align::Center)
             .hint_text(hint);
         let field = ui.add_sized([width, CONTROL], edit).named("Rechercher");
+        self.recall_list(&field);
         if !field.has_focus() {
             let stroke = egui::Stroke::new(1.0, theme::border(ui.ctx()));
             ui.painter().rect_stroke(

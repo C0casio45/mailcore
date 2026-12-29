@@ -108,6 +108,12 @@ impl Refining {
         self.on_a_label
     }
 
+    /// Reprend les choix d'une recherche d'avant.
+    pub(super) fn recall(&mut self, asked: Params) {
+        self.chosen = asked.filters;
+        self.literal = asked.as_words;
+    }
+
     pub(super) fn forget(&mut self) {
         *self = Self::default();
     }
@@ -137,7 +143,7 @@ fn named(it: &Person) -> &str {
 }
 
 /// Ce qu'une étiquette dit. Un doute s'y lit : au survol seulement, personne ne le verrait.
-fn label(it: &Applied) -> String {
+pub(super) fn label(it: &Applied) -> String {
     let text = match it.kind {
         KindName::Person => {
             let side = match it.role {

@@ -277,6 +277,12 @@ impl Shell {
         if self.query.trim() != self.found.said.asked.query {
             self.refining.other_text();
         }
+        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
+        self.run_search_as(false);
+    }
+
+    /// La même, dans cet ordre.
+    pub(super) fn run_search_as(&mut self, newest: bool) {
         let query = self.query.trim().to_owned();
         if !self.understands() {
             self.give_up_choices();
@@ -290,8 +296,7 @@ impl Shell {
         self.view = View::Messages;
         self.reader_front = false;
         self.fresh_search = true;
-        // Le plus pertinent d'abord : par date, un message auquel il manque un mot n'y est pas.
-        self.newest = false;
+        self.newest = newest;
         self.ask_search(self.wanted(query));
     }
 
@@ -378,6 +383,9 @@ impl Shell {
             Vec::new()
         });
         self.search_broken = !answer.search_available;
+        if !self.search_broken {
+            self.remember_search();
+        }
     }
 
     /// Demande la suite des résultats.

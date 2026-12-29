@@ -58,6 +58,10 @@ mod seeking;
 #[path = "refining.rs"]
 mod refining;
 
+/// Les dernières recherches, sous le champ vide. Voir [`recalling`].
+#[path = "recalling.rs"]
+mod recalling;
+
 /// Archiver, mettre à la corbeille, déplacer, annuler. Voir [`moving`].
 #[path = "moving.rs"]
 mod moving;
@@ -582,6 +586,8 @@ pub struct Shell {
     look: crate::look::Look,
     /// Où se trouve chaque ligne du dossier ouvert.
     spans: crate::spans::Spans,
+    /// Les dernières recherches de cette session.
+    recalled: recalling::Recalled,
     /// Ce que l'utilisateur a choisi pour préciser sa recherche.
     refining: refining::Refining,
     /// Ce qui se déduit des résultats affichés.
@@ -815,6 +821,7 @@ impl Shell {
             names,
             look,
             spans: crate::spans::Spans::default(),
+            recalled: recalling::Recalled::default(),
             refining: refining::Refining::default(),
             found: list::Found::default(),
             reveal: None,
