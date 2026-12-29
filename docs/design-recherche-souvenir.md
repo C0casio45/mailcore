@@ -352,5 +352,5 @@ trois fois, rendait 4 791, 4 514 puis 4 551 messages à la même demande, et 24 
 autre. C'est son défaut n° 3086, corrigé en 0.26.2 : avec elle, deux boîtes donnent toutes deux 4 792 et
 32 647. Le banc gelé, à huit mille messages, rend le même relevé dans les deux versions : il ne pouvait
 pas le voir. `recollect::exhaustive` le montre sur une demande de trois messages : 0.26.1 en rend un quatrième. Les colonnes « avant » et « après »
-ci-dessus n'ont donc pas tout à fait le même travail : après, il y a plus de messages à noter. Les mêmes
-corrections, relevées avec 0.26.1 sur une machine un peu moins chargée, donnaient 33 ms pour tout ensemble.
+ci-dessus n'ont donc pas tout à fait le même travail : après, il y a plus de messages à noter. Avec
+0.26.1, les mêmes corrections donnaient 33 ms pour tout ensemble : la version ou la charge, non départagé.

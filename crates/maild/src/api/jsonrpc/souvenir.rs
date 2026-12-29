@@ -158,7 +158,7 @@ impl Api {
     /// `search.excerpts` : le passage à montrer sous chaque résultat.
     ///
     /// La boîte n'est prise que pour une poignée sur l'index. Un message qui fait paniquer une
-    /// bibliothèque ne montre rien, et les autres si ; rien n'en est dit au journal.
+    /// bibliothèque ne montre rien, et les autres si ; le journal n'en garde que l'endroit du code.
     pub(super) async fn excerpts(&self, params: Value) -> Result<Value, Error> {
         let params: ExcerptsParams =
             serde_json::from_value(params).map_err(Error::invalid_params)?;

@@ -781,7 +781,8 @@ courrier, donc :
 - **Rien ne commande l'écran.** Les caractères de contrôle, les signes invisibles et ceux qui retournent une
   ligne sont retirés du passage.
 - **Rien au journal**, ni les mots, ni le passage, ni le numéro d'un message qui ne se lit pas. Un test
-  l'écoute au niveau le plus bavard (`crates/maild/tests/excerpts_journal.rs`).
+  l'écoute au niveau le plus bavard (`crates/maild/tests/excerpts_journal.rs`). Seule exception : une
+  bibliothèque qui panique y laisse l'endroit du code, jamais le message (§8).
 - **Aucune requête réseau** : le HTML est assaini puis réduit à du texte, rien ne se charge.
 - **Aucun outil MCP ne l'appelle.** Un client qui a le jeton de lecture du démon le peut, comme il peut
   déjà ouvrir chaque message.
