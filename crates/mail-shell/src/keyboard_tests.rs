@@ -609,10 +609,15 @@ impl Hands {
     /// Ce qui se saisit ou se clique, et n'a pas de nom qu'on puisse dire.
     fn unnamed(&self) -> Vec<String> {
         use accesskit::{Action, Role};
-        // Les bords des volets : egui les met dans l'ordre de Tab, sans nom ni geste au clavier.
-        let edges: Vec<_> = ["dossiers", "liste"]
-            .map(|it| egui::Id::new(it).with("__resize").accesskit_id())
-            .into();
+        // À egui. Les bords des volets, mis dans l'ordre de Tab sans nom ni geste au clavier ; et la barre
+        // de titre qu'il dessine ici pour la source, que le système dessine dans l'application.
+        let source = egui::Id::new(egui::ViewportId::from_hash_of("mailcore-source"));
+        let edges = [
+            egui::Id::new("dossiers").with("__resize"),
+            egui::Id::new("liste").with("__resize"),
+            source.with("__title_click"),
+        ]
+        .map(|it| it.accesskit_id());
         self.nodes
             .iter()
             .filter(|it| !edges.contains(&it.id))
@@ -932,7 +937,8 @@ fn what_cannot_be_undone_waits_to_be_read() {
         page.editing.as_mut().unwrap().name = "lettres".to_owned();
         it.leave_page();
     };
-    let asks: [(&str, fn(&mut Shell), fn(&Shell) -> bool); 3] = [
+    type Ask = (&'static str, fn(&mut Shell), fn(&Shell) -> bool);
+    let asks: [Ask; 3] = [
         ("Oui, oublier", account, |it| {
             it.settings.as_ref().unwrap().forgetting.is_some()
         }),
