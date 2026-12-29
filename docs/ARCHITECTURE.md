@@ -4,13 +4,14 @@
 
 Le cœur ne vit pas dans l'application graphique. Il vit dans un **démon local sans
 interface** qui synchronise, stocke, indexe et expose. Tout le reste — l'UI, un LLM,
-une CLI — n'est qu'un client de ce démon.
+une CLI — n'est qu'un client de ce démon. Démon veut dire ici un **service**, pas forcément un
+processus à part : dans l'installation ordinaire, la coquille l'embarque.
 
 ```
                    ┌──────────────────────────────┐
                    │  maild  (headless, Rust)     │
                    │                              │
-   IMAP/JMAP ──────▶  sync ─▶ store ─▶ index      │
+   IMAP ───────────▶  sync ─▶ store ─▶ index      │
                    │            │        │        │
                    │            ▼        ▼        │
                    │      ┌───────────────────┐   │
@@ -32,24 +33,25 @@ Conséquences, et c'est pour ça qu'on le fait :
 - **Un LLM accède au mail sans que l'UI tourne.** Le démon est le seul processus
   nécessaire. C'est la vraie réponse à « AI-native » : l'IA n'est pas une fonction
   dans l'app, elle est un client de premier rang, au même titre que l'UI.
-- **L'UI démarre instantanément** parce qu'elle ne fait rien : elle ouvre une socket
-  et affiche. Plus d'index à charger au lancement.
+- **L'UI démarre vite** parce que sa première image n'attend que SQLite. L'index plein texte
+  s'ouvre dans un fil (`Mailbox::open_in_background`), et le modèle de la recherche par le sens
+  attend une première recherche.
 - Le démon peut tourner sur une machine dédiée, allumée en permanence, et y faire le
   travail lourd — sync continue, indexation, embeddings — pendant que le poste de
   travail n'a qu'à afficher.
 - Plusieurs frontends coexistent sans se marcher dessus.
 
-### Deux déploiements, tous les deux de phase 1
+### Deux déploiements
 
 **Local.** Le service est embarqué dans la coquille : un seul processus, ni socket ni jeton. Un client
 MCP, lui, démarre `maild` en processus fils et lui parle par stdio. C'est le déploiement par défaut
 d'une installation neuve, et celui qu'un contributeur obtient sans rien configurer.
 
 **Distant.** Le démon sur une machine dédiée, les clients ailleurs sur le réseau
-local. Même protocole, transport différent. Ce n'est **pas** repoussé à une phase
-ultérieure : le serveur MCP de la phase 1 doit être joignable depuis un poste qui
-n'héberge pas le démon, sinon la validation de l'étape 6 ne vaut que pour un cas
-d'usage qu'on n'a pas.
+local. Même protocole, transport différent. Il existe depuis la phase 1 : le serveur MCP devait être
+joignable depuis un poste qui n'héberge pas le démon, sinon sa validation n'aurait valu que pour un
+cas d'usage qu'on n'a pas. Les comptes, leurs secrets et le modèle restent alors sur la machine du
+démon.
 
 ### Le compromis à assumer
 
@@ -64,9 +66,9 @@ l'est plus. Deux conséquences, et la première n'est pas optionnelle :
   il est jetable, reconstruit depuis le démon, et jamais consulté pour un corps de
   message.
 - Les images `cid:` d'un message — les pièces jointes affichées en ligne — sont
-  servies par le démon, donc une requête réseau par image. Sans effet sur la garantie
+  demandées au démon, comme toute pièce. Sans effet sur la garantie
   de `docs/PRIVACY.md` (rien ne sort vers l'extérieur, le démon n'est pas Internet),
-  mais avec un effet sur la latence d'ouverture d'un message.
+  mais avec un effet sur la latence : le texte s'affiche d'abord, la page mise en forme ensuite.
 
 ## Workspace
 
@@ -79,11 +81,11 @@ mailcore/
 │   ├── mailmcp/       lib   serveur MCP exposant mailcore
 │   ├── mailapi/       lib   contrat JSON-RPC des clients non-MCP
 │   ├── maild/         bin   le démon : store + API + MCP + tâches de fond
-│   ├── mail-cli/      bin   client CLI (import, requête, debug)
+│   ├── mail-cli/      bin   la commande `mail` : comptes, import, envoi, rangement, diagnostic
 │   ├── mail-shell/    bin   **la coquille native egui** — l'interface livrée
 │   ├── mail-ui/       bin   coquille Tauri — gardée, plus lente au démarrage
 │   ├── mailsmtp/      lib   composition RFC 5322, file d'envoi, client de soumission
-│   ├── mailcal/       lib   lecture d'une invitation (RFC 5545), sans dépendance
+│   ├── mailcal/       lib   lecture d'une invitation (RFC 5545), sans dépendance externe
 │   ├── mailvec/       lib   le modèle d'embeddings local et la passe de vectorisation
 │   ├── mailpdf/       lib   le texte d'un PDF joint, lu dans un enfant
 │   ├── mailbound/     lib   la borne de mémoire d'un enfant — le seul `unsafe`
@@ -91,8 +93,9 @@ mailcore/
 │   ├── mailprivacy/   bin   les deux étages du critère 8, message piégé compris
 │   ├── mailsync/      lib   IMAP → store : client, moisson, TLS
 │   ├── mailfake/      lib   serveur IMAP de test, sait répondre faux
-│   └── mailauth/      lib   mots de passe et OAuth2, trousseau   (phase 2)
+│   └── mailauth/      lib   mots de passe et OAuth2, trousseau
 ├── xtask/             bin   mesure des critères d'acceptation
+├── tools/pdf-runner/  bin   le banc qui a choisi l'extracteur PDF, hors du workspace
 └── docs/
 ```
 
@@ -100,6 +103,29 @@ Quatre sondes jetables — `mail-spike-native`, `mail-spike-software`,
 `mail-spike-webview`, et `mail-spike-richtext` pour l'éditeur riche — ont servi à isoler le
 plancher de démarrage de chaque pile graphique. Elles restent dans l'arbre parce qu'un chiffre
 qu'on ne peut plus refaire n'est pas un chiffre.
+
+### Quatre processus enfants
+
+Ce qui lit un format hostile, ou pèse lourd en mémoire, ne tourne ni dans le démon ni dans la
+coquille. C'est le **même exécutable relancé** avec un argument interne : rien de plus à installer, et
+aucune version à accorder.
+
+| Argument | Ce qu'il fait | Pourquoi à part |
+|---|---|---|
+| `--mailcore-vectorise` | calcule les vecteurs, en fond, par passages | un modèle ne tient pas à côté d'une fenêtre dans le budget mémoire |
+| `--mailcore-search` | répond à la recherche par le sens, et reste chaud cinq minutes | la même raison ; et aucune recherche n'attend son démarrage |
+| `--mailcore-attachments` | lit le texte des PDF joints, sans ouvrir SQLite | un analyseur de PDF lit des octets écrits par un inconnu |
+| `--mailcore-view` | dessine un mail HTML, une image, un SVG (`mailview`) | la même raison ; coquille native seulement |
+
+- **Les deux qui lisent un format hostile sont bornés** en mémoire par le système (`mailbound`) avant
+  de recevoir quoi que ce soit, et en temps processeur. Windows et Linux savent poser cette borne.
+  Ailleurs, macOS compris, l'enfant est refusé : pas de texte de PDF, pas de mise en page.
+- **Aucun n'hérite des jetons du démon.** L'enfant de rendu va plus loin : son environnement est une
+  liste blanche, juste de quoi trouver les polices du système.
+- **La mort d'un enfant n'emporte que sa tâche.** Le message reste lisible en texte, la recherche
+  répond par les mots.
+- **Un exécutable qui embarque le service doit appeler l'aiguillage en tête de son `main`** :
+  `maild::vectors::Launch::dispatch` pour les trois premiers, `mailview::dispatch` pour le quatrième.
 
 ### La coquille écrit deux choses sans passer par l'API — 2026-09-11
 
@@ -119,11 +145,11 @@ quelqu'un à tout client distant.
 Conséquence assumée : en mode `--daemon`, la page refuse d'écrire et dit pourquoi. C'est
 exactement ce que fait déjà `mail account …` avec le même drapeau.
 
-**Deux coquilles, une seule livrée.** `mail-shell` démarre en 174–180 ms, `mail-ui` en
-466–536 ms, et le critère 1 en demande moins de 400. La coquille Tauri est gardée : elle est
-le seul endroit où une CSP de moteur de rendu est mise à l'épreuve, et c'est aussi la
-porte de sortie si le rendu natif d'un mail très mis en page devenait insuffisant. Les deux
-sont clientes du **même** `mailapi`, donc aucune logique n'existe en double.
+**Deux coquilles, une seule livrée.** `mail-shell` démarrait en 174–180 ms et `mail-ui` en
+466–536 ms quand le choix s'est fait, et le critère 1 en demande moins de 400. La coquille Tauri est
+gardée : elle est le seul endroit où une CSP de moteur de rendu est mise à l'épreuve. Elle n'a pas
+suivi la coquille native : elle liste, lit et cherche, sans écrire ni ranger. Les deux sont clientes du **même** `mailapi`, donc aucune logique
+n'existe en double.
 
 `mailhtml` existe séparément parce que ses barrières servent deux appelants qui ne se
 connaissent pas : `mailcore` compte les traceurs à l'ouverture d'un message, le front assainit avant
@@ -150,12 +176,20 @@ C'est la règle qui rend tout le reste remplaçable.
 ```
 <data_dir>/
 ├── blobs/<aa>/<bb>/<hash>        message RFC 5322 brut, compressé zstd
-├── index.sqlite                  métadonnées, références, fils, comptes
+├── index.sqlite                  métadonnées, références, fils, comptes, files d'attente (+ -wal, -shm)
 ├── search-2/                     index tantivy
 ├── search/                       index d'avant la recherche tolérante, s'il existe
+├── vectors.bin                   un vecteur par message, si un modèle est installé
+├── model/, model-bert/           le modèle : tables statiques, ou transformeur (`mail model install`)
+├── *.lock                        verrous entre processus : présence, envoi, déplacements, index, vecteurs, PDF
+├── outbox.sending                le numéro du message en cours de remise
 ├── refused.txt                   messages que le serveur ne rend pas : que des nombres, une sauvegarde peut s'en passer
 └── tmp/                          temporaires d'écriture, même volume que blobs/
 ```
+
+Ce qui ne se refait pas : `blobs/` et `index.sqlite`, qui porte aussi les brouillons, les filtres, les
+signatures et les files. L'index et les vecteurs se recalculent. Les secrets ne sont pas là : ils
+vivent dans le trousseau du système.
 
 ### blobs
 
@@ -168,7 +202,7 @@ modifié — seulement créé, ou supprimé quand plus aucune référence n'y po
 La dédup logique (même `Message-ID` mais en-têtes `Received` différents) se fait au
 niveau de l'index, pas du blob. On ne perd jamais d'octet reçu.
 
-Le hash porte sur les octets **tels que stockés** : séparateur mbox exclu,
+Le hash porte sur les octets **tels que stockés**. À l'import d'un mbox : séparateur exclu,
 *From-mangling* dé-échappé, en-têtes propriétaires du client d'origine retirés. Sans
 ça, le même message importé depuis deux dossiers donnerait deux blobs et la dédup ne
 servirait à rien.
@@ -181,21 +215,28 @@ de petits objets, et le surcoût par requête y est ce qui décide.
 
 ### Une seule frontière à ne jamais franchir
 
-Aucun code hors de `mailcore::store` et `mailcore::index` ne sait quel moteur est
+Hors tests et outillage de mesure, aucun code en dehors de `mailcore::store` et `mailcore::index` ne sait quel moteur est
 dessous. `query.rs` rend des types de `model.rs`, jamais un `rusqlite::Row`, jamais un
 document tantivy. C'est ce qui rend le choix du moteur révisable : si une mesure
 condamne SQLite, on remplace un module, pas le projet.
 
 ### index.sqlite
 
-- `accounts(id, kind, display_name)`
-- `folders(id, account_id, path, kind)`
+Schéma 20 (`SCHEMA_VERSION`). Une version plus récente le migre à l'ouverture, sans retour ; un
+programme plus ancien refuse ensuite de l'ouvrir. Les raisons de chaque table sont écrites à côté de sa
+migration, dans `store/migrations.rs`.
+
+- `accounts(id, kind, display_name)`, plus les serveurs de réception et d'envoi, la mise en pause et la
+  signature — jamais un secret ;
+- `folders(id, account_id, path, kind)`, plus ce que le serveur en a dit (`uidvalidity`, `uidnext`,
+  `highest_modseq`), la dernière moisson allée au bout (`synced_at`) et le repère des filtres ;
 - `messages(id, blob_hash, message_id, thread_id, date, from_addr, from_name,
    subject, size, has_attachments)` — pas de `flags` ici : ils appartiennent à la
    référence, parce que le même contenu peut être lu dans un dossier et non lu dans un
-   autre. S'y ajoutent trois drapeaux de suivi — `contacts_counted`, `indexed`,
-   `thread_link` — et un fait dérivé, `subject_norm` : ce qui permet aux passes dérivées
-   d'avancer après une moisson au lieu de tout refaire.
+   autre. S'y ajoutent des drapeaux de suivi — `contacts_counted`, `indexed`, `thread_link`,
+   `vectorised`, `attachments_scanned`, `filtered` —, une révision du texte des pièces (`attach_rev`)
+   et un fait dérivé, `subject_norm` : ce qui permet aux passes dérivées d'avancer après une moisson
+   au lieu de tout refaire.
 - `refs(message_id, folder_id, date, flags)` — **la table qui tue la duplication.**
   Un message dans `INBOX` et dans `[Gmail]/Tous les messages` = 1 ligne `messages`,
   2 lignes `refs`.
@@ -203,18 +244,37 @@ condamne SQLite, on remplace un module, pas le projet.
 - `message_references(message_id, rfc822_id)` — ce que chaque message cite. Elle existe
   pour la question que les blobs ne savent pas poser sans être tous relus : **qui répond
   à ce message ?** La réponse est dans les en-têtes des *autres*.
+- `remote_uids` — où chaque message se trouve chez le serveur, une ligne par copie, avec les drapeaux
+  que le serveur donne ; `refs.flags` en est dérivé ;
+- `flag_pushes`, `moves`, `outbox` — ce qu'il reste à dire au serveur : une marque lu ou non lu, un
+  déplacement, un envoi. La vue `shown_refs` est `refs` moins ce qu'un déplacement en attente cache :
+  c'est elle que les listes lisent ;
+- `drafts` et `draft_attachments` — les brouillons, à part de `outbox` : la file décide ce qui part
+  chez quelqu'un ;
+- `contacts` — le carnet, tiré du courrier ;
+- `message_pdfs` — le texte lu dans les PDF joints ;
+- `filters` — les règles de rangement.
 
 `journal_mode=WAL`, `synchronous=NORMAL`. WAL est ce qui permet aux clients de lire
 pendant que le démon écrit — prérequis de « l'UI ne bloque jamais ».
 
 ### search-2/
 
-tantivy sur `subject`, `body_text`, `from`, `to`, `folder`, `date`. Le corps est
-aplati en texte à l'indexation ; on stocke les postings, pas le contenu — il se
-relit depuis le blob. `search/`, l'index d'avant, est tenu à jour tant qu'il existe :
+tantivy sur `subject`, `body`, `from`, `to`, `folder`, `date`, plus quatre champs tolérants — sans
+accents, sans pluriels — qui rattrapent ce que les mots exacts manquent. Le corps est
+aplati en texte à l'indexation, texte des PDF joints compris ; on stocke les postings, pas le
+contenu — il se relit depuis le blob. `search/`, l'index d'avant, est tenu à jour tant qu'il existe :
 `docs/design-recherche-mots.md`, § 4.
 
-Phase 4 : index vectoriel à côté, un embedding par message.
+Limite connue : le champ `folder` est écrit à l'indexation. Un message déplacé ensuite se cherche encore
+sous son ancien dossier, jusqu'à une réindexation.
+
+### vectors.bin
+
+Un vecteur par message, calculé **sur la machine** par un modèle que l'utilisateur installe lui-même :
+vectoriser par une API ferait sortir tout le courrier. Sans modèle, rien ne manque d'autre que la
+recherche par le sens. La recherche fusionne le classement des mots et celui du sens. Les mesures, et les
+deux critères non tenus, sont dans `docs/PHASE-4.md`.
 
 ## L'API du démon
 
@@ -268,12 +328,14 @@ du réseau.
 ### L'abonnement est un long-poll sur une révision, pas un flux poussé
 
 `store.wait` est la forme que le déploiement a imposée. Un canal interne au démon —
-`broadcast`, `notify` — ne se déclencherait jamais : en phase 1 l'import et l'indexation
-tournent dans un **autre processus** (`mail import`, `mail index`), invisible du démon.
+`broadcast`, `notify` — manquerait ce qu'écrit un **autre processus** : `mail import`, `mail index`
+ou `mail move` lancés sur le même store, invisibles du démon.
 
 Ce que le démon peut observer, c'est le store : `PRAGMA data_version`, qui change dès qu'une
-autre connexion valide une écriture, plus la date de `meta.json` de l'index tantivy. Les deux
-forment un jeton de révision **opaque et sans ordre** — deux révisions se comparent par
+**autre** connexion valide une écriture ; le compte des écritures de sa propre connexion, que
+`data_version` ne voit pas ; la date de `meta.json` de l'index tantivy et l'état de son ouverture ; le
+message en cours de remise (`Mailbox::revision`). Le tout
+forme un jeton de révision **opaque et sans ordre** — deux révisions se comparent par
 égalité, « différente » veut dire « relis ». Le client la présente, le démon répond aussitôt
 si elle a bougé, sinon il relève toutes les 250 ms jusqu'au délai demandé.
 
@@ -363,9 +425,11 @@ Le démon **refuse de démarrer** s'il est configuré pour écouter sur une inte
 locale sans jeton. Fail closed : une mauvaise configuration doit empêcher le service
 de tourner, pas exposer une boîte mail en clair sur un réseau.
 
-Le jeton est généré par le démon, jamais choisi par l'utilisateur, et stocké côté
-client dans le trousseau du système — jamais dans un fichier de configuration ni dans
-une variable d'environnement (`docs/PRIVACY.md`, section 7).
+Le jeton est généré par `maild token`, qui l'affiche et n'écrit rien ; un jeton de moins de trente-deux
+caractères est refusé. **Côté client**, il est stocké dans le trousseau du système — jamais dans un
+fichier de configuration ni dans une variable d'environnement (`docs/PRIVACY.md`, section 7). **Côté
+démon**, il arrive par `MAILCORE_TOKEN` : jamais par un argument, qui se lirait dans la liste des
+processus. Les variables d'environnement sont listées dans `docs/UTILISATION.md`.
 
 Le déploiement recommandé pour l'accès distant reste un tunnel déjà chiffré et
 authentifié, monté en dehors de mailcore (WireGuard, tunnel SSH). Il ramène le cas
@@ -534,8 +598,8 @@ section précédente : aucune commande IMAP de plus, et rien d'autre que ranger.
 - **Le journal ne porte que des nombres**, vérifié par `crates/mailsync/tests/filtres_journal.rs`.
 
 Exposé par six méthodes du démon — `filters.list`, `filters.save`, `filters.reorder`,
-`filters.delete`, `filters.apply`, `filters.count` — et par la fenêtre « Filtres » de la
-coquille. `filters.count` compte ce qu'un filtre pas encore écrit prendrait, sans rien écrire :
+`filters.delete`, `filters.apply`, `filters.count` — et par la rubrique « Filtres » des
+« Paramètres » de la coquille. `filters.count` compte ce qu'un filtre pas encore écrit prendrait, sans rien écrire :
 de quoi décider de l'écrire. `filters.apply`
 **met un job en file** (`Kind::FilterApply`) et rend ce job, dont le bilan chiffré arrive dans
 `Job::filter` : lire les destinataires de toute une boîte se compte en secondes, et servi en ligne
@@ -545,7 +609,7 @@ sous le verrou de la boîte, ce temps-là était pris à tous les clients.
 ## Le serveur MCP
 
 Exposé par `maild`, en stdio (client sur la même machine) **et** en HTTP streamable
-(client distant). Crate `rmcp`. **Les deux transports sont de phase 1** : un serveur
+(client distant). Crate `rmcp`. **Les deux transports existent** parce qu'un serveur
 MCP joignable uniquement en stdio n'est utilisable que par un client qui tourne à côté
 du démon, ce qui exclut le déploiement distant décrit plus haut.
 
@@ -553,8 +617,10 @@ Le transport HTTP suit la même règle que l'API : jeton porteur et TLS obligato
 hors interface locale, refus de démarrer sinon.
 
 Outils exposés : `search_mail`, `get_thread`, `get_message`, `list_folders`,
-`get_contact_history`. En lecture seule au départ — l'écriture (répondre, envoyer)
-arrive en phase 3 et devra passer par une confirmation explicite de l'utilisateur.
+`get_contact_history`. **Tous en lecture seule**, alors que l'API écrit depuis la phase 3 : ce que lit un
+modèle est écrit par des inconnus, et un message peut lui demander d'agir (`docs/PRIVACY.md`,
+§ 8 sexies). La liste est close, et un test la vérifie. Un client distant devrait recevoir
+`MAILCORE_MCP_TOKEN`, qui n'ouvre que `/mcp`.
 
 **Chaque outil rend un objet**, décrit par un `outputSchema` de type `object` : c'est ce que MCP
 exige, et un client strict — le SDK Python officiel — refuse toute la liste dès qu'un outil s'en
@@ -569,9 +635,8 @@ Ce qui part vers un modèle est du **texte assaini** (`mailhtml`), jamais du HTM
 un corps de message est du contenu écrit par un inconnu, et les injections de prompt
 dans les mails existent. Les pièces jointes sont listées, jamais renvoyées.
 
-**Le serveur MCP est le premier frontend, avant l'UI.** Dès qu'il existe, le mail est
-utilisable depuis Claude Code sur le corpus réel. C'est ce qui valide le cœur sans
-avoir écrit une ligne d'interface.
+**Le serveur MCP a été le premier frontend, avant l'UI.** Il a permis d'éprouver le cœur sur un corpus
+réel sans avoir écrit une ligne d'interface.
 
 ## Threading
 
@@ -600,13 +665,21 @@ touché », jamais « ne regarder que le nouveau ».
 | MCP | `rmcp` |
 | Async | `tokio` |
 | CLI | `clap` |
-| TLS du transport distant | `rustls` + `tokio-rustls` |
+| Serveur HTTP du démon | `axum` |
+| TLS | `rustls`, et `axum-server` pour le transport distant |
+| Interface native | `egui` + `eframe` |
+| Rendu d'un mail HTML | `blitz-dom`, `parley` |
+| Images et SVG | `image`, `resvg` |
+| Texte des PDF | `pdf-inspector`, sur `lopdf` |
+| Modèle d'embeddings local | `candle-core`, `tokenizers` |
+| Dates et fuseaux | `jiff` |
 | Trousseau du système | `keyring` |
 | Logs | `tracing` + `tracing-subscriber` |
 | Erreurs | `thiserror` (libs) / `anyhow` (bins) |
 
 IMAP, SMTP et la composition MIME sont écrits ici (`mailsync`, `mailsmtp`) : les crates pressentis en
-phase 1 n'ont pas été pris.
+phase 1 n'ont pas été pris. Le test `xtask/tests/promesses.rs` vérifie que chaque crate nommé dans la table
+est bien dans `Cargo.lock`.
 
 Pas d'OpenSSL : `rustls` évite une dépendance système à installer sur trois
 plateformes, et le démon n'a pas besoin d'interopérer avec un parc existant.
@@ -615,30 +688,46 @@ plateformes, et le démon n'a pas besoin d'interopérer avec un parc existant.
 
 ### La coquille livrée est native — décidé le 2026-09-02, mesuré le 2026-09-03
 
-**Ce qui suit décrit le choix de Tauri et ses raisons ; elles tenaient, et une mesure les a
+**Le raisonnement d'origine, plus bas, choisissait Tauri ; ses raisons tenaient, et une mesure les a
 tranchées dans l'autre sens.** Le webview coûte à lui seul ~290 ms à créer, avant toute
 donnée, sur une machine au repos. Le critère 1 en accorde 400 au démarrage entier. La
 coquille Tauri se mesure à 466–536 ms, la coquille native egui à **174–180 ms**.
 
-`crates/mail-shell` est donc l'interface livrée. Elle rend le corps d'un message **sans
-moteur de rendu** : `mailhtml::sanitize` puis `mailhtml::blocks`, et ce qui est dessiné est
-du texte et des rectangles. La garantie de `docs/PRIVACY.md` devient constructive au lieu
-d'être configurée — il n'y a plus de politique de moteur à tenir, parce qu'il n'y a plus de
-code capable d'émettre une requête sur le chemin d'un message.
-
-Ce qui est perdu, et c'est réel : la fidélité sur le mail très mis en page. Une newsletter à
-tables imbriquées se lit en mode lecture. Ce qui est gagné, à côté du démarrage : aucune
+`crates/mail-shell` est donc l'interface livrée. Autre gain, à côté du démarrage : aucune
 chaîne d'outils JavaScript pour construire l'application.
 
-**Tauri reste dans l'arbre**, et le raisonnement ci-dessous reste valable pour ce qu'il est :
-le seul endroit du projet où une CSP de moteur de rendu est mise à l'épreuve — c'est ce qui
-a permis de découvrir la fuite `<iframe>` de WebView2 — et la porte de sortie si le rendu
-natif s'avérait insuffisant. Les deux coquilles sont clientes du même `mailapi`.
+**Tauri reste dans l'arbre** : c'est le seul endroit du projet où une CSP de moteur de rendu est mise à
+l'épreuve, et c'est ce qui a permis de découvrir la fuite `<iframe>` de WebView2. Les deux coquilles
+sont clientes du même `mailapi`.
+
+### Comment un message est dessiné — texte d'abord, mise en page ensuite
+
+La coquille native a d'abord rendu tout message en texte et en rectangles, sans moteur de rendu. C'était
+sûr et rapide, mais une lettre à tables imbriquées y perdait sa forme. Il y a maintenant deux rendus :
+
+1. **Le texte**, tout de suite, dans la fenêtre : `mailhtml::sanitize`, puis `mailhtml::blocks`. Aucun
+   code capable d'émettre une requête n'est sur ce chemin. C'est aussi le repli.
+2. **La mise en page**, quand elle arrive : le crate `mailview` dessine le HTML assaini avec Blitz, un
+   moteur HTML et CSS écrit en Rust, sans JavaScript, dans l'enfant `--mailcore-view`. La fenêtre reçoit
+   des images et des zones de liens, jamais du HTML. La touche `M` passe de l'un à l'autre.
+
+La garantie de `docs/PRIVACY.md` tient par construction dans le premier cas. Dans le second, elle tient à
+trois choses : le HTML est toujours assaini, dans l'enfant ; le moteur ne reçoit que les images portées
+par le message, et toute autre demande est refusée ; aucun client HTTP n'est dans ses dépendances, ce que
+`xtask/tests/reseau.rs` vérifie. L'enfant est borné, et sa mort ramène au texte.
+
+**La coquille native ne charge jamais une image distante**, et n'a pas de bouton pour le faire. Elle
+montre leur emplacement. Les images jointes au message, elles, s'affichent.
+
+Les pièces jointes suivent la même séparation : une image, un SVG ou une page HTML jointe se dessine
+dans l'enfant, jamais dans la fenêtre.
 
 ### Le raisonnement d'origine, conservé
 
+*Il date du 2026-08-31 et vaut pour la coquille Tauri.*
+
 **Tauri v2.** Motif : afficher fidèlement le mail HTML quand le mail en a besoin,
-ce qu'aucun toolkit Rust natif ne sait faire. Le webview est ici un moteur de rendu
+ce qu'aucun toolkit Rust natif ne savait faire alors. Le webview est ici un moteur de rendu
 de document, pas un framework applicatif — la logique reste dans le démon.
 
 Bénéfice secondaire, et il est important : le confinement du contenu hostile est
@@ -692,9 +781,19 @@ opérationnel vite, moins le piège « les composants ne tournent qu'une fois »
 
 ## Phases
 
-1. **Cœur + MCP + lecteur local** — import mbox, store, index, recherche, serveur MCP
+Les quatre sont closes. Chaque journal porte ses critères, ses mesures et ce qui a échoué, à sa date.
+
+1. **Cœur + MCP + lecteur local** (`docs/PHASE-1.md`) — import mbox, store, index, recherche, serveur MCP
    (stdio **et** HTTP authentifié), puis UI. Aucun réseau *mail* : le seul réseau de la
    phase 1 est celui entre le démon et ses propres clients.
-2. **Sync** — IMAP + OAuth2 Google/Microsoft. Le marécage. Lecture d'abord.
-3. **Écriture** — rédaction, réponse, SMTP.
-4. **IA** — embeddings, recherche sémantique, tri, résumé de fil.
+2. **Sync** (`docs/PHASE-2.md`) — IMAP + OAuth2 Google/Microsoft. Lecture d'abord.
+3. **Écriture** (`docs/PHASE-3.md`) — rédaction, réponse, SMTP, carnet, signature, invitations reçues.
+4. **Recherche par le sens** (`docs/PHASE-4.md`) — un vecteur par message, calculé sur la machine.
+   Close avec deux critères non tenus, le 1 et le 8 : la synonymie en français reste hors de portée des
+   deux familles de modèles essayées.
+
+Le tri automatique, le résumé de fil et la rédaction assistée sont restés dehors : ils traitent un
+message à la demande, donc un consentement y a un sens qu'il n'a pas pour une passe sur tout le courrier.
+
+Après les phases sont venus la copie dans « Envoyés », le déplacement chez le serveur, les filtres, le
+texte des PDF et le rendu mis en page : ce document et les `docs/design-*.md` les décrivent.
