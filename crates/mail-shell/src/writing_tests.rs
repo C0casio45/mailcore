@@ -590,3 +590,122 @@ fn an_answer_cancelled_before_it_is_queued_comes_back_under_its_message() {
         assert_eq!(desk.it.shell.writes_under(), same);
     }
 }
+
+/// Les phrases du pied poussaient « Jeter le brouillon » hors du volet : tout ce qui se clique reste
+/// dedans, sans se chevaucher, à toutes les largeurs où l'on écrit.
+#[test]
+fn everything_under_the_text_stays_inside_the_pane() {
+    type Setting = fn(&mut Shell, &mut Compose);
+    let states: [(&str, Setting); 7] = [
+        ("ordinaire", |_, _| ()),
+        ("sans destinataire", |_, draft| draft.to.clear()),
+        ("pièce perdue", |_, draft| {
+            draft.missing = vec!["devis des travaux de la toiture et de la façade.pdf".to_owned()];
+        }),
+        ("dix pièces perdues", |_, draft| {
+            draft.missing = (0..10).map(|it| format!("pièce {it}.pdf")).collect();
+        }),
+        ("relu en partie", |_, draft| {
+            draft.missing = vec![dto::PARTLY_READ.to_owned()];
+        }),
+        ("pièces en route", |shell, draft| {
+            shell.flight.attach(draft.window);
+            shell.flight.attach(draft.window);
+        }),
+        ("pièce jointe", |_, draft| {
+            let mut it = piece("compte rendu de la réunion du conseil d'administration, juin.pdf");
+            it.size = 3_400_000;
+            draft.attachments = vec![*it];
+        }),
+    ];
+    let mut wrong = Vec::new();
+    let sizes = [
+        (720.0, 420.0),
+        (800.0, 500.0),
+        (1_060.0, 420.0),
+        (1_060.0, 700.0),
+        (1_100.0, 600.0),
+        (1_280.0, 800.0),
+        (1_920.0, 1_080.0),
+    ];
+    for (width, height) in sizes {
+        for read in [false, true] {
+            for under in [false, true] {
+                for (name, set) in states {
+                    let mut desk = Desk::new();
+                    desk.size = egui::vec2(width, height);
+                    let shell = &mut desk.it.shell;
+                    shell.reader_front = true;
+                    shell.accounts[0].address =
+                        Some("association.du.quartier@longue-adresse.invalid".to_owned());
+                    shell.accounts.push(dto::Account {
+                        id: 2,
+                        name: "compte-b".to_owned(),
+                        address: Some("autre@exemple.invalid".to_owned()),
+                        can_send: true,
+                        enabled: true,
+                    });
+                    if read {
+                        shell.signatures.insert(1, None);
+                    }
+                    let mut draft = written("Bonjour", None, 5);
+                    draft.under = under.then_some(1);
+                    set(shell, &mut draft);
+                    shell.compose = Some(draft);
+                    let texts = desk.play_still();
+                    let at = format!("{width} × {height}, lue {read}, sous {under}, {name}");
+                    if !says(&texts, "Jeter le brouillon") {
+                        wrong.push(format!("{at} : « Jeter le brouillon » n'est pas peint"));
+                    }
+                    let inside = egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(width - EDGE, height - EDGE),
+                    );
+                    let foot = foot_of(&desk, &texts);
+                    for (label, rect) in &foot {
+                        if !inside.contains_rect(*rect) {
+                            wrong.push(format!("{at} : « {label} » dépasse, {rect:?}"));
+                        }
+                        let over = foot
+                            .iter()
+                            .any(|it| it.0 != *label && it.1.shrink(1.0).intersects(*rect));
+                        if over {
+                            wrong.push(format!("{at} : « {label} » en couvre un autre"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Les boutons du bas de la rédaction, et leur place.
+fn foot_of(desk: &Desk, texts: &[(String, egui::Pos2)]) -> Vec<(String, egui::Rect)> {
+    let wanted = [
+        "Envoyer",
+        "Joindre un fichier",
+        "Plus",
+        "Jeter le brouillon",
+        "Retirer",
+        "Continuer sans",
+        "J'ai vérifié",
+    ];
+    // La part visible : ce qui défile est coupé par son cadre.
+    let all: Vec<egui::Rect> = desk.ctx.viewport(|it| {
+        let layers = it.prev_pass.widgets.layers();
+        let all = layers.flat_map(|(_, all)| all);
+        all.filter(|it| it.sense.senses_click())
+            .map(|it| it.interact_rect)
+            .collect()
+    });
+    let place = |label: &&str| {
+        // Le message au-dessus a son propre « Plus » : celui du bas est le plus bas.
+        let named = texts.iter().filter(|it| it.0 == **label);
+        let at = named.max_by(|a, b| a.1.y.total_cmp(&b.1.y))?.1;
+        let around = all.iter().filter(|it| it.contains(at));
+        let rect = around.min_by(|a, b| a.area().total_cmp(&b.area()))?;
+        Some(((**label).to_owned(), *rect))
+    };
+    wanted.iter().filter_map(place).collect()
+}

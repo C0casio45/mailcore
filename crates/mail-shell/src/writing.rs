@@ -83,6 +83,11 @@ const LABEL: f32 = 52.0;
 const LABEL_WIDE: f32 = 92.0;
 /// Une ligne sous le corps : la signature, une pièce.
 const LINE: f32 = 24.0;
+/// Ce que demande au moins, sous ce qui manque, le reste de ce qui défile : le bouton qui tranche et
+/// le corps.
+const UNDER_MISSING: f32 = CONTROL + LEAST_BODY + 5.0;
+/// La place de « Retirer », au bout d'une pièce.
+const REMOVE: f32 = 90.0;
 /// Combien de pièces se voient sans défiler.
 const PIECES: usize = 3;
 /// En dessous, le corps défile avec le reste plutôt que de disparaître.
@@ -244,6 +249,78 @@ fn people(
     response
         .on_hover_cursor(egui::CursorIcon::Text)
         .on_hover_text(boxes.join("\n"))
+}
+
+/// Le geste discret du bas.
+const THROW: &str = "Jeter le brouillon";
+
+/// Ce qui est sous le corps, mesuré avant de le poser : le corps prend le reste.
+struct Below {
+    /// La signature et la phrase tiennent sur une ligne.
+    together: bool,
+    /// La hauteur de la phrase, quand elle a la sienne.
+    said: f32,
+    /// « Jeter le brouillon » tient au bout des boutons.
+    beside: bool,
+    /// Le blanc entre deux lignes.
+    gap: f32,
+}
+
+impl Below {
+    fn of(ui: &egui::Ui, signs: Option<&str>, said: Option<&(bool, String)>, room: f32) -> Self {
+        let galley = |text: &str, width: f32| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let ink = ui.visuals().text_color();
+            ui.painter()
+                .layout(text.to_owned(), font, ink, width)
+                .size()
+        };
+        let wide = |text: &str| galley(text, f32::INFINITY).x;
+        // La case, et l'attente qui tourne : la place d'un signe chacune.
+        let sign = signs.map_or(0.0, |it| wide(it) + 36.0);
+        let turning = said.map_or(0.0, |it| if it.0 { 32.0 } else { 0.0 });
+        let text = said.map_or(0.0, |it| wide(&it.1));
+        let together = signs.is_none() || said.is_none() || sign + turning + text <= room;
+        let alone = said.map_or(0.0, |it| galley(&it.1, room - turning).y);
+        let buttons = ["Envoyer", "Joindre un fichier", "Plus", THROW];
+        let buttons: f32 = buttons.iter().map(|it| wide(it) + 36.0).sum();
+        Self {
+            // Sans signature, une phrase plus large que le volet a aussi sa hauteur.
+            together: together && alone <= LINE,
+            said: alone.max(LINE),
+            beside: buttons <= room,
+            gap: ui.spacing().item_spacing.y,
+        }
+    }
+
+    fn height(&self) -> f32 {
+        let said = if self.together {
+            0.0
+        } else {
+            self.said + self.gap
+        };
+        let throw = if self.beside { 0.0 } else { LINE + self.gap };
+        LINE + said + 8.0 + CONTROL + throw + 3.0 * self.gap
+    }
+}
+
+/// Ce qui manque, en rouge. Une longue liste défile : le bouton qui tranche reste en vue.
+fn missing_list(ui: &mut egui::Ui, missing: &[String], most: f32) {
+    let list = egui::ScrollArea::vertical()
+        .id_salt("manque")
+        .max_height(most);
+    list.show(ui, |ui| {
+        for missing in missing {
+            let text = if missing == dto::PARTLY_READ {
+                "Message relu en partie : relisez le texte, l'objet, les destinataires et les pièces."
+                    .to_owned()
+            } else {
+                format!("Pièce non jointe : {missing}")
+            };
+            let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
+            ui.add(egui::Label::new(text).wrap());
+        }
+    });
 }
 
 /// Un message relu en partie, sans pièce à nommer : il n'y a rien « sans » quoi continuer.
@@ -881,14 +958,16 @@ impl Shell {
         };
         let current = self.accounts.iter().find(|it| it.id == draft.account);
         let current = current.map_or_else(|| ("—".to_owned(), String::new()), named);
+        // Une longue adresse se coupe : entière, elle élargirait le volet et tout ce qui suit.
         if self.accounts.len() <= 1 {
-            ui.label(job(ui, &current));
+            ui.add(egui::Label::new(job(ui, &current)).truncate());
             return;
         }
         let button = ui
             .scope(|ui| {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                 ui.spacing_mut().button_padding.x = 0.0;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let said = format!("Compte qui envoie : {} {}", current.0, current.1);
                 drop_button(ui, job(ui, &current), &said)
             })
@@ -974,131 +1053,149 @@ impl Shell {
             }
         }
 
-        // Le champ d'adresses qui a le focus, pour y ancrer la liste des propositions.
-        let mut focused: Option<egui::Response> = None;
-        let mut watch = |field: Field, text: &str, it: egui::Response| {
-            pending.clicked |= it.clicked();
-            if it.has_focus() {
-                pending.active = Some((field, text.to_owned()));
-                focused = Some(it);
-            }
-        };
-
-        // Un seul compte, et c'est lui : rien à choisir, donc rien à montrer.
-        let alone = matches!(&self.accounts[..], [it] if it.id == draft.account);
-        if !alone {
-            line(ui, label, "De", |ui| self.sender_line(ui, draft));
-        }
-        let [to_id, cc_id, bcc_id] =
-            [Field::To, Field::Cc, Field::Bcc].map(|it| address_id(ui.id(), it));
-        let to = line(ui, label, "À", |ui| {
-            // Les liens au bout de la ligne, et le champ dans la place qui reste.
-            let layout = egui::Layout::right_to_left(egui::Align::Center);
-            ui.allocate_ui_with_layout(ui.available_size(), layout, |ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let hint = "Mettre quelqu'un en copie, visible ou cachée";
-                if !copies && ui.add(bare(ui, "Copie")).on_hover_text(hint).clicked() {
-                    copies = true;
-                }
-                let hint = draft.subject.as_str();
-                if !subject && ui.add(bare(ui, "Objet")).on_hover_text(hint).clicked() {
-                    subject = true;
-                }
-                self.add_the_others(ui, draft);
-                copies |= !draft.cc.is_empty();
-                people(
-                    ui,
-                    to_id,
-                    &mut draft.to,
-                    ink,
-                    ("À", "adresse, ou un nom du carnet"),
-                )
-            })
-            .inner
-        });
-        if place && !draft.is_sendable() {
-            to.request_focus();
-        }
-        watch(Field::To, &draft.to, to);
-        if copies {
-            let cc = line(ui, label, "Copie", |ui| {
-                people(ui, cc_id, &mut draft.cc, ink, ("Copie", ""))
-            });
-            watch(Field::Cc, &draft.cc, cc);
-            let bcc = line(ui, label, "Copie cachée", |ui| {
-                let hint = "invisible pour les autres destinataires";
-                people(ui, bcc_id, &mut draft.bcc, ink, ("Copie cachée", hint))
-            });
-            watch(Field::Bcc, &draft.bcc, bcc);
-        }
-        if subject {
-            line(ui, label, "Objet", |ui| {
-                ui.add(plain(&mut draft.subject, ink)).named("Objet")
-            });
-        }
-        ui.data_mut(|it| {
-            it.insert_temp(copies_id, copies);
-            it.insert_temp(subject_id, subject);
-        });
-        if let Some(notice) = &draft.notice {
-            let text = egui::RichText::new(notice).color(theme::warn(ui.ctx()));
-            ui.add(egui::Label::new(text).wrap());
-        }
-        self.propose(ui, focused.as_ref(), pending);
-        if !draft.missing.is_empty() {
-            for missing in &draft.missing {
-                let text = if missing == dto::PARTLY_READ {
-                    "Message relu en partie : relisez le texte, l'objet, les destinataires et les \
-                     pièces."
-                        .to_owned()
-                } else {
-                    format!("Pièce non jointe : {missing}")
-                };
-                let text = egui::RichText::new(text).color(theme::error(ui.ctx()));
-                ui.add(egui::Label::new(text).wrap());
-            }
-            if ui.button(checked(&draft.missing)).clicked() {
-                draft.missing.clear();
-            }
-        }
-        ui.add_space(4.0);
-        ui.add(egui::Separator::default().spacing(1.0));
-
+        // **Le bas d'abord** : la signature, les pièces et les boutons gardent leur place, et ce qui
+        // est au-dessus défile quand la fenêtre est trop petite pour tout.
         let known = self.signatures.get(&draft.account);
         let signature = known.and_then(Option::as_ref);
+        let signs = match known {
+            Some(None) => None,
+            Some(Some(_)) => Some("Signature"),
+            None => Some("Signature pas encore lue"),
+        };
+        let foreseen = self.said_below(draft);
+        let below = Below::of(ui, signs, foreseen.as_ref(), ui.available_width());
         let pieces = draft.attachments.len().min(PIECES) as f32 * LINE;
-        let foot = LINE + pieces + CONTROL + 8.0;
-        let height = (ui.available_height() - foot).max(LEAST_BODY);
-        // **La signature est montrée, pas seulement ajoutée** : sous le texte, là où elle partira,
-        // avec ses puces et ses liens. Le texte lui laisse sa place.
-        let shown = signature.filter(|_| draft.sign);
-        let lines = shown.map_or(0, |it| it.text.split('\n').count());
-        let under = (lines as f32 * 20.0).min(SIGNATURE_PREVIEW);
-        egui::ScrollArea::vertical()
-            .id_salt("corps")
-            .max_height(height)
-            .min_scrolled_height(LEAST_BODY)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .text_color(ink)
-                        .id(body_id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .font(egui::FontId::proportional(BODY_TEXT))
-                        .desired_width(f32::INFINITY)
-                        // De quoi remplir la place : le clic dans le vide place le curseur.
-                        .desired_rows(rows_for(height - under - 20.0))
-                        .hint_text("Votre message"),
-                )
-                .named("Message");
-                if let Some(signature) = shown {
-                    signature_preview(ui, signature);
-                }
-            });
+        let own = ui.id();
+        let above = (ui.available_height() - below.height() - pieces).max(0.0);
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("haut")
+            .max_height(above)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false]);
+        scroll.show(ui, |ui| {
+            // Ce qu'il reste au-dessus du bas. Compté depuis le début : un volet qui défile est sans fin.
+            let start = ui.cursor().top();
+            let left = |ui: &egui::Ui| above - (ui.cursor().top() - start) - 0.5;
 
+            // Le champ d'adresses qui a le focus, pour y ancrer la liste des propositions.
+            let mut focused: Option<egui::Response> = None;
+            let mut watch = |field: Field, text: &str, it: egui::Response| {
+                pending.clicked |= it.clicked();
+                if it.has_focus() {
+                    pending.active = Some((field, text.to_owned()));
+                    focused = Some(it);
+                }
+            };
+
+            // Un seul compte, et c'est lui : rien à choisir, donc rien à montrer.
+            let alone = matches!(&self.accounts[..], [it] if it.id == draft.account);
+            if !alone {
+                line(ui, label, "De", |ui| self.sender_line(ui, draft));
+            }
+            let [to_id, cc_id, bcc_id] =
+                [Field::To, Field::Cc, Field::Bcc].map(|it| address_id(own, it));
+            let to = line(ui, label, "À", |ui| {
+                // Les liens au bout de la ligne, et le champ dans la place qui reste.
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.allocate_ui_with_layout(ui.available_size(), layout, |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let hint = "Mettre quelqu'un en copie, visible ou cachée";
+                    if !copies && ui.add(bare(ui, "Copie")).on_hover_text(hint).clicked() {
+                        copies = true;
+                    }
+                    let hint = draft.subject.as_str();
+                    if !subject && ui.add(bare(ui, "Objet")).on_hover_text(hint).clicked() {
+                        subject = true;
+                    }
+                    self.add_the_others(ui, draft);
+                    copies |= !draft.cc.is_empty();
+                    people(
+                        ui,
+                        to_id,
+                        &mut draft.to,
+                        ink,
+                        ("À", "adresse, ou un nom du carnet"),
+                    )
+                })
+                .inner
+            });
+            if place && !draft.is_sendable() {
+                to.request_focus();
+            }
+            watch(Field::To, &draft.to, to);
+            if copies {
+                let cc = line(ui, label, "Copie", |ui| {
+                    people(ui, cc_id, &mut draft.cc, ink, ("Copie", ""))
+                });
+                watch(Field::Cc, &draft.cc, cc);
+                let bcc = line(ui, label, "Copie cachée", |ui| {
+                    let hint = "invisible pour les autres destinataires";
+                    people(ui, bcc_id, &mut draft.bcc, ink, ("Copie cachée", hint))
+                });
+                watch(Field::Bcc, &draft.bcc, bcc);
+            }
+            if subject {
+                line(ui, label, "Objet", |ui| {
+                    ui.add(plain(&mut draft.subject, ink)).named("Objet")
+                });
+            }
+            ui.data_mut(|it| {
+                it.insert_temp(copies_id, copies);
+                it.insert_temp(subject_id, subject);
+            });
+            if let Some(notice) = &draft.notice {
+                let text = egui::RichText::new(notice).color(theme::warn(ui.ctx()));
+                ui.add(egui::Label::new(text).wrap());
+            }
+            self.propose(ui, focused.as_ref(), pending);
+            if !draft.missing.is_empty() {
+                let most = (left(ui) - UNDER_MISSING).max(LINE);
+                missing_list(ui, &draft.missing, most);
+                if ui.button(checked(&draft.missing)).clicked() {
+                    draft.missing.clear();
+                }
+            }
+            ui.add_space(4.0);
+            ui.add(egui::Separator::default().spacing(1.0));
+
+            let height = left(ui).max(LEAST_BODY);
+            // **La signature est montrée, pas seulement ajoutée** : sous le texte, là où elle partira,
+            // avec ses puces et ses liens. Le texte lui laisse sa place.
+            let shown = signature.filter(|_| draft.sign);
+            let lines = shown.map_or(0, |it| it.text.split('\n').count());
+            let under = (lines as f32 * 20.0).min(SIGNATURE_PREVIEW);
+            egui::ScrollArea::vertical()
+                .id_salt("corps")
+                .max_height(height)
+                .min_scrolled_height(LEAST_BODY)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.text)
+                            .text_color(ink)
+                            .id(body_id)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .font(egui::FontId::proportional(BODY_TEXT))
+                            .desired_width(f32::INFINITY)
+                            // De quoi remplir la place : le clic dans le vide place le curseur.
+                            .desired_rows(rows_for(height - under - 20.0))
+                            .hint_text("Votre message"),
+                    )
+                    .named("Message");
+                    if let Some(signature) = shown {
+                        signature_preview(ui, signature);
+                    }
+                });
+        });
+
+        let said = self.said_below(draft);
+        if said != foreseen {
+            // Tranché ou tapé à l'instant : la hauteur du bas suit à l'image d'après.
+            ui.ctx().request_repaint();
+        }
+        let ready = said.is_none();
         egui::ScrollArea::vertical()
             .id_salt("pièces")
             .max_height(pieces)
@@ -1111,8 +1208,14 @@ impl Shell {
                         // du serveur.
                         let sent = it.size.saturating_mul(4).div_ceil(3);
                         let name = elide(&it.filename, 60);
-                        ui.small(format!("{name}, {}", human::bytes(it.size)))
-                            .on_hover_text(format!("{} une fois encodée", human::bytes(sent)));
+                        let said = format!("{name}, {}", human::bytes(it.size));
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() - REMOVE);
+                            let shown = egui::RichText::new(said).small();
+                            ui.add(egui::Label::new(shown).truncate())
+                        })
+                        .inner
+                        .on_hover_text(format!("{} dans le message envoyé", human::bytes(sent)));
                         ui.add_space(6.0);
                         let remove = ui.add(bare(ui, "Retirer"));
                         if remove.named(&format!("Retirer {name}")).clicked() {
@@ -1122,56 +1225,49 @@ impl Shell {
                 }
             });
 
-        // **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et personne
-        // ne le verrait avant le destinataire.
-        let awaited = self.flight.awaited(draft.window);
-        let picking = self.writing.picking.as_ref();
-        let picking = picking.is_some_and(|(window, _)| *window == draft.window);
-        let ready = draft.is_sendable()
-            && !self.flight.is_sending()
-            && awaited == 0
-            && !picking
-            && draft.missing.is_empty();
-        let left = egui::Layout::left_to_right(egui::Align::Center);
-        let size = egui::vec2(ui.available_width(), LINE);
-        ui.allocate_ui_with_layout(size, left, |ui| {
-            ui.set_min_height(LINE);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if signature.is_some() {
-                ui.checkbox(&mut draft.sign, "Signature")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-            } else if known.is_none() {
-                let label = "Signature pas encore lue : jointe si ce compte en a une.";
+        // Côte à côte si elles tiennent ; l'une sous l'autre sinon. **Rien ne dépasse** : une ligne
+        // trop longue élargirait le volet, et le bout de la suivante en sortirait.
+        let row = |ui: &mut egui::Ui, height: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+            let size = egui::vec2(ui.available_width(), height);
+            let left = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, left, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                add(ui);
+            });
+        };
+        let mut sign = |ui: &mut egui::Ui| {
+            if let Some(label) = signs {
                 ui.checkbox(&mut draft.sign, label)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if known.is_some() {
+                        "Ajoutée à la fin du message"
+                    } else {
+                        "Elle sera jointe si ce compte en a une."
+                    });
             }
-            let said = if self.flight.is_sending() {
-                Some((true, "Préparation de l'envoi…".to_owned()))
-            } else if awaited > 0 {
-                let text = format!("{awaited} pièce(s) en route : l'envoi les attend.");
-                Some((true, text))
-            } else if picking {
-                Some((false, "Choix d'un fichier…".to_owned()))
-            } else if !draft.missing.is_empty() {
-                let text = if checked(&draft.missing) == CHECKED {
-                    "Message relu en partie : vérifiez-le, puis cliquez « J'ai vérifié »."
-                } else {
-                    "Une pièce manque : joignez-la de nouveau, ou cliquez « Continuer sans »."
-                };
-                Some((false, text.to_owned()))
-            } else if !draft.is_sendable() {
-                Some((false, "Au moins un destinataire.".to_owned()))
-            } else {
-                None
-            };
-            if let Some((turning, text)) = said {
-                if turning {
+        };
+        let say = |ui: &mut egui::Ui| {
+            if let Some((turning, text)) = &said {
+                if *turning {
                     ui.spinner();
                 }
-                let _ = ui.weak(&text).announced(&text, false);
+                let shown = egui::Label::new(egui::RichText::new(text).weak()).wrap();
+                let _ = ui.add(shown).announced(text, false);
             }
-        });
+        };
+        if below.together {
+            row(ui, LINE, &mut |ui| {
+                sign(ui);
+                say(ui);
+            });
+        } else {
+            if signs.is_some() {
+                row(ui, LINE, &mut sign);
+            }
+            row(ui, below.said, &mut |ui| say(ui));
+        }
         ui.add_space(8.0);
+        let left = egui::Layout::left_to_right(egui::Align::Center);
         let size = egui::vec2(ui.available_width(), CONTROL);
         ui.allocate_ui_with_layout(size, left, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1186,7 +1282,7 @@ impl Shell {
             pending.send |= send.clicked() || (ready && shortcut);
             let join = ui
                 .add_enabled(
-                    CAN_PICK && !picking,
+                    CAN_PICK && !self.asks_files(draft.window),
                     egui::Button::new("Joindre un fichier"),
                 )
                 .on_hover_text("Ou déposez-le dans la fenêtre")
@@ -1215,11 +1311,51 @@ impl Shell {
                     ui.close();
                 }
             });
-            let right = egui::Layout::right_to_left(egui::Align::Center);
-            ui.with_layout(right, |ui| {
-                pending.throw |= ui.add(bare(ui, "Jeter le brouillon")).clicked();
-            });
+            if below.beside {
+                let right = egui::Layout::right_to_left(egui::Align::Center);
+                ui.with_layout(right, |ui| {
+                    pending.throw |= ui.add(bare(ui, THROW)).clicked();
+                });
+            }
         });
+        if !below.beside {
+            let size = egui::vec2(ui.available_width(), LINE);
+            ui.allocate_ui_with_layout(size, left, |ui| {
+                pending.throw |= ui.add(bare(ui, THROW)).clicked();
+            });
+        }
+    }
+
+    fn asks_files(&self, window: u64) -> bool {
+        let picking = self.writing.picking.as_ref();
+        picking.is_some_and(|(asked, _)| *asked == window)
+    }
+
+    /// Ce qui retient l'envoi, et vrai si c'est une attente ; `None` : rien ne le retient.
+    ///
+    /// **Rien ne part tant qu'une pièce voyage** : le message arriverait sans elle, et personne ne le
+    /// verrait avant le destinataire.
+    fn said_below(&self, draft: &Compose) -> Option<(bool, String)> {
+        let awaited = self.flight.awaited(draft.window);
+        if self.flight.is_sending() {
+            Some((true, "Préparation de l'envoi…".to_owned()))
+        } else if awaited > 0 {
+            let text = format!("{awaited} pièce(s) en route : l'envoi les attend.");
+            Some((true, text))
+        } else if self.asks_files(draft.window) {
+            Some((false, "Choix d'un fichier…".to_owned()))
+        } else if !draft.missing.is_empty() {
+            let text = if checked(&draft.missing) == CHECKED {
+                "Message relu en partie : vérifiez-le, puis cliquez « J'ai vérifié »."
+            } else {
+                "Une pièce manque : joignez-la de nouveau, ou cliquez « Continuer sans »."
+            };
+            Some((false, text.to_owned()))
+        } else if !draft.is_sendable() {
+            Some((false, "Au moins un destinataire.".to_owned()))
+        } else {
+            None
+        }
     }
 
     /// Les adresses du carnet, sous le champ qui a le focus. Elles flottent : rien ne bouge.

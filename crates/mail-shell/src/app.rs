@@ -7439,7 +7439,7 @@ mod compose_form_tests {
     fn a_signature_not_read_yet_is_said_and_never_overwritten() {
         let shell = super::tests::reading();
         let mut draft = a_draft();
-        let unknown = "Signature pas encore lue : jointe si ce compte en a une.";
+        let unknown = "Signature pas encore lue";
         let (_, texts) = after(&shell, &mut Screen::new(), &mut draft, &["Plus"]);
         assert!(has(&texts, unknown), "{texts:?}");
         assert!(!has(&texts, "Ajouter une signature…"), "{texts:?}");
