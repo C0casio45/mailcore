@@ -117,7 +117,7 @@ la fenêtre.
 
 | Requête | Trouve |
 |---|---|
-| `facture plombier` | les deux mots, sous toutes leurs formes ; les mots exacts d'abord |
+| `facture plombier` | d'abord les messages qui ont les deux mots tels quels, puis leurs autres formes, puis ceux à qui il manque un mot |
 | `"devis signé"` | la phrase telle quelle |
 | `from:plombier`, `subject:devis` | dans un champ : `subject`, `body`, `from`, `to`, `folder` |
 | `facture -relance`, `devis OR facture` | sans un mot ; l'un ou l'autre |
@@ -135,7 +135,7 @@ mail model install --from <répertoire>   # les vérifie et les installe
 
 Le service calcule ensuite les vecteurs de lui-même, en fond. `mail vectors --bert` les fait d'un coup.
 La première recherche après une pause répond par les mots seuls, le temps que le modèle se charge.
-`mail search` cherche toujours par les mots.
+`mail search` cherche par les mots seuls ; avec `--daemon`, il profite aussi du sens.
 
 ## La ligne de commande
 
