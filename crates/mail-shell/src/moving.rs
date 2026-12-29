@@ -223,6 +223,8 @@ pub(super) enum Offer {
     Draft { id: i64, under: Option<i64> },
     /// Reprendre celui qu'on vient de jeter.
     Thrown,
+    /// Garder celui qu'on vient de jeter dans la liste : il n'est pas encore effacé.
+    Tossed,
 }
 
 /// Les gestes en cours et ce qu'il en reste.
@@ -1066,6 +1068,11 @@ impl Shell {
 
     /// Ctrl+Z : le dernier geste. Un geste sans réponse s'annulera dès qu'elle arrive.
     pub(super) fn undo_last(&mut self) {
+        // Le geste que la phrase du bas propose d'annuler, pas un rangement plus ancien.
+        if self.offer == Some(Offer::Tossed) {
+            self.keep_tossed();
+            return;
+        }
         if let Some(it) = self.moving.asked.last_mut() {
             it.undo = true;
             return;

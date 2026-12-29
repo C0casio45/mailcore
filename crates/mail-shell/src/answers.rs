@@ -70,7 +70,7 @@ pub(super) fn written(text: &str, draft: Option<i64>, window: u64) -> Compose {
     }
 }
 
-fn listed(id: i64, body: &str) -> dto::Draft {
+pub(super) fn listed(id: i64, body: &str) -> dto::Draft {
     dto::Draft {
         id: Some(id),
         account: 1,

@@ -104,6 +104,11 @@ mod answers;
 #[path = "feedback_scenes.rs"]
 mod feedback_scenes;
 
+/// Le clavier dans la fenêtre entière, tel que le système l'envoie.
+#[cfg(test)]
+#[path = "keyboard_tests.rs"]
+mod keyboard_tests;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -1612,6 +1617,7 @@ impl Shell {
                 }
                 Reply::Drafts { opening, found } => {
                     self.drafts = found;
+                    self.hide_tossed();
                     if let Some(wanted) = self
                         .reopening
                         .take_if(|it| opening.is_some() && it.id == opening)
@@ -2561,9 +2567,11 @@ impl Shell {
                             to_open = Some(draft.clone());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Jeter")
-                                .on_hover_text("Supprime ce brouillon. Rien n'est envoyé.")
+                            // À son nom, pas à son rang : le suivant ne prend pas le focus d'une
+                            // touche encore tenue.
+                            let throw = ui.push_id(draft.id, |ui| ui.small_button("Jeter")).inner;
+                            if throw
+                                .on_hover_text("Jette ce brouillon. Rien n'est envoyé.")
                                 .clicked()
                             {
                                 to_delete = draft.id;
@@ -2588,17 +2596,7 @@ impl Shell {
             }
         }
         if let Some(id) = to_delete {
-            // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture
-            // écrira alors une ligne neuve plutôt que de ressusciter celle qu'on vient de
-            // jeter.
-            if let Some(compose) = self.compose.as_mut()
-                && compose.draft == Some(id)
-            {
-                compose.draft = None;
-                self.writing.forget_fresh();
-            }
-            self.delete_draft(id, false);
-            self.worker.ask(Request::Drafts { opening: None });
+            self.toss(id);
         }
     }
 

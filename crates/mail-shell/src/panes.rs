@@ -770,15 +770,21 @@ impl Shell {
     /// Une bonne nouvelle s'efface d'elle-même. Un échec attend d'avoir été lu, et « Annuler
     /// l'envoi » d'avoir servi.
     pub(super) fn fade_status(&mut self, ctx: &egui::Context) {
+        self.fade(ctx);
+        self.settle_tossed();
+    }
+
+    fn fade(&mut self, ctx: &egui::Context) {
         self.count_down(ctx);
         let passing = matches!(
             self.status,
             Some((theme::Tone::Done | theme::Tone::Info, _))
         );
-        // Un brouillon gardé est aussi dans sa liste : sa phrase s'efface comme les autres.
+        // Un brouillon gardé est aussi dans sa liste : sa phrase s'efface comme les autres. Celle d'un
+        // brouillon jeté aussi, et il s'efface avec elle.
         let offered = self
             .offer
-            .is_some_and(|it| !matches!(it, Offer::Draft { .. }));
+            .is_some_and(|it| !matches!(it, Offer::Draft { .. } | Offer::Tossed));
         let waited = self.cancellable.is_some()
             || self.leaving.is_some()
             || offered
@@ -933,8 +939,22 @@ impl Shell {
                 self.resume(id, under);
             }
             Some(Offer::Thrown) if ui.button("Annuler").clicked() => self.take_back(),
-            Some(Offer::Attention | Offer::Outbox | Offer::Draft { .. } | Offer::Thrown) | None => {
+            Some(Offer::Tossed)
+                if ui
+                    .button("Annuler")
+                    .on_hover_text("Ctrl Z. Le brouillon revient dans la liste.")
+                    .clicked() =>
+            {
+                self.keep_tossed();
             }
+            Some(
+                Offer::Attention
+                | Offer::Outbox
+                | Offer::Draft { .. }
+                | Offer::Thrown
+                | Offer::Tossed,
+            )
+            | None => {}
         }
         if ui
             .add(theme::quiet(ui, "×", false))

@@ -1,0 +1,274 @@
+//! Le clavier dans la fenêtre entière, avec les évènements que le système envoie vraiment : la
+//! touche, puis son texte, et la répétition d'une touche qu'on tient.
+
+#![allow(clippy::unwrap_used)]
+
+use egui::accesskit;
+
+use super::answers::{Played, listed, written};
+use super::moving::tests::played;
+use super::*;
+use crate::settle::tests::{click, key, place, texts_of};
+
+/// Un élément tel qu'un lecteur d'écran le reçoit.
+#[derive(Debug, Clone)]
+struct Node {
+    id: accesskit::NodeId,
+    node: accesskit::Node,
+}
+
+/// La fenêtre, comme `Shell::ui` la dessine, et ce que le système en sait.
+struct Hands {
+    it: Played,
+    ctx: egui::Context,
+    size: egui::Vec2,
+    time: f64,
+    texts: Vec<(String, egui::Pos2)>,
+    nodes: Vec<Node>,
+    focus: accesskit::NodeId,
+}
+
+impl Hands {
+    fn on(it: Played) -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut hands = Self {
+            it,
+            ctx,
+            size: egui::vec2(1_280.0, 1_000.0),
+            time: 10.0,
+            texts: Vec::new(),
+            nodes: Vec::new(),
+            focus: accesskit::NodeId(0),
+        };
+        hands.rest();
+        hands
+    }
+
+    /// Une seule image.
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.time += 0.1;
+        let input = egui::RawInput {
+            time: Some(self.time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let shell = &mut self.it.shell;
+        let mut output = self.ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            shell.panes(ui);
+            shell.source_window(&ctx);
+            shell.keyboard(&ctx);
+            shell.link_window(&ctx);
+            shell.closing_window(&ctx);
+        });
+        self.texts = texts_of(&output);
+        let update = output.platform_output.accesskit_update.take().unwrap();
+        self.focus = update.focus;
+        self.nodes = update
+            .nodes
+            .into_iter()
+            .map(|(id, node)| Node { id, node })
+            .collect();
+        output.drop_without_applying_deltas();
+    }
+
+    /// Laisse l'écran se poser.
+    fn rest(&mut self) {
+        for _ in 0..3 {
+            self.frame(Vec::new());
+        }
+    }
+
+    /// Une touche frappée comme le système la rend : `text` est ce qu'elle écrit.
+    fn strike(&mut self, it: egui::Key, text: Option<&str>) {
+        let event = |pressed| egui::Event::Key {
+            key: it,
+            physical_key: Some(it),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = vec![event(true)];
+        events.extend(text.map(|it| egui::Event::Text(it.to_owned())));
+        self.frame(events);
+        self.frame(vec![event(false)]);
+        self.rest();
+    }
+
+    fn press(&mut self, it: egui::Key) {
+        self.strike(it, None);
+    }
+
+    fn press_with(&mut self, it: egui::Key, modifiers: egui::Modifiers) {
+        let event = |pressed| egui::Event::Key {
+            key: it,
+            physical_key: Some(it),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.frame(vec![
+            egui::Event::ModifiersChanged(modifiers),
+            event(true),
+            event(false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        self.rest();
+    }
+
+    fn click(&mut self, label: &str) {
+        self.rest();
+        let at = place(&self.texts, label);
+        self.frame(click(at));
+        self.rest();
+    }
+
+    fn shows(&self, label: &str) -> bool {
+        self.texts.iter().any(|it| it.0 == label)
+    }
+
+    /// Le nom de ce qui a le focus.
+    fn focused(&self) -> Option<String> {
+        let node = self.nodes.iter().find(|it| it.id == self.focus)?;
+        Some(self.name(&node.node))
+    }
+
+    fn name(&self, node: &accesskit::Node) -> String {
+        let by: Vec<_> = node
+            .labelled_by()
+            .iter()
+            .filter_map(|id| self.nodes.iter().find(|it| it.id == *id))
+            .filter_map(|it| it.node.label().or_else(|| it.node.value()))
+            .collect();
+        if by.is_empty() {
+            node.label().unwrap_or_default().to_owned()
+        } else {
+            by.join(" ")
+        }
+    }
+
+    /// Avance avec Tab jusqu'à cet élément.
+    fn tab_to(&mut self, label: &str) {
+        for _ in 0..80 {
+            self.press(egui::Key::Tab);
+            if self.focused().is_some_and(|it| it == label) {
+                return;
+            }
+        }
+        panic!("Tab n'atteint pas « {label} »");
+    }
+}
+
+fn drafts() -> Hands {
+    let mut it = Played::new();
+    it.shell.view = View::Drafts;
+    it.shell.drafts = (1..=3).map(|id| listed(id, "x")).collect();
+    Hands::on(it)
+}
+
+/// Entrée tenue sur « Jeter » : une touche, un brouillon.
+#[test]
+fn a_held_key_never_throws_two_drafts() {
+    let mut hands = drafts();
+    hands.tab_to("Jeter");
+    hands.it.take();
+    let mut stored: Vec<_> = (1..=3).map(|id| listed(id, "x")).collect();
+    let mut deleted = Vec::new();
+    // Une touche tenue : aucune relâche, et le service répond entre deux images.
+    for _ in 0..12 {
+        hands.frame(vec![key(egui::Key::Enter, true)]);
+        for request in hands.it.take() {
+            match request {
+                Request::DeleteDraft { id } => {
+                    deleted.push(id);
+                    stored.retain(|it| it.id != Some(id));
+                    hands.it.say(Reply::DraftDeleted { id });
+                }
+                Request::Drafts { opening } => {
+                    let found = stored.clone();
+                    hands.it.say(Reply::Drafts { opening, found });
+                }
+                _ => {}
+            }
+        }
+    }
+    let left = hands.it.shell.drafts.len();
+    assert!(
+        deleted.len() <= 1 && left == 2,
+        "effacés : {deleted:?}, il en reste {left}"
+    );
+}
+
+fn deleted(hands: &Hands) -> Vec<i64> {
+    let asked = hands.it.take().into_iter();
+    asked
+        .filter_map(|it| match it {
+            Request::DeleteDraft { id } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Un brouillon jeté dans la liste revient d'un geste, et ne s'efface qu'avec la phrase.
+#[test]
+fn a_draft_thrown_from_the_list_comes_back_until_its_words_are_gone() {
+    let ids = |hands: &Hands| -> Vec<_> {
+        let mut ids: Vec<_> = hands.it.shell.drafts.iter().map(|it| it.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    for by_key in [false, true] {
+        let mut hands = drafts();
+        hands.click("Jeter");
+        assert_eq!(ids(&hands), [Some(2), Some(3)]);
+        // Le service rend encore les trois : le jeté ne reparaît pas.
+        let found = (1..=3).map(|id| listed(id, "x")).collect();
+        let opening = None;
+        hands.it.say(Reply::Drafts { opening, found });
+        hands.rest();
+        assert_eq!(ids(&hands), [Some(2), Some(3)]);
+        assert!(hands.shows("Brouillon jeté."));
+        // Fermer maintenant laisse le brouillon : rien n'est parti.
+        assert_eq!(deleted(&hands), Vec::<i64>::new());
+        if by_key {
+            hands.press_with(egui::Key::Z, egui::Modifiers::COMMAND);
+        } else {
+            hands.click("Annuler");
+        }
+        assert_eq!(ids(&hands), [Some(1), Some(2), Some(3)], "{by_key}");
+        assert_eq!(deleted(&hands), Vec::<i64>::new(), "{by_key}");
+    }
+    // Sans rien faire, il s'efface, une fois.
+    let mut hands = drafts();
+    hands.click("Jeter");
+    let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+    hands.it.shell.said_at = long_ago;
+    hands.rest();
+    assert_eq!(deleted(&hands), [1]);
+    hands.rest();
+    assert_eq!(deleted(&hands), Vec::<i64>::new());
+    // Un second jeté, ou une autre phrase, efface le premier.
+    let mut hands = drafts();
+    hands.click("Jeter");
+    hands.click("Jeter");
+    assert_eq!(deleted(&hands), [1]);
+    hands.it.shell.say(theme::Tone::Info, "Autre chose.");
+    hands.rest();
+    assert_eq!(deleted(&hands), [2]);
+}
+
+/// Jeté dans la liste alors qu'il est ouvert, puis gardé : la rédaction retrouve sa ligne.
+#[test]
+fn an_open_draft_thrown_and_kept_is_still_the_same_draft() {
+    let mut hands = drafts();
+    hands.it.shell.compose = Some(written("ouvert", Some(1), 5));
+    hands.it.shell.toss(1);
+    let row = |hands: &Hands| hands.it.shell.compose.as_ref().unwrap().draft;
+    assert_eq!(row(&hands), None);
+    hands.it.shell.keep_tossed();
+    assert_eq!(row(&hands), Some(1));
+    assert_eq!(deleted(&hands), Vec::<i64>::new());
+}

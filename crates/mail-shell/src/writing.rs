@@ -56,6 +56,8 @@ pub(super) struct Writing {
     waiting: Vec<Compose>,
     /// La dernière jetée, tant qu'« Annuler » la propose.
     thrown: Option<Compose>,
+    /// Celui qu'on a jeté dans la liste, pas encore effacé, et la rédaction où il était ouvert.
+    tossed: Option<(dto::Draft, Option<u64>)>,
     /// Quittées sans rien à garder : leurs pièces en route n'intéressent plus personne.
     dropped: HashSet<u64>,
     /// La dernière quittée, et le message sous lequel elle était : la phrase attend le service.
@@ -379,6 +381,63 @@ impl Shell {
         self.writing.thrown = Some(current);
         self.say(Tone::Done, "Brouillon jeté.");
         self.offer = Some(Offer::Thrown);
+    }
+
+    /// « Jeter », dans la liste des brouillons.
+    ///
+    /// **Rien ne s'efface encore** : le service ne sait pas rendre un brouillon effacé. La demande part
+    /// avec la phrase qui propose d'annuler ; fermer l'application avant laisse le brouillon.
+    pub(super) fn toss(&mut self, id: i64) {
+        let Some(at) = self.drafts.iter().position(|it| it.id == Some(id)) else {
+            return;
+        };
+        let draft = self.drafts.remove(at);
+        // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture écrira alors
+        // une ligne neuve plutôt que de ressusciter celle qu'on vient de jeter.
+        let mut window = None;
+        if let Some(it) = self.compose.as_mut().filter(|it| it.draft == Some(id)) {
+            it.draft = None;
+            window = Some(it.window);
+            self.writing.forget_fresh();
+        }
+        self.say(Tone::Done, "Brouillon jeté.");
+        // Le précédent n'a plus de phrase : son tour est passé.
+        self.settle_tossed();
+        self.writing.tossed = Some((draft, window));
+        self.offer = Some(Offer::Tossed);
+    }
+
+    /// Efface le brouillon jeté dès que plus rien ne propose de le garder.
+    pub(super) fn settle_tossed(&mut self) {
+        if self.offer == Some(Offer::Tossed) {
+            return;
+        }
+        if let Some(id) = self.writing.tossed.take().and_then(|(it, _)| it.id) {
+            self.delete_draft(id, false);
+            self.worker.ask(Request::Drafts { opening: None });
+        }
+    }
+
+    /// Le service rend encore celui qu'on vient de jeter : la liste ne le montre pas.
+    pub(super) fn hide_tossed(&mut self) {
+        let tossed = self.writing.tossed.as_ref().and_then(|(it, _)| it.id);
+        self.drafts.retain(|it| tossed.is_none() || it.id != tossed);
+    }
+
+    /// « Annuler » : il n'était pas effacé, il reprend sa place.
+    pub(super) fn keep_tossed(&mut self) {
+        self.offer = None;
+        self.status = None;
+        let Some((draft, window)) = self.writing.tossed.take() else {
+            return;
+        };
+        if let Some(it) = window.and_then(|it| self.written_by(it))
+            && it.draft.is_none()
+        {
+            it.draft = draft.id;
+        }
+        self.drafts.push(draft);
+        self.worker.ask(Request::Drafts { opening: None });
     }
 
     /// « Annuler » : le brouillon jeté revient, à ranger comme un neuf.
