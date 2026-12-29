@@ -32,9 +32,9 @@ fn window_in(size: egui::Vec2, name: &str, path: &[&str], set: impl Fn(&mut Shel
 /// Un message ouvert, avec un échange, un lien et des destinataires.
 fn open(shell: &mut Shell) {
     let mut message = tests::opened(
-        "a@exemple.fr",
+        "a@exemple.invalid",
         Some("Claire Fontaine"),
-        &["moi@exemple.fr", "b@exemple.fr", "c@exemple.fr"],
+        &["moi@exemple.invalid", "b@exemple.invalid", "c@exemple.invalid"],
         "Bonjour, voici le corps.",
     );
     message.row.id = 2;
@@ -88,7 +88,7 @@ fn writing_answers() {
         shell.accounts.push(dto::Account {
             id: 2,
             name: "compte-b".to_owned(),
-            address: Some("autre@exemple.fr".to_owned()),
+            address: Some("autre@exemple.invalid".to_owned()),
             can_send: true,
             enabled: true,
         });
@@ -96,7 +96,7 @@ fn writing_answers() {
     };
     window("écrire", &[], compose);
     window("écrire, menu Plus", &["Plus"], compose);
-    window("écrire, compte", &["compte-1 moi@exemple.fr"], compose);
+    window("écrire, compte", &["compte-1 moi@exemple.invalid"], compose);
     window("répondre", &[], |shell| {
         open(shell);
         shell.start_reply(false);
@@ -105,7 +105,7 @@ fn writing_answers() {
 
 fn outgoing(id: i64, state: &str, resendable: bool) -> dto::Outgoing {
     serde_json::from_value(serde_json::json!({
-        "id": id, "account": 1, "sender": "a@exemple.fr", "recipients": ["b@exemple.fr"],
+        "id": id, "account": 1, "sender": "a@exemple.invalid", "recipients": ["b@exemple.invalid"],
         "state": state, "doubtful": state == "committing", "attempts": 1, "queued_at": 1,
         "last_error": "Refusé.", "resendable": resendable,
     }))
@@ -130,7 +130,7 @@ fn what_leaves_and_what_waits_answers() {
         shell.unsaved = vec![written("perdu", None, 9)];
         shell.drafts = vec![
             serde_json::from_value(serde_json::json!({
-                "id": 4, "account": 1, "to": "b@exemple.fr", "cc": "", "bcc": "",
+                "id": 4, "account": 1, "to": "b@exemple.invalid", "cc": "", "bcc": "",
                 "subject": "Devis", "body": "x", "attachments": [], "updated_at": 1,
                 "label": "Devis",
             }))
@@ -222,7 +222,7 @@ fn many_recipients_and_trackers_answer() {
     let crowded = |shell: &mut Shell| {
         open(shell);
         let message = shell.message.as_mut().unwrap();
-        message.to = (0..8).map(|it| format!("n{it}@exemple.fr")).collect();
+        message.to = (0..8).map(|it| format!("n{it}@exemple.invalid")).collect();
         message.html = Some(
             serde_json::from_value(serde_json::json!({
                 "html": "<p>Bonjour</p>", "truncated": false, "csp": "", "sandbox": "",
