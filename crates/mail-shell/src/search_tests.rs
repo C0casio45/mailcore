@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use super::answers::Played;
+use super::answers::{Played, written};
 use super::moving::tests::{played, row};
 use super::*;
 use crate::settle::tests::{click, key, place, texts_of};
@@ -202,4 +202,50 @@ fn closing_a_result_comes_back_to_the_same_lines() {
         window.press(egui::Key::Escape);
         assert_eq!(lines(&window.rest()), before, "après le sens, {size:?}");
     }
+}
+
+#[test]
+fn escape_in_the_field_leaves_the_field_and_nothing_else() {
+    let mut wrong = Vec::new();
+    // Des résultats, et un message ouvert.
+    let mut window = Window::new(WIDE);
+    window.search("facture");
+    window.answer("facture", 201..=280, false);
+    window.click("Sujet 203");
+    window.press(egui::Key::Slash);
+    window.frame(vec![egui::Event::Text(" mars".to_owned())]);
+    assert_eq!(window.it.shell.query, "facture mars", "le témoin");
+    window.press(egui::Key::Escape);
+    if window.it.shell.selected != Some(203) {
+        wrong.push("le message s'est fermé");
+    }
+    if window.it.shell.query != "facture" {
+        wrong.push("le champ ne dit pas ce qui est cherché");
+    }
+    // Puis, comme avant : le message, puis la recherche.
+    window.it.shell.selected = Some(203);
+    window.press(egui::Key::Escape);
+    assert_eq!(window.it.shell.selected, None);
+    window.press(egui::Key::Slash);
+    window.press(egui::Key::Escape);
+    if window.it.shell.results.is_none() {
+        wrong.push("la recherche est perdue");
+    } else {
+        window.press(egui::Key::Escape);
+        assert!(window.it.shell.results.is_none(), "le témoin");
+    }
+    // Une saisie jamais lancée s'efface, et ce qu'on écrit reste ouvert.
+    let mut window = Window::new(WIDE);
+    window.it.shell.open_compose(written("Bonjour", None, 1));
+    window.rest();
+    window.it.shell.focus_search = true;
+    window.rest();
+    window.frame(vec![egui::Event::Text("fact".to_owned())]);
+    assert_eq!(window.it.shell.query, "fact", "le témoin");
+    window.press(egui::Key::Escape);
+    if window.it.shell.compose.is_none() {
+        wrong.push("la rédaction s'est fermée");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(window.it.shell.query, "");
 }
