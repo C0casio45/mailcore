@@ -3236,7 +3236,8 @@ mod tests {
         ];
         let mut parts = 0;
         for shape in shapes {
-            let mut params = json!({"account": 1, "to": ["jean@ailleurs.invalid"], "text": "bonjour"});
+            let mut params =
+                json!({"account": 1, "to": ["jean@ailleurs.invalid"], "text": "bonjour"});
             params
                 .as_object_mut()
                 .unwrap()

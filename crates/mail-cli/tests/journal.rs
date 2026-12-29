@@ -43,6 +43,8 @@ fn no_level_puts_a_body_on_the_terminal() {
             .args(["--store", root.as_str()])
             .args(arguments)
             .env("RUST_LOG", "trace")
+            // Sans quoi les codes de couleur séparent le niveau de ce qui l'entoure, et rien ne se lit.
+            .env("NO_COLOR", "1")
             .output()
             .unwrap();
         assert!(done.status.success(), "{done:?}");
