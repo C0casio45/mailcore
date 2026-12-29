@@ -5464,11 +5464,12 @@ fn elide_address(address: &str, max: usize) -> String {
 /// exactement — deux personnes portent le même — et l'adresse seule se lit mal. Un nom absent
 /// ou vide laisse l'adresse seule.
 fn sender_label(message: &dto::Message) -> String {
+    let from = elide_address(&message.row.from, rows::LONGEST);
     match message.row.from_name.as_deref() {
         Some(name) if !name.trim().is_empty() && name != message.row.from => {
-            format!("{name} <{}>", message.row.from)
+            format!("{} <{from}>", rows::start(name, rows::LONGEST))
         }
-        _ => message.row.from.clone(),
+        _ => from,
     }
 }
 
@@ -5552,13 +5553,27 @@ fn forwarded_to(to: &[String]) -> String {
     let shown: Vec<_> = to
         .iter()
         .take(RECIPIENTS_CROWD)
-        .map(|it| rows::start(it, longest))
+        .map(|it| short_mailbox(it, longest))
         .collect();
     let line = shown.join(", ");
     match to.len().saturating_sub(shown.len()) {
         0 => line,
         more => format!("{line} et {}", plural(more, "autre", "autres")),
     }
+}
+
+/// Une boîte à lire, de `max` signes environ : c'est son nom qu'on coupe d'abord. L'adresse est à la
+/// fin, donc la première perdue par une coupe ordinaire, et c'est elle qui dit qui c'était.
+fn short_mailbox(mailbox: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if mailbox.chars().nth(max).is_none() {
+        return mailbox.into();
+    }
+    let (name, address) = addresses::one(mailbox);
+    let address = elide_address(&address, max);
+    let room = max.saturating_sub(address.chars().count() + " <>…".chars().count());
+    let name = name.filter(|_| room > 0);
+    let name = name.as_deref().map(|it| rows::start(it, room));
+    addresses::write(name.as_deref(), &address).into()
 }
 
 /// Le corps à citer, borné et dit quand il est coupé.
@@ -5859,6 +5874,41 @@ mod tests {
         );
         assert!(text.len() < 20_000, "{}", text.len());
         assert!(text.ends_with("corps"));
+    }
+
+    /// Trop de texte dans les noms : ce sont les noms qui se coupent, et chaque adresse reste.
+    #[test]
+    fn a_forward_cuts_the_names_and_keeps_the_addresses() {
+        let to: Vec<String> = (0..200)
+            .map(|it| format!("{} <a{it}@exemple.invalid>", "é".repeat(300)))
+            .collect();
+        let to: Vec<&str> = to.iter().map(String::as_str).collect();
+        let text = forwarded(&opened("a@exemple.invalid", None, &to, "corps"));
+        for it in 0..200 {
+            assert!(text.contains(&format!("é… <a{it}@exemple.invalid>")));
+        }
+        assert!(text.chars().count() < 200 * (ADDRESS_MAX + 10));
+        // Une adresse démesurée garde sa fin.
+        let long = format!("Paul <{}@pirate.invalid>", "x".repeat(1_000));
+        let short = short_mailbox(&long, ADDRESS_MAX);
+        assert!(short.ends_with("@pirate.invalid"), "{short}");
+        assert!(short.chars().count() <= ADDRESS_MAX);
+        assert_eq!(
+            short_mailbox("Paul <p@c.invalid>", 120),
+            "Paul <p@c.invalid>"
+        );
+    }
+
+    /// Le nom de l'expéditeur est cité dans la réponse comme dans le transfert.
+    #[test]
+    fn an_endless_sender_does_not_fill_the_quote() {
+        let name = "é".repeat(1_000_000);
+        let from = format!("{}@exemple.invalid", "x".repeat(1_000_000));
+        let message = opened(&from, Some(&name), &[], "corps");
+        for text in [quoted(&message), forwarded(&message)] {
+            assert!(text.contains("é… <x") && text.contains("@exemple.invalid>"));
+            assert!(text.chars().count() < 3 * rows::LONGEST);
+        }
     }
 
     /// De bout en bout : ce que la réponse et le transfert citent est ce que l'écran montre. Le transfert
