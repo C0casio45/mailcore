@@ -385,7 +385,7 @@ pub(super) fn spoken_links(links: &[mailview::Link], body: &[Block]) -> Vec<Stri
 /// Le lien d'un bloc de texte sous la souris, et s'il est cliqué.
 ///
 /// `response` est celle du `Label` déjà dessiné, `width` la largeur qu'il avait : la même mise en
-/// page se redemande à egui, qui la garde en cache. Seul le bloc survolé la redemande.
+/// page se redemande à egui, qui la garde en cache.
 pub(super) fn text_link(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -396,9 +396,13 @@ pub(super) fn text_link(
     if block.runs.iter().all(|run| run.style.link.is_none()) {
         return None;
     }
-    let pointer = response.hover_pos()?;
     job.wrap.max_width = width;
     let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    let chosen = keyboard_links(ui, response, block, &galley);
+    if chosen.is_some() {
+        return chosen;
+    }
+    let pointer = response.hover_pos()?;
     let character = character_at(&galley, pointer - response.rect.min)?;
     let url = link_of(block, character)?;
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -419,6 +423,100 @@ pub(super) fn text_link(
     }
     crate::links::hover(response.clone(), url);
     response.clicked().then(|| url.to_owned())
+}
+
+/// Les liens de ce bloc, pour Tab et pour un lecteur d'écran : le texte entier n'est, pour eux, qu'un
+/// texte. Rend celui qu'on a choisi.
+fn keyboard_links(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    block: &Block,
+    galley: &egui::Galley,
+) -> Option<String> {
+    let mut chosen = None;
+    for (rank, link) in written_links(galley, block).into_iter().enumerate() {
+        let WrittenLink { url, text, lines } = link;
+        let lines = lines
+            .into_iter()
+            .map(|it| it.translate(response.rect.min.to_vec2()));
+        let Some(around) = lines.clone().reduce(egui::Rect::union) else {
+            continue;
+        };
+        let name = || crate::links::spoken(Some(&text), url);
+        if crate::spoken::link(ui, response.id.with(("lien", rank)), around, lines, name) {
+            chosen = Some(url.to_owned());
+        }
+    }
+    chosen
+}
+
+/// Un lien d'un bloc : où il va, ce qu'il dit, et où il est écrit depuis le coin du texte.
+struct WrittenLink<'a> {
+    url: &'a str,
+    text: String,
+    lines: Vec<egui::Rect>,
+}
+
+/// Tous les liens d'un bloc, en **un seul** passage sur ses caractères : c'est refait à chaque image,
+/// et un expéditeur peut écrire des milliers de liens dans un seul paragraphe.
+fn written_links<'a>(galley: &egui::Galley, block: &'a Block) -> Vec<WrittenLink<'a>> {
+    let mut links: Vec<WrittenLink<'a>> = Vec::new();
+    // Un lien moitié gras est écrit en deux morceaux qui se suivent.
+    let mut of_run: Vec<Option<usize>> = Vec::with_capacity(block.runs.len());
+    for run in &block.runs {
+        let url = run.style.link.as_deref();
+        let follows = of_run.last().copied().flatten();
+        of_run.push(url.map(|url| {
+            match follows {
+                Some(last)
+                    if links
+                        .get(last)
+                        .is_some_and(|it: &WrittenLink<'_>| it.url == url) =>
+                {
+                    links[last].text.push_str(&run.text);
+                    last
+                }
+                _ => {
+                    links.push(WrittenLink {
+                        url,
+                        text: run.text.clone(),
+                        lines: Vec::new(),
+                    });
+                    links.len() - 1
+                }
+            }
+        }));
+    }
+    let mut owners = block
+        .runs
+        .iter()
+        .zip(of_run)
+        .flat_map(|(run, link)| run.text.chars().map(move |_| link));
+    for row in &galley.rows {
+        let mut current: Option<(usize, egui::Rect)> = None;
+        for glyph in &row.row.glyphs {
+            let at = row.pos + egui::vec2(glyph.pos.x, 0.0);
+            let size = egui::vec2(glyph.advance_width, row.row.size.y);
+            let own = egui::Rect::from_min_size(at, size);
+            let owner = owners.next().flatten();
+            current = match (current, owner) {
+                (Some((link, line)), Some(owner)) if link == owner => Some((link, line.union(own))),
+                (before, owner) => {
+                    if let Some((link, line)) = before {
+                        links[link].lines.push(line);
+                    }
+                    owner.map(|it| (it, own))
+                }
+            };
+        }
+        if let Some((link, line)) = current {
+            links[link].lines.push(line);
+        }
+        if row.ends_with_newline {
+            owners.next();
+        }
+    }
+    links
 }
 
 /// Où ce lien est écrit, ligne par ligne, depuis le coin du texte.

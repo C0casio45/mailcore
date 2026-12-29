@@ -28,6 +28,7 @@ use super::{
     answers_elsewhere, elide, elide_address, insertable, is_a_crowd, last_fragment, own_address,
     replace_last, rows, rows_for, signature_preview,
 };
+use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
 use crate::worker::{Compose, Request};
 
@@ -103,12 +104,16 @@ pub(super) struct Writing {
     waiting: Vec<Compose>,
     /// La dernière jetée, tant qu'« Annuler » la propose.
     thrown: Option<Compose>,
+    /// Celui qu'on a jeté dans la liste, pas encore effacé, et la rédaction où il était ouvert.
+    tossed: Option<(dto::Draft, Option<u64>)>,
     /// Quittées sans rien à garder : leurs pièces en route n'intéressent plus personne.
     dropped: HashSet<u64>,
     /// La dernière quittée, et le message sous lequel elle était : la phrase attend le service.
     left: Option<(u64, Option<i64>)>,
     /// Un brouillon repris reprend sa place, sous ce message.
     place: Option<(i64, i64)>,
+    /// La proposition d'adresse choisie aux flèches, et la réponse du carnet qu'elle suit.
+    proposed: Option<(u64, usize)>,
     /// « Retour » dans l'éditeur de signature.
     back: bool,
     /// Le sélecteur de fichiers ouvert, et la rédaction qui l'a demandé.
@@ -162,6 +167,27 @@ fn line<T>(
     .inner
 }
 
+/// L'identifiant d'une rédaction, et de ses champs d'adresses : les touches se prennent avant eux.
+fn compose_id(window: u64) -> egui::Id {
+    egui::Id::new(("rédaction", window))
+}
+
+fn address_id(compose: egui::Id, field: Field) -> egui::Id {
+    compose.with(match field {
+        Field::To => "à",
+        Field::Cc => "copie",
+        Field::Bcc => "copie cachée",
+    })
+}
+
+/// Pose le curseur de ce champ avant ce caractère.
+fn put_cursor(ui: &egui::Ui, field: egui::Id, at: usize) {
+    let mut state = egui::widgets::text_edit::TextEditState::default();
+    let at = egui::text::CCursorRange::one(egui::text::CCursor::new(at));
+    state.cursor.set_char_range(Some(at));
+    state.store(ui.ctx(), field);
+}
+
 /// Un champ d'une ligne sans cadre : celui de la rédaction entoure tout.
 fn plain(text: &mut String, ink: egui::Color32) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
@@ -189,12 +215,13 @@ fn people(
     id: egui::Id,
     text: &mut String,
     ink: egui::Color32,
-    hint: &str,
+    (name, hint): (&str, &str),
 ) -> egui::Response {
     let boxes = addresses::split(text);
     let shown: Vec<(bool, String)> = boxes.iter().map(|it| person(it)).collect();
     if ui.memory(|it| it.has_focus(id)) || !shown.iter().any(|it| it.0) {
-        return ui.add(plain(text, ink).id(id).hint_text(hint.to_owned()));
+        let field = plain(text, ink).id(id).hint_text(hint.to_owned());
+        return ui.add(field).named(name);
     }
     let size = egui::vec2(ui.available_width(), CONTROL);
     let rect = ui.allocate_exact_size(size, egui::Sense::hover()).0;
@@ -203,7 +230,9 @@ fn people(
     let names = names.join(", ");
     let enabled = ui.is_enabled();
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, text.as_str())
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, name);
+        info.current_text_value = Some(text.clone());
+        info
     });
     let font = egui::FontId::proportional(theme::BODY_SIZE);
     let names = super::rows::cut(ui, &names, font, ink, rect.width());
@@ -440,6 +469,63 @@ impl Shell {
         self.offer = Some(Offer::Thrown);
     }
 
+    /// « Jeter », dans la liste des brouillons.
+    ///
+    /// **Rien ne s'efface encore** : le service ne sait pas rendre un brouillon effacé. La demande part
+    /// avec la phrase qui propose d'annuler ; fermer l'application avant laisse le brouillon.
+    pub(super) fn toss(&mut self, id: i64) {
+        let Some(at) = self.drafts.iter().position(|it| it.id == Some(id)) else {
+            return;
+        };
+        let draft = self.drafts.remove(at);
+        // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture écrira alors
+        // une ligne neuve plutôt que de ressusciter celle qu'on vient de jeter.
+        let mut window = None;
+        if let Some(it) = self.compose.as_mut().filter(|it| it.draft == Some(id)) {
+            it.draft = None;
+            window = Some(it.window);
+            self.writing.forget_fresh();
+        }
+        self.say(Tone::Done, "Brouillon jeté.");
+        // Le précédent n'a plus de phrase : son tour est passé.
+        self.settle_tossed();
+        self.writing.tossed = Some((draft, window));
+        self.offer = Some(Offer::Tossed);
+    }
+
+    /// Efface le brouillon jeté dès que plus rien ne propose de le garder.
+    pub(super) fn settle_tossed(&mut self) {
+        if self.offer == Some(Offer::Tossed) {
+            return;
+        }
+        if let Some(id) = self.writing.tossed.take().and_then(|(it, _)| it.id) {
+            self.delete_draft(id, false);
+            self.worker.ask(Request::Drafts { opening: None });
+        }
+    }
+
+    /// Le service rend encore celui qu'on vient de jeter : la liste ne le montre pas.
+    pub(super) fn hide_tossed(&mut self) {
+        let tossed = self.writing.tossed.as_ref().and_then(|(it, _)| it.id);
+        self.drafts.retain(|it| tossed.is_none() || it.id != tossed);
+    }
+
+    /// « Annuler » : il n'était pas effacé, il reprend sa place.
+    pub(super) fn keep_tossed(&mut self) {
+        self.offer = None;
+        self.status = None;
+        let Some((draft, window)) = self.writing.tossed.take() else {
+            return;
+        };
+        if let Some(it) = window.and_then(|it| self.written_by(it))
+            && it.draft.is_none()
+        {
+            it.draft = draft.id;
+        }
+        self.drafts.push(draft);
+        self.worker.ask(Request::Drafts { opening: None });
+    }
+
     /// « Annuler » : le brouillon jeté revient, à ranger comme un neuf.
     pub(super) fn take_back(&mut self) {
         self.offer = None;
@@ -529,19 +615,57 @@ impl Shell {
         }
     }
 
+    /// Les touches de la liste d'adresses, prises avant le champ, qui garderait les flèches : ↓ et ↑
+    /// choisissent, Entrée écrit l'adresse, Échap ferme la liste. Rend le champ qu'Entrée a rempli.
+    fn choose_address(
+        &mut self,
+        ui: &mut egui::Ui,
+        window: u64,
+        pending: &mut Pending,
+    ) -> Option<egui::Id> {
+        let field = self.suggesting?;
+        if self.suggestions.is_empty() || self.is_covered() {
+            return None;
+        }
+        let id = address_id(compose_id(window), field);
+        let pressed = |key| ui.input_mut(|it| it.consume_key(egui::Modifiers::NONE, key));
+        if pressed(egui::Key::Escape) {
+            self.suggestions.clear();
+            // egui retire le curseur sur Échap, avant qu'on ait la main.
+            ui.memory_mut(|it| it.request_focus(id));
+            return None;
+        }
+        if !ui.memory(|it| it.has_focus(id)) {
+            return None;
+        }
+        let token = self.suggest_token;
+        let now = self.writing.proposed.filter(|it| it.0 == token);
+        let mut at = now.map(|it| it.1);
+        let last = self.suggestions.len() - 1;
+        if pressed(egui::Key::ArrowDown) {
+            at = Some(at.map_or(0, |it| (it + 1).min(last)));
+        }
+        if pressed(egui::Key::ArrowUp) {
+            at = at.and_then(|it| it.checked_sub(1));
+        }
+        self.writing.proposed = at.map(|it| (token, it));
+        let chosen = self.suggestions.get(at?)?;
+        if !pressed(egui::Key::Enter) {
+            return None;
+        }
+        pending.insert = Some((field, insertable(chosen)));
+        self.writing.proposed = None;
+        Some(id)
+    }
+
     /// La rédaction, dans la place qu'on lui donne.
     pub(super) fn compose_zone(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.compose.clone() else {
             return;
         };
         self.know_signature(draft.account);
-        // Échap ferme d'abord la liste d'adresses.
-        let escape =
-            |it: &mut egui::InputState| it.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-        if !self.suggestions.is_empty() && ui.input_mut(escape) {
-            self.suggestions.clear();
-        }
         let mut pending = Pending::default();
+        let inserted = self.choose_address(ui, draft.window, &mut pending);
         let (dropped, hovering) = ui.input(|it| {
             let files = it.raw.dropped_files.iter();
             let files: Vec<_> = files.map(|it| it.path().to_path_buf()).collect();
@@ -588,6 +712,15 @@ impl Shell {
             self.worker.ask(Request::Send(Box::new(draft.clone())));
         }
         self.settle_completion(&mut draft, &pending);
+        if let (Some(id), Some((field, _))) = (inserted, &pending.insert) {
+            // Le curseur était dans le fragment remplacé : l'adresse suivante se tape à la fin.
+            let text = match field {
+                Field::To => &draft.to,
+                Field::Cc => &draft.cc,
+                Field::Bcc => &draft.bcc,
+            };
+            put_cursor(ui, id, text.chars().count());
+        }
         // Toujours réécrit : une frappe n'est pas perdue à l'image suivante.
         let window = draft.window;
         self.compose = Some(draft);
@@ -799,7 +932,7 @@ impl Shell {
         // ramènerait le texte d'un autre message. Et l'identifiant ne dépend pas du panneau : quand
         // le message auquel on répond quitte la liste, le curseur reste où il était.
         let builder = egui::UiBuilder::new()
-            .id(egui::Id::new(("rédaction", draft.window)))
+            .id(compose_id(draft.window))
             .max_rect(ui.available_rect_before_wrap());
         ui.scope_builder(builder, |ui| {
             self.compose_fields(ui, draft, pending);
@@ -813,9 +946,11 @@ impl Shell {
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         let ink = ui.visuals().strong_text_color();
-        // Ctrl+Entrée envoie. **Consommé avant le corps** : il y verrait sinon une Entrée.
-        let shortcut =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        // Ctrl+Entrée envoie. **Consommé avant le corps** : il y verrait sinon une Entrée. Sous une
+        // question ou un menu, qui ne retiennent que les clics, il n'envoie rien.
+        let shortcut = ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+            && !self.is_covered();
 
         // Ce qui ne se montre qu'au clic, et reste ensuite : vider un champ ne doit pas le retirer
         // sous le curseur. Dans la mémoire d'egui, pas dans le brouillon.
@@ -834,10 +969,7 @@ impl Shell {
         if place {
             ui.data_mut(|it| it.insert_temp(placed, true));
             if draft.is_sendable() {
-                let mut state = egui::widgets::text_edit::TextEditState::default();
-                let start = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
-                state.cursor.set_char_range(Some(start));
-                state.store(ui.ctx(), body_id);
+                put_cursor(ui, body_id, 0);
                 ui.memory_mut(|it| it.request_focus(body_id));
             }
         }
@@ -857,11 +989,8 @@ impl Shell {
         if !alone {
             line(ui, label, "De", |ui| self.sender_line(ui, draft));
         }
-        let (to_id, cc_id, bcc_id) = (
-            ui.id().with("à"),
-            ui.id().with("copie"),
-            ui.id().with("copie cachée"),
-        );
+        let [to_id, cc_id, bcc_id] =
+            [Field::To, Field::Cc, Field::Bcc].map(|it| address_id(ui.id(), it));
         let to = line(ui, label, "À", |ui| {
             // Les liens au bout de la ligne, et le champ dans la place qui reste.
             let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -882,7 +1011,7 @@ impl Shell {
                     to_id,
                     &mut draft.to,
                     ink,
-                    "adresse, ou un nom du carnet",
+                    ("À", "adresse, ou un nom du carnet"),
                 )
             })
             .inner
@@ -893,18 +1022,18 @@ impl Shell {
         watch(Field::To, &draft.to, to);
         if copies {
             let cc = line(ui, label, "Copie", |ui| {
-                people(ui, cc_id, &mut draft.cc, ink, "")
+                people(ui, cc_id, &mut draft.cc, ink, ("Copie", ""))
             });
             watch(Field::Cc, &draft.cc, cc);
             let bcc = line(ui, label, "Copie cachée", |ui| {
                 let hint = "invisible pour les autres destinataires";
-                people(ui, bcc_id, &mut draft.bcc, ink, hint)
+                people(ui, bcc_id, &mut draft.bcc, ink, ("Copie cachée", hint))
             });
             watch(Field::Bcc, &draft.bcc, bcc);
         }
         if subject {
             line(ui, label, "Objet", |ui| {
-                ui.add(plain(&mut draft.subject, ink))
+                ui.add(plain(&mut draft.subject, ink)).named("Objet")
             });
         }
         ui.data_mut(|it| {
@@ -963,7 +1092,8 @@ impl Shell {
                         // De quoi remplir la place : le clic dans le vide place le curseur.
                         .desired_rows(rows_for(height - under - 20.0))
                         .hint_text("Votre message"),
-                );
+                )
+                .named("Message");
                 if let Some(signature) = shown {
                     signature_preview(ui, signature);
                 }
@@ -984,7 +1114,8 @@ impl Shell {
                         ui.small(format!("{name}, {}", human::bytes(it.size)))
                             .on_hover_text(format!("{} une fois encodée", human::bytes(sent)));
                         ui.add_space(6.0);
-                        if ui.add(bare(ui, "Retirer")).clicked() {
+                        let remove = ui.add(bare(ui, "Retirer"));
+                        if remove.named(&format!("Retirer {name}")).clicked() {
                             pending.detach = Some(index);
                         }
                     });
@@ -1037,7 +1168,7 @@ impl Shell {
                 if turning {
                     ui.spinner();
                 }
-                ui.weak(text);
+                let _ = ui.weak(&text).announced(&text, false);
             }
         });
         ui.add_space(8.0);
@@ -1109,14 +1240,19 @@ impl Shell {
             // dehors ne doit pas les fermer « pour de bon ».
             .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
             .show(|ui| {
-                for suggestion in &self.suggestions {
+                let at = self.writing.proposed;
+                for (rank, suggestion) in self.suggestions.iter().enumerate() {
+                    let chosen = at == Some((self.suggest_token, rank));
                     // Le nom **et** l'adresse : une liste de noms ne sépare pas deux homonymes.
-                    let button =
-                        ui.selectable_label(false, &suggestion.label)
-                            .on_hover_text(format!(
-                                "{} envoyé(s), {} reçu(s)",
-                                suggestion.seen_to, suggestion.seen_from
-                            ));
+                    let mut button = theme::entry(ui, chosen, &suggestion.label);
+                    if chosen {
+                        // Le curseur reste dans le champ : le choix se dit.
+                        button = button.announced(&suggestion.label, false);
+                    }
+                    let button = button.on_hover_text(format!(
+                        "{} envoyé(s), {} reçu(s)",
+                        suggestion.seen_to, suggestion.seen_from
+                    ));
                     if button.clicked() {
                         pending.insert = Some((field, insertable(suggestion)));
                     }

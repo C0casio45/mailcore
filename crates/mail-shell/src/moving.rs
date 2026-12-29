@@ -30,6 +30,7 @@ use mailcore::store::filing::FILE_LIMIT;
 use super::{Shell, View, dates::list_date, elide, section, with_key};
 use crate::filing::{Answer, Ask};
 use crate::side;
+use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
 use crate::worker::{HOME, Request};
 
@@ -223,6 +224,8 @@ pub(super) enum Offer {
     Draft { id: i64, under: Option<i64> },
     /// Reprendre celui qu'on vient de jeter.
     Thrown,
+    /// Garder celui qu'on vient de jeter dans la liste : il n'est pas encore effacé.
+    Tossed,
 }
 
 /// Les gestes en cours et ce qu'il en reste.
@@ -1066,6 +1069,11 @@ impl Shell {
 
     /// Ctrl+Z : le dernier geste. Un geste sans réponse s'annulera dès qu'elle arrive.
     pub(super) fn undo_last(&mut self) {
+        // Le geste que la phrase du bas propose d'annuler, pas un rangement plus ancien.
+        if self.offer == Some(Offer::Tossed) {
+            self.keep_tossed();
+            return;
+        }
         if let Some(it) = self.moving.asked.last_mut() {
             it.undo = true;
             return;
@@ -1613,7 +1621,9 @@ impl Choosing {
             egui::Popup::close_id(ui.ctx(), chooser_id());
             return;
         }
-        let field = ui.add_sized([ui.available_width(), super::panes::CONTROL], edit);
+        let field = ui
+            .add_sized([ui.available_width(), super::panes::CONTROL], edit)
+            .named("Chercher un dossier");
         ui.painter().rect_stroke(
             field.rect,
             egui::CornerRadius::ZERO,

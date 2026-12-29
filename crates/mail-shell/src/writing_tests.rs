@@ -13,6 +13,7 @@ pub(in super::super) struct Desk {
     pub(in super::super) it: Played,
     pub(in super::super) ctx: egui::Context,
     size: egui::Vec2,
+    time: f64,
 }
 
 impl Desk {
@@ -21,6 +22,7 @@ impl Desk {
             it: Played::new(),
             ctx: egui::Context::default(),
             size: egui::vec2(1_280.0, 800.0),
+            time: 10.0,
         }
     }
 
@@ -73,7 +75,9 @@ impl Desk {
         let mut texts = Vec::new();
         let mut events = Some(events);
         for _ in 0..3 {
+            self.time += 0.3;
             let input = egui::RawInput {
+                time: Some(self.time),
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 events: events.take().unwrap_or_default(),
                 ..egui::RawInput::default()

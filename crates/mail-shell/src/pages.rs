@@ -409,7 +409,8 @@ mod tests {
         desk.it.shell.show_page(Tab::Filters);
         let mut form = crate::filters::Form::new(1);
         desk.it.shell.filters.as_mut().unwrap().editing = Some(form.clone());
-        // Le contrôle : un formulaire vierge ne retient personne.
+        // Le contrôle : un formulaire vierge ne retient personne, son curseur posé.
+        desk.play_still();
         assert!(says(&desk.press(egui::Key::Escape), "corps"));
         desk.it.shell.show_page(Tab::Filters);
         form.name = "Factures".to_owned();

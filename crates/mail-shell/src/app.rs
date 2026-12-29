@@ -29,6 +29,7 @@ use mailapi::sender::honest_name;
 use mailcore::addresses;
 use mailhtml::blocks::{Block, Kind, Source, Style};
 
+use crate::spoken::Spoken as _;
 use crate::theme::{self, ROW_HEIGHT};
 use crate::worker::{Compose, HOME, Reply, Request, Worker};
 use crate::{Bench, MARK};
@@ -113,6 +114,11 @@ mod feedback_scenes;
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod search_tests;
+
+/// Le clavier dans la fenêtre entière, tel que le système l'envoie.
+#[cfg(test)]
+#[path = "keyboard_tests.rs"]
+mod keyboard_tests;
 
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
@@ -352,6 +358,11 @@ pub struct Shell {
     /// Sous la largeur des trois volets : la liste et le lecteur se remplacent au lieu de se
     /// côtoyer. Recalculé à chaque image.
     narrow: bool,
+    /// Un menu était ouvert avant de dessiner. egui le retire dès qu'il voit Échap, sans prendre la
+    /// touche : demandé après, il n'y a plus de menu, et Échap ferme aussi ce qu'il couvrait.
+    menu_open: bool,
+    /// Ce qui avait le focus avant la question ou le menu.
+    under: crate::spoken::Under,
     /// Dans ce cas, c'est le lecteur qui est devant.
     reader_front: bool,
     /// Les largeurs voulues des volets : ce que l'utilisateur a tiré, pas ce que la fenêtre du
@@ -848,6 +859,8 @@ impl Shell {
             open_error: None,
             images_shown: false,
             narrow: false,
+            menu_open: false,
+            under: crate::spoken::Under::default(),
             reader_front: false,
             side_width: panes::SIDE_DEFAULT,
             list_width: None,
@@ -1660,6 +1673,7 @@ impl Shell {
                 }
                 Reply::Drafts { opening, found } => {
                     self.drafts = found;
+                    self.hide_tossed();
                     if let Some(wanted) = self
                         .reopening
                         .take_if(|it| opening.is_some() && it.id == opening)
@@ -2662,9 +2676,11 @@ impl Shell {
                             to_open = Some(draft.clone());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Jeter")
-                                .on_hover_text("Supprime ce brouillon. Rien n'est envoyé.")
+                            // À son nom, pas à son rang : le suivant ne prend pas le focus d'une
+                            // touche encore tenue.
+                            let throw = ui.push_id(draft.id, |ui| ui.small_button("Jeter")).inner;
+                            if throw
+                                .on_hover_text("Jette ce brouillon. Rien n'est envoyé.")
                                 .clicked()
                             {
                                 to_delete = draft.id;
@@ -2689,17 +2705,7 @@ impl Shell {
             }
         }
         if let Some(id) = to_delete {
-            // Si c'est celui qui est ouvert, la fenêtre perd son identifiant : sa fermeture
-            // écrira alors une ligne neuve plutôt que de ressusciter celle qu'on vient de
-            // jeter.
-            if let Some(compose) = self.compose.as_mut()
-                && compose.draft == Some(id)
-            {
-                compose.draft = None;
-                self.writing.forget_fresh();
-            }
-            self.delete_draft(id, false);
-            self.worker.ask(Request::Drafts { opening: None });
+            self.toss(id);
         }
     }
 
@@ -3214,8 +3220,11 @@ impl Shell {
             if line.state == "queued" && !line.doubtful {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
+                    // À son nom, pas à son rang : une touche tenue n'annule pas le suivant.
+                    let undo = |ui: &mut egui::Ui| ui.small_button("Annuler l'envoi");
                     if ui
-                        .small_button("Annuler l'envoi")
+                        .push_id(line.id, undo)
+                        .inner
                         .on_hover_text(
                             "Retire le message de la file. Sans effet si le facteur l'a pris \
                              entre-temps.",
@@ -3228,7 +3237,10 @@ impl Shell {
             }
 
             // Les gestes que la phrase demande, à portée de clic : voir `crate::refused`.
-            match self.refused.gestures(ui, line) {
+            // À son nom, pas à son rang : une touche tenue ne passe pas à la ligne suivante.
+            let refused = &mut self.refused;
+            let chosen = ui.push_id(line.id, |ui| refused.gestures(ui, line)).inner;
+            match chosen {
                 Some(crate::refused::Choice::Ask(ask)) => self.worker.ask(Request::Refused(ask)),
                 Some(crate::refused::Choice::Resend(id)) => resend = Some(id),
                 None => {}
@@ -3246,18 +3258,14 @@ impl Shell {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
-                    if ui
-                        .button("Il n'est pas arrivé — renvoyer")
-                        .on_hover_text(
-                            "Le remet en file. À ne faire qu'après avoir vérifié : sinon le \
-                             destinataire le reçoit deux fois.",
-                        )
-                        .clicked()
-                    {
+                    let again = "Il n'est pas arrivé — renvoyer";
+                    if crate::settle::button(ui, ("renvoyer", line.id), again) {
                         decision = Some((line.id, "resend"));
                     }
+                    let done = |ui: &mut egui::Ui| ui.button("Il est arrivé — clore");
                     if ui
-                        .button("Il est arrivé — clore")
+                        .push_id(line.id, done)
+                        .inner
                         .on_hover_text("Le marque envoyé, sans rien envoyer. Aucun octet ne part.")
                         .clicked()
                     {
@@ -3765,6 +3773,12 @@ impl Shell {
         if let Some(fill) = theme::row_ground(ui.ctx(), false, over, down) {
             ui.painter().rect_filled(rect, none, fill);
         }
+        // Le fond du survol, seul, ne se distingue pas du volet : 1,1 pour 3 demandés.
+        if response.has_focus() {
+            let edge = egui::Stroke::new(2.0, theme::accent(ui.ctx()));
+            ui.painter()
+                .rect_stroke(rect, none, edge, egui::StrokeKind::Inside);
+        }
         let (strong, weak) = (
             ui.visuals().strong_text_color(),
             ui.visuals().weak_text_color(),
@@ -3857,13 +3871,11 @@ impl Shell {
         // Rien quand une **saisie** a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection. Un bouton atteint par Tab, lui, ne prend que ses touches (`on_widget`).
         // Un menu ouvert prend les touches : Échap le ferme, lui et rien d'autre.
-        if ctx.text_edit_focused()
-            || egui::Popup::is_any_open(ctx)
-            || self.is_closing()
-            || self.following.is_some()
-        {
+        if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || self.is_covered() {
             return;
         }
+        // AltGr+E écrit « € » : il n'archive pas.
+        ctx.input_mut(crate::typed::keep_what_was_typed);
         // Les touches du lecteur visent un message : ni sous la page « Paramètres », ni à côté de ce
         // qu'on écrit.
         let writing = self.compose.is_some() || self.editor.is_some();
@@ -4927,7 +4939,8 @@ fn monospace(ui: &mut egui::Ui, text: &str) {
             .font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY)
             .interactive(true),
-    );
+    )
+    .named("Source du message");
 }
 
 fn render_blocks(ui: &mut egui::Ui, body: &[Block]) -> Option<String> {
@@ -5726,7 +5739,10 @@ fn doubt_explained(line: &dto::Outgoing) -> String {
                  peut-être le message."
             .to_owned(),
     };
-    format!("{what} Vérifier dans les messages envoyés du fournisseur, puis :")
+    format!(
+        "{what} Vérifier dans les messages envoyés du fournisseur : renvoyé à tort, il arrive deux \
+         fois. Puis :"
+    )
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use super::{Bench, Shell};
+use crate::spoken::Spoken as _;
 use crate::worker::Compose;
 
 /// Une fermeture demandée, qui attend.
@@ -317,7 +318,7 @@ fn closing_body(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         // Pas « Annuler » : à côté de « l'envoi d'un message », il se lisait « annuler l'envoi ».
-        let stay = ui.button("Ne pas fermer").clicked();
+        let stay = crate::theme::by_default(ui, "Ne pas fermer").first().clicked();
         // La question peut changer sous le pointeur : elle se relit.
         let label = if waits || queued > 0 || !typed.is_empty() || !closing.failures.is_empty() {
             "Fermer quand même"

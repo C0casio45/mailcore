@@ -18,6 +18,7 @@ use super::{
     elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
 };
 use crate::problem::{Fix, Problem};
+use crate::spoken::Spoken as _;
 use crate::theme;
 use crate::worker::Request;
 
@@ -153,8 +154,16 @@ impl Shell {
         self.is_reading() || self.is_picking() || self.compose.is_some() || self.editor.is_some()
     }
 
+    /// Une question ou un menu est par-dessus : les touches sont à lui.
+    pub(super) fn is_covered(&self) -> bool {
+        self.menu_open || self.is_closing() || self.following.is_some()
+    }
+
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
+        self.menu_open = egui::Popup::is_any_open(root.ctx());
+        let covered = self.is_covered();
+        self.under.follow(root.ctx(), covered, self.menu_open);
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
         // laisserait voir le vide de la fenêtre.
         let fill = root.visuals().panel_fill;
@@ -476,7 +485,7 @@ impl Shell {
             })
             .vertical_align(egui::Align::Center)
             .hint_text(hint);
-        let field = ui.add_sized([width, CONTROL], edit);
+        let field = ui.add_sized([width, CONTROL], edit).named("Rechercher");
         if !field.has_focus() {
             let stroke = egui::Stroke::new(1.0, theme::border(ui.ctx()));
             ui.painter().rect_stroke(
@@ -741,7 +750,9 @@ impl Shell {
                 ui.spacing_mut().button_padding.x = 14.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.colored_label(theme::warn(ui.ctx()), format!("⚠ {what}"));
+                    let _ = ui
+                        .colored_label(theme::warn(ui.ctx()), format!("⚠ {what}"))
+                        .announced(&what, false);
                     let then = ui.label(then);
                     // Le détail technique au survol : il sert à qui cherche la panne.
                     if let Some(reason) = &self.offline {
@@ -783,15 +794,21 @@ impl Shell {
     /// Une bonne nouvelle s'efface d'elle-même. Un échec attend d'avoir été lu, et « Annuler
     /// l'envoi » d'avoir servi.
     pub(super) fn fade_status(&mut self, ctx: &egui::Context) {
+        self.fade(ctx);
+        self.settle_tossed();
+    }
+
+    fn fade(&mut self, ctx: &egui::Context) {
         self.count_down(ctx);
         let passing = matches!(
             self.status,
             Some((theme::Tone::Done | theme::Tone::Info, _))
         );
-        // Un brouillon gardé est aussi dans sa liste : sa phrase s'efface comme les autres.
+        // Un brouillon gardé est aussi dans sa liste : sa phrase s'efface comme les autres. Celle d'un
+        // brouillon jeté aussi, et il s'efface avec elle.
         let offered = self
             .offer
-            .is_some_and(|it| !matches!(it, Offer::Draft { .. }));
+            .is_some_and(|it| !matches!(it, Offer::Draft { .. } | Offer::Tossed));
         let waited = self.cancellable.is_some()
             || self.leaving.is_some()
             || offered
@@ -902,7 +919,10 @@ impl Shell {
             theme::Tone::Attention | theme::Tone::Failed => tone.color(ui.ctx()),
         };
         let shown = super::rows::cut(ui, &said, font, color, ui.available_width() - room);
-        ui.add(egui::Label::new(shown)).on_hover_text(&text);
+        let _ = ui
+            .add(egui::Label::new(shown))
+            .on_hover_text(&text)
+            .announced(&text, tone == theme::Tone::Failed);
         if let Some(id) = self.cancellable
             && ui
                 .button("Annuler l'envoi")
@@ -946,11 +966,26 @@ impl Shell {
                 self.resume(id, under);
             }
             Some(Offer::Thrown) if ui.button("Annuler").clicked() => self.take_back(),
-            Some(Offer::Attention | Offer::Outbox | Offer::Draft { .. } | Offer::Thrown) | None => {
+            Some(Offer::Tossed)
+                if ui
+                    .button("Annuler")
+                    .on_hover_text("Ctrl Z. Le brouillon revient dans la liste.")
+                    .clicked() =>
+            {
+                self.keep_tossed();
             }
+            Some(
+                Offer::Attention
+                | Offer::Outbox
+                | Offer::Draft { .. }
+                | Offer::Thrown
+                | Offer::Tossed,
+            )
+            | None => {}
         }
         if ui
             .add(theme::quiet(ui, "×", false))
+            .named("Effacer ce message")
             .on_hover_text("Effacer ce message")
             .clicked()
         {
