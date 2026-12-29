@@ -234,6 +234,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// Les autres essais posent leurs propres limites ; celles-ci sont celles du démon.
+    #[test]
+    fn the_delivered_limits_really_limit() {
+        let limits = Limits::default();
+        assert!((16..=256).contains(&limits.connections), "{limits:?}");
+        assert!((5..=30).contains(&limits.head.as_secs()), "{limits:?}");
+        assert!((60..=3_600).contains(&limits.idle.as_secs()), "{limits:?}");
+    }
+
     /// La borne d'un test qui échoue, jamais celle de ce qu'il mesure.
     const PATIENCE: Duration = Duration::from_secs(300);
 

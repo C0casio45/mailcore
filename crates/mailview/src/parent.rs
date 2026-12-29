@@ -438,3 +438,22 @@ fn cpu(system: &mut sysinfo::System, pid: sysinfo::Pid) -> Option<u64> {
         .process(pid)
         .map(sysinfo::Process::accumulated_cpu_time)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Viewer;
+
+    /// Les essais de `tests/enfant.rs` posent leurs propres bornes ; celles-ci sont celles du produit.
+    #[test]
+    fn the_delivered_bounds_really_bound() {
+        const MIB: usize = 1024 * 1024;
+        let limits = Viewer::new("programme").limits;
+        assert!(
+            (256 * MIB..=1024 * MIB).contains(&limits.memory),
+            "{limits:?}"
+        );
+        assert!((2..=8).contains(&limits.cpu.as_secs()), "{limits:?}");
+        assert!((5..=20).contains(&limits.wall.as_secs()), "{limits:?}");
+        assert!((5..=60).contains(&limits.idle.as_secs()), "{limits:?}");
+    }
+}

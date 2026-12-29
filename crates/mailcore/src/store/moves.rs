@@ -2113,6 +2113,25 @@ mod tests {
         assert_eq!(row.target, MoveTarget::Folder(f.archives));
     }
 
+    /// Le même geste, refait vers la **même** cible : le délai d'annulation repart avec lui.
+    #[test]
+    fn a_row_asked_again_between_reading_and_claiming_is_not_claimed() {
+        let f = fixture();
+        let ask = |now| {
+            let request = request(&f, &f.messages[..1], Destination::Trash);
+            f.store.request_moves(&request, now, false).unwrap();
+        };
+        ask(10);
+        let read = f.store.moves_in(f.inbox, 1_000).unwrap();
+        ask(11);
+        let claim = |seen: &[Move]| f.store.claim_moves(seen, MoveState::Moving, None, 12);
+        assert!(claim(&read).unwrap().is_empty(), "un geste ancien est pris");
+        let row = f.store.move_by_id(read[0].id).unwrap().unwrap();
+        assert_eq!((row.state, row.asked_at), (MoveState::Pending, 11));
+        // Le contrôle : la ligne relue se prend.
+        assert_eq!(claim(&[row]).unwrap().len(), 1);
+    }
+
     #[test]
     fn a_copied_row_is_never_refused_so_never_retried_into_a_second_copy() {
         let f = fixture();
