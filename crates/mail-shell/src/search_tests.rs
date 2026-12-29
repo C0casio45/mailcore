@@ -262,3 +262,11 @@ fn a_cut_list_never_gives_its_limit_as_a_count() {
     let texts = window.answer("facture", 201..=399, false);
     assert!(says(&texts, "199 messages contiennent « facture »"));
 }
+
+#[test]
+fn a_result_says_its_whole_year() {
+    let mut window = Window::new(WIDE);
+    window.search("facture");
+    let texts = window.answer("facture", 201..=202, false);
+    assert!(says(&texts, "janv. 1970"), "{texts:?}");
+}

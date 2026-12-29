@@ -323,6 +323,7 @@ impl Shell {
                     selected: !picking && self.selected == Some(row.id),
                     picked: picking && self.picking.has(row.id),
                     can_mark,
+                    whole_date: self.results.is_some(),
                     read_unknown: self.results.is_some() && !self.found.unread.contains(&row.id),
                     account: self.account_of(row),
                     account_room,
