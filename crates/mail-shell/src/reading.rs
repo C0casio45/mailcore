@@ -402,7 +402,15 @@ pub(super) fn text_link(
     let character = character_at(&galley, pointer - response.rect.min)?;
     let url = link_of(block, character)?;
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    if response.is_pointer_button_down_on() {
+    // L'appui doit avoir commencé sur ce lien : sinon, on sélectionne du texte à travers lui.
+    let pressed_on = |at: egui::Pos2| {
+        character_at(&galley, at - response.rect.min).and_then(|it| link_of(block, it)) == Some(url)
+    };
+    let pressed = response.is_pointer_button_down_on()
+        && ui.input(|it| {
+            !it.pointer.is_decidedly_dragging() && it.pointer.press_origin().is_some_and(pressed_on)
+        });
+    if pressed {
         let veil = theme::accent(ui.ctx()).gamma_multiply(0.2);
         for line in link_lines(&galley, block, url) {
             let line = line.translate(response.rect.min.to_vec2());
