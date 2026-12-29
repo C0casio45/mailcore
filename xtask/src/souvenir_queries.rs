@@ -232,7 +232,7 @@ use Side::{From, To, With};
 
 /// Le jeu de réglage : lisible autant qu'on veut, il sert à écrire le moteur.
 #[rustfmt::skip]
-pub(crate) const QUERIES: [Query; 98] = [
+pub(crate) static QUERIES: [Query; 98] = [
     // --------------------------------------------------------------------- période (18)
     q(Period, "devis toiture l'an dernier",
       got(KARIM, "2025-05-14", ("Toiture", "Voici le devis de la toiture, tuiles comprises.")),
