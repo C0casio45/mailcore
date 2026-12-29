@@ -106,8 +106,8 @@ qu'on ne peut plus refaire n'est pas un chiffre.
 
 ### Quatre processus enfants
 
-Ce qui lit un format hostile, ou pèse lourd en mémoire, ne tourne ni dans le démon ni dans la
-coquille. C'est le **même exécutable relancé** avec un argument interne : rien de plus à installer, et
+Lire un PDF, dessiner du HTML ou une image, charger un modèle : rien de tout ça ne tourne dans le démon ni
+dans la fenêtre. C'est le **même exécutable relancé** avec un argument interne : rien de plus à installer, et
 aucune version à accorder.
 
 | Argument | Ce qu'il fait | Pourquoi à part |
@@ -117,7 +117,7 @@ aucune version à accorder.
 | `--mailcore-attachments` | lit le texte des PDF joints, sans ouvrir SQLite | un analyseur de PDF lit des octets écrits par un inconnu |
 | `--mailcore-view` | dessine un mail HTML, une image, un SVG (`mailview`) | la même raison ; coquille native seulement |
 
-- **Les deux qui lisent un format hostile sont bornés** en mémoire par le système (`mailbound`) avant
+- **Les deux derniers sont bornés** en mémoire par le système (`mailbound`) avant
   de recevoir quoi que ce soit, et en temps processeur. Windows et Linux savent poser cette borne.
   Ailleurs, macOS compris, l'enfant est refusé : pas de texte de PDF, pas de mise en page.
 - **Aucun n'hérite des jetons du démon.** L'enfant de rendu va plus loin : son environnement est une
