@@ -76,6 +76,10 @@ aucune horloge. Une période est un intervalle de jours, fin exclue.
 | « il y a deux ans », « il y a trois mois », « il y a quinze jours » | l'année civile, et six mois autour de la date ; le mois, et quinze jours ; la semaine autour |
 | « depuis », « après », « avant », « entre … et … », « de … à … » | « après 2023 » commence le 1ᵉʳ janvier 2024 |
 
+**Une voie n'est ni quelqu'un ni une date** : derrière « rue », « avenue », « boulevard », « allée », « quai »,
+« impasse », « faubourg », le nom reste des mots — « avenue du 8 mai 1945 ». « Place » n'y est pas, c'est
+aussi un billet.
+
 Ne sont pas des périodes : « mais » ; « a été », « ont été » ; « mai » ou « avril » dans le nom d'une
 personne connue ; « may » sans « in » ni année ; « la dernière année ».
 
@@ -290,8 +294,8 @@ La recherche d'avant rend le même relevé tolérant, ligne à ligne, qu'avant c
 **Contrôles négatifs du banc**, tous refusés : dates échangées, 51 dans les dix et 33 premières ;
 personnes échangées, 30 et 27 ; aujourd'hui décalé d'un an, 68 et 53, 54 comprises.
 
-**Ce qui rate encore.** Six pièges sur seize sont mal lus, sans que la cible sorte des trois premiers où
-elle était : « rue Paul Bert » et « martin pêcheur » nomment quelqu'un, « place de mai », « été comme
+**Ce qui rate encore.** Cinq pièges sur seize sont mal lus, sans que la cible sorte des trois premiers où
+elle était : « martin pêcheur » nomme quelqu'un, « place de mai », « été comme
 hiver » et « commande barres mars » une époque. La phrase « compris » y est donc fausse, d'où
 « peut-être » et le bouton qui rend à la lettre. « La facture de mars », reçue en avril, passe de la
 cinquième à la neuvième place : la règle ne protège que les trois premières. « Photos -nadia » rend la
