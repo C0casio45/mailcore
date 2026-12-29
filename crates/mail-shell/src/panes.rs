@@ -162,6 +162,8 @@ impl Shell {
     /// Les panneaux.
     pub(super) fn panes(&mut self, root: &mut egui::Ui) {
         self.menu_open = egui::Popup::is_any_open(root.ctx());
+        let covered = self.is_covered();
+        self.under.follow(root.ctx(), covered, self.menu_open);
         // Un seul fond sous tout : les panneaux n'ont pas de cadre, et ce qu'aucun ne peint
         // laisserait voir le vide de la fenêtre.
         let fill = root.visuals().panel_fill;

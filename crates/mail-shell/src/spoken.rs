@@ -62,3 +62,38 @@ fn same_but_for_numbers(a: &str, b: &str) -> bool {
     let words = |it: &str| -> String { it.chars().filter(|c| !c.is_ascii_digit()).collect() };
     a != b && words(a) == words(b)
 }
+
+/// Le focus, d'avant une question ou un menu jusqu'après. egui l'oublie avec ce qui se ferme : Tab
+/// repartait du haut de la fenêtre.
+#[derive(Debug, Default)]
+pub struct Under {
+    covered: bool,
+    held: Option<egui::Id>,
+    /// Vient de se fermer. Le focus de ce qui a disparu ne tombe qu'à la fin de cette image.
+    returning: bool,
+}
+
+impl Under {
+    /// À chaque image, avant de dessiner. `covered` : une question ou un menu est ouvert.
+    pub fn follow(&mut self, ctx: &egui::Context, covered: bool, menu: bool) {
+        let focused = ctx.memory(egui::Memory::focused);
+        match (std::mem::replace(&mut self.covered, covered), covered) {
+            (false, false) if self.returning => {
+                self.returning = false;
+                // Un geste du menu a pu placer le curseur lui-même.
+                if let (None, Some(held)) = (focused, self.held) {
+                    ctx.memory_mut(|it| it.request_focus(held));
+                }
+            }
+            (false, false) => self.held = focused,
+            // Un menu ouvert à la souris a retiré le focus : le rendre au champ d'avant ferait taper
+            // les raccourcis dedans.
+            (false, true) if menu && focused.is_none() => self.held = None,
+            (true, false) => {
+                self.returning = true;
+                ctx.request_repaint();
+            }
+            (_, true) => {}
+        }
+    }
+}

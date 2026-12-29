@@ -651,3 +651,49 @@ fn what_happens_is_said_aloud() {
         assert_eq!(hands.aloud()[0].0, "Il partira dans 9 s.");
     }
 }
+
+/// Une question ou un menu refermé rend le focus à ce qui l'avait ouvert.
+#[test]
+fn the_focus_comes_back_after_a_menu_and_a_question() {
+    // Un menu ouvert au clavier.
+    let mut hands = scene(&("menu", &[], read));
+    hands.tab_to("Plus");
+    hands.press(egui::Key::Enter);
+    assert!(egui::Popup::is_any_open(&hands.ctx), "pas de menu");
+    hands.press(egui::Key::Escape);
+    assert_eq!(hands.focused().as_deref(), Some("Plus"));
+    // Ouvert à la souris, personne n'avait le focus : il ne tombe nulle part.
+    let mut hands = scene(&("menu", &["Plus"], read));
+    hands.press(egui::Key::Escape);
+    assert_eq!(hands.ctx.memory(egui::Memory::focused), None);
+    // Une question, fermée par Échap ou par son bouton, qui a le focus dès qu'elle s'ouvre.
+    for by in [egui::Key::Escape, egui::Key::Enter] {
+        for closing in [false, true] {
+            let mut hands = scene(&("question", &[], read));
+            hands.tab_to("Plus");
+            if closing {
+                hands.it.shell.pretend_closing();
+            } else {
+                hands.it.shell.follow("https://a.invalid/", &[]);
+            }
+            hands.rest();
+            assert_eq!(hands.focused().as_deref(), Some("Annuler"), "{closing}");
+            hands.press(by);
+            assert!(!hands.it.shell.is_covered(), "{by:?} {closing}");
+            assert_eq!(hands.focused().as_deref(), Some("Plus"), "{by:?} {closing}");
+        }
+    }
+}
+
+/// Le formulaire qu'on ouvre attend la frappe, et ne reprend pas le curseur qu'on a déplacé.
+#[test]
+fn a_form_waits_for_the_first_letter() {
+    let mut hands = scene(&("compte", &[], |it| {
+        settings(it, crate::settings::Page::default());
+    }));
+    hands.click("＋ Ajouter un compte…");
+    assert_eq!(hands.focused().as_deref(), Some("Adresse e-mail"));
+    hands.press(egui::Key::Tab);
+    hands.rest();
+    assert_ne!(hands.focused().as_deref(), Some("Adresse e-mail"));
+}

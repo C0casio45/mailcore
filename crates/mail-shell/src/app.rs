@@ -348,6 +348,8 @@ pub struct Shell {
     /// Un menu était ouvert avant de dessiner. egui le retire dès qu'il voit Échap, sans prendre la
     /// touche : demandé après, il n'y a plus de menu, et Échap ferme aussi ce qu'il couvrait.
     menu_open: bool,
+    /// Ce qui avait le focus avant la question ou le menu.
+    under: crate::spoken::Under,
     /// Dans ce cas, c'est le lecteur qui est devant.
     reader_front: bool,
     /// Les largeurs voulues des volets : ce que l'utilisateur a tiré, pas ce que la fenêtre du
@@ -827,6 +829,7 @@ impl Shell {
             images_shown: false,
             narrow: false,
             menu_open: false,
+            under: crate::spoken::Under::default(),
             reader_front: false,
             side_width: panes::SIDE_DEFAULT,
             list_width: None,
