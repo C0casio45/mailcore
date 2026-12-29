@@ -790,6 +790,36 @@ mod tests {
         assert!(shown.contains("googleusercontent"), "{shown}");
     }
 
+    /// Une réponse abîmée peut porter un jeton, et l'erreur va dans un journal : elle ne la cite pas.
+    #[test]
+    fn a_broken_answer_never_puts_its_token_in_the_error() {
+        const TOKEN: &str = "ya29.a-ne-pas-citer";
+        for (status, body) in [
+            // Coupée au milieu, sous le mauvais nom, sans le champ attendu, dans un mauvais état.
+            (200, format!(r#"{{"access_token":"{TOKEN}","#)),
+            (200, format!(r#"{{"id_token":"{TOKEN}"}}"#)),
+            (200, format!(r#"{{"access_token":["{TOKEN}"]}}"#)),
+            (
+                200,
+                format!(r#"{{"access_token":"","refresh_token":"{TOKEN}"}}"#),
+            ),
+            (302, format!(r#"{{"access_token":"{TOKEN}"}}"#)),
+            (500, format!(r#"{{"access_token":"{TOKEN}"}}"#)),
+            (
+                400,
+                format!(r#"{{"error":"invalid_grant","access_token":"{TOKEN}"}}"#),
+            ),
+            (
+                400,
+                format!(r#"{{"error":"autre","access_token":"{TOKEN}"}}"#),
+            ),
+        ] {
+            let error = parse_token_response(status, &body).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("a-ne-pas-citer"), "{shown}");
+        }
+    }
+
     #[test]
     fn an_expires_in_given_as_a_string_is_accepted() {
         // Google le met en nombre, d'autres en chaîne. Refuser la chaîne ferait échouer un

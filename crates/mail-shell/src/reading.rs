@@ -580,6 +580,69 @@ mod tests {
         assert!(!shell.parts.is_previewing() && shell.page.mode == Mode::Layout);
     }
 
+    /// Les adresses qu'une image de la confirmation demande au système d'ouvrir.
+    fn opened(
+        ctx: &egui::Context,
+        shell: &mut Shell,
+        time: f64,
+        keys: &[egui::Key],
+    ) -> Vec<String> {
+        let events = keys.iter().map(|&key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let input = egui::RawInput {
+            time: Some(time),
+            events: events.collect(),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| shell.link_window(ui.ctx()));
+        let commands = &output.platform_output.commands;
+        let urls = commands.iter().filter_map(|it| match it {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        });
+        let urls = urls.collect();
+        output.drop_without_applying_deltas();
+        urls
+    }
+
+    /// Ce qui est **demandé au système**, et non ce que la question répond.
+    #[test]
+    fn a_link_reaches_the_browser_once_and_only_after_the_answer() {
+        const URL: &str = "https://autre.example/";
+        for accepts in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(egui::FontDefinitions::empty());
+            let mut shell = super::super::tests::reading();
+            shell.follow(URL, &[]);
+            // Le temps de lire, puis une image de plus pour que le bouton s'active.
+            for time in [0.0, 0.1, 0.2, 0.8, 0.9] {
+                assert!(opened(&ctx, &mut shell, time, &[]).is_empty());
+            }
+            let answer: &[&[egui::Key]] = if accepts {
+                &[&[egui::Key::Tab], &[], &[egui::Key::Enter], &[]]
+            } else {
+                &[&[egui::Key::Escape], &[]]
+            };
+            let mut urls = Vec::new();
+            for (rank, keys) in (1_u32..).zip(answer) {
+                urls.extend(opened(
+                    &ctx,
+                    &mut shell,
+                    0.9 + 0.016 * f64::from(rank),
+                    keys,
+                ));
+            }
+            assert_eq!(urls.len(), usize::from(accepts), "{urls:?}");
+            assert!(urls.iter().all(|it| it == URL), "{urls:?}");
+            assert!(shell.following.is_none());
+        }
+    }
+
     #[test]
     fn a_page_in_a_piece_has_the_same_key_and_its_own_link_texts() {
         use super::super::tests::press;
