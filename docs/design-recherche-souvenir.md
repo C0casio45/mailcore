@@ -274,3 +274,12 @@ hiver » et « commande barres mars » une époque. La phrase « compris » y es
 « peut-être » et le bouton qui rend à la lettre. « La facture de mars », reçue en avril, passe de la
 cinquième à la neuvième place : la règle ne protège que les trois premières. « Photos -nadia » rend la
 même liste ; son rang affiché change parce que les ex æquo se comptaient au milieu.
+
+**La réserve, lue une fois**, moteur fini, et rien n'a été réglé ensuite : sur 30, 16 cibles dans les dix
+premiers avant, **30** après, 27 premières ; 28 comprises ; aucun piège ne prend. Quatre pièges sur huit
+sont mal lus (« mars attacks », « billet de 2000 lires », « gardé en photo », « claire comme de l'eau »),
+et « gardé en photo » passe de la première à la deuxième place. Deux demandes ont le bon premier résultat
+sans la bonne lecture du côté : « travaux chez paul lemoine », « ce que m'a envoyé Paul Avril ».
+
+Un sans-faute sur un jeu et un moteur du même auteur dit que les mécanismes marchent, pas que la
+recherche est bonne : il faut maintenant de vraies demandes.
