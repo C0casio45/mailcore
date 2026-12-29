@@ -1480,6 +1480,7 @@ impl Shell {
                     self.to_top |= std::mem::take(&mut self.fresh_search);
                     self.searched = query;
                     self.semantic = results.semantic;
+                    self.found.cut = results.truncated;
                     if results.search_available {
                         self.show_results(results.rows);
                     } else {

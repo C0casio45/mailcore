@@ -26,6 +26,9 @@ pub(super) struct Found {
     /// Ceux que cette liste montrait non lus. Le service rend tout résultat « non lu », faute de
     /// dossier où lire le drapeau : croire la réponse mettrait toute la recherche en demi-gras.
     unread: HashSet<i64>,
+    /// Le service a rempli la limite : il y en a sans doute d'autres. Posé avant
+    /// [`Shell::show_results`], et gardé quand une ligne part ou revient.
+    pub(super) cut: bool,
 }
 
 impl Found {
@@ -52,10 +55,12 @@ impl Shell {
     /// Les résultats d'une recherche prennent la place de la liste.
     pub(super) fn show_results(&mut self, mut rows: Vec<dto::Row>) {
         spans::words_first(&mut rows);
-        let groups = spans::groups(&rows, &self.searched);
+        let cut = self.found.cut;
+        let groups = spans::groups(&rows, &self.searched, cut);
         let before: Vec<usize> = groups.iter().map(|it| it.0).collect();
         let wanted: HashSet<i64> = rows.iter().map(|it| it.id).collect();
         self.found = Found {
+            cut,
             spans: Spans::titled(&before),
             groups,
             words: words_of(&self.searched),

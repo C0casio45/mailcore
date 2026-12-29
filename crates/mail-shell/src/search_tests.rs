@@ -249,3 +249,16 @@ fn escape_in_the_field_leaves_the_field_and_nothing_else() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(window.it.shell.query, "");
 }
+
+#[test]
+fn a_cut_list_never_gives_its_limit_as_a_count() {
+    let mut window = Window::new(WIDE);
+    window.search("livre");
+    let texts = window.answer("livre", 201..=400, true);
+    assert!(!says(&texts, "200 messages contiennent"), "{texts:?}");
+    assert!(says(&texts, "Les 200 messages les plus proches de « livre »."));
+    // Le contrôle : entière, elle compte.
+    window.search("facture");
+    let texts = window.answer("facture", 201..=399, false);
+    assert!(says(&texts, "199 messages contiennent « facture »"));
+}

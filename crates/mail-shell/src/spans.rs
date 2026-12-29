@@ -118,12 +118,24 @@ pub fn words_first(rows: &mut [dto::Row]) {
 }
 
 /// Les titres des groupes, et la ligne que chacun précède.
-pub fn groups(rows: &[dto::Row], query: &str) -> Vec<(usize, String)> {
+///
+/// `cut` : le service a rempli la limite, et il y en a sans doute d'autres. Aucun titre ne donne alors
+/// ce nombre pour celui des messages trouvés, dans un groupe comme dans l'autre.
+pub fn groups(rows: &[dto::Row], query: &str, cut: bool) -> Vec<(usize, String)> {
     let near = |it: &&dto::Row| it.found_by == Some(dto::FoundBy::Meaning);
     let nearby = rows.iter().filter(near).count();
     let exact = rows.len() - nearby;
     let mut out = Vec::new();
-    if exact > 0 {
+    if cut && !rows.is_empty() {
+        let all = rows.len();
+        let what = if all == 1 {
+            "Le message le plus proche".to_owned()
+        } else {
+            format!("Les {all} messages les plus proches")
+        };
+        let more = "Ajoutez un mot pour en voir moins.";
+        out.push((0, format!("{what} de « {query} ». {more}")));
+    } else if exact > 0 {
         let verb = if exact == 1 {
             "message contient"
         } else {
@@ -138,10 +150,14 @@ pub fn groups(rows: &[dto::Row], query: &str) -> Vec<(usize, String)> {
         } else {
             "sans ce mot"
         };
-        out.push((
-            exact,
-            format!("{nearby} {noun} sur le même sujet, {without}"),
-        ));
+        if !cut {
+            out.push((
+                exact,
+                format!("{nearby} {noun} sur le même sujet, {without}"),
+            ));
+        } else if exact > 0 {
+            out.push((exact, format!("Sur le même sujet, {without}")));
+        }
     }
     out
 }
@@ -232,19 +248,32 @@ mod tests {
         let ids: Vec<i64> = rows.iter().map(|it| it.id).collect();
         assert_eq!(ids, [2, 3, 1, 4]);
         assert_eq!(
-            groups(&rows, "facture"),
+            groups(&rows, "facture", false),
             [
                 (0, "2 messages contiennent « facture »".to_owned()),
                 (2, "2 messages sur le même sujet, sans ce mot".to_owned()),
             ]
         );
         assert_eq!(
-            groups(&rows[..1], "x"),
+            groups(&rows[..1], "x", false),
             [(0, "1 message contient « x »".to_owned())]
         );
         // Que du sens : pas de titre qui annonce zéro message.
-        assert_eq!(groups(&rows[2..], "x").len(), 1);
-        assert!(groups(&[], "x").is_empty());
+        assert_eq!(groups(&rows[2..], "x", false).len(), 1);
+        assert!(groups(&[], "x", false).is_empty() && groups(&[], "x", true).is_empty());
+        // Coupée : un seul titre par ligne, et le nombre n'est plus un compte.
+        assert_eq!(
+            groups(&rows, "x", true),
+            [
+                (
+                    0,
+                    "Les 4 messages les plus proches de « x ». Ajoutez un mot pour en voir moins."
+                        .to_owned()
+                ),
+                (2, "Sur le même sujet, sans ce mot".to_owned()),
+            ]
+        );
+        assert_eq!(groups(&rows[2..], "x", true).len(), 1);
         let spans = Spans::titled(&[0, 2]);
         assert_eq!((spans.top(0), spans.top(2)), (32.0, 120.0));
         assert_eq!(spans.height(4), 176.0);
