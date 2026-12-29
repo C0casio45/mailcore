@@ -1244,14 +1244,14 @@ impl Shell {
         // pas au message : le même contenu peut être non lu ailleurs, et c'est celui qu'on
         // regarde qui devient lu.
         //
-        // Un résultat de recherche n'a pas de dossier, et alors rien n'est marqué : il est survolé,
-        // pas forcément lu — et deviner le dossier parmi ceux qui contiennent le message serait
-        // choisir à la place de l'utilisateur.
+        // Un résultat de recherche connu non lu le devient partout où il est rangé (`read_in`). Un
+        // service ancien ne dit pas où : rien n'est alors marqué, deviner serait choisir à la place
+        // de l'utilisateur.
         //
         // Dans un dossier, l'appel est **inconditionnel** : `Store::mark_seen` est idempotent — un
         // message déjà lu ne produit aucune écriture —, et la ligne peut ne pas être chargée.
         // Une capture ne change pas la boîte : la suivante doit montrer la même liste.
-        if !self.capturing && self.results.is_none() {
+        if !self.capturing {
             self.mark_read(id);
         }
     }
@@ -3466,13 +3466,18 @@ impl Shell {
         }
     }
 
-    /// Marque lu dans le dossier ouvert.
+    /// Marque lu dans le dossier ouvert, ou un résultat partout où il est rangé.
     ///
     /// Depuis l'accueil, dans **toutes** les boîtes de réception : le même message peut y être deux
     /// fois, l'accueil montre la copie non lue, et n'en marquer qu'une le laisserait non lu. Sans
     /// effet là où il n'est pas ; et rien à dire quand il est déjà lu.
     fn mark_read(&mut self, id: i64) {
-        for folder in self.read_in(id) {
+        let folders = self.read_in(id);
+        // Un résultat déjà lu, ou dont on ne sait rien.
+        if self.results.is_some() && folders.is_empty() {
+            return;
+        }
+        for folder in folders {
             self.worker.ask(Request::MarkRead { id, folder });
         }
         self.show_unread(id, false);
@@ -3481,7 +3486,14 @@ impl Shell {
     /// La ligne montre le geste tout de suite. Le store ne la corrigerait que si elle est dans la
     /// première page : plus bas, elle resterait en gras, et « U » marquerait lu ce qui l'est déjà.
     fn show_unread(&mut self, id: i64, unread: bool) {
-        if let Some(row) = self.rows.iter_mut().find(|it| it.id == id) {
+        // Sous des résultats, la liste du dossier ne suit que si c'est d'elle qu'il s'agit : non lu ne
+        // se pose qu'à un endroit.
+        let beneath = self.results.is_none()
+            || !unread
+            || self
+                .folder_of(id)
+                .is_some_and(|it| self.markable_folder(id) == Some(it));
+        if beneath && let Some(row) = self.rows.iter_mut().find(|it| it.id == id) {
             row.unread = unread;
         }
         // Un résultat ne dit s'il est lu que d'un service qui le sait.
@@ -3492,10 +3504,13 @@ impl Shell {
         }
     }
 
+    /// Les dossiers où lire ce message le marque.
     fn read_in(&self, id: i64) -> Vec<i64> {
-        // Le service dit où est ce résultat, et s'il est lu : il l'est alors partout où il est rangé.
-        if self.results.is_some() && self.found.said.understood.is_some() {
-            if !self.visible().iter().any(|it| it.id == id && it.unread) {
+        if self.results.is_some() {
+            // Le service dit où est ce résultat et s'il est lu, ou ne dit ni l'un ni l'autre.
+            if self.found.said.understood.is_none()
+                || !self.visible().iter().any(|it| it.id == id && it.unread)
+            {
                 return Vec::new();
             }
             let places = self.found.said.places.get(&id);
@@ -3525,13 +3540,18 @@ impl Shell {
 
     /// Le dossier dans lequel un drapeau lu peut être posé ou retiré, s'il y en a un.
     ///
-    /// Aucun pendant une recherche : un résultat n'a pas de dossier, et le message peut vivre
-    /// dans plusieurs. C'est la règle d'`open_message`, appliquée au geste inverse.
+    /// Pour un résultat, le premier où il est rangé, celui que sa ligne nomme ; aucun quand le service
+    /// ne dit pas où il est.
     fn markable_folder(&self, id: i64) -> Option<i64> {
-        self.folder_of(id).filter(|_| self.results.is_none())
+        if self.results.is_none() {
+            return self.folder_of(id);
+        }
+        let said = &self.found.said;
+        said.understood.as_ref()?;
+        Some(said.places.get(&id)?.first()?.folder)
     }
 
-    /// Retourne le drapeau lu d'un message du dossier ouvert : lu devient non lu, et l'inverse.
+    /// Retourne le drapeau lu d'un message de la liste : lu devient non lu, et l'inverse.
     ///
     /// L'état de départ se lit sur la ligne de liste, qui est ce que l'utilisateur voit au moment
     /// du geste. Une ligne qui n'est pas chargée ne se retourne pas : on ne sait pas dans quel
@@ -6293,7 +6313,7 @@ mod tests {
         // Un message dans deux boîtes ne sort qu'une fois : la fin de la liste dit le vrai compte.
         shell.exhausted = true;
         assert_eq!(shell.total(), 2);
-        // Un résultat de recherche n'a pas de dossier.
+        // Un résultat dont le service ne dit pas le dossier n'en a pas.
         shell.results = Some(shell.rows.clone());
         assert_eq!(shell.markable_folder(1), None);
         // Dans un dossier ordinaire, c'est lui, ligne chargée ou non.

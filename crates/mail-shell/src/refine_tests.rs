@@ -575,22 +575,6 @@ fn every_message_of_a_sender_can_be_listed() {
     }
 }
 
-/// Un résultat d'un service qui le sait est lu, ou ne l'est pas ; l'ouvrir le marque là où il est.
-#[test]
-fn a_result_known_unread_is_marked_where_it_is_kept() {
-    let mut window = modern(WIDE);
-    window.search("facture");
-    let mut rows = matching(201..=202, "all");
-    rows[0]["unread"] = json!(true);
-    answer(
-        &mut window,
-        understood(rows, json!([]), json!(["facture"]), 2, 2),
-    );
-    let shell = &window.it.shell;
-    assert_eq!(shell.read_in(201), [14]);
-    assert!(shell.read_in(202).is_empty());
-}
-
 /// Des résultats compris et rien d'autre à l'écran, pour les essais de chaque bouton. `lost` : la suite
 /// a été refusée deux fois.
 pub(super) fn labels_on(shell: &mut Shell, lost: bool) {
@@ -1037,4 +1021,119 @@ fn a_refused_page_does_not_take_over_a_newer_search() {
     window.it.say(refused(late));
     window.rest();
     assert!(sent(&window).is_empty() && window.it.shell.searching.is_none());
+}
+
+/// Les marques demandées : lu ou non lu, le message et le dossier.
+fn marks(window: &Window) -> Vec<(bool, i64, i64)> {
+    let mark = |it| match it {
+        Request::MarkRead { id, folder } => Some((true, id, folder)),
+        Request::MarkUnread { id, folder } => Some((false, id, folder)),
+        _ => None,
+    };
+    window.it.take().into_iter().filter_map(mark).collect()
+}
+
+/// Un résultat non lu, rangé à deux endroits, et un lu.
+fn an_unread_result() -> Window {
+    let mut window = modern(WIDE);
+    window.search("facture");
+    let mut rows = matching(201..=202, "all");
+    rows[0]["unread"] = json!(true);
+    let place = |folder: i64, path: &str| {
+        json!({"folder": folder, "path": path, "kind": "other", "account": "compte-1",
+            "account_id": 1})
+    };
+    rows[0]["places"] = json!([place(8, "Factures"), place(7, "Clients/Fontaine")]);
+    let found = understood(rows, json!([]), json!(["facture"]), 2, 2);
+    answer(&mut window, found);
+    window.it.take();
+    window
+}
+
+/// Ouvrir un résultat connu non lu le marque lu partout où il est rangé, et « U » le retourne : non lu,
+/// c'est dans le premier dossier, celui que la ligne nomme.
+#[test]
+fn an_unread_result_opened_is_read_where_it_is_kept() {
+    let mut window = an_unread_result();
+    window.it.shell.open_message(201, false);
+    assert_eq!(marks(&window), [(true, 201, 8), (true, 201, 7)]);
+    assert!(!window.it.shell.visible()[0].unread, "la ligne suit");
+    // Déjà lu : rien à dire.
+    window.it.shell.open_message(201, false);
+    window.it.shell.open_message(202, false);
+    assert!(marks(&window).is_empty());
+
+    window.it.shell.open_message(201, false);
+    let mut message = super::tests::opened("claire@exemple.invalid", None, &[], "corps");
+    message.row.id = 201;
+    window.it.shell.opening = false;
+    window.it.shell.message = Some(Box::new(message));
+    window.rest();
+    window.it.take();
+    // Le même message, dans la liste du dossier ouvert dessous : ce n'est pas lui qui devient non lu.
+    assert_ne!(window.it.shell.current, Some(8), "le témoin");
+    window.it.shell.rows[0].id = 201;
+    window.it.shell.rows[0].unread = false;
+    window.press(egui::Key::U);
+    assert_eq!(marks(&window), [(false, 201, 8)]);
+    assert!(window.it.shell.visible()[0].unread);
+    assert!(!window.it.shell.rows[0].unread, "la liste du dossier");
+    window.press(egui::Key::U);
+    assert_eq!(marks(&window), [(true, 201, 8), (true, 201, 7)]);
+}
+
+/// Ce qui n'est pas une lecture ne marque rien : une ligne prise au clavier, un message ouvert d'office,
+/// une capture.
+#[test]
+fn a_result_nobody_opened_stays_unread() {
+    let mut window = an_unread_result();
+    for _ in 0..60 {
+        window.press(egui::Key::Tab);
+        if window.it.shell.row_focused {
+            break;
+        }
+    }
+    assert!(
+        window.it.shell.row_focused,
+        "le témoin : une ligne est prise"
+    );
+    assert!(marks(&window).is_empty(), "une ligne seulement surlignée");
+    window.it.shell.open_quietly(201);
+    assert!(marks(&window).is_empty(), "ouvert d'office");
+    window.it.shell.capturing = true;
+    window.it.shell.open_message(201, false);
+    assert!(marks(&window).is_empty(), "une capture");
+    window.it.shell.capturing = false;
+    window.it.shell.open_message(201, false);
+    assert_eq!(marks(&window).len(), 2, "le témoin : ouvert, il est lu");
+}
+
+/// Un service ancien ne dit pas où est un résultat, et les rend tous « non lu » : rien n'est marqué, pas
+/// même dans le dossier d'où l'on a cherché.
+#[test]
+fn a_result_of_an_old_service_is_never_marked() {
+    let mut window = Window::new(WIDE);
+    announce(&mut window, &[]);
+    window.search("facture");
+    let mut rows = json!([line(201, None), line(202, None)]);
+    rows[0]["unread"] = json!(true);
+    let found = json!({"rows": rows, "count": 2, "truncated": false, "search_available": true});
+    answer(&mut window, found);
+    window.it.take();
+    assert!(
+        window.it.shell.current.is_some(),
+        "le témoin : un dossier est ouvert"
+    );
+    // Le même message, non lu, dans la liste du dossier dessous : elle ne dit pas lu ce qui ne l'est pas.
+    window.it.shell.rows[0].id = 201;
+    window.it.shell.rows[0].unread = true;
+    window.it.shell.open_message(201, false);
+    window.it.shell.toggle_read(201);
+    assert!(marks(&window).is_empty());
+    assert!(window.it.shell.visible()[0].unread && window.it.shell.rows[0].unread);
+    assert_eq!(
+        window.it.shell.markable_folder(201),
+        None,
+        "« Plus » ne le propose pas"
+    );
 }

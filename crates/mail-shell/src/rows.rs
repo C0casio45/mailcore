@@ -113,11 +113,10 @@ fn spoken(row: &dto::Row, unread: bool, account: Option<&str>, date: &str) -> St
 /// ## Un geste au survol, et un seul
 ///
 /// Marquer lu ou non lu, sans ouvrir, à la place de la date. Seulement quand la liste est un
-/// dossier (`can_mark`) : un résultat de recherche n'a pas de dossier, et deviner lequel serait
-/// choisir à la place de l'utilisateur. Le bouton est enregistré **après** la ligne, donc
-/// au-dessus d'elle pour les clics, et le survol se lit sur le rectangle : la ligne n'est plus
-/// « survolée » au sens d'egui quand le pointeur est sur le bouton, qui disparaîtrait sous la
-/// souris.
+/// dossier (`can_mark`) : un résultat se retourne ouvert, par « U » ou « Plus ». Le bouton est
+/// enregistré **après** la ligne, donc au-dessus d'elle pour les clics, et le survol se lit sur
+/// le rectangle : la ligne n'est plus « survolée » au sens d'egui quand le pointeur est sur le
+/// bouton, qui disparaîtrait sous la souris.
 ///
 /// La place des gestes à venir — choisir, déplacer — est la même : à gauche dans la marque, à
 /// droite au survol.
