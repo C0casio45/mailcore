@@ -1752,7 +1752,12 @@ fn show_image(
             .show(ui, |ui| {
                 let (rect, response) = ui.allocate_exact_size(natural, egui::Sense::click());
                 paint(ui, rect);
-                pictured(ui, rect, &response, "Image, cliquer pour l'ajuster au volet");
+                pictured(
+                    ui,
+                    rect,
+                    &response,
+                    "Image, cliquer pour l'ajuster au volet",
+                );
                 response
                     .on_hover_cursor(egui::CursorIcon::ZoomOut)
                     .clicked()

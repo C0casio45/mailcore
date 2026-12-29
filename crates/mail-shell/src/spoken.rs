@@ -108,9 +108,8 @@ pub fn link(
     name: impl Fn() -> String,
 ) -> bool {
     let response = ui.interact(around, id, egui::Sense::focusable_noninteractive());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), name())
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), name()));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.add_action(egui::accesskit::Action::Click);
     });

@@ -458,18 +458,24 @@ fn written_links<'a>(galley: &egui::Galley, block: &'a Block) -> Vec<WrittenLink
     for run in &block.runs {
         let url = run.style.link.as_deref();
         let follows = of_run.last().copied().flatten();
-        of_run.push(url.map(|url| match follows {
-            Some(last) if links.get(last).is_some_and(|it: &WrittenLink<'_>| it.url == url) => {
-                links[last].text.push_str(&run.text);
-                last
-            }
-            _ => {
-                links.push(WrittenLink {
-                    url,
-                    text: run.text.clone(),
-                    lines: Vec::new(),
-                });
-                links.len() - 1
+        of_run.push(url.map(|url| {
+            match follows {
+                Some(last)
+                    if links
+                        .get(last)
+                        .is_some_and(|it: &WrittenLink<'_>| it.url == url) =>
+                {
+                    links[last].text.push_str(&run.text);
+                    last
+                }
+                _ => {
+                    links.push(WrittenLink {
+                        url,
+                        text: run.text.clone(),
+                        lines: Vec::new(),
+                    });
+                    links.len() - 1
+                }
             }
         }));
     }

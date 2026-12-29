@@ -889,9 +889,9 @@ impl Shell {
         let ink = ui.visuals().strong_text_color();
         // Ctrl+Entrée envoie. **Consommé avant le corps** : il y verrait sinon une Entrée. Sous une
         // question ou un menu, qui ne retiennent que les clics, il n'envoie rien.
-        let shortcut =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
-                && !self.is_covered();
+        let shortcut = ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+            && !self.is_covered();
 
         // Ce qui ne se montre qu'au clic, et reste ensuite : vider un champ ne doit pas le retirer
         // sous le curseur. Dans la mémoire d'egui, pas dans le brouillon.

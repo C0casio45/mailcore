@@ -298,7 +298,9 @@ fn a_held_key_resends_nothing() {
     let mut hands = Hands::on(it);
     let decided = |hands: &Hands| {
         let asked = hands.it.take().into_iter();
-        asked.filter(|it| matches!(it, Request::Decide { .. })).count()
+        asked
+            .filter(|it| matches!(it, Request::Decide { .. }))
+            .count()
     };
     for _ in 0..6 {
         hands.rest();
@@ -391,7 +393,6 @@ fn nothing_leaves_under_a_question() {
     assert!(wrong.is_empty(), "parti sous : {wrong:?}");
 }
 
-
 /// AltGr+E écrit « € », et « ^ » puis « e » écrit « ê » : la touche E n'a pas été demandée.
 #[test]
 fn a_letter_acts_only_when_it_is_what_was_typed() {
@@ -413,7 +414,6 @@ fn a_letter_acts_only_when_it_is_what_was_typed() {
     assert!(wrong.is_empty(), "archivé par : {wrong:?}");
 }
 
-
 /// Un écran d'essai, et les clics qui l'ouvrent.
 type Scene = (&'static str, &'static [&'static str], fn(&mut Shell));
 
@@ -421,7 +421,11 @@ fn read(shell: &mut Shell) {
     let mut message = super::tests::opened(
         "a@exemple.invalid",
         Some("Claire Fontaine"),
-        &["moi@exemple.invalid", "b@exemple.invalid", "c@exemple.invalid"],
+        &[
+            "moi@exemple.invalid",
+            "b@exemple.invalid",
+            "c@exemple.invalid",
+        ],
         "Bonjour.",
     );
     message.row.id = 2;
@@ -502,10 +506,18 @@ const SCENES: &[Scene] = &[
         it.close_message();
         it.say(theme::Tone::Attention, "Une phrase.");
     }),
-    ("général", &[], |it| it.show_page(super::pages::Tab::General)),
-    ("clavier", &[], |it| it.show_page(super::pages::Tab::Keyboard)),
-    ("entretien", &[], |it| it.show_page(super::pages::Tab::Upkeep)),
-    ("comptes", &[], |it| settings(it, crate::settings::Page::default())),
+    ("général", &[], |it| {
+        it.show_page(super::pages::Tab::General)
+    }),
+    ("clavier", &[], |it| {
+        it.show_page(super::pages::Tab::Keyboard)
+    }),
+    ("entretien", &[], |it| {
+        it.show_page(super::pages::Tab::Upkeep)
+    }),
+    ("comptes", &[], |it| {
+        settings(it, crate::settings::Page::default())
+    }),
     ("compte, adresse", &["＋ Ajouter un compte…"], |it| {
         settings(it, crate::settings::Page::default());
     }),
@@ -581,7 +593,11 @@ impl Hands {
             .filter(|it| !self.name(&it.node).chars().any(char::is_alphabetic))
             .map(|it| {
                 let (role, value) = (it.node.role(), it.node.value());
-                format!("{role:?} {:?} {value:?} {:?}", self.name(&it.node), it.node.bounds())
+                format!(
+                    "{role:?} {:?} {value:?} {:?}",
+                    self.name(&it.node),
+                    it.node.bounds()
+                )
             })
             .collect()
     }
@@ -596,7 +612,12 @@ fn everything_that_answers_has_a_name() {
         let hands = scene(it);
         let is_field = |it: &&Node| it.node.role() == accesskit::Role::TextInput;
         fields += hands.nodes.iter().filter(is_field).count();
-        wrong.extend(hands.unnamed().into_iter().map(|what| format!("{} : {what}", it.0)));
+        wrong.extend(
+            hands
+                .unnamed()
+                .into_iter()
+                .map(|what| format!("{} : {what}", it.0)),
+        );
     }
     // Un contrôle qui ne voit aucun champ ne prouve rien.
     assert!(fields > 40, "{fields} champs vus");
@@ -608,9 +629,7 @@ fn everything_that_answers_has_a_name() {
 fn the_check_sees_a_field_without_a_name() {
     let mut hands = Hands::on(played());
     let mut look = |draw: &mut dyn FnMut(&mut egui::Ui)| {
-        let mut output = hands
-            .ctx
-            .run_ui(egui::RawInput::default(), |ui| draw(ui));
+        let mut output = hands.ctx.run_ui(egui::RawInput::default(), |ui| draw(ui));
         let update = output.platform_output.accesskit_update.take().unwrap();
         let nodes = update.nodes.into_iter();
         hands.nodes = nodes.map(|(id, node)| Node { id, node }).collect();

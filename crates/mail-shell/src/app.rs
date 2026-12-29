@@ -3779,10 +3779,7 @@ impl Shell {
         // Rien quand une **saisie** a le focus : sinon taper « j » dans la recherche déplacerait
         // la sélection. Un bouton atteint par Tab, lui, ne prend que ses touches (`on_widget`).
         // Un menu ouvert prend les touches : Échap le ferme, lui et rien d'autre.
-        if ctx.text_edit_focused()
-            || egui::Popup::is_any_open(ctx)
-            || self.is_covered()
-        {
+        if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || self.is_covered() {
             return;
         }
         // AltGr+E écrit « € » : il n'archive pas.
