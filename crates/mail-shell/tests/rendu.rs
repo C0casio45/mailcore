@@ -58,10 +58,14 @@ mod side;
 mod signature;
 #[path = "../src/spans.rs"]
 mod spans;
+#[path = "../src/spoken.rs"]
+mod spoken;
 #[path = "../src/studio.rs"]
 mod studio;
 #[path = "../src/theme.rs"]
 mod theme;
+#[path = "../src/typed.rs"]
+mod typed;
 #[path = "../src/window.rs"]
 mod window;
 #[path = "../src/worker.rs"]

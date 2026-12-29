@@ -6,16 +6,13 @@ use eframe::egui;
 pub trait Spoken {
     /// Le nom de ce champ. egui n'en connaît que le contenu et l'exemple en gris : l'étiquette dessinée
     /// à côté n'est, pour lui, qu'un autre texte.
-    #[must_use]
     fn named(self, name: &str) -> Self;
 
     /// Cette phrase se dit quand elle apparaît ou change, sans qu'on aille la chercher. `urgent` coupe
     /// la parole.
-    #[must_use]
     fn announced(self, text: &str, urgent: bool) -> Self;
 
     /// Prend le curseur quand il apparaît, et seulement là.
-    #[must_use]
     fn first(self) -> Self;
 }
 
