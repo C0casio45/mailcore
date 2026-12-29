@@ -363,7 +363,16 @@ fn a_list_the_service_forgot_is_asked_again_once() {
         "La suite de la liste n'a pas pu être lue"
     ));
     window.click("Réessayer");
-    assert_eq!(sent(&window).len(), 1);
+    lost_again(&mut window);
+    assert!(sent(&window)[0].after.is_none(), "un geste la redemande");
+}
+
+/// La suite que « Réessayer » vient de demander est refusée elle aussi.
+fn lost_again(window: &mut Window) {
+    let asked = sent(window).remove(0);
+    assert!(asked.after.is_some());
+    window.it.say(refused(asked));
+    window.rest();
 }
 
 /// Coupée, la suite attend le retour du service au lieu de se redemander à chaque image.
@@ -914,4 +923,118 @@ fn the_same_search_run_again_shows_what_is_new() {
             assert_eq!(window.it.shell.visible().len(), 250);
         }
     }
+}
+
+/// Répond à tout ce qui part, sans aucun geste, et dit combien de demandes sont parties.
+fn asked_without_a_gesture(window: &mut Window, reply: impl Fn(Params) -> Reply) -> usize {
+    let mut count = 0;
+    for _ in 0..40 {
+        let all = sent(window);
+        if all.is_empty() {
+            break;
+        }
+        for asked in all {
+            count += 1;
+            window.it.say(reply(asked));
+        }
+        window.rest();
+    }
+    count
+}
+
+fn refused(asked: Params) -> Reply {
+    let message = "refus".to_owned();
+    if asked.after.is_some() {
+        return Reply::MoreLost {
+            asked: Box::new(asked),
+            message,
+            transport: false,
+        };
+    }
+    Reply::Failed {
+        what: "recherche",
+        message,
+        transport: false,
+    }
+}
+
+/// La suite refusée, puis la première page aussi : c'est dit, avec « Réessayer », et rien ne repart seul.
+#[test]
+fn a_refused_renewal_is_said_and_does_not_loop() {
+    let mut window = modern(WIDE);
+    window.search("facture");
+    window.it.take();
+    long(&mut window);
+    window.scroll(200.0 * 28.0);
+    assert_eq!(asked_without_a_gesture(&mut window, refused), 2);
+    let lost = "La suite de la liste n'a pas pu être lue";
+    assert!(says(&window.rest(), lost));
+    assert_eq!(window.it.shell.visible().len(), 200, "la liste reste");
+    window.click("Réessayer");
+    assert_eq!(asked_without_a_gesture(&mut window, refused), 2);
+    // Le service va mieux, mais ne garde plus cette liste : le geste la reprend du début.
+    window.click("Réessayer");
+    window.it.say(refused(sent(&window).remove(0)));
+    window.rest();
+    let first = sent(&window);
+    assert!(first.len() == 1 && first[0].after.is_none(), "{first:?}");
+    long(&mut window);
+    assert!(!says(&window.rest(), lost));
+}
+
+/// Une page qui n'apporte rien, puis un refus, encore et encore : la liste ne se redemande qu'une fois.
+#[test]
+fn a_list_is_renewed_once_whatever_comes_between_two_refusals() {
+    let mut window = modern(WIDE);
+    window.search("facture");
+    window.it.take();
+    long(&mut window);
+    window.scroll(200.0 * 28.0);
+    let count = asked_without_a_gesture(&mut window, |asked| {
+        if asked.after.as_deref() == Some("7-400") {
+            return refused(asked);
+        }
+        let next = if asked.after.is_some() {
+            "7-400"
+        } else {
+            "7-200"
+        };
+        let rows = matching(201..=400, "all");
+        let mut found = understood(rows, json!([]), json!(["facture"]), 300, 300);
+        found["next"] = json!(next);
+        Reply::Search {
+            asked: Box::new(asked),
+            results: Box::new(serde_json::from_value(found).unwrap()),
+        }
+    });
+    assert_eq!(count, 5, "suite, refus, début, suite, refus");
+    assert!(says(&window.rest(), "La suite de la liste"));
+}
+
+/// La suite refusée pendant qu'on cherche autre chose ne prend pas la place de la nouvelle recherche.
+#[test]
+fn a_refused_page_does_not_take_over_a_newer_search() {
+    let mut window = modern(WIDE);
+    window.search("facture");
+    window.it.take();
+    long(&mut window);
+    window.scroll(200.0 * 28.0);
+    let late = sent(&window).remove(0);
+    window.search("devis");
+    window.it.say(refused(late));
+    window.rest();
+    let asked = window.it.shell.searching.clone().unwrap();
+    assert_eq!(asked.query, "devis");
+
+    // Effacée non plus ne la ramène pas.
+    let mut window = modern(WIDE);
+    window.search("facture");
+    window.it.take();
+    long(&mut window);
+    window.scroll(200.0 * 28.0);
+    let late = sent(&window).remove(0);
+    window.it.shell.clear_search();
+    window.it.say(refused(late));
+    window.rest();
+    assert!(sent(&window).is_empty() && window.it.shell.searching.is_none());
 }

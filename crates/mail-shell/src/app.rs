@@ -1889,6 +1889,7 @@ impl Shell {
                         self.newest = self.found.newest;
                         // Refusée, elle le serait encore.
                         self.semantic_retry = None;
+                        self.search_failed(&message, transport);
                     }
                     if what == "tâches" {
                         self.jobs_waited = false;

@@ -55,6 +55,8 @@ pub(super) struct Said {
     pages: usize,
     /// Le service a refusé la suite : la liste se redemande du début, une fois.
     renewing: bool,
+    /// C'est fait. Seul un geste permet de recommencer : entre deux refus, une page peut arriver, et
+    /// la liste se redemanderait sans fin.
     renewed: bool,
     /// Pourquoi la suite manque, quand la redemander n'a pas suffi.
     lost: Option<String>,
@@ -364,7 +366,7 @@ impl Shell {
             exact: answer.total_exact,
             next: answer.next,
             pages: 1,
-            renewed: again && self.found.said.renewing,
+            renewed: again && (self.found.said.renewing || self.found.said.renewed),
             asked,
             ..Said::default()
         };
@@ -415,7 +417,6 @@ impl Shell {
         };
         said.next = answer.next;
         said.pages += 1;
-        said.renewed = false;
         let moving = &self.moving;
         let page = said.take(answer.rows).into_iter();
         rows.extend(page.filter(|it| !moving.hides(None, it.id)));
@@ -438,9 +439,22 @@ impl Shell {
             said.lost = Some(message);
             return;
         }
+        // Une autre recherche est déjà partie, ou celle-ci n'est plus à l'écran : rien à refaire.
+        if self.searching.is_some() || self.results.is_none() {
+            return;
+        }
         said.renewing = true;
         let first = said.asked.clone();
         self.ask_search(first);
+    }
+
+    /// Une recherche n'a pas abouti. Si c'était la liste redemandée du début, sa suite manque pour de
+    /// bon : la redemander encore serait une boucle. Coupée, elle reprend quand le service revient.
+    pub(super) fn search_failed(&mut self, message: &str, transport: bool) {
+        let said = &mut self.found.said;
+        if std::mem::take(&mut said.renewing) && !transport {
+            said.lost = Some(message.to_owned());
+        }
     }
 
     /// Pourquoi la suite manque, et de quoi la redemander.
@@ -457,6 +471,7 @@ impl Shell {
         let text = format!("⚠ La suite de la liste n'a pas pu être lue : {why}");
         if super::list::trouble(ui, text) {
             self.found.said.lost = None;
+            self.found.said.renewed = false;
             self.ask_for_more();
         }
     }
