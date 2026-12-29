@@ -764,4 +764,6 @@ fn flagged(ids: Vec<MessageId>, complete: usize) -> Vec<Found> {
 }
 
 #[cfg(test)]
+mod exhaustive;
+#[cfg(test)]
 mod tests;
