@@ -25,5 +25,8 @@ ring                = "0.17"
 thiserror.workspace = true
 tracing.workspace   = true
 
+[dev-dependencies]
+mailfake.workspace = true
+
 [lints]
 workspace = true

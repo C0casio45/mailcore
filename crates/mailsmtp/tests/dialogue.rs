@@ -388,6 +388,99 @@ fn a_cut_before_the_data_leaves_no_doubt() {
     drop(fake.received(client));
 }
 
+/// Des réponses que le client ne sait pas lire. Aucune n'est une fermeture : c'est `Malformed`, et non
+/// `Network`, qui doit porter l'étape.
+const UNREADABLE: [&str; 4] = ["abc", "25", "999 accepte", "250-pris\n251 ou pas"];
+
+#[test]
+fn an_unreadable_answer_to_the_final_dot_leaves_a_doubt() {
+    // Le serveur a le message, et ce qu'il en dit ne se lit pas. Le prendre pour un échec sans
+    // étape proposerait de renvoyer un message peut-être déjà parti.
+    for answer in UNREADABLE {
+        let mut script = accepting();
+        script.pop();
+        script.push(answer);
+        // Pas d'authentification ici.
+        script.remove(2);
+        let mut fake = Fake::start(&script, Ending::Wait);
+        let mut client = fake.greet();
+        client.ehlo("mailcore").unwrap();
+        client.mail_from("marie@exemple.invalid", None).unwrap();
+        client.rcpt_to("jean@exemple.invalid").unwrap();
+        let unread = client.data(b"Subject: essai\r\n\r\ncorps\r\n").unwrap_err();
+        assert!(matches!(unread, Error::Malformed { .. }), "{unread:?}");
+        assert!(unread.may_have_been_sent(), "{answer} : {unread:?}");
+        assert!(!unread.worth_resending(), "{answer} : {unread:?}");
+        drop(fake.received(client));
+    }
+}
+
+#[test]
+fn an_unreadable_answer_before_the_body_leaves_no_doubt() {
+    // Le contrôle inverse : un doute partout ferait abandonner des messages jamais partis.
+    for answer in UNREADABLE {
+        let mut fake = Fake::start(
+            &["220 prêt", "250 mail.exemple.invalid", answer],
+            Ending::Wait,
+        );
+        let mut client = fake.greet();
+        client.ehlo("mailcore").unwrap();
+        let unread = client.mail_from("marie@exemple.invalid", None).unwrap_err();
+        assert!(matches!(unread, Error::Malformed { .. }), "{unread:?}");
+        assert!(!unread.may_have_been_sent(), "{answer} : {unread:?}");
+        drop(fake.received(client));
+    }
+}
+
+#[test]
+fn a_frontier_that_refuses_keeps_the_message_here() {
+    // Le vrai dialogue, et non un transport d'essai qui obéit de lui-même. La frontière refuse quand
+    // la ligne a changé ou que le disque n'a pas suivi : le corps ne doit pas quitter la machine.
+    let job = mailcore::Outgoing {
+        id: mailcore::OutboxId(1),
+        account: mailcore::AccountId(1),
+        blob: mailcore::BlobHash::of(b"x"),
+        size: 0,
+        sender: "marie@exemple.invalid".to_owned(),
+        recipients: vec!["jean@exemple.invalid".to_owned()],
+        state: mailcore::SendState::Sending,
+        attempts: 0,
+        queued_at: 1,
+        tried_at: None,
+        last_error: None,
+        retry_after: None,
+        resendable: false,
+    };
+    for refuses in [true, false] {
+        let mut script = accepting();
+        script.remove(2);
+        let mut fake = Fake::start(&script, Ending::Wait);
+        let mut client = fake.greet();
+        client.ehlo("mailcore").unwrap();
+        let mut body: &[u8] = b"Subject: essai\r\n\r\ncorps\r\n";
+        let outcome = mailsmtp::submit::converse(&mut client, &job, &mut body, &mut || {
+            if refuses {
+                let reason = "la ligne a changé".to_owned();
+                return Err(Error::Unsendable { reason });
+            }
+            Ok(())
+        });
+        let seen = fake.received(client);
+        assert!(seen.iter().any(|it| it == "DATA"), "{seen:?}");
+        // Sans refus, le même dialogue porte le corps : le serveur d'essai sait le voir.
+        let body_left = seen.iter().any(|it| it.starts_with("DATA> "));
+        assert_eq!(body_left, !refuses, "{seen:?}");
+        match outcome {
+            Ok(()) => assert!(
+                !refuses,
+                "un refus de la frontière est rendu comme un succès"
+            ),
+            Err(Error::Unsendable { reason }) => assert_eq!(reason, "la ligne a changé"),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_multi_line_reply_with_mismatched_codes_is_refused() {
     let mut fake = Fake::start(

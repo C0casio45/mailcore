@@ -39,7 +39,8 @@ use mailsmtp::{Client, Error, Refusal, Result, Stage};
 /// Où le serveur refuse, et avec quoi.
 #[derive(Debug, Clone, Copy)]
 struct Script {
-    /// La commande après laquelle le refus tombe : `MAIL FROM`, `RCPT TO`, `DATA` ou `AUTH`.
+    /// La commande après laquelle le refus tombe : `MAIL FROM`, `RCPT TO`, `DATA`, `AUTH`, ou `.` pour le
+    /// point final.
     /// Vide pour un serveur qui n'oppose aucun refus.
     at: &'static str,
     /// La réponse complète, code et texte, sans le `\r\n`.
@@ -157,7 +158,11 @@ fn serve(stream: TcpStream, script: Script) {
                         break;
                     }
                 }
-                let _ = out.write_all(b"250 recu\r\n");
+                let _ = out.write_all(if script.at == "." {
+                    reply.as_bytes()
+                } else {
+                    b"250 recu\r\n"
+                });
             }
         } else if upper.starts_with("QUIT") {
             let _ = out.write_all(b"221 au revoir\r\n");
@@ -571,6 +576,14 @@ fn a_server_that_closes_before_the_message_is_an_outage_not_a_verdict() {
         assert_eq!(left.attempts, 1);
         assert!(!left.message.contains("refus"), "{}", left.message);
     }
+}
+
+#[test]
+fn an_unreadable_answer_to_the_final_dot_never_offers_to_send_again() {
+    // La même réponse, lue par la file : la ligne reste en doute, et seul l'utilisateur tranche.
+    let left = provoke(Script::refusing(".", "message pris, merci"));
+    assert_eq!(left.outcome, Outcome::Doubtful, "{}", left.message);
+    assert_eq!(left.state, SendState::Committing, "{}", left.message);
 }
 
 #[test]

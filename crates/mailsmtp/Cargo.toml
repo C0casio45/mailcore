@@ -22,6 +22,7 @@ rustls.workspace     = true
 rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+mailfake.workspace = true
 mail-parser.workspace = true
 tempfile.workspace = true
 camino.workspace   = true

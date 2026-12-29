@@ -65,6 +65,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod session;
+pub mod stranger;
 mod wire;
 
 pub use session::CONTINUATION;
