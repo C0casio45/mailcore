@@ -2705,6 +2705,39 @@ fn a_pending_mark_never_lands_on_another_message_after_a_renumbering() {
 }
 
 #[test]
+fn a_mark_waits_when_nobody_knows_the_uidvalidity() {
+    // Ni le store ni le serveur ne la connaissent : deux inconnues sont égales, et ne prouvent pas
+    // que l'UID désigne encore le même message.
+    for silent in [true, false] {
+        let mut config = Config::without_condstore();
+        if silent {
+            config = config.with_fault(Fault::OmitsUidvalidity);
+        }
+        let server = Server::start(config).unwrap();
+        let (_dir, store, folder) = store();
+        let mut client = connect(&server);
+        harvest(&mut client, &store, folder, b"INBOX").unwrap();
+        assert_eq!(
+            store.sync_state(folder).unwrap().uidvalidity.is_none(),
+            silent
+        );
+        let opened = &store.page(folder, None, 1).unwrap()[0];
+        assert_eq!(store.mark_seen(opened.id, folder, 1_000).unwrap(), 1);
+        harvest(&mut client, &store, folder, b"INBOX").unwrap();
+
+        let commands = server.commands();
+        let stored = commands.iter().any(|it| it.contains("STORE"));
+        // Le contrôle inverse : la même marque part quand la validité est connue.
+        assert_eq!(stored, !silent, "{commands:#?}");
+        // Et le geste n'est pas perdu.
+        assert_eq!(
+            store.pending_seen(folder).unwrap().len(),
+            usize::from(silent)
+        );
+    }
+}
+
+#[test]
 fn a_cut_while_reharvesting_a_renumbered_folder_keeps_the_gestures_of_what_came_back() {
     // La renumérotation relit les gestes en attente **en mémoire**, efface tout, puis
     // retélécharge le dossier. Une coupure pendant ce téléchargement — le moment le plus long de

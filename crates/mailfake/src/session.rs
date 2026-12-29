@@ -881,6 +881,7 @@ fn select(
         0
     };
     let mailbox = guard.config.mailboxes[index].clone();
+    let silent = guard.config.has(&Fault::OmitsUidvalidity);
     let condstore = guard.config.condstore;
     let highest = guard.config.announced_modseq(&mailbox);
     drop(guard);
@@ -898,6 +899,9 @@ fn select(
         format!("* OK [UIDVALIDITY {uidvalidity}] valide"),
         format!("* OK [UIDNEXT {}] suivant", mailbox.uidnext()),
     ];
+    if silent {
+        lines.retain(|line| !line.contains("UIDVALIDITY"));
+    }
     if condstore {
         lines.push(format!("* OK [HIGHESTMODSEQ {highest}] modseq"));
     }

@@ -340,6 +340,12 @@ pub enum Fault {
     /// pire, croit avoir déjà tout.
     UidvalidityChangesOnSelect,
 
+    /// Ne dit pas l'`UIDVALIDITY` au `SELECT`.
+    ///
+    /// La RFC 3501 l'exige, et un serveur qui l'omet ne promet donc aucun UID stable : rien ne doit
+    /// y être écrit en désignant un message par son numéro.
+    OmitsUidvalidity,
+
     /// Annonce `CONDSTORE` dans `CAPABILITY`, puis refuse `ENABLE` et `CHANGEDSINCE`.
     ///
     /// **C'est le test du chemin de repli.** Un repli qu'on n'exécute jamais n'existe pas, et
