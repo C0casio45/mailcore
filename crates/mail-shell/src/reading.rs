@@ -454,7 +454,7 @@ struct WrittenLink<'a> {
 fn written_links<'a>(galley: &egui::Galley, block: &'a Block) -> Vec<WrittenLink<'a>> {
     let mut links: Vec<WrittenLink<'a>> = Vec::new();
     // Un lien moitié gras est écrit en deux morceaux qui se suivent.
-    let mut of_run = Vec::with_capacity(block.runs.len());
+    let mut of_run: Vec<Option<usize>> = Vec::with_capacity(block.runs.len());
     for run in &block.runs {
         let url = run.style.link.as_deref();
         let follows = of_run.last().copied().flatten();

@@ -1777,9 +1777,8 @@ fn show_image(
 
 /// Une image qui se clique : un bord sous la souris, un voile quand on la presse.
 fn pictured(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response, name: &str) {
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::ImageButton, ui.is_enabled(), name)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     let accent = theme::accent(ui.ctx());
     if response.is_pointer_button_down_on() {
         ui.painter()
