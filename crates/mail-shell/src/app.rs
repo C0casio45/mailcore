@@ -5149,7 +5149,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
             // Soulignés et **pas cliquables** : contrairement à ceux du corps, ils ne passent pas
             // encore par la confirmation de `crate::links`.
             ui.label(
-                egui::RichText::new(elide(url, 110))
+                egui::RichText::new(elide(&rows::brief(url, 1), 110))
                     .underline()
                     .color(ui.visuals().hyperlink_color),
             )
@@ -5184,8 +5184,7 @@ fn appointment(ui: &mut egui::Ui, invitation: &dto::Invitation) {
 /// serveurs qui n'envoient pas de `CN`.
 fn who(person: &dto::Participant) -> String {
     let start = |it: &'_ Option<String>| -> Option<String> {
-        it.as_deref()
-            .map(|it| rows::start(it, rows::LONGEST).into_owned())
+        it.as_deref().map(|it| rows::brief(it, 1).into_owned())
     };
     let (name, address) = (start(&person.name), start(&person.address));
     let address = address.as_deref();
@@ -6671,6 +6670,12 @@ mod tests {
     #[test]
     fn an_endless_invitation_is_cut_where_it_is_drawn() {
         let text = |c: &str| c.repeat(500_000);
+        let person = |text: &str| dto::Participant {
+            name: Some(text.to_owned()),
+            address: Some(text.to_owned()),
+            answer: "accepte".to_owned(),
+            required: true,
+        };
         let endless = |text: String| dto::Invitation {
             kind: "invitation".to_owned(),
             summary: Some(text.clone()),
@@ -6681,24 +6686,24 @@ mod tests {
             zone: Some(text.clone()),
             all_day: false,
             location: Some(text.clone()),
-            organizer: None,
-            attendees: Vec::new(),
-            status: None,
+            organizer: Some(person(&text)),
+            attendees: vec![person(&text)],
+            status: Some(text.clone()),
             recurrence: Some(text.clone()),
-            urls: Vec::new(),
+            urls: vec![text.clone()],
             caveats: vec![text],
             refused: false,
             extra_events: 0,
         };
-        for (it, longest) in [("é", rows::LONGEST + 60), ("a\n", 60)] {
+        for (it, longest) in [("é", 2 * rows::LONGEST + 60), ("a\n", 60)] {
             let invitation = endless(text(it));
             let mut screen = crate::settle::tests::Screen::new();
             // La grille ne se dessine qu'à la seconde image.
             screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
             let texts = screen.frame(0.1, Vec::new(), |ui| appointment(ui, &invitation));
-            let cut: Vec<_> = texts.iter().filter(|it| it.0.contains('…')).collect();
-            assert_eq!(cut.len(), 5, "titre, fuseau, lieu, répétition, réserve");
-            for (said, _) in cut {
+            // Titre, fuseau, lieu, organisateur, participant, répétition, lien, réserve.
+            assert_eq!(texts.iter().filter(|it| it.0.contains('…')).count(), 8);
+            for (said, _) in &texts {
                 assert!(said.chars().count() < longest, "{}", said.chars().count());
                 assert!(said.lines().count() <= 8);
             }
