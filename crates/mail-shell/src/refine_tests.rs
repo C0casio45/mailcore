@@ -1023,6 +1023,88 @@ fn a_refused_page_does_not_take_over_a_newer_search() {
     assert!(sent(&window).is_empty() && window.it.shell.searching.is_none());
 }
 
+/// Refusé, un choix ne filtre pas la recherche suivante sans se voir : tout revient à ce que la liste
+/// montre.
+#[test]
+fn a_refused_choice_does_not_stay() {
+    let fail = |window: &mut Window| {
+        let asked = sent(window).remove(0);
+        window.it.say(refused(asked));
+        window.rest();
+    };
+    let (mut window, _) = labelled(WIDE);
+    let year =
+        super::refining::Choice::Period(Some("2022-01-01".into()), Some("2023-01-01".into()));
+    window.it.shell.choose(&year, false);
+    assert_eq!(window.it.shell.query, "facture de claire");
+    fail(&mut window);
+    assert_eq!(window.it.shell.query, "facture de claire 2023");
+    window.it.shell.run_search();
+    let again = sent(&window).remove(0);
+    assert_eq!(again, window.it.shell.found.said.asked, "la liste affichée");
+
+    // Une étiquette retirée est encore là : ses mots ne se cherchent pas à la lettre.
+    let (mut window, _) = labelled(WIDE);
+    let label = window
+        .it
+        .shell
+        .found
+        .said
+        .understood
+        .clone()
+        .unwrap()
+        .applied[0]
+        .clone();
+    window.it.shell.remove_label(&label);
+    assert!(
+        !window
+            .it
+            .shell
+            .searching
+            .clone()
+            .unwrap()
+            .as_words
+            .is_empty()
+    );
+    fail(&mut window);
+    window.it.shell.run_search();
+    assert!(sent(&window)[0].as_words.is_empty());
+
+    // Un choix d'avant, que la liste montre, reste ; et ce qu'on a tapé aussi.
+    let (mut window, _) = labelled(WIDE);
+    window
+        .it
+        .shell
+        .choose(&super::refining::Choice::Folder(8), false);
+    let label =
+        json!({"kind": "folder", "source": "filter", "clear": true, "folders": ["Factures"]});
+    let found = understood(
+        matching(201..=202, "all"),
+        json!([label]),
+        json!(["facture"]),
+        2,
+        2,
+    );
+    answer(&mut window, found);
+    window.it.take();
+    window.search("devis");
+    fail(&mut window);
+    assert_eq!(window.it.shell.query, "devis");
+    window.it.shell.run_search();
+    assert_eq!(sent(&window)[0].filters.as_ref().unwrap().folder, Some(8));
+
+    // Sans liste dessous, rien ne le montrerait.
+    let mut window = modern(WIDE);
+    let mut message = super::tests::opened("claire@exemple.invalid", None, &[], "corps");
+    message.row.id = 2;
+    window.it.shell.message = Some(Box::new(message));
+    window.it.take();
+    window.it.shell.all_from_sender();
+    fail(&mut window);
+    window.search("devis");
+    assert!(sent(&window)[0].filters.is_none());
+}
+
 /// Les marques demandées : lu ou non lu, le message et le dossier.
 fn marks(window: &Window) -> Vec<(bool, i64, i64)> {
     let mark = |it| match it {

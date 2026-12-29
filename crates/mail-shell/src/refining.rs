@@ -606,6 +606,23 @@ impl Shell {
         self.ask_again();
     }
 
+    /// La recherche n'a pas abouti : ce qui est choisi redevient ce que la liste montre. Resté, un choix
+    /// qu'aucune étiquette ne dit filtrerait la recherche suivante.
+    pub(super) fn choices_refused(&mut self) {
+        if self.results.is_none() {
+            self.refining.forget();
+            return;
+        }
+        let shown = self.found.said.asked.clone();
+        // Le champ que le choix avait réécrit, et pas celui où l'on a tapé autre chose.
+        if self.query == self.searched {
+            self.query.clone_from(&shown.query);
+        }
+        self.searched.clone_from(&shown.query);
+        self.refining.chosen = shown.filters;
+        self.refining.literal = shown.as_words;
+    }
+
     /// Refait la recherche affichée, avec ce qui vient de changer.
     fn ask_again(&mut self) {
         if self.searched.is_empty() && !self.refining.is_chosen() {

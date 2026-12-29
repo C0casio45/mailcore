@@ -455,6 +455,7 @@ impl Shell {
         if std::mem::take(&mut said.renewing) && !transport {
             said.lost = Some(message.to_owned());
         }
+        self.choices_refused();
     }
 
     /// Pourquoi la suite manque, et de quoi la redemander.
