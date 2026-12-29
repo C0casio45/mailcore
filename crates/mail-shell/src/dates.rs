@@ -488,7 +488,12 @@ mod tests {
     #[test]
     fn a_result_names_its_month_and_its_whole_year() {
         let utc = |_| 0;
-        for (days, said) in [(1, "hier"), (7, "jeu. 3"), (8, "2 sept."), (400, "6 août 2025")] {
+        for (days, said) in [
+            (1, "hier"),
+            (7, "jeu. 3"),
+            (8, "2 sept."),
+            (400, "6 août 2025"),
+        ] {
             assert_eq!(result_date_at(NOW - days * 86_400, NOW, utc), said);
         }
         assert_eq!(result_date_at(0, NOW, utc), "—");

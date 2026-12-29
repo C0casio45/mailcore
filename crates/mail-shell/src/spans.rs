@@ -268,7 +268,9 @@ mod tests {
         );
         // Que du sens : pas de titre qui annonce zéro message.
         assert_eq!(groups(&rows[2..], "x", false, false).len(), 1);
-        assert!(groups(&[], "x", false, false).is_empty() && groups(&[], "x", true, true).is_empty());
+        assert!(
+            groups(&[], "x", false, false).is_empty() && groups(&[], "x", true, true).is_empty()
+        );
         // Coupée : un seul titre par ligne, et le nombre n'est plus un compte.
         assert_eq!(
             groups(&rows, "x", true, false),

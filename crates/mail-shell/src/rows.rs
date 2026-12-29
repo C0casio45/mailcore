@@ -588,7 +588,9 @@ mod tests {
                 // Le 28 de chaque mois de 2000.
                 let date = result_date(946_728_000 + (27 + month * 30) * 86_400);
                 assert!(date.ends_with(" 2000"), "{date}");
-                let shown = ui.painter().layout_no_wrap(date, font.clone(), egui::Color32::RED);
+                let shown = ui
+                    .painter()
+                    .layout_no_wrap(date, font.clone(), egui::Color32::RED);
                 widest = widest.max(shown.size().x);
             }
         });

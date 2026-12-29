@@ -106,7 +106,10 @@ impl Window {
         self.frame(vec![egui::Event::Text(words.to_owned())]);
         self.press(egui::Key::Enter);
         assert_eq!(self.it.shell.query, words, "le témoin : la saisie");
-        assert!(self.it.shell.searching.is_some(), "le témoin : rien ne part");
+        assert!(
+            self.it.shell.searching.is_some(),
+            "le témoin : rien ne part"
+        );
     }
 
     fn answer(&mut self, words: &str, ids: std::ops::RangeInclusive<i64>, cut: bool) -> Seen {
@@ -275,7 +278,10 @@ fn a_cut_list_never_gives_its_limit_as_a_count() {
     window.search("livre");
     let texts = window.answer("livre", 201..=400, true);
     assert!(!says(&texts, "200 messages contiennent"), "{texts:?}");
-    assert!(says(&texts, "Les 200 messages les plus proches de « livre »."));
+    assert!(says(
+        &texts,
+        "Les 200 messages les plus proches de « livre »."
+    ));
     // Une ligne partie n'en fait pas un compte.
     let kept = window.it.shell.results.take().unwrap().split_off(1);
     window.it.shell.show_results(kept);

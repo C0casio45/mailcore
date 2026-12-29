@@ -1470,7 +1470,8 @@ impl Shell {
                     results,
                 } => {
                     // On est passé à autre chose : un dossier, une autre recherche, ou un autre ordre.
-                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none() {
+                    if newest != self.newest || self.searching.take_if(|it| *it == query).is_none()
+                    {
                         continue;
                     }
                     if self.bench_state.phase == Phase::Probing {
