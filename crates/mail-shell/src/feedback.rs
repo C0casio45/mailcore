@@ -124,7 +124,7 @@ const EXCUSED: &[(&str, &str, &str, &str)] = &[
     ("serveur d'envoi", "Enregistrer", OFF, "champs vides ; un bouton plein comme les autres"),
     ("signature", "Gras", OFF, "aucun mot choisi ; joué sur « signature, mots choisis »"),
     ("signature", "Italique", OFF, "aucun mot choisi ; joué sur « signature, mots choisis »"),
-    ("filtres, Plus", "Plus Retirer Modifier Monter", OFF, "le premier filtre ne monte pas ; « Descendre » est joué"),
+    ("filtres, Plus", "Monter", OFF, "le premier filtre ne monte pas ; « Descendre » est joué"),
     // Dans l'application, cette fenêtre en est une vraie : sa barre est celle du système.
     ("source", TITLE, MUTE, "la barre de titre, qu'egui ne dessine que dans les essais"),
     ("source arrivée", TITLE, MUTE, "la barre de titre, qu'egui ne dessine que dans les essais"),
@@ -132,8 +132,7 @@ const EXCUSED: &[(&str, &str, &str, &str)] = &[
 
 const OFF: &str = "éteint";
 const MUTE: &str = "curseur, survol, appui";
-/// Les mots de la barre du haut sont peints dessous, au même endroit.
-const TITLE: &str = "Écrire Rechercher  Source — Le sujet";
+const TITLE: &str = "Source — Le sujet";
 
 const NOWHERE: egui::Pos2 = egui::pos2(-50.0, -50.0);
 
@@ -356,7 +355,7 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
         self.settle(vec![egui::Event::PointerGone])
             .drop_without_applying_deltas();
         let output = self.settle(Vec::new());
-        let texts = texts_of(&output);
+        let texts = seen_texts(&output);
         output.drop_without_applying_deltas();
         let named = |rect: egui::Rect| {
             let inside = texts.iter().filter(|(_, at)| rect.contains(*at));
@@ -454,6 +453,29 @@ impl<D: FnMut(&mut egui::Ui)> Probe<D> {
         }
         silent
     }
+}
+
+/// Les textes qu'on voit, et où : sans ceux qu'un menu ou une fenêtre recouvre. Lesquels sont dessous
+/// dépend de la largeur des mots, donc de la police.
+fn seen_texts(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+    fn gather(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(it) => {
+                out.push((it.galley.text().to_owned(), it.pos + it.galley.size() / 2.0));
+            }
+            egui::Shape::Vec(all) => all.iter().for_each(|it| gather(it, clip, out)),
+            egui::Shape::Rect(it) if it.fill.is_opaque() => {
+                let over = it.rect.intersect(clip);
+                out.retain(|(_, at)| !over.contains(*at));
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for it in &output.shapes {
+        gather(&it.shape, it.clip_rect, &mut texts);
+    }
+    texts
 }
 
 /// Où essayer un élément : le milieu d'abord, puis autour.
