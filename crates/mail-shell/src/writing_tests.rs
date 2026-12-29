@@ -680,6 +680,82 @@ fn everything_under_the_text_stays_inside_the_pane() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Un contexte avec les polices de l'application, et tant de points de plus entre deux lignes.
+fn system_fonts(spacing: f32) -> (f32, egui::Context) {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.all_styles_mut(|it| it.spacing.extra_text_line_spacing = spacing);
+    (spacing, ctx)
+}
+
+/// Le corps se comptait en lignes d'une hauteur supposée : avec une police plus haute, une barre
+/// défilait sur rien et la signature sortait de la vue.
+#[test]
+fn the_text_scrolls_only_when_there_is_something_to_scroll() {
+    let long = "mot ".repeat(400);
+    let many = "ligne\n".repeat(80);
+    let signatures = [
+        None,
+        Some("Cordialement".to_owned()),
+        Some("Cordialement,\n\nCamille Dupont\nAssociation du quartier".to_owned()),
+        Some("mot ".repeat(60)),
+        Some(many.clone()),
+    ];
+    let mut wrong = Vec::new();
+    for spacing in [0.0, 2.0, 5.0] {
+        for (width, height) in [(1_060.0, 600.0), (1_280.0, 1_000.0), (1_920.0, 1_080.0)] {
+            for signature in &signatures {
+                for text in ["", "Bonjour", &long, &many] {
+                    let mut desk = Desk::new();
+                    desk.ctx = system_fonts(spacing).1;
+                    desk.size = egui::vec2(width, height);
+                    let shell = &mut desk.it.shell;
+                    shell.reader_front = true;
+                    let signed = signature.as_deref().map(mailhtml::rich::Document::plain);
+                    shell.signatures.insert(1, signed);
+                    shell.compose = Some(Compose {
+                        sign: true,
+                        ..written(text, None, 5)
+                    });
+                    let texts = desk.play_still();
+                    let bars = bars_of(&desk);
+                    let full = *text == many || signature.as_ref() == Some(&many);
+                    let sign = signature.as_ref().map_or(0, String::len);
+                    let at = format!(
+                        "+{spacing}, {width} × {height}, signature de {sign}, texte de {}",
+                        text.len()
+                    );
+                    // Un long paragraphe tient ou non selon la largeur : à egui de le dire.
+                    if *text != long && (bars > 0) != full {
+                        wrong.push(format!("{at} : {bars} barres"));
+                    }
+                    if !full && text.len() < 10 && signature.as_deref() == Some("Cordialement") {
+                        let last = place(&texts, "Cordialement").y;
+                        let foot = place(&texts, "Signature").y;
+                        // Au bout de la place, et pas dessous.
+                        if !(14.0..45.0).contains(&(foot - last)) {
+                            wrong.push(format!("{at} : signature à {last}, bas à {foot}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Combien de barres de défilement au bord droit de la fenêtre, où l'on écrit.
+fn bars_of(desk: &Desk) -> usize {
+    let wide = desk.ctx.global_style().spacing.scroll.bar_width;
+    desk.ctx.viewport(|it| {
+        let layers = it.prev_pass.widgets.layers();
+        let all = layers.flat_map(|(_, all)| all);
+        all.filter(|it| it.sense.senses_drag() && it.rect.width() <= wide)
+            .filter(|it| it.rect.height() > wide && it.rect.left() > desk.size.x - 80.0)
+            .count()
+    })
+}
+
 /// Les boutons du bas de la rédaction, et leur place.
 fn foot_of(desk: &Desk, texts: &[(String, egui::Pos2)]) -> Vec<(String, egui::Rect)> {
     let wanted = [

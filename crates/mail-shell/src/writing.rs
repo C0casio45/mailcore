@@ -26,7 +26,7 @@ use super::panes::{CONTROL, bare};
 use super::{
     ADDRESS_MAX, ANSWERS_READ, BODY_TEXT, Field, Pending, SEND_KEY, SIGNATURE_PREVIEW, Shell, View,
     answers_elsewhere, elide, elide_address, insertable, is_a_crowd, last_fragment, own_address,
-    replace_last, rows, rows_for, signature_preview,
+    replace_last, rows, signature_preview,
 };
 use crate::spoken::Spoken as _;
 use crate::theme::{self, Tone};
@@ -92,6 +92,8 @@ const REMOVE: f32 = 90.0;
 const PIECES: usize = 3;
 /// En dessous, le corps défile avec le reste plutôt que de disparaître.
 const LEAST_BODY: f32 = 60.0;
+/// Le blanc entre le trait et le texte.
+const ABOVE_TEXT: f32 = 6.0;
 /// Sous cette hauteur, un message et sa réponse ne tiennent pas ensemble.
 const SHARED: f32 = 460.0;
 /// Le bord du cadre où l'on écrit.
@@ -302,6 +304,17 @@ impl Below {
         let throw = if self.beside { 0.0 } else { LINE + self.gap };
         LINE + said + 8.0 + CONTROL + throw + 3.0 * self.gap
     }
+}
+
+/// Combien de lignes remplissent cette hauteur, et le blanc qui reste dessous : le clic dans le vide
+/// place le curseur. La hauteur d'une ligne est celle de la police ; supposée, le corps dépassait sa
+/// place, une barre défilait sur rien et la signature sortait de la vue.
+fn filling(ui: &egui::Ui, height: f32) -> (usize, i8) {
+    let font = egui::FontId::proportional(BODY_TEXT);
+    let row = ui.fonts_mut(|it| it.row_height(&font)) + ui.spacing().extra_text_line_spacing;
+    let rows = (height / row).floor().max(1.0);
+    // Moins d'une ligne : les deux conversions tiennent.
+    (rows as usize, (height - rows * row).max(0.0) as i8)
 }
 
 /// Ce qui manque, en rouge. Une longue liste défile : le bouton qui tranche reste en vue.
@@ -1162,30 +1175,45 @@ impl Shell {
             // **La signature est montrée, pas seulement ajoutée** : sous le texte, là où elle partira,
             // avec ses puces et ses liens. Le texte lui laisse sa place.
             let shown = signature.filter(|_| draft.sign);
-            let lines = shown.map_or(0, |it| it.text.split('\n').count());
-            let under = (lines as f32 * 20.0).min(SIGNATURE_PREVIEW);
+            // Sa hauteur est celle de l'image d'avant : elle dépend de la police et des lignes coupées.
+            let preview_id = own.with("aperçu");
+            let measured: Option<f32> = ui.data(|it| it.get_temp(preview_id));
+            let under = shown.map_or(0.0, |it| {
+                let row = ui.text_style_height(&egui::TextStyle::Body);
+                measured.unwrap_or(it.text.split('\n').count() as f32 * row)
+            });
+            let most = SIGNATURE_PREVIEW.max(height / 2.0);
+            let rest = height - ABOVE_TEXT - under.min(most) - 0.5;
+            let (rows, blank) = filling(ui, rest);
             egui::ScrollArea::vertical()
                 .id_salt("corps")
                 .max_height(height)
                 .min_scrolled_height(LEAST_BODY)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(ABOVE_TEXT);
                     ui.add(
                         egui::TextEdit::multiline(&mut draft.text)
                             .text_color(ink)
                             .id(body_id)
-                            .frame(egui::Frame::NONE)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                                bottom: blank,
+                                ..egui::Margin::ZERO
+                            }))
                             .margin(egui::Margin::ZERO)
                             .font(egui::FontId::proportional(BODY_TEXT))
                             .desired_width(f32::INFINITY)
-                            // De quoi remplir la place : le clic dans le vide place le curseur.
-                            .desired_rows(rows_for(height - under - 20.0))
+                            .desired_rows(rows)
                             .hint_text("Votre message"),
                     )
                     .named("Message");
                     if let Some(signature) = shown {
-                        signature_preview(ui, signature);
+                        let drawn = ui.scope(|ui| signature_preview(ui, signature)).response;
+                        let drawn = drawn.rect.height();
+                        if (drawn - under).abs() > 0.1 {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.data_mut(|it| it.insert_temp(preview_id, drawn));
                     }
                 });
         });

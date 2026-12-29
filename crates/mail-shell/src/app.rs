@@ -7081,39 +7081,12 @@ const SEND_KEY: &str = "Ctrl+Entrée";
 /// les dérouler toutes pousserait le corps du message hors de l'écran.
 const ATTENDEES_SHOWN: usize = 12;
 
-/// Ce que l'aperçu de la signature occupe au plus, quand il y en a une.
+/// Ce que l'aperçu de la signature occupe au plus, quand il y en a une et que la place manque ;
+/// sinon, la moitié du corps.
 ///
 /// Un plafond et pas une hauteur : une signature de deux lignes en prend deux. Au-delà, l'aperçu
 /// défile — une signature de deux cents lignes ne doit pas manger la fenêtre de rédaction.
 const SIGNATURE_PREVIEW: f32 = 96.0;
-
-/// Combien de lignes demander à un `TextEdit` pour remplir une hauteur donnée.
-///
-/// ## Pourquoi ça ne se déduit pas de la hauteur seule
-///
-/// `desired_rows` est un nombre de lignes, pas une hauteur : `TextEdit` le multiplie par la
-/// hauteur de ligne de la police en vigueur. Coder un nombre en dur revient donc à parier sur
-/// une taille de police, et un utilisateur qui grossit le texte se retrouve avec un champ trop
-/// haut ou trop court.
-///
-/// La division par [`LINE_GUESS`] est une approximation assumée : `egui` ne donne pas la hauteur
-/// de ligne avant d'avoir mis en page. Elle n'a pas à être juste, seulement à ne jamais rendre
-/// zéro — un `desired_rows(0)` donne un champ d'une ligne quelle que soit la place disponible.
-///
-/// **Fonction pure**, pour être testable.
-fn rows_for(height: f32) -> usize {
-    // Une hauteur négative ou non finie vient d'un `available_height` pris hors mise en page.
-    // `max(0.0)` puis un plancher : le pire cas doit rester un champ utilisable.
-    let usable = if height.is_finite() {
-        height.max(0.0)
-    } else {
-        0.0
-    };
-    ((usable / LINE_GUESS) as usize).max(3)
-}
-
-/// Hauteur de ligne supposée, en pixels. Voir [`rows_for`].
-const LINE_GUESS: f32 = 18.0;
 
 /// Le fragment en cours de saisie dans un champ d'adresses.
 ///
@@ -7239,33 +7212,6 @@ mod completion_tests {
         assert_eq!(replace_last(",", "a@b.fr"), "a@b.fr, ");
         assert_eq!(replace_last(" , ", "a@b.fr"), "a@b.fr, ");
         assert_eq!(replace_last(" ; , ", "a@b.fr"), "a@b.fr, ");
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod compose_size_tests {
-    use super::rows_for;
-
-    #[test]
-    fn the_body_never_collapses_to_a_single_line() {
-        // **Le défaut que ça corrige.** `desired_rows(0)` donne un champ d'une ligne quelle que
-        // soit la place disponible, donc un corps invisible dans une fenêtre pourtant grande.
-        for height in [0.0, 1.0, 10.0, -50.0, f32::NAN, f32::INFINITY] {
-            assert!(
-                rows_for(height) >= 3,
-                "hauteur {height} donne {} lignes",
-                rows_for(height)
-            );
-        }
-    }
-
-    #[test]
-    fn a_taller_window_gets_more_lines() {
-        // La propriété qui rend l'agrandissement utile : c'était fixé à douze lignes, donc
-        // agrandir la fenêtre n'agrandissait pas le corps.
-        assert!(rows_for(600.0) > rows_for(300.0));
-        assert!(rows_for(300.0) > rows_for(150.0));
     }
 }
 
