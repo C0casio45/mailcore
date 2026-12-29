@@ -593,7 +593,9 @@ impl Hands {
                 );
                 // Un texte se laisse sélectionner, donc cliquer : une date y suffit.
                 let text = it.node.role() == Role::Label && it.node.value().is_some();
-                field || (!text && it.node.supports_action(Action::Click))
+                // Le cadre d'un menu prend les clics perdus ; ce sont ses entrées qui répondent.
+                let frame = it.node.role() == Role::Unknown && !it.node.children().is_empty();
+                field || (!text && !frame && it.node.supports_action(Action::Click))
             })
             .filter(|it| !self.name(&it.node).chars().any(char::is_alphabetic))
             .map(|it| {
