@@ -615,4 +615,38 @@ impl Shell {
         let asked = self.wanted(self.searched.clone());
         self.ask_search(asked);
     }
+
+    /// Pourquoi les messages de cet expéditeur ne se cherchent pas.
+    pub(super) fn no_sender(&self) -> Option<&'static str> {
+        let from = self.message.as_ref().map_or("", |it| it.row.from.as_str());
+        (!from.contains('@')).then_some("Ce message ne dit pas l'adresse de son expéditeur")
+    }
+
+    /// Tous les messages de l'expéditeur du message ouvert.
+    pub(super) fn all_from_sender(&mut self) {
+        if self.no_sender().is_some() {
+            return;
+        }
+        let Some(address) = self.message.as_ref().map(|it| it.row.from.clone()) else {
+            return;
+        };
+        self.refining.forget();
+        if self.understands() {
+            self.query.clear();
+            self.refining.choose(&Choice::Person(ChosenPerson {
+                message: None,
+                address: Some(address),
+                role: RoleName::From,
+            }));
+        } else {
+            // Un service ancien le sait par sa grammaire.
+            let plain = |it: char| it.is_alphanumeric() || "@.-_".contains(it);
+            self.query = if address.chars().all(plain) {
+                format!("from:{address}")
+            } else {
+                format!("from:\"{}\"", address.replace('"', ""))
+            };
+        }
+        self.run_search();
+    }
 }

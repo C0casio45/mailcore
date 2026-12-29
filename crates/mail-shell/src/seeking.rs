@@ -212,6 +212,12 @@ impl Said {
         self.next.is_some() && self.more.is_none() && self.lost.is_none()
     }
 
+    /// La suite par un curseur que le service n'a pas donné.
+    #[cfg(test)]
+    pub(super) fn forge(&mut self, cursor: &str) {
+        self.next = Some(cursor.to_owned());
+    }
+
     #[cfg(test)]
     pub(super) fn lose(&mut self, why: &str) {
         self.lost = Some(why.to_owned());

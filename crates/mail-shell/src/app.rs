@@ -239,7 +239,7 @@ const NO_HOME: &str = "Le service mailcore doit être mis à jour pour réunir v
                        réception. En attendant, ouvrez-les une par une.";
 
 /// Les touches, telles que le menu les montre.
-const SHORTCUTS: [(&str, &str); 20] = [
+const SHORTCUTS: [(&str, &str); 21] = [
     ("J  K  ou  ↓  ↑", "Message suivant, précédent"),
     ("Page préc., suiv.", "Faire défiler le message"),
     ("Entrée", "Ouvrir le message choisi"),
@@ -253,6 +253,7 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("R", "Répondre"),
     ("A", "Répondre à tous"),
     ("F", "Transférer"),
+    ("H", "Voir tous les messages de cet expéditeur"),
     ("U", "Lu, non lu"),
     ("M", "Mise en page, texte"),
     ("V", "Aperçu de la première pièce jointe"),
@@ -3894,7 +3895,7 @@ impl Shell {
         }
         // Les gestes d'écriture, sans modificateur : une seule touche, comme `j` et `k`. Un
         // modificateur enfoncé les désactive — Ctrl+C copie, il n'écrit pas un message.
-        let (write, reply, everyone, forward, toggle_read) = ctx.input(|input| {
+        let (write, reply, everyone, forward, toggle_read, sender) = ctx.input(|input| {
             let plain = !input.modifiers.any();
             (
                 plain && input.key_pressed(WRITE_KEY),
@@ -3902,6 +3903,7 @@ impl Shell {
                 plain && input.key_pressed(EVERYONE_KEY),
                 plain && input.key_pressed(FORWARD_KEY),
                 plain && input.key_pressed(UNREAD_KEY),
+                plain && input.key_pressed(SENDER_KEY),
             )
         });
 
@@ -3969,6 +3971,15 @@ impl Shell {
             } else if forward {
                 self.start_forward();
             }
+        }
+        if sender
+            && self.view == View::Messages
+            && self.reader_visible()
+            && self.acts_on_shown()
+            && self.message.is_some()
+        {
+            self.all_from_sender();
+            return;
         }
         if self.view != View::Messages {
             // Les flèches et `j`/`k` parcourent la liste des messages ; dans une autre vue, elles
@@ -6968,7 +6979,14 @@ mod tests {
     fn every_key_written_on_a_button_has_a_readable_name() {
         // `symbol_or_name` rend un symbole pour certaines touches — une flèche, `⏎`. Une lettre
         // doit rester une lettre : c'est ce que l'utilisateur tapera.
-        for key in [WRITE_KEY, REPLY_KEY, EVERYONE_KEY, FORWARD_KEY, UNREAD_KEY] {
+        for key in [
+            WRITE_KEY,
+            REPLY_KEY,
+            EVERYONE_KEY,
+            FORWARD_KEY,
+            UNREAD_KEY,
+            SENDER_KEY,
+        ] {
             let name = key.symbol_or_name();
             assert_eq!(
                 name.chars().count(),
@@ -7033,6 +7051,7 @@ const EVERYONE_KEY: egui::Key = egui::Key::A;
 const FORWARD_KEY: egui::Key = egui::Key::F;
 /// Retourne le drapeau lu du message choisi.
 const UNREAD_KEY: egui::Key = egui::Key::U;
+const SENDER_KEY: egui::Key = egui::Key::H;
 /// Écrit en français : `Context::format_shortcut` rendrait « Ctrl+Enter ».
 const SEND_KEY: &str = "Ctrl+Entrée";
 

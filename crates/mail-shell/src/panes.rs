@@ -14,8 +14,8 @@ use super::dates::list_date;
 use super::moving::{Goal, MOVE_KEY, Offer, TRASH_KEY};
 use super::pages::Tab;
 use super::{
-    Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, Shell, UNREAD_KEY, View, WRITE_KEY, elide,
-    elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
+    Answer, EVERYONE_KEY, FORWARD_KEY, REPLY_KEY, SENDER_KEY, Shell, UNREAD_KEY, View, WRITE_KEY,
+    elide, elide_address, fill_panel, job_label, kept_panel, keyed, with_key,
 };
 use crate::problem::{Fix, Problem};
 use crate::spoken::Spoken as _;
@@ -592,6 +592,7 @@ impl Shell {
         let mut goal = None;
         let mut moving = false;
         let mut picking = false;
+        let mut senders = false;
         let mut wanted = None;
         ui.add_enabled_ui(!frozen, |ui| {
             let more = drop_button(ui, "Plus", "Plus de gestes");
@@ -620,6 +621,15 @@ impl Shell {
                         "Marquer comme non lu"
                     };
                     entry(ui, true, label, UNREAD_KEY, Answer::ToggleRead);
+                }
+                let label = "Voir tous les messages de cet expéditeur";
+                let no_sender = self.no_sender();
+                let button = ui
+                    .add_enabled(no_sender.is_none(), keyed(label, SENDER_KEY))
+                    .on_disabled_hover_text(no_sender.unwrap_or_default());
+                if button.clicked() {
+                    senders = true;
+                    ui.close();
                 }
                 if !shown {
                     let why = self.refuses(None, id);
@@ -668,6 +678,10 @@ impl Shell {
         });
         if picking {
             self.ask_to_pick();
+        }
+        if senders {
+            self.all_from_sender();
+            return;
         }
         if moving {
             self.move_aimed(ui.ctx());

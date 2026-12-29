@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use mailapi::souvenir::{self, KindName, Params, Recollected};
+use mailapi::souvenir::{self, KindName, Params, Recollected, RoleName};
 use serde_json::{Value, json};
 
 use super::moving::tests::row;
@@ -533,6 +533,39 @@ fn a_filter_the_answer_does_not_repeat_is_given_up() {
     );
 }
 
+/// Tous les messages d'un expéditeur : filtrés par un service d'aujourd'hui, demandés dans la
+/// grammaire d'avant à un service ancien.
+#[test]
+fn every_message_of_a_sender_can_be_listed() {
+    for known in [true, false] {
+        let mut window = Window::new(WIDE);
+        announce(&mut window, if known { &souvenir::FEATURES } else { &[] });
+        let from = "claire@exemple.invalid";
+        let mut message = super::tests::opened(from, Some("Claire"), &[], "corps");
+        message.row.id = 2;
+        window.it.shell.selected = Some(2);
+        window.it.shell.message = Some(Box::new(message));
+        window.it.take();
+        window.press(egui::Key::H);
+        let asked = sent(&window).remove(0);
+        if known {
+            assert!(asked.query.is_empty());
+            let person = asked.filters.unwrap().person.unwrap();
+            assert_eq!(person.address.as_deref(), Some(from));
+            assert_eq!(person.role, RoleName::From);
+            let mut label = claire("", (0, 0));
+            label["source"] = json!("filter");
+            let found = understood(matching(201..=203, "all"), json!([label]), json!([]), 3, 3);
+            let texts = answer(&mut window, found);
+            assert!(says(&texts, "3 messages") && says(&texts, "De : Claire Fontaine"));
+            assert!(!says(&texts, "Trier par"), "sans mots, c'est déjà par date");
+        } else {
+            assert_eq!(asked.query, format!("from:{from}"));
+            assert!(asked.filters.is_none() && !asked.interpret);
+        }
+    }
+}
+
 /// Un résultat d'un service qui le sait est lu, ou ne l'est pas ; l'ouvrir le marque là où il est.
 #[test]
 fn a_result_known_unread_is_marked_where_it_is_kept() {
@@ -689,6 +722,25 @@ fn the_real_service_is_understood() {
         says(&texts, "2025") && says(&texts, "Corbeille"),
         "{texts:?}"
     );
+
+    // Tous ceux d'un expéditeur, sans un mot.
+    let mut message = super::tests::opened("paul@exemple.invalid", None, &[], "corps");
+    message.row.id = 1;
+    real.it.shell.message = Some(Box::new(message));
+    real.it.shell.all_from_sender();
+    real.serve_the_rest();
+    let texts = look(&mut real.it.shell);
+    assert!(says(&texts, "231 messages"), "{texts:?}");
+
+    // Une liste que le service ne garde plus : redemandée, et complète.
+    real.it.shell.found.said.forge("1-200");
+    real.it.shell.ask_for_more();
+    real.serve_the_rest();
+    while real.it.shell.found.said.continues() {
+        real.it.shell.ask_for_more();
+        real.serve_the_rest();
+    }
+    assert_eq!(real.it.shell.visible().len(), 231);
 }
 
 /// Échap ferme ce qui s'est ouvert par-dessus, et ni le message ni la recherche dessous.
@@ -745,4 +797,20 @@ fn a_service_that_announces_nothing_is_asked_as_before() {
     real.serve_the_rest();
     assert!(!shown(&mut real.it.shell).is_empty());
     assert_eq!(real.it.shell.visible().len(), 1);
+
+    let mut message = super::tests::opened("paul@exemple.invalid", None, &[], "corps");
+    message.row.id = 1;
+    real.it.shell.message = Some(Box::new(message));
+    real.it.shell.all_from_sender();
+    real.serve_the_rest();
+    shown(&mut real.it.shell);
+    let from: Vec<&str> = real
+        .it
+        .shell
+        .visible()
+        .iter()
+        .map(|it| it.from.as_str())
+        .collect();
+    assert!(from.len() >= 200, "{}", from.len());
+    assert!(from.iter().all(|it| *it == "paul@exemple.invalid"));
 }
