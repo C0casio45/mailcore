@@ -152,10 +152,7 @@ impl Hands {
             .filter_map(|it| it.node.label().or_else(|| it.node.value()))
             .collect();
         if by.is_empty() {
-            // Un texte se dit par son contenu.
-            let said = Some(node.role()).filter(|it| *it == accesskit::Role::Label);
-            let said = said.and_then(|_| node.value());
-            node.label().or(said).unwrap_or_default().to_owned()
+            node.label().unwrap_or_default().to_owned()
         } else {
             by.join(" ")
         }
@@ -594,7 +591,9 @@ impl Hands {
                         | Role::SearchInput
                         | Role::ComboBox
                 );
-                field || it.node.supports_action(Action::Click)
+                // Un texte se laisse sélectionner, donc cliquer : une date y suffit.
+                let text = it.node.role() == Role::Label && it.node.value().is_some();
+                field || (!text && it.node.supports_action(Action::Click))
             })
             .filter(|it| !self.name(&it.node).chars().any(char::is_alphabetic))
             .map(|it| {
