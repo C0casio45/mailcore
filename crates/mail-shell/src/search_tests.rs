@@ -276,6 +276,10 @@ fn a_cut_list_never_gives_its_limit_as_a_count() {
     let texts = window.answer("livre", 201..=400, true);
     assert!(!says(&texts, "200 messages contiennent"), "{texts:?}");
     assert!(says(&texts, "Les 200 messages les plus proches de « livre »."));
+    // Une ligne partie n'en fait pas un compte.
+    let kept = window.it.shell.results.take().unwrap().split_off(1);
+    window.it.shell.show_results(kept);
+    assert!(says(&window.rest(), "Les 199 messages les plus proches"));
     // Le contrôle : entière, elle compte.
     window.search("facture");
     let texts = window.answer("facture", 201..=399, false);
