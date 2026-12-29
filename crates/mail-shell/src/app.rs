@@ -3681,6 +3681,12 @@ impl Shell {
         if let Some(fill) = theme::row_ground(ui.ctx(), false, over, down) {
             ui.painter().rect_filled(rect, none, fill);
         }
+        // Le fond du survol, seul, ne se distingue pas du volet : 1,1 pour 3 demandés.
+        if response.has_focus() {
+            let edge = egui::Stroke::new(2.0, theme::accent(ui.ctx()));
+            ui.painter()
+                .rect_stroke(rect, none, edge, egui::StrokeKind::Inside);
+        }
         let (strong, weak) = (
             ui.visuals().strong_text_color(),
             ui.visuals().weak_text_color(),

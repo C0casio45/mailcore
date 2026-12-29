@@ -26,6 +26,8 @@ struct Hands {
     texts: Vec<(String, egui::Pos2)>,
     nodes: Vec<Node>,
     focus: accesskit::NodeId,
+    /// Les cadres peints, et leur couleur.
+    edges: Vec<(egui::Rect, egui::Stroke)>,
 }
 
 impl Hands {
@@ -41,6 +43,7 @@ impl Hands {
             texts: Vec::new(),
             nodes: Vec::new(),
             focus: accesskit::NodeId(0),
+            edges: Vec::new(),
         };
         hands.rest();
         hands
@@ -65,6 +68,11 @@ impl Hands {
             shell.closing_window(&ctx);
         });
         self.texts = texts_of(&output);
+        let edge = |it: &egui::epaint::ClippedShape| match &it.shape {
+            egui::Shape::Rect(it) if it.stroke.width > 0.0 => Some((it.rect, it.stroke)),
+            _ => None,
+        };
+        self.edges = output.shapes.iter().filter_map(edge).collect();
         let update = output.platform_output.accesskit_update.take().unwrap();
         self.focus = update.focus;
         self.nodes = update
@@ -710,7 +718,6 @@ fn a_link_in_a_text_opens_without_a_mouse() {
     };
     let mut hands = scene(&("texte", &[], linked));
     hands.tab_to("le devis, lien vers a.invalid");
-    // La touche tenue depuis l'ouverture du message n'ouvre rien.
     let hold = |hands: &mut Hands| hands.frame(vec![key(egui::Key::Enter, true)]);
     hands.tab_to("la suite, lien vers b.invalid");
     assert!(hands.it.shell.following.is_none());
@@ -718,4 +725,26 @@ fn a_link_in_a_text_opens_without_a_mouse() {
     hands.rest();
     assert!(hands.it.shell.following.is_some());
     assert!(hands.shows("Annuler"));
+}
+
+/// La ligne d'un échange qui a le focus se voit : un cadre de l'accent, pas seulement un fond.
+#[test]
+fn the_focused_line_of_a_thread_can_be_seen() {
+    let mut hands = scene(&("échange", &[], read));
+    let accent = theme::accent(&hands.ctx);
+    let framed = |hands: &Hands| {
+        let thick = |it: &&(egui::Rect, egui::Stroke)| {
+            it.1.width >= 2.0 && it.1.color == accent && it.0.width() > 200.0
+        };
+        hands.edges.iter().filter(thick).count()
+    };
+    assert_eq!(framed(&hands), 0, "le témoin");
+    for _ in 0..80 {
+        hands.press(egui::Key::Tab);
+        if hands.focused().is_some_and(|it| it.starts_with("Ouvrir ")) {
+            assert_eq!(framed(&hands), 1);
+            return;
+        }
+    }
+    panic!("aucune ligne d'échange");
 }
