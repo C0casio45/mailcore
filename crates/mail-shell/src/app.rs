@@ -104,6 +104,11 @@ mod answers;
 #[path = "feedback_scenes.rs"]
 mod feedback_scenes;
 
+/// La recherche : la place qu'elle rend, et ce qu'elle annonce.
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
+
 /// Lignes demandées par page. Le défaut du service.
 pub const PAGE: u32 = 100;
 
@@ -545,6 +550,9 @@ pub struct Shell {
     reveal: Option<i64>,
     /// La liste vient de changer d'objet : elle repart du haut.
     to_top: bool,
+    /// La recherche qu'on attend est neuve : sa réponse repartira du haut. D'ici là, c'est encore la
+    /// liste d'avant qu'on regarde, et elle ne bouge pas.
+    fresh_search: bool,
     /// Le dernier message refermé : le clavier repart de là.
     left_at: Option<i64>,
     /// Le focus est sur une ligne : les flèches parcourent la liste, pas les boutons.
@@ -765,6 +773,7 @@ impl Shell {
             found: list::Found::default(),
             reveal: None,
             to_top: false,
+            fresh_search: false,
             left_at: None,
             row_focused: false,
             follow_focus: false,
@@ -1198,7 +1207,7 @@ impl Shell {
         // Une recherche se lit dans la liste : depuis la file ou l'activité, elle y ramène.
         self.view = View::Messages;
         self.reader_front = false;
-        self.to_top = true;
+        self.fresh_search = true;
         self.ask_search(query);
     }
 
@@ -1468,6 +1477,7 @@ impl Shell {
                         }
                         _ => Some((Instant::now() + SEMANTIC_RETRY, query.clone(), 30)),
                     };
+                    self.to_top |= std::mem::take(&mut self.fresh_search);
                     self.searched = query;
                     self.semantic = results.semantic;
                     if results.search_available {
@@ -1861,6 +1871,7 @@ impl Shell {
                     }
                     if what == "recherche" {
                         self.searching = None;
+                        self.fresh_search = false;
                         // Refusée, elle le serait encore.
                         self.semantic_retry = None;
                     }
@@ -2476,6 +2487,9 @@ impl Shell {
         self.searching = None;
         self.semantic = None;
         self.semantic_retry = None;
+        // Pour des résultats que personne n'a vus : le dossier, lui, garde sa place.
+        self.to_top = false;
+        self.fresh_search = false;
         self.query.clear();
     }
 
