@@ -589,7 +589,11 @@ fn unauthenticated(error: &mailauth::Error) -> &'static str {
              Comptes, sur l'ordinateur qui relève le courrier, ou par `mail account add`. Le message \
              repartira ensuite tout seul. Ou annulez-le."
         }
-        mailauth::Error::Network(_) | mailauth::Error::Tls { .. } => {
+        mailauth::Error::Tls { .. } => {
+            "La connexion sécurisée au fournisseur a échoué au moment de confirmer l'accès : rien n'est \
+             parti, le message réessaiera tout seul. Si ça dure, annulez-le."
+        }
+        mailauth::Error::Network(_) => {
             "Le fournisseur n'a pas pu être joint pour confirmer l'accès : le message \
              réessaiera tout seul dans quelques minutes."
         }
@@ -1457,6 +1461,11 @@ mod tests {
         )));
         assert!(network.contains("réessaiera"), "{network}");
         assert!(!network.contains("Paramètres"), "{network}");
+        let stranger = super::unauthenticated(&mailauth::Error::Tls {
+            reason: String::new(),
+        });
+        assert!(stranger.contains("connexion sécurisée"), "{stranger}");
+        assert!(!stranger.contains("joint"), "{stranger}");
     }
 
     #[test]

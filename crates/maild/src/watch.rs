@@ -429,7 +429,7 @@ fn watch(account: &Account, jobs: &Jobs, stop: &AtomicBool) {
     );
 }
 
-/// Vrai au premier refus du mot de passe ou de l'autorisation depuis la dernière session qui a tenu.
+/// Vrai au premier refus du mot de passe, de l'autorisation ou du certificat depuis la dernière session qui a tenu.
 fn newly_refused(ended: &Ended, told: &mut bool) -> bool {
     if !ended.held.is_zero() {
         *told = false;
@@ -444,7 +444,11 @@ fn newly_refused(ended: &Ended, told: &mut bool) -> bool {
                 let source = source.downcast_ref::<mailauth::Error>()?;
                 Some(crate::jobs::secret_fate(source, auth))
             });
-        matches!(fate, Some(Fate::Password | Fate::Access | Fate::Missing))
+        // Sans `_` : un sort ajouté demain doit dire ici s'il arrête le courrier.
+        match fate {
+            Some(Fate::Password | Fate::Access | Fate::Missing | Fate::Insecure) => true,
+            Some(Fate::Network | Fate::Other | Fate::Read) | None => false,
+        }
     });
     refused && !std::mem::replace(told, true)
 }
@@ -917,6 +921,14 @@ mod tests {
         // Un accès retiré compte aussi.
         let missing = ended(mailauth::Error::Empty.into(), Duration::ZERO);
         assert!(newly_refused(&missing, &mut false));
+        let stranger = Ended {
+            outcome: Err(mailsync::Error::Tls {
+                reason: String::new(),
+            }
+            .into()),
+            held: Duration::ZERO,
+        };
+        assert!(newly_refused(&stranger, &mut false));
     }
 
     /// Les attentes d'un veilleur dont chaque session finit en erreur, après avoir tenu `held`.
