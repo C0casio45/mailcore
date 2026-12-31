@@ -488,6 +488,26 @@ fn thin_rules_and_colored_boxes_keep_their_height() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Vrai si l'une montre ce que l'autre ne montre pas. Ce qu'une page a de plus se compare à du blanc : un
+/// mot caché peut l'élargir d'un rien, selon la police.
+fn shows_another(one: &(usize, Vec<u8>), other: &(usize, Vec<u8>)) -> bool {
+    let at = |page: &(usize, Vec<u8>), x: usize, y: usize| {
+        let start = (y * page.0 + x) * 4;
+        let pixel = page.1.get(start..start + 3).filter(|_| x < page.0);
+        pixel.map_or([255; 3], |it| [it[0], it[1], it[2]])
+    };
+    let width = one.0.max(other.0);
+    let height = [one, other].map(|it| it.1.len() / 4 / it.0);
+    let mut seen = 0;
+    for y in 0..height[0].max(height[1]) {
+        for x in 0..width {
+            let (a, b) = (at(one, x, y), at(other, x, y));
+            seen += usize::from((0..3).any(|it| a[it].abs_diff(b[it]) >= 25));
+        }
+    }
+    seen >= 30
+}
+
 /// À trois largeurs : rien de ce qui se dessine ne manque au texte. L'inverse, un texte caché et cité, est
 /// admis, et connu.
 #[test]
@@ -659,12 +679,12 @@ fn nothing_drawn_is_lost_at_any_width() {
             let clean = cleaned(html);
             let at = |html: &str| {
                 let page = Engine::default().lay_out(html, Vec::new(), width, 1.0);
-                painted(&mut page.unwrap(), 2048)
+                let mut page = page.unwrap();
+                (page.width as usize, painted(&mut page, 2048))
             };
-            let drawn = apart(
-                &at(&clean),
-                &at(&clean.replace("CONSIGNE", &"\u{a0}".repeat(8))),
-            );
+            // Ses lettres mêlées, et pas des blancs : le mot garde sa largeur, donc la page aussi, et la
+            // suite ne passe pas autrement à la ligne. Seul un mot qu'on voit change alors l'image.
+            let drawn = shows_another(&at(&clean), &at(&clean.replace("CONSIGNE", "ENGISNOC")));
             match (drawn, mailhtml::visible::text(&clean).contains("CONSIGNE")) {
                 (true, false) => lost.push(format!("{width} {name} : {clean}")),
                 (false, true) if !kept.contains(name) => kept.push(*name),
@@ -679,6 +699,7 @@ fn nothing_drawn_is_lost_at_any_width() {
 
 /// Cachés à une largeur au moins, et cités.
 const CITED_UNSEEN: &[&str] = &[
+    "alt dans retrait suspendu",
     "display:none;display:-webkit-box",
     "display:none;display:inline-block flow",
     "display:none;display:ruby",
@@ -692,6 +713,7 @@ const CITED_UNSEEN: &[&str] = &[
     "retrait, après une boîte flottante",
     "retrait, boîte centrée",
     "retrait, boîte dans la ligne",
+    "retrait, seconde cellule",
     "retrait, tableau centré",
     "text-indent:-100%",
     "text-indent:-120%",
